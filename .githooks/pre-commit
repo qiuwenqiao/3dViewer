@@ -3,7 +3,7 @@
 # Desc: 提交时只运行确定性代码用例，禁止未暂存修改或未跟踪测试文件混入。
 set -e
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
-set -- .githooks crates libs native public source tests tools website AGENTS.md Cargo.toml Cargo.lock LICENSE.md package.json package-lock.json playwright.commit.config.ts
+set -- .githooks crates docs libs native public source tests tools website AGENTS.md Cargo.toml Cargo.lock LICENSE.md package.json package-lock.json playwright.commit.config.ts
 tree=$(git write-tree)
 check_test_inputs() {
   if test "$tree" != "$(git write-tree)" || ! git diff --quiet -- "$@" || test -n "$(git ls-files --others --exclude-standard -- "$@")"; then
