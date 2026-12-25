@@ -23,6 +23,8 @@ export class Node
         this.parent = null;
         this.transformation = new Transformation ();
         this.trs = null;
+        this.isJoint = false;
+        this.skin = null;
 
         this.childNodes = [];
         this.meshIndices = [];
@@ -99,6 +101,26 @@ export class Node
     GetTRS ()
     {
         return this.trs;
+    }
+
+    IsJoint ()
+    {
+        return this.isJoint;
+    }
+
+    SetIsJoint (isJoint)
+    {
+        this.isJoint = Boolean (isJoint);
+    }
+
+    GetSkin ()
+    {
+        return this.skin;
+    }
+
+    SetSkin (skin)
+    {
+        this.skin = skin;
     }
 
     AddChildNode (node)

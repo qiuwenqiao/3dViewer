@@ -259,7 +259,12 @@ export function DisposeThreeObjects (mainObject)
         return;
     }
 
+    let disposedSkeletons = new Set ();
     mainObject.traverse ((obj) => {
+        if (obj.isSkinnedMesh && obj.skeleton && !disposedSkeletons.has (obj.skeleton)) {
+            disposedSkeletons.add (obj.skeleton);
+            obj.skeleton.dispose ();
+        }
         if (obj.isMesh || obj.isLineSegments) {
             if (Array.isArray (obj.material)) {
                 for (let material of obj.material) {

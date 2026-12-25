@@ -185,7 +185,7 @@ class ModelFinalizer
 
         let emptyNodes = [];
         rootNode.EnumerateChildren ((node) => {
-            if (node.IsEmpty ()) {
+            if (node.IsEmpty () && !node.IsJoint ()) {
                 emptyNodes.push (node);
             }
         });
@@ -197,7 +197,7 @@ class ModelFinalizer
                 continue;
             }
             parentNode.RemoveChildNode (node);
-            if (parentNode.IsEmpty ()) {
+            if (parentNode.IsEmpty () && !parentNode.IsJoint ()) {
                 emptyNodes.push (parentNode);
             }
         }

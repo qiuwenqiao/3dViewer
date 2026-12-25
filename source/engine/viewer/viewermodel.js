@@ -219,6 +219,7 @@ export class ViewerMainModel
 
     GetBoundingBox (needToProcess)
     {
+        this.mainModel.UpdateWorldMatrix ();
         let hasMesh = false;
         let boundingBox = new THREE.Box3 ();
         this.EnumerateMeshesAndLines ((mesh) => {

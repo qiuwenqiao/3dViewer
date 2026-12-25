@@ -730,3 +730,165 @@ test('带关键帧动画的 glTF 模型默认自动循环播放、工具栏可�
   await expect(page.getByRole('button', {name: '暂停动画', exact: true})).toBeHidden();
   await expect(page.getByRole('button', {name: '播放动画', exact: true})).toBeHidden();
 });
+
+test('glTF 骨骼蒙皮实时动画（SkinnedMesh）与形变目标权重动画（weights）在 WebGL 画布实时变形并支持静态复位', async ({page}) => {
+  await page.setViewportSize({width: 256, height: 256});
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => Boolean(window.modelViewer && window.modelViewerTest));
+  const {PNG} = await import('pngjs');
+
+  // 1. 实时 SkinnedMesh 骨骼动画：绿色方块绑定关节 0，t=0 在 x=-1，t=1 移至 x=+1，t=2 回 x=-1
+  await page.evaluate(async () => {
+    const pos = new Float32Array([-0.3, -0.3, 0, 0.3, -0.3, 0, 0.3, 0.3, 0, -0.3, 0.3, 0]);
+    const idx = new Uint16Array([0, 1, 2, 0, 2, 3]);
+    const joints = new Uint16Array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    const weights = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+    const ibm = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+    const times = new Float32Array([0, 1, 2]);
+    const jTrans = new Float32Array([-1, 0, 0, 1, 0, 0, -1, 0, 0]);
+    const arrays = [pos, idx, joints, weights, ibm, times, jTrans];
+    const pad4 = n => (n + 3) & ~3;
+    let off = 0;
+    const offsets = [];
+    for (const a of arrays) {
+      offsets.push(off);
+      off += pad4(a.byteLength);
+    }
+    const bin = new Uint8Array(off);
+    arrays.forEach((a, i) => bin.set(new Uint8Array(a.buffer, a.byteOffset, a.byteLength), offsets[i]));
+    const binB64 = btoa(String.fromCharCode(...bin));
+
+    const gltf = {
+      asset: {version: '2.0'},
+      extensionsUsed: ['KHR_materials_unlit'],
+      scenes: [{nodes: [0, 1]}],
+      nodes: [
+        {name: 'SkinnedQuad', mesh: 0, skin: 0, translation: [999, 0, 0]},
+        {name: 'DriveBone', translation: [-1, 0, 0]},
+      ],
+      skins: [{joints: [1], inverseBindMatrices: 4}],
+      meshes: [{primitives: [{attributes: {POSITION: 0, JOINTS_0: 2, WEIGHTS_0: 3}, indices: 1, material: 0}]}],
+      materials: [{pbrMetallicRoughness: {baseColorFactor: [0, 1, 0, 1]}, extensions: {KHR_materials_unlit: {}}}],
+      animations: [
+        {
+          name: 'BoneSlide',
+          channels: [{sampler: 0, target: {node: 1, path: 'translation'}}],
+          samplers: [{input: 5, output: 6, interpolation: 'LINEAR'}],
+        },
+      ],
+      accessors: [
+        {bufferView: 0, componentType: 5126, count: 4, type: 'VEC3'},
+        {bufferView: 1, componentType: 5123, count: 6, type: 'SCALAR'},
+        {bufferView: 2, componentType: 5123, count: 4, type: 'VEC4'},
+        {bufferView: 3, componentType: 5126, count: 4, type: 'VEC4'},
+        {bufferView: 4, componentType: 5126, count: 1, type: 'MAT4'},
+        {bufferView: 5, componentType: 5126, count: 3, type: 'SCALAR', min: [0], max: [2]},
+        {bufferView: 6, componentType: 5126, count: 3, type: 'VEC3'},
+      ],
+      bufferViews: arrays.map((a, i) => ({buffer: 0, byteOffset: offsets[i], byteLength: a.byteLength})),
+      buffers: [{byteLength: bin.byteLength, uri: 'data:application/octet-stream;base64,' + binB64}],
+    };
+    await window.modelViewer.openFile(new File([JSON.stringify(gltf)], 'skinned_slide.gltf'));
+    window.modelViewerTest.setOrthographicView({
+      center: [0, 0, 0],
+      up: [0, 1, 0],
+      right: [1, 0, 0],
+      unit: 3.0 / 256,
+      size: [256, 256],
+      unlit: true,
+      keepAnimation: true,
+    });
+    window.modelViewerTest.setAnimationPlaying(false);
+    window.modelViewerTest.setAnimationTime(1.0);
+  });
+
+  const skinMoved = PNG.sync.read(await page.screenshot({type: 'png', clip: {x: 0, y: 0, width: 256, height: 256}}));
+  const rightPx = (128 * 256 + 213) * 4;
+  const leftPx = (128 * 256 + 43) * 4;
+  expect(skinMoved.data[rightPx + 1]).toBeGreaterThan(200);
+  expect(skinMoved.data[leftPx + 1]).toBeLessThan(80);
+
+  // 2. 实时 weights 形变动画：红色方块初始在 y∈[-1.2, -0.6]，morph target 0 把整个方块沿 +Y 偏移 +1.8，t=1 时到达 y∈[+0.6, +1.2]
+  await page.evaluate(async () => {
+    const pos = new Float32Array([-0.3, -1.2, 0, 0.3, -1.2, 0, 0.3, -0.6, 0, -0.3, -0.6, 0]);
+    const dPos = new Float32Array([0, 1.8, 0, 0, 1.8, 0, 0, 1.8, 0, 0, 1.8, 0]);
+    const idx = new Uint16Array([0, 1, 2, 0, 2, 3]);
+    const times = new Float32Array([0, 1, 2]);
+    const wVals = new Float32Array([0, 1, 0]);
+    const arrays = [pos, dPos, idx, times, wVals];
+    const pad4 = n => (n + 3) & ~3;
+    let off = 0;
+    const offsets = [];
+    for (const a of arrays) {
+      offsets.push(off);
+      off += pad4(a.byteLength);
+    }
+    const bin = new Uint8Array(off);
+    arrays.forEach((a, i) => bin.set(new Uint8Array(a.buffer, a.byteOffset, a.byteLength), offsets[i]));
+    const binB64 = btoa(String.fromCharCode(...bin));
+
+    const gltf = {
+      asset: {version: '2.0'},
+      extensionsUsed: ['KHR_materials_unlit'],
+      scenes: [{nodes: [0]}],
+      nodes: [{name: 'MorphQuad', mesh: 0}],
+      meshes: [
+        {
+          weights: [0],
+          primitives: [{attributes: {POSITION: 0}, indices: 2, material: 0, targets: [{POSITION: 1}]}],
+        },
+      ],
+      materials: [{pbrMetallicRoughness: {baseColorFactor: [1, 0, 0, 1]}, extensions: {KHR_materials_unlit: {}}}],
+      animations: [
+        {
+          name: 'MorphLift',
+          channels: [{sampler: 0, target: {node: 0, path: 'weights'}}],
+          samplers: [{input: 3, output: 4, interpolation: 'LINEAR'}],
+        },
+      ],
+      accessors: [
+        {bufferView: 0, componentType: 5126, count: 4, type: 'VEC3'},
+        {bufferView: 1, componentType: 5126, count: 4, type: 'VEC3'},
+        {bufferView: 2, componentType: 5123, count: 6, type: 'SCALAR'},
+        {bufferView: 3, componentType: 5126, count: 3, type: 'SCALAR', min: [0], max: [2]},
+        {bufferView: 4, componentType: 5126, count: 3, type: 'SCALAR'},
+      ],
+      bufferViews: arrays.map((a, i) => ({buffer: 0, byteOffset: offsets[i], byteLength: a.byteLength})),
+      buffers: [{byteLength: bin.byteLength, uri: 'data:application/octet-stream;base64,' + binB64}],
+    };
+    await window.modelViewer.openFile(new File([JSON.stringify(gltf)], 'morph_lift.gltf'));
+    window.modelViewerTest.setOrthographicView({
+      center: [0, 0, 0],
+      up: [0, 1, 0],
+      right: [1, 0, 0],
+      unit: 3.0 / 256,
+      size: [256, 256],
+      unlit: true,
+      keepAnimation: true,
+    });
+    window.modelViewerTest.setAnimationPlaying(false);
+    window.modelViewerTest.setAnimationTime(1.0);
+  });
+
+  const morphUp = PNG.sync.read(await page.screenshot({type: 'png', clip: {x: 0, y: 0, width: 256, height: 256}}));
+  // y=+0.9 投影在像素 y = 128 - 0.9 / (3/256) ≈ 51，y=-0.9 投影在像素 y ≈ 205
+  const topPx = (51 * 256 + 128) * 4;
+  const botPx = (205 * 256 + 128) * 4;
+  expect(morphUp.data[topPx]).toBeGreaterThan(200);
+  expect(morphUp.data[botPx]).toBeLessThan(80);
+
+  // 默认 setOrthographicView 应自动复位 morphTargetInfluences 回初始值 0（方块回到下方 y=-0.9）
+  await page.evaluate(() => {
+    window.modelViewerTest.setOrthographicView({
+      center: [0, 0, 0],
+      up: [0, 1, 0],
+      right: [1, 0, 0],
+      unit: 3.0 / 256,
+      size: [256, 256],
+      unlit: true,
+    });
+  });
+  const morphRest = PNG.sync.read(await page.screenshot({type: 'png', clip: {x: 0, y: 0, width: 256, height: 256}}));
+  expect(morphRest.data[botPx]).toBeGreaterThan(200);
+  expect(morphRest.data[topPx]).toBeLessThan(80);
+});

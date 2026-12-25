@@ -1029,3 +1029,166 @@ test('ImporterGltf 与 ConvertModelToThreeObject 解析并驱动 glTF 2.0 节点
   assert.ok(Math.abs(qLen - 1.0) < 1e-4, `CUBICSPLINE 旋转四元数必须单位化，实测模长 ${qLen}`);
   assert.ok(targetNode.quaternion.z > 0.3 && targetNode.quaternion.z < 0.45, `期望绕 Z 约 45° (z≈0.3827)，实测 ${targetNode.quaternion.z}`);
 });
+
+test('ImporterGltf 与 ConvertModelToThreeObject 构建实时 THREE.SkinnedMesh 并保留叶子骨骼节点驱动骨骼动画', async () => {
+  // 顶点在 [0..1, 0..1, 0]，完全绑定到关节 1（叶子关节，无 mesh 也无 children，验证 FinalizeNodes 不误删）
+  // 关节 0 为根关节在原点，关节 1 为其子节点，动画在 t=0..2 把关节 1 从 (0,0,0) 平移到 (0,10,0)
+  const pos = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+  const joints = new Uint8Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+  // 使用 UNSIGNED_BYTE normalized 权重（255 -> 1.0）
+  const weights = new Uint8Array([255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0]);
+  const ibms = new Float32Array([
+    1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
+    1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
+  ]);
+  const times = new Float32Array([0, 2]);
+  const jointTrans = new Float32Array([0, 0, 0, 0, 10, 0]);
+
+  const arrays = [pos, joints, weights, ibms, times, jointTrans];
+  const pad4 = n => (n + 3) & ~3;
+  let off = 0;
+  const offsets = [];
+  for (const a of arrays) {
+    offsets.push(off);
+    off += pad4(a.byteLength);
+  }
+  const bin = new Uint8Array(off);
+  arrays.forEach((a, i) => bin.set(new Uint8Array(a.buffer, a.byteOffset, a.byteLength), offsets[i]));
+
+  const gltf = {
+    asset: {version: '2.0'},
+    scenes: [{nodes: [0, 1]}],
+    nodes: [
+      {name: 'SkinnedMeshNode', mesh: 0, skin: 0, translation: [500, 0, 0]},
+      {name: 'RootJoint', children: [2]},
+      {name: 'LeafJoint', translation: [0, 0, 0]},
+    ],
+    skins: [{joints: [1, 2], inverseBindMatrices: 3}],
+    meshes: [{primitives: [{attributes: {POSITION: 0, JOINTS_0: 1, WEIGHTS_0: 2}}]}],
+    animations: [
+      {
+        name: 'LiftBone',
+        channels: [{sampler: 0, target: {node: 2, path: 'translation'}}],
+        samplers: [{input: 4, output: 5, interpolation: 'LINEAR'}],
+      },
+    ],
+    accessors: [
+      {bufferView: 0, componentType: 5126, count: 3, type: 'VEC3'},
+      {bufferView: 1, componentType: 5121, count: 3, type: 'VEC4'},
+      {bufferView: 2, componentType: 5121, count: 3, type: 'VEC4', normalized: true},
+      {bufferView: 3, componentType: 5126, count: 2, type: 'MAT4'},
+      {bufferView: 4, componentType: 5126, count: 2, type: 'SCALAR', min: [0], max: [2]},
+      {bufferView: 5, componentType: 5126, count: 2, type: 'VEC3'},
+    ],
+    bufferViews: arrays.map((a, i) => ({buffer: 0, byteOffset: offsets[i], byteLength: a.byteLength})),
+    buffers: [{byteLength: bin.byteLength}],
+  };
+
+  const model = await importGlbFromJsonAndBin(gltf, bin);
+  assert.equal(model.AnimationCount(), 1);
+  const threeObj = await new Promise(resolve => {
+    ConvertModelToThreeObject(model, new ModelToThreeConversionParams(), new ModelToThreeConversionOutput(), {
+      onTextureLoaded: () => {},
+      onModelLoaded: obj => resolve(obj),
+    });
+  });
+
+  let skinnedMesh = null;
+  threeObj.traverse(o => {
+    if (o.isSkinnedMesh) skinnedMesh = o;
+  });
+  assert.ok(skinnedMesh !== null, '蒙皮节点应转换为 THREE.SkinnedMesh');
+  assert.equal(skinnedMesh.skeleton.bones.length, 2, '应保留全部 2 个骨骼节点（含叶子关节）');
+  assert.equal(threeObj.userData.animations.length, 1);
+
+  const mixer = new THREE.AnimationMixer(threeObj);
+  mixer.clipAction(threeObj.userData.animations[0]).play();
+  mixer.setTime(1.0);
+  threeObj.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(threeObj, true);
+  // t=1.0 时叶子关节平移到 (0,5,0)，顶点应落在 y∈[5,6]，且忽略蒙皮节点自身 translation=[500,0,0]
+  assert.ok(Math.abs(box.min.x - 0) < 1e-4 && Math.abs(box.max.x - 1) < 1e-4, `期望 x∈[0,1]，实测 [${box.min.x}, ${box.max.x}]`);
+  assert.ok(Math.abs(box.min.y - 5) < 1e-4 && Math.abs(box.max.y - 6) < 1e-4, `期望 y∈[5,6]，实测 [${box.min.y}, ${box.max.y}]`);
+});
+
+test('ImporterGltf 与 ConvertModelToThreeObject 解析并驱动形变目标权重动画（weights + 多材质拆分同步）', async () => {
+  // 同一 mesh 有 2 个 primitive（一个不透明、一个半透明，会被拆分为 2 个 THREE.Mesh），各有 2 个 morph targets
+  const pos = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+  const dPos0 = new Float32Array([0, 0, 0, 0, 0, 0, 0, 4, 0]); // target 0 把顶点 2 的 Y +4
+  const dPos1 = new Float32Array([0, 0, 0, 2, 0, 0, 0, 0, 0]); // target 1 把顶点 1 的 X +2
+  const times = new Float32Array([0, 2]);
+  const weightsAnim = new Float32Array([0, 0, 1, 0.5]);
+
+  const arrays = [pos, dPos0, dPos1, times, weightsAnim];
+  let off = 0;
+  const offsets = [];
+  for (const a of arrays) {
+    offsets.push(off);
+    off += a.byteLength;
+  }
+  const bin = new Uint8Array(off);
+  arrays.forEach((a, i) => bin.set(new Uint8Array(a.buffer, a.byteOffset, a.byteLength), offsets[i]));
+
+  const gltf = {
+    asset: {version: '2.0'},
+    scenes: [{nodes: [0]}],
+    nodes: [{name: 'MorphNode', mesh: 0}],
+    meshes: [
+      {
+        weights: [0.25, 0.0],
+        primitives: [
+          {attributes: {POSITION: 0}, material: 0, targets: [{POSITION: 1}, {POSITION: 2}]},
+          {attributes: {POSITION: 0}, material: 1, targets: [{POSITION: 1}, {POSITION: 2}]},
+        ],
+      },
+    ],
+    materials: [
+      {pbrMetallicRoughness: {baseColorFactor: [1, 0, 0, 1]}},
+      {alphaMode: 'BLEND', pbrMetallicRoughness: {baseColorFactor: [0, 0, 1, 0.5]}},
+    ],
+    animations: [
+      {
+        name: 'MorphPulse',
+        channels: [{sampler: 0, target: {node: 0, path: 'weights'}}],
+        samplers: [{input: 3, output: 4, interpolation: 'LINEAR'}],
+      },
+    ],
+    accessors: [
+      {bufferView: 0, componentType: 5126, count: 3, type: 'VEC3'},
+      {bufferView: 1, componentType: 5126, count: 3, type: 'VEC3'},
+      {bufferView: 2, componentType: 5126, count: 3, type: 'VEC3'},
+      {bufferView: 3, componentType: 5126, count: 2, type: 'SCALAR', min: [0], max: [2]},
+      {bufferView: 4, componentType: 5126, count: 4, type: 'SCALAR'},
+    ],
+    bufferViews: arrays.map((a, i) => ({buffer: 0, byteOffset: offsets[i], byteLength: a.byteLength})),
+    buffers: [{byteLength: bin.byteLength}],
+  };
+
+  const model = await importGlbFromJsonAndBin(gltf, bin);
+  const threeObj = await new Promise(resolve => {
+    ConvertModelToThreeObject(model, new ModelToThreeConversionParams(), new ModelToThreeConversionOutput(), {
+      onTextureLoaded: () => {},
+      onModelLoaded: obj => resolve(obj),
+    });
+  });
+
+  const morphMeshes = [];
+  threeObj.traverse(o => {
+    if (o.isMesh && Array.isArray(o.morphTargetInfluences)) morphMeshes.push(o);
+  });
+  assert.equal(morphMeshes.length, 2, '不透明与半透明拆分的 2 个 Mesh 均应携带 morphTargetInfluences');
+  assert.deepEqual(morphMeshes[0].morphTargetInfluences, [0.25, 0.0]);
+  assert.equal(threeObj.userData.animations[0].tracks.length, 2, '2 个拆分 Mesh 均应绑定 weights 轨道');
+  assert.equal(threeObj.userData.animationRestMorphMeshes.length, 2);
+
+  const mixer = new THREE.AnimationMixer(threeObj);
+  mixer.clipAction(threeObj.userData.animations[0]).play();
+  mixer.setTime(1.0);
+  // t=1.0 时权重插值为 [0.5, 0.25] -> max.y = 1 + 4*0.5 = 3.0, max.x = 1 + 2*0.25 = 1.5
+  assert.ok(Math.abs(morphMeshes[0].morphTargetInfluences[0] - 0.5) < 1e-5);
+  assert.ok(Math.abs(morphMeshes[1].morphTargetInfluences[1] - 0.25) < 1e-5);
+  threeObj.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(threeObj, true);
+  assert.ok(Math.abs(box.max.y - 3.0) < 1e-4, `期望 max.y=3.0，实测 ${box.max.y}`);
+  assert.ok(Math.abs(box.max.x - 1.5) < 1e-4, `期望 max.x=1.5，实测 ${box.max.x}`);
+});

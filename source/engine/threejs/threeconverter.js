@@ -100,7 +100,7 @@ export class ThreeNodeTree
 		}
 
 		for (let childNode of node.GetChildNodes ()) {
-			let threeChildNode = new THREE.Object3D ();
+			let threeChildNode = childNode.IsJoint () ? new THREE.Bone () : new THREE.Object3D ();
 			threeNode.add (threeChildNode);
 			this.AddNode (childNode, threeChildNode);
 		}
@@ -184,27 +184,65 @@ class GltfCubicSplineQuaternionInterpolant extends GltfCubicSplineInterpolant
 	}
 }
 
-function ConvertModelAnimationsToThreeClips (model, nodeTree)
+function ConvertModelAnimationsToThreeClips (model, nodeTree, nodeIdToMorphMeshes)
 {
 	let modelAnimations = model.GetAnimations ();
 	if (!Array.isArray (modelAnimations) || modelAnimations.length === 0) {
-		return { clips : [], restTransforms : [] };
+		return { clips : [], restTransforms : [], restMorphMeshes : [] };
 	}
 
 	let clips = [];
 	let restNodeMap = new Map ();
+	let restMorphMap = new Map ();
+
+	const attachCubicSplineInterpolant = (threeTrack) => {
+		threeTrack.createInterpolant = function InterpolantFactoryMethodGLTFCubicSpline (result) {
+			const InterpolantClass = (this instanceof THREE.QuaternionKeyframeTrack)
+				? GltfCubicSplineQuaternionInterpolant
+				: GltfCubicSplineInterpolant;
+			return new InterpolantClass (this.times, this.values, this.getValueSize () / 3, result);
+		};
+		threeTrack.createInterpolant.isInterpolantFactoryMethodGLTFCubicSpline = true;
+	};
 
 	for (let anim of modelAnimations) {
 		let threeTracks = [];
 		for (let track of anim.tracks) {
+			let interpolationMode = track.interpolation === 'STEP'
+				? THREE.InterpolateDiscrete
+				: THREE.InterpolateLinear;
+
+			if (track.path === 'weights') {
+				let morphMeshes = nodeIdToMorphMeshes.get (track.nodeId);
+				if (!morphMeshes || morphMeshes.length === 0) {
+					continue;
+				}
+				for (let morphMesh of morphMeshes) {
+					let weightTrack = new THREE.NumberKeyframeTrack (
+						morphMesh.uuid + '.morphTargetInfluences',
+						track.times,
+						track.values,
+						interpolationMode
+					);
+					if (track.interpolation === 'CUBICSPLINE') {
+						attachCubicSplineInterpolant (weightTrack);
+					}
+					if (!restMorphMap.has (morphMesh)) {
+						restMorphMap.set (morphMesh, {
+							mesh : morphMesh,
+							influences : morphMesh.morphTargetInfluences.slice ()
+						});
+					}
+					threeTracks.push (weightTrack);
+				}
+				continue;
+			}
+
 			let threeNode = nodeTree.GetThreeNode (track.nodeId);
 			if (threeNode === null) {
 				continue;
 			}
 			let threeTrack = null;
-			let interpolationMode = track.interpolation === 'STEP'
-				? THREE.InterpolateDiscrete
-				: THREE.InterpolateLinear;
 
 			if (track.path === 'translation') {
 				threeTrack = new THREE.VectorKeyframeTrack (
@@ -234,13 +272,7 @@ function ConvertModelAnimationsToThreeClips (model, nodeTree)
 			}
 
 			if (track.interpolation === 'CUBICSPLINE') {
-				threeTrack.createInterpolant = function InterpolantFactoryMethodGLTFCubicSpline (result) {
-					const InterpolantClass = (this instanceof THREE.QuaternionKeyframeTrack)
-						? GltfCubicSplineQuaternionInterpolant
-						: GltfCubicSplineInterpolant;
-					return new InterpolantClass (this.times, this.values, this.getValueSize () / 3, result);
-				};
-				threeTrack.createInterpolant.isInterpolantFactoryMethodGLTFCubicSpline = true;
+				attachCubicSplineInterpolant (threeTrack);
 			}
 
 			if (!restNodeMap.has (threeNode)) {
@@ -262,7 +294,8 @@ function ConvertModelAnimationsToThreeClips (model, nodeTree)
 
 	return {
 		clips : clips,
-		restTransforms : Array.from (restNodeMap.values ())
+		restTransforms : Array.from (restNodeMap.values ()),
+		restMorphMeshes : Array.from (restMorphMap.values ())
 	};
 }
 
@@ -791,6 +824,18 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		let uvs = [];
 		let uvs1 = [];
 
+		let isSkinned = Boolean (meshInstance.node.GetSkin () !== null && mesh.HasSkinData ());
+		let srcSkinIndices = isSkinned ? mesh.GetSkinIndices () : null;
+		let srcSkinWeights = isSkinned ? mesh.GetSkinWeights () : null;
+		let skinIndices = isSkinned ? new Uint16Array (subsetIndices.length * 12) : null;
+		let skinWeights = isSkinned ? new Float32Array (subsetIndices.length * 12) : null;
+
+		let hasMorphs = mesh.HasMorphTargets ();
+		let srcMorphTargets = hasMorphs ? mesh.GetMorphTargets () : null;
+		let morphPosArrays = hasMorphs ? srcMorphTargets.map (() => new Float32Array (subsetIndices.length * 9)) : null;
+		let hasMorphNormals = hasMorphs && srcMorphTargets.some ((t) => t.normals !== null);
+		let morphNormArrays = hasMorphNormals ? srcMorphTargets.map (() => new Float32Array (subsetIndices.length * 9)) : null;
+
 		let subsetNeedsVertexColors = (mesh.VertexColorCount () > 0);
 		if (!subsetNeedsVertexColors) {
 			for (let triangleIndex of subsetIndices) {
@@ -880,6 +925,65 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 				uvs1.push (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
 			}
 
+			if (isSkinned) {
+				let dstBase = processedTriangleCount * 12;
+				let sv0 = triangle.v0 * 4;
+				let sv1 = triangle.v1 * 4;
+				let sv2 = triangle.v2 * 4;
+				for (let k = 0; k < 4; k++) {
+					skinIndices[dstBase + k] = srcSkinIndices[sv0 + k];
+					skinIndices[dstBase + 4 + k] = srcSkinIndices[sv1 + k];
+					skinIndices[dstBase + 8 + k] = srcSkinIndices[sv2 + k];
+					skinWeights[dstBase + k] = srcSkinWeights[sv0 + k];
+					skinWeights[dstBase + 4 + k] = srcSkinWeights[sv1 + k];
+					skinWeights[dstBase + 8 + k] = srcSkinWeights[sv2 + k];
+				}
+			}
+
+			if (hasMorphs) {
+				let dstBase = processedTriangleCount * 9;
+				let vp0 = triangle.v0 * 3;
+				let vp1 = triangle.v1 * 3;
+				let vp2 = triangle.v2 * 3;
+				let np0 = triangle.n0 * 3;
+				let np1 = triangle.n1 * 3;
+				let np2 = triangle.n2 * 3;
+				for (let tIdx = 0; tIdx < srcMorphTargets.length; tIdx++) {
+					let tPos = srcMorphTargets[tIdx].positions;
+					if (tPos !== null) {
+						let outP = morphPosArrays[tIdx];
+						outP[dstBase] = tPos[vp0];
+						outP[dstBase + 1] = tPos[vp0 + 1];
+						outP[dstBase + 2] = tPos[vp0 + 2];
+						outP[dstBase + 3] = tPos[vp1];
+						outP[dstBase + 4] = tPos[vp1 + 1];
+						outP[dstBase + 5] = tPos[vp1 + 2];
+						outP[dstBase + 6] = tPos[vp2];
+						outP[dstBase + 7] = tPos[vp2 + 1];
+						outP[dstBase + 8] = tPos[vp2 + 2];
+					}
+					if (hasMorphNormals && srcMorphTargets[tIdx].normals !== null) {
+						let tNorm = srcMorphTargets[tIdx].normals;
+						let outN = morphNormArrays[tIdx];
+						if (np0 + 2 < tNorm.length) {
+							outN[dstBase] = tNorm[np0];
+							outN[dstBase + 1] = tNorm[np0 + 1];
+							outN[dstBase + 2] = tNorm[np0 + 2];
+						}
+						if (np1 + 2 < tNorm.length) {
+							outN[dstBase + 3] = tNorm[np1];
+							outN[dstBase + 4] = tNorm[np1 + 1];
+							outN[dstBase + 5] = tNorm[np1 + 2];
+						}
+						if (np2 + 2 < tNorm.length) {
+							outN[dstBase + 6] = tNorm[np2];
+							outN[dstBase + 7] = tNorm[np2 + 1];
+							outN[dstBase + 8] = tNorm[np2 + 2];
+						}
+					}
+				}
+			}
+
 			meshMaterialHandler.ProcessItem (processedTriangleCount, triangle.mat);
 			processedTriangleCount += 1;
 		}
@@ -899,10 +1003,36 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		if (uvs1.length !== 0) {
 			threeGeometry.setAttribute ('uv1', new THREE.Float32BufferAttribute (uvs1, 2));
 		}
+		if (isSkinned) {
+			threeGeometry.setAttribute ('skinIndex', new THREE.Uint16BufferAttribute (skinIndices, 4));
+			threeGeometry.setAttribute ('skinWeight', new THREE.Float32BufferAttribute (skinWeights, 4));
+		}
+		if (hasMorphs) {
+			threeGeometry.morphTargetsRelative = true;
+			threeGeometry.morphAttributes.position = morphPosArrays.map ((arr) => new THREE.Float32BufferAttribute (arr, 3));
+			if (hasMorphNormals) {
+				threeGeometry.morphAttributes.normal = morphNormArrays.map ((arr) => new THREE.Float32BufferAttribute (arr, 3));
+			}
+		}
 		threeGeometry.computeBoundingSphere ();
 
-		let threeMesh = new THREE.Mesh (threeGeometry, meshMaterialHandler.meshThreeMaterials);
+		let threeMesh = isSkinned
+			? new THREE.SkinnedMesh (threeGeometry, meshMaterialHandler.meshThreeMaterials)
+			: new THREE.Mesh (threeGeometry, meshMaterialHandler.meshThreeMaterials);
 		threeMesh.name = mesh.GetName ();
+		if (hasMorphs) {
+			let initialWeights = mesh.GetMorphWeights ();
+			threeMesh.morphTargetInfluences = new Array (srcMorphTargets.length).fill (0.0);
+			if (Array.isArray (initialWeights)) {
+				for (let k = 0; k < Math.min (srcMorphTargets.length, initialWeights.length); k++) {
+					threeMesh.morphTargetInfluences[k] = initialWeights[k] || 0.0;
+				}
+			}
+			threeMesh.frustumCulled = false;
+		}
+		if (isSkinned) {
+			threeMesh.frustumCulled = false;
+		}
 		threeMesh.userData = {
 			originalMeshInstance : meshInstance,
 			originalMaterials : meshMaterialHandler.meshOriginalMaterials,
@@ -1001,15 +1131,33 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		return threeLine;
 	}
 
-	function ConvertMesh (threeObject, meshInstance, materialHandler)
+	function ConvertMesh (threeRootNode, threeObject, meshInstance, materialHandler, pendingSkinnedMeshes, nodeIdToMorphMeshes)
 	{
 		if (IsEmptyMesh (meshInstance.mesh)) {
 			return;
 		}
 
+		let nodeId = meshInstance.node.GetId ();
+		let skin = meshInstance.node.GetSkin ();
 		let triangleMeshes = CreateThreeTriangleMeshes (meshInstance, materialHandler);
 		for (let triangleMesh of triangleMeshes) {
-			threeObject.add (triangleMesh);
+			if (triangleMesh.isSkinnedMesh && skin !== null) {
+				// Per glTF 2.0 section 3.7.3.1, 蒙皮网格忽略自身节点变换，挂至模型根节点避免节点零缩放导致 bindMatrixInverse 奇异
+				threeRootNode.add (triangleMesh);
+				pendingSkinnedMeshes.push ({
+					nodeId : nodeId,
+					skinnedMesh : triangleMesh,
+					skin : skin
+				});
+			} else {
+				threeObject.add (triangleMesh);
+			}
+			if (Array.isArray (triangleMesh.morphTargetInfluences) && triangleMesh.morphTargetInfluences.length > 0) {
+				if (!nodeIdToMorphMeshes.has (nodeId)) {
+					nodeIdToMorphMeshes.set (nodeId, []);
+				}
+				nodeIdToMorphMeshes.get (nodeId).push (triangleMesh);
+			}
 		}
 
 		let lineMesh = CreateThreeLineMesh (meshInstance, materialHandler);
@@ -1018,25 +1166,64 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		}
 	}
 
+	function BindSkinnedMeshes (threeRootNode, nodeTree, pendingSkinnedMeshes)
+	{
+		if (pendingSkinnedMeshes.length === 0) {
+			return;
+		}
+		threeRootNode.updateMatrixWorld (true);
+		let skeletonByNodeId = new Map ();
+		for (let entry of pendingSkinnedMeshes) {
+			let skeleton = skeletonByNodeId.get (entry.nodeId);
+			if (!skeleton) {
+				let bones = [];
+				let boneInverses = [];
+				let jointIds = entry.skin.jointNodeIds;
+				let ibms = entry.skin.inverseBindMatrices;
+				for (let i = 0; i < jointIds.length; i++) {
+					let bone = nodeTree.GetThreeNode (jointIds[i]);
+					if (bone === null) {
+						bone = new THREE.Bone ();
+						threeRootNode.add (bone);
+					}
+					bones.push (bone);
+					boneInverses.push (new THREE.Matrix4 ().fromArray (ibms[i]));
+				}
+				skeleton = new THREE.Skeleton (bones, boneInverses);
+				skeletonByNodeId.set (entry.nodeId, skeleton);
+			}
+			entry.skinnedMesh.bindMode = THREE.AttachedBindMode;
+			entry.skinnedMesh.bind (skeleton, new THREE.Matrix4 ());
+		}
+		threeRootNode.updateMatrixWorld (true);
+		for (let skeleton of skeletonByNodeId.values ()) {
+			skeleton.update ();
+		}
+	}
+
 	function ConvertNodeHierarchy (threeRootNode, model, materialHandler, stateHandler)
 	{
 		let nodeTree = new ThreeNodeTree (model, threeRootNode);
 		let threeNodeItems = nodeTree.GetNodeItems ();
-		let convertedAnimations = ConvertModelAnimationsToThreeClips (model, nodeTree);
-		if (convertedAnimations.clips.length > 0) {
-			threeRootNode.userData.animations = convertedAnimations.clips;
-			threeRootNode.userData.animationRestTransforms = convertedAnimations.restTransforms;
-		}
+		let pendingSkinnedMeshes = [];
+		let nodeIdToMorphMeshes = new Map ();
 
 		RunTasksBatch (threeNodeItems.length, 100, {
 			runTask : (firstMeshInstanceIndex, lastMeshInstanceIndex, onReady) => {
 				for (let meshInstanceIndex = firstMeshInstanceIndex; meshInstanceIndex <= lastMeshInstanceIndex; meshInstanceIndex++) {
 					let nodeItem = threeNodeItems[meshInstanceIndex];
-					ConvertMesh (nodeItem.threeNode, nodeItem.meshInstance, materialHandler);
+					ConvertMesh (threeRootNode, nodeItem.threeNode, nodeItem.meshInstance, materialHandler, pendingSkinnedMeshes, nodeIdToMorphMeshes);
 				}
 				onReady ();
 			},
 			onReady : () => {
+				BindSkinnedMeshes (threeRootNode, nodeTree, pendingSkinnedMeshes);
+				let convertedAnimations = ConvertModelAnimationsToThreeClips (model, nodeTree, nodeIdToMorphMeshes);
+				if (convertedAnimations.clips.length > 0) {
+					threeRootNode.userData.animations = convertedAnimations.clips;
+					threeRootNode.userData.animationRestTransforms = convertedAnimations.restTransforms;
+					threeRootNode.userData.animationRestMorphMeshes = convertedAnimations.restMorphMeshes;
+				}
 				stateHandler.OnModelLoaded (threeRootNode);
 			}
 		});

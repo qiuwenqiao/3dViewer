@@ -687,6 +687,9 @@ export class ImporterGltf extends ImporterBase
         this.imageIndexToTextureParams = null;
         this.importedMeshMap = null;
         this.gltfNodeIndexToModelNode = null;
+        this.skinJointNodeIndices = null;
+        this.animatedMorphNodeIndices = null;
+        this.pendingSkinBindings = null;
     }
 
     ResetContent ()
@@ -695,6 +698,9 @@ export class ImporterGltf extends ImporterBase
         this.imageIndexToTextureParams = new Map ();
         this.importedMeshMap = new Map ();
         this.gltfNodeIndexToModelNode = new Map ();
+        this.skinJointNodeIndices = new Set ();
+        this.animatedMorphNodeIndices = new Set ();
+        this.pendingSkinBindings = [];
     }
 
     ImportContent (fileContent, onFinish)
@@ -829,13 +835,14 @@ export class ImporterGltf extends ImporterBase
         }
     }
 
-    GetOrImportMesh (gltf, gltfMeshIndex)
+    GetOrImportMesh (gltf, gltfMeshIndex, keepSkinAttributes = false)
     {
-        if (!this.importedMeshMap.has (gltfMeshIndex)) {
-            let modelMeshIndex = this.ImportMesh (gltf, gltf.meshes[gltfMeshIndex]);
-            this.importedMeshMap.set (gltfMeshIndex, modelMeshIndex);
+        let cacheKey = keepSkinAttributes ? ('skin_' + gltfMeshIndex) : gltfMeshIndex;
+        if (!this.importedMeshMap.has (cacheKey)) {
+            let modelMeshIndex = this.ImportMesh (gltf, gltf.meshes[gltfMeshIndex], null, false, keepSkinAttributes);
+            this.importedMeshMap.set (cacheKey, modelMeshIndex);
         }
-        return this.importedMeshMap.get (gltfMeshIndex);
+        return this.importedMeshMap.get (cacheKey);
     }
 
     ImportProperties (modelObject, gltfObject, propertyGroupName)
@@ -1013,7 +1020,7 @@ export class ImporterGltf extends ImporterBase
         return texture;
     }
 
-    ImportMesh (gltf, gltfMesh, overrideWeights = null, skinJointMatrices = null)
+    ImportMesh (gltf, gltfMesh, overrideWeights = null, keepDynamicMorph = false, keepSkinAttributes = false)
     {
         let mesh = new Mesh ();
 
@@ -1023,16 +1030,72 @@ export class ImporterGltf extends ImporterBase
         }
 
         let activeWeights = overrideWeights !== null ? overrideWeights : (gltfMesh.weights || null);
+        let morphTargetCount = 0;
+        if (keepDynamicMorph) {
+            for (let primitive of gltfMesh.primitives) {
+                if (Array.isArray (primitive.targets) && primitive.targets.length > morphTargetCount) {
+                    morphTargetCount = primitive.targets.length;
+                }
+            }
+        }
+        let dynamicMorphChunks = morphTargetCount > 0 ? [] : null;
+        let skinChunks = keepSkinAttributes ? [] : null;
+
         for (let i = 0; i < gltfMesh.primitives.length; i++) {
             let primitive = gltfMesh.primitives[i];
-            this.ImportPrimitive (gltf, primitive, mesh, activeWeights, skinJointMatrices);
+            this.ImportPrimitive (gltf, primitive, mesh, activeWeights, dynamicMorphChunks, skinChunks);
+        }
+
+        if (skinChunks !== null && skinChunks.length > 0 && mesh.VertexCount () > 0) {
+            let totalVerts = mesh.VertexCount ();
+            let skinIndices = new Uint16Array (totalVerts * 4);
+            let skinWeights = new Float32Array (totalVerts * 4);
+            for (let chunk of skinChunks) {
+                skinIndices.set (chunk.indices, chunk.vertexOffset * 4);
+                skinWeights.set (chunk.weights, chunk.vertexOffset * 4);
+            }
+            mesh.SetSkinData (skinIndices, skinWeights);
+        }
+
+        if (dynamicMorphChunks !== null && morphTargetCount > 0 && mesh.VertexCount () > 0) {
+            let totalVerts = mesh.VertexCount ();
+            let totalNormals = mesh.NormalCount ();
+            let hasAnyNormalDeltas = dynamicMorphChunks.some ((c) => c.hasNormalDeltas);
+            let packedTargets = [];
+            for (let tIdx = 0; tIdx < morphTargetCount; tIdx++) {
+                let posArr = new Float32Array (totalVerts * 3);
+                let normArr = (hasAnyNormalDeltas && totalNormals > 0) ? new Float32Array (totalNormals * 3) : null;
+                for (let chunk of dynamicMorphChunks) {
+                    let tData = chunk.targets[tIdx];
+                    if (!tData) {
+                        continue;
+                    }
+                    if (tData.positions) {
+                        posArr.set (tData.positions, chunk.vertexOffset * 3);
+                    }
+                    if (normArr !== null && tData.normals && chunk.hasNormals) {
+                        normArr.set (tData.normals, chunk.normalOffset * 3);
+                    }
+                }
+                packedTargets.push ({
+                    positions : posArr,
+                    normals : normArr
+                });
+            }
+            let initialWeights = new Array (morphTargetCount).fill (0.0);
+            if (Array.isArray (activeWeights)) {
+                for (let k = 0; k < Math.min (morphTargetCount, activeWeights.length); k++) {
+                    initialWeights[k] = activeWeights[k] || 0.0;
+                }
+            }
+            mesh.SetMorphTargets (packedTargets, initialWeights);
         }
 
         this.ImportProperties (mesh, gltfMesh.extras, Loc ('Mesh properties'));
         return meshIndex;
     }
 
-    ImportPrimitive (gltf, primitive, mesh, morphWeights = null, skinJointMatrices = null)
+    ImportPrimitive (gltf, primitive, mesh, morphWeights = null, dynamicMorphChunks = null, skinChunks = null)
     {
         function HasAttribute (gltf, primitive, attributeName)
         {
@@ -1094,8 +1157,9 @@ export class ImporterGltf extends ImporterBase
         let vertexCount = mesh.VertexCount () - vertexOffset;
         let morphedPositionsWithoutTargetNormals = false;
         let hadSmoothNormals = hasNormals;
+        let bakeStaticMorph = (dynamicMorphChunks === null);
 
-        if (Array.isArray (primitive.targets) && Array.isArray (morphWeights)) {
+        if (bakeStaticMorph && Array.isArray (primitive.targets) && Array.isArray (morphWeights)) {
             for (let tIdx = 0; tIdx < primitive.targets.length; tIdx++) {
                 let weight = morphWeights[tIdx] || 0.0;
                 if (Math.abs (weight) < 1e-9) {
@@ -1156,7 +1220,7 @@ export class ImporterGltf extends ImporterBase
             });
             if (mesh.NormalCount () - normalOffset !== vertexCount) {
                 hasNormals = false;
-            } else if (Array.isArray (primitive.targets) && Array.isArray (morphWeights)) {
+            } else if (bakeStaticMorph && Array.isArray (primitive.targets) && Array.isArray (morphWeights)) {
                 let morphedNormal = false;
                 for (let tIdx = 0; tIdx < primitive.targets.length; tIdx++) {
                     let weight = morphWeights[tIdx] || 0.0;
@@ -1197,7 +1261,7 @@ export class ImporterGltf extends ImporterBase
                 });
                 if (mesh.TangentCount () - tangentOffset !== vertexCount) {
                     hasTangents = false;
-                } else if (Array.isArray (primitive.targets) && Array.isArray (morphWeights)) {
+                } else if (bakeStaticMorph && Array.isArray (primitive.targets) && Array.isArray (morphWeights)) {
                     let morphedTangent = false;
                     for (let tIdx = 0; tIdx < primitive.targets.length; tIdx++) {
                         let weight = morphWeights[tIdx] || 0.0;
@@ -1234,8 +1298,61 @@ export class ImporterGltf extends ImporterBase
             }
         }
 
-        if (Array.isArray (skinJointMatrices) && skinJointMatrices.length > 0 && HasAttribute (gltf, primitive, 'JOINTS_0') && HasAttribute (gltf, primitive, 'WEIGHTS_0')) {
-            this.ApplySkinningToPrimitive (gltf, primitive, mesh, vertexOffset, normalOffset, tangentOffset, vertexCount, hasNormals, hasTangents, skinJointMatrices);
+        if (!bakeStaticMorph && Array.isArray (primitive.targets) && primitive.targets.length > 0) {
+            let targets = [];
+            let hasNormalDeltas = false;
+            for (let tIdx = 0; tIdx < primitive.targets.length; tIdx++) {
+                let target = primitive.targets[tIdx];
+                let posArr = null;
+                let normArr = null;
+                if (target.POSITION !== undefined && gltf.accessors?.[target.POSITION] !== undefined) {
+                    let tPosReader = this.GetReaderFromAccessor (gltf, gltf.accessors[target.POSITION]);
+                    if (tPosReader !== null) {
+                        posArr = new Float32Array (vertexCount * 3);
+                        let localIdx = 0;
+                        tPosReader.EnumerateData ((delta) => {
+                            if (localIdx < vertexCount) {
+                                posArr[localIdx * 3] = delta.x;
+                                posArr[localIdx * 3 + 1] = delta.y;
+                                posArr[localIdx * 3 + 2] = delta.z;
+                            }
+                            localIdx += 1;
+                        });
+                    }
+                }
+                if (hasNormals && target.NORMAL !== undefined && gltf.accessors?.[target.NORMAL] !== undefined) {
+                    let tNormReader = this.GetReaderFromAccessor (gltf, gltf.accessors[target.NORMAL]);
+                    if (tNormReader !== null) {
+                        normArr = new Float32Array (vertexCount * 3);
+                        let localIdx = 0;
+                        tNormReader.EnumerateData ((delta) => {
+                            if (localIdx < vertexCount) {
+                                normArr[localIdx * 3] = delta.x;
+                                normArr[localIdx * 3 + 1] = delta.y;
+                                normArr[localIdx * 3 + 2] = delta.z;
+                            }
+                            localIdx += 1;
+                        });
+                        hasNormalDeltas = true;
+                    }
+                }
+                targets.push ({ positions : posArr, normals : normArr });
+            }
+            dynamicMorphChunks.push ({
+                vertexOffset : vertexOffset,
+                normalOffset : normalOffset,
+                hasNormals : hasNormals,
+                hasNormalDeltas : hasNormalDeltas,
+                targets : targets
+            });
+        }
+
+        if (skinChunks !== null && HasAttribute (gltf, primitive, 'JOINTS_0') && HasAttribute (gltf, primitive, 'WEIGHTS_0')) {
+            let skinChunk = this.ReadPrimitiveSkinAttributes (gltf, primitive, vertexCount);
+            if (skinChunk !== null) {
+                skinChunk.vertexOffset = vertexOffset;
+                skinChunks.push (skinChunk);
+            }
         }
 
         if (hasUVs) {
@@ -1314,125 +1431,6 @@ export class ImporterGltf extends ImporterBase
         }
     }
 
-    ApplySkinningToPrimitive (gltf, primitive, mesh, vertexOffset, normalOffset, tangentOffset, vertexCount, hasNormals, hasTangents, skinJointMatrices)
-    {
-        const readSet = (jName, wName) => {
-            let jIdx = primitive.attributes[jName];
-            let wIdx = primitive.attributes[wName];
-            if (jIdx === undefined || wIdx === undefined) {
-                return null;
-            }
-            let jReader = this.GetReaderFromAccessor (gltf, gltf.accessors[jIdx]);
-            let wReader = this.GetReaderFromAccessor (gltf, gltf.accessors[wIdx]);
-            if (jReader === null || wReader === null) {
-                return null;
-            }
-            jReader.SetNormalized (false);
-            let joints = [];
-            let weights = [];
-            jReader.EnumerateData ((d) => joints.push ([d.x, d.y, d.z, d.w]));
-            wReader.EnumerateData ((d) => weights.push ([d.x, d.y, d.z, d.w]));
-            if (joints.length < vertexCount || weights.length < vertexCount) {
-                return null;
-            }
-            return { joints, weights };
-        };
-
-        let sets = [];
-        let set0 = readSet ('JOINTS_0', 'WEIGHTS_0');
-        if (set0 === null) {
-            return;
-        }
-        sets.push (set0);
-        let set1 = readSet ('JOINTS_1', 'WEIGHTS_1');
-        if (set1 !== null) {
-            sets.push (set1);
-        }
-
-        let skinMat = new Float64Array (16);
-        for (let i = 0; i < vertexCount; i++) {
-            let totalWeight = 0.0;
-            for (let s = 0; s < sets.length; s++) {
-                let w = sets[s].weights[i];
-                totalWeight += w[0] + w[1] + w[2] + w[3];
-            }
-            if (totalWeight <= 1e-9) {
-                continue;
-            }
-            skinMat.fill (0.0);
-            let invWeight = 1.0 / totalWeight;
-            for (let s = 0; s < sets.length; s++) {
-                let j = sets[s].joints[i];
-                let w = sets[s].weights[i];
-                for (let k = 0; k < 4; k++) {
-                    let wk = w[k] * invWeight;
-                    if (wk === 0.0) {
-                        continue;
-                    }
-                    let jm = skinJointMatrices[j[k]];
-                    if (!jm) {
-                        continue;
-                    }
-                    let jmArr = jm.Get ();
-                    for (let m = 0; m < 16; m++) {
-                        skinMat[m] += jmArr[m] * wk;
-                    }
-                }
-            }
-
-            let v = mesh.GetVertex (vertexOffset + i);
-            let vx = v.x, vy = v.y, vz = v.z;
-            v.x = skinMat[0] * vx + skinMat[4] * vy + skinMat[8] * vz + skinMat[12];
-            v.y = skinMat[1] * vx + skinMat[5] * vy + skinMat[9] * vz + skinMat[13];
-            v.z = skinMat[2] * vx + skinMat[6] * vy + skinMat[10] * vz + skinMat[14];
-
-            if (hasNormals) {
-                let a00 = skinMat[0], a01 = skinMat[4], a02 = skinMat[8];
-                let a10 = skinMat[1], a11 = skinMat[5], a12 = skinMat[9];
-                let a20 = skinMat[2], a21 = skinMat[6], a22 = skinMat[10];
-
-                let c00 = a11 * a22 - a12 * a21;
-                let c01 = -(a10 * a22 - a12 * a20);
-                let c02 = a10 * a21 - a11 * a20;
-                let c10 = -(a01 * a22 - a02 * a21);
-                let c11 = a00 * a22 - a02 * a20;
-                let c12 = -(a00 * a21 - a01 * a20);
-                let c20 = a01 * a12 - a02 * a11;
-                let c21 = -(a00 * a12 - a02 * a10);
-                let c22 = a00 * a11 - a01 * a10;
-
-                let det = a00 * c00 + a01 * c01 + a02 * c02;
-                let sign = det < 0.0 ? -1.0 : 1.0;
-
-                let n = mesh.GetNormal (normalOffset + i);
-                let nx = n.x, ny = n.y, nz = n.z;
-                let rx = (c00 * nx + c01 * ny + c02 * nz) * sign;
-                let ry = (c10 * nx + c11 * ny + c12 * nz) * sign;
-                let rz = (c20 * nx + c21 * ny + c22 * nz) * sign;
-                let nLen = Math.hypot (rx, ry, rz);
-                if (nLen > 1e-9) {
-                    n.x = rx / nLen;
-                    n.y = ry / nLen;
-                    n.z = rz / nLen;
-                }
-            }
-
-            if (hasTangents) {
-                let t = mesh.GetTangent (tangentOffset + i);
-                let tx = t.x, ty = t.y, tz = t.z;
-                let rx = skinMat[0] * tx + skinMat[4] * ty + skinMat[8] * tz;
-                let ry = skinMat[1] * tx + skinMat[5] * ty + skinMat[9] * tz;
-                let rz = skinMat[2] * tx + skinMat[6] * ty + skinMat[10] * tz;
-                let tLen = Math.hypot (rx, ry, rz);
-                if (tLen > 1e-9) {
-                    t.x = rx / tLen;
-                    t.y = ry / tLen;
-                    t.z = rz / tLen;
-                }
-            }
-        }
-    }
-
     AddTriangle (primitive, mesh, v0, v1, v2, hasVertexColors, hasNormals, hasUVs, vertexOffset, vertexColorOffset, normalOffset, uvOffset, hasUV1s = false, uv1Offset = 0, curveGroup = null, hasTangents = false, tangentOffset = 0)
     {
         let triangle = new Triangle (
@@ -1502,54 +1500,91 @@ export class ImporterGltf extends ImporterBase
         return matrix;
     }
 
-    ComputeNodeWorldMatrices (gltf, scene)
+    ReadPrimitiveSkinAttributes (gltf, primitive, vertexCount)
     {
-        let worldMatrices = new Map ();
-        let identity = new Matrix ().CreateIdentity ();
-        const visit = (nodeIndex, parentWorld) => {
-            let gltfNode = gltf.nodes[nodeIndex];
-            if (gltfNode === undefined) {
-                return;
+        const readSet = (jName, wName) => {
+            let jIdx = primitive.attributes[jName];
+            let wIdx = primitive.attributes[wName];
+            if (jIdx === undefined || wIdx === undefined) {
+                return null;
             }
-            let localMat = this.GetGltfNodeLocalMatrix (gltfNode);
-            let worldMat = localMat.MultiplyMatrix (parentWorld);
-            worldMatrices.set (nodeIndex, worldMat);
-            if (gltfNode.children !== undefined) {
-                for (let childIndex of gltfNode.children) {
-                    visit (childIndex, worldMat);
-                }
+            let jAccessor = gltf.accessors?.[jIdx];
+            let wAccessor = gltf.accessors?.[wIdx];
+            if (!jAccessor || !wAccessor) {
+                return null;
             }
+            let jReader = this.GetReaderFromAccessor (gltf, jAccessor);
+            let wReader = this.GetReaderFromAccessor (gltf, wAccessor);
+            if (jReader === null || wReader === null) {
+                return null;
+            }
+            jReader.SetNormalized (false);
+            if (wAccessor.componentType !== GltfComponentType.FLOAT) {
+                wReader.SetNormalized (true);
+            }
+            let joints = [];
+            let weights = [];
+            jReader.EnumerateData ((d) => joints.push ([d.x, d.y, d.z, d.w]));
+            wReader.EnumerateData ((d) => weights.push ([d.x, d.y, d.z, d.w]));
+            if (joints.length < vertexCount || weights.length < vertexCount) {
+                return null;
+            }
+            return { joints, weights };
         };
-        if (scene.nodes !== undefined) {
-            for (let nodeIndex of scene.nodes) {
-                visit (nodeIndex, identity);
-            }
-        }
-        return worldMatrices;
-    }
 
-    BuildSkinJointMatrices (gltf, skin, nodeWorldMatrices)
-    {
-        if (skin === undefined || !Array.isArray (skin.joints)) {
+        let set0 = readSet ('JOINTS_0', 'WEIGHTS_0');
+        if (set0 === null) {
             return null;
         }
+        let set1 = readSet ('JOINTS_1', 'WEIGHTS_1');
+        let indices = new Uint16Array (vertexCount * 4);
+        let weights = new Float32Array (vertexCount * 4);
+
+        for (let i = 0; i < vertexCount; i++) {
+            let base = i * 4;
+            let j0 = set0.joints[i];
+            let w0 = set0.weights[i];
+            if (set1 === null) {
+                let sum = w0[0] + w0[1] + w0[2] + w0[3];
+                let inv = sum > 1e-9 ? (1.0 / sum) : 0.0;
+                for (let k = 0; k < 4; k++) {
+                    indices[base + k] = j0[k];
+                    weights[base + k] = w0[k] * inv;
+                }
+            } else {
+                let j1 = set1.joints[i];
+                let w1 = set1.weights[i];
+                let pairs = [
+                    [j0[0], w0[0]], [j0[1], w0[1]], [j0[2], w0[2]], [j0[3], w0[3]],
+                    [j1[0], w1[0]], [j1[1], w1[1]], [j1[2], w1[2]], [j1[3], w1[3]]
+                ];
+                pairs.sort ((a, b) => b[1] - a[1]);
+                let sum = pairs[0][1] + pairs[1][1] + pairs[2][1] + pairs[3][1];
+                let inv = sum > 1e-9 ? (1.0 / sum) : 0.0;
+                for (let k = 0; k < 4; k++) {
+                    indices[base + k] = pairs[k][0];
+                    weights[base + k] = pairs[k][1] * inv;
+                }
+            }
+        }
+        return { indices, weights };
+    }
+
+    ReadSkinInverseBindMatrices (gltf, skin)
+    {
         let ibms = [];
         if (skin.inverseBindMatrices !== undefined && gltf.accessors?.[skin.inverseBindMatrices] !== undefined) {
             let reader = this.GetReaderFromAccessor (gltf, gltf.accessors[skin.inverseBindMatrices]);
             if (reader !== null) {
-                reader.EnumerateData ((m) => ibms.push (m));
+                reader.EnumerateData ((m) => ibms.push (m.Get ().slice ()));
             }
         }
-        let identity = new Matrix ().CreateIdentity ();
-        let jointMatrices = [];
+        let identity = new Matrix ().CreateIdentity ().Get ();
+        let result = [];
         for (let k = 0; k < skin.joints.length; k++) {
-            let jointNodeIndex = skin.joints[k];
-            let jointWorld = nodeWorldMatrices.get (jointNodeIndex) || identity;
-            let ibm = ibms[k] || identity;
-            // Matrix.MultiplyMatrix(B) computes B * A, so ibm.MultiplyMatrix(jointWorld) = jointWorld * ibm
-            jointMatrices.push (ibm.MultiplyMatrix (jointWorld));
+            result.push (ibms[k] || identity.slice ());
         }
-        return jointMatrices;
+        return result;
     }
 
     ImportScene (gltf)
@@ -1559,11 +1594,63 @@ export class ImporterGltf extends ImporterBase
             return;
         }
 
-        let nodeWorldMatrices = this.ComputeNodeWorldMatrices (gltf, scene);
+        if (Array.isArray (gltf.skins)) {
+            for (let skin of gltf.skins) {
+                if (Array.isArray (skin.joints)) {
+                    for (let jIdx of skin.joints) {
+                        this.skinJointNodeIndices.add (jIdx);
+                    }
+                }
+            }
+        }
+        if (Array.isArray (gltf.animations)) {
+            for (let anim of gltf.animations) {
+                if (!Array.isArray (anim.channels)) {
+                    continue;
+                }
+                for (let ch of anim.channels) {
+                    if (ch?.target?.path === 'weights' && ch.target.node !== undefined) {
+                        this.animatedMorphNodeIndices.add (ch.target.node);
+                    }
+                }
+            }
+        }
+
         let rootNode = this.model.GetRootNode ();
         for (let nodeIndex of scene.nodes) {
             let gltfNode = gltf.nodes[nodeIndex];
-            this.ImportNode (gltf, gltfNode, rootNode, nodeWorldMatrices, nodeIndex);
+            this.ImportNode (gltf, gltfNode, rootNode, nodeIndex);
+        }
+
+        // 兜底补挂未被 scene.nodes 引用但被 skin.joints 引用的孤立骨骼节点
+        for (let jointNodeIndex of this.skinJointNodeIndices) {
+            if (!this.gltfNodeIndexToModelNode.has (jointNodeIndex) && gltf.nodes?.[jointNodeIndex]) {
+                this.ImportNode (gltf, gltf.nodes[jointNodeIndex], rootNode, jointNodeIndex);
+            }
+        }
+
+        for (let binding of this.pendingSkinBindings) {
+            let gltfSkin = gltf.skins?.[binding.gltfSkinIndex];
+            if (!gltfSkin || !Array.isArray (gltfSkin.joints) || gltfSkin.joints.length === 0) {
+                continue;
+            }
+            let jointNodeIds = [];
+            let allResolved = true;
+            for (let jIdx of gltfSkin.joints) {
+                let jointNode = this.gltfNodeIndexToModelNode.get (jIdx);
+                if (!jointNode) {
+                    allResolved = false;
+                    break;
+                }
+                jointNodeIds.push (jointNode.GetId ());
+            }
+            if (!allResolved) {
+                continue;
+            }
+            binding.modelNode.SetSkin ({
+                jointNodeIds : jointNodeIds,
+                inverseBindMatrices : this.ReadSkinInverseBindMatrices (gltf, gltfSkin)
+            });
         }
 
         this.ImportProperties (this.model, scene.extras, Loc ('Scene properties'));
@@ -1585,7 +1672,7 @@ export class ImporterGltf extends ImporterBase
                     continue;
                 }
                 let path = channel.target.path;
-                if (path !== 'translation' && path !== 'rotation' && path !== 'scale') {
+                if (path !== 'translation' && path !== 'rotation' && path !== 'scale' && path !== 'weights') {
                     continue;
                 }
                 let targetNode = this.gltfNodeIndexToModelNode.get (channel.target.node);
@@ -1620,6 +1707,26 @@ export class ImporterGltf extends ImporterBase
                 let interpolation = sampler.interpolation || 'LINEAR';
                 if (interpolation !== 'LINEAR' && interpolation !== 'STEP' && interpolation !== 'CUBICSPLINE') {
                     interpolation = 'LINEAR';
+                }
+
+                if (path === 'weights') {
+                    let divisor = interpolation === 'CUBICSPLINE' ? (times.length * 3) : times.length;
+                    if (divisor === 0 || outputAccessor.count < divisor || outputAccessor.count % divisor !== 0) {
+                        continue;
+                    }
+                    let values = new Float32Array (outputAccessor.count);
+                    let wIdx = 0;
+                    outputReader.EnumerateData ((w) => {
+                        values[wIdx++] = w;
+                    });
+                    tracks.push ({
+                        nodeId : targetNode.GetId (),
+                        path : path,
+                        interpolation : interpolation,
+                        times : times,
+                        values : values
+                    });
+                    continue;
                 }
 
                 let stride = (path === 'rotation') ? 4 : 3;
@@ -1683,15 +1790,19 @@ export class ImporterGltf extends ImporterBase
         }
     }
 
-    ImportNode (gltf, gltfNode, parentNode, nodeWorldMatrices = null, gltfNodeIndex = null)
+    ImportNode (gltf, gltfNode, parentNode, gltfNodeIndex = null)
     {
-        if (gltfNode.children === undefined && gltfNode.mesh === undefined) {
+        let isJoint = (gltfNodeIndex !== null && gltfNodeIndex !== undefined && this.skinJointNodeIndices.has (gltfNodeIndex));
+        if (gltfNode.children === undefined && gltfNode.mesh === undefined && !isJoint) {
             return;
         }
 
         let node = new Node ();
         if (gltfNode.name !== undefined) {
             node.SetName (gltfNode.name);
+        }
+        if (isJoint) {
+            node.SetIsJoint (true);
         }
         node.SetTransformation (new Transformation (this.GetGltfNodeLocalMatrix (gltfNode)));
         if (gltfNode.matrix === undefined && (gltfNode.translation !== undefined || gltfNode.rotation !== undefined || gltfNode.scale !== undefined)) {
@@ -1709,36 +1820,32 @@ export class ImporterGltf extends ImporterBase
         if (gltfNode.children !== undefined) {
             for (let childIndex of gltfNode.children) {
                 let childGltfNode = gltf.nodes[childIndex];
-                this.ImportNode (gltf, childGltfNode, node, nodeWorldMatrices, childIndex);
+                this.ImportNode (gltf, childGltfNode, node, childIndex);
             }
         }
 
         if (gltfNode.mesh !== undefined) {
             let gltfMesh = gltf.meshes[gltfNode.mesh];
             let hasSkin = (gltfNode.skin !== undefined && gltf.skins !== undefined && gltf.skins[gltfNode.skin] !== undefined);
-            let skinJointMatrices = hasSkin && nodeWorldMatrices !== null
-                ? this.BuildSkinJointMatrices (gltf, gltf.skins[gltfNode.skin], nodeWorldMatrices)
-                : null;
+            let keepDynamicMorph = (gltfNodeIndex !== null && gltfNodeIndex !== undefined && this.animatedMorphNodeIndices.has (gltfNodeIndex));
 
             let targetMeshIndex;
-            if (skinJointMatrices !== null) {
-                targetMeshIndex = this.ImportMesh (gltf, gltfMesh, gltfNode.weights || null, skinJointMatrices);
+            if (keepDynamicMorph && gltfMesh !== undefined) {
+                targetMeshIndex = this.ImportMesh (gltf, gltfMesh, gltfNode.weights || null, true, hasSkin);
             } else if (Array.isArray (gltfNode.weights) && gltfMesh !== undefined) {
-                targetMeshIndex = this.ImportMesh (gltf, gltfMesh, gltfNode.weights);
+                targetMeshIndex = this.ImportMesh (gltf, gltfMesh, gltfNode.weights, false, hasSkin);
             } else {
-                targetMeshIndex = this.GetOrImportMesh (gltf, gltfNode.mesh);
+                targetMeshIndex = this.GetOrImportMesh (gltf, gltfNode.mesh, hasSkin);
             }
             let mesh = this.model.GetMesh (targetMeshIndex);
             this.ImportProperties (mesh, gltfNode.extras, Loc ('Node properties'));
 
-            // Per glTF 2.0 section 3.7.3.1, skinned mesh vertices are transformed solely by joint matrices in world space
-            if (skinJointMatrices !== null) {
-                let skinNode = new Node ();
-                if (gltfNode.name !== undefined) {
-                    skinNode.SetName (gltfNode.name);
-                }
-                skinNode.AddMeshIndex (targetMeshIndex);
-                this.model.GetRootNode ().AddChildNode (skinNode);
+            if (hasSkin) {
+                node.AddMeshIndex (targetMeshIndex);
+                this.pendingSkinBindings.push ({
+                    modelNode : node,
+                    gltfSkinIndex : gltfNode.skin
+                });
                 return;
             }
 

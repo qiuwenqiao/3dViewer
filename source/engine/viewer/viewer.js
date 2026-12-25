@@ -186,6 +186,7 @@ export class Viewer
         this.animationMixer = null;
         this.animationClips = [];
         this.animationRestTransforms = [];
+        this.animationRestMorphMeshes = [];
         this.activeAnimationIndex = 0;
         this.activeAnimationAction = null;
         this.isAnimationPlaying = false;
@@ -446,6 +447,7 @@ export class Viewer
         if (object && Array.isArray (object.userData?.animations) && object.userData.animations.length > 0) {
             this.animationClips = object.userData.animations;
             this.animationRestTransforms = object.userData.animationRestTransforms || [];
+            this.animationRestMorphMeshes = object.userData.animationRestMorphMeshes || [];
             this.animationMixer = new THREE.AnimationMixer (object);
             this.activeAnimationIndex = 0;
             this.activeAnimationAction = null;
@@ -607,6 +609,13 @@ export class Viewer
             item.node.scale.copy (item.scale);
             item.node.updateMatrix ();
         }
+        for (let item of this.animationRestMorphMeshes) {
+            if (Array.isArray (item.mesh.morphTargetInfluences)) {
+                for (let i = 0; i < item.influences.length; i++) {
+                    item.mesh.morphTargetInfluences[i] = item.influences[i];
+                }
+            }
+        }
         this.mainModel.UpdateWorldMatrix ();
         this.mainModel.SyncEdgeTransforms ();
         this.Render ();
@@ -660,6 +669,7 @@ export class Viewer
         this.animationMixer = null;
         this.animationClips = [];
         this.animationRestTransforms = [];
+        this.animationRestMorphMeshes = [];
         this.activeAnimationIndex = 0;
         this.activeAnimationAction = null;
         this.isAnimationPlaying = false;

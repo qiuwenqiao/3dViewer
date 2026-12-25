@@ -13,6 +13,52 @@ export class Mesh extends ModelObject3D
         this.uvs1 = [];
         this.lines = [];
         this.triangles = [];
+        this.skinIndices = null;
+        this.skinWeights = null;
+        this.morphTargets = null;
+        this.morphWeights = null;
+    }
+
+    HasSkinData ()
+    {
+        return this.skinIndices !== null && this.skinWeights !== null && this.skinIndices.length >= this.vertices.length * 4;
+    }
+
+    SetSkinData (skinIndices, skinWeights)
+    {
+        this.skinIndices = skinIndices;
+        this.skinWeights = skinWeights;
+    }
+
+    GetSkinIndices ()
+    {
+        return this.skinIndices;
+    }
+
+    GetSkinWeights ()
+    {
+        return this.skinWeights;
+    }
+
+    HasMorphTargets ()
+    {
+        return Array.isArray (this.morphTargets) && this.morphTargets.length > 0;
+    }
+
+    SetMorphTargets (morphTargets, morphWeights)
+    {
+        this.morphTargets = morphTargets;
+        this.morphWeights = morphWeights;
+    }
+
+    GetMorphTargets ()
+    {
+        return this.morphTargets;
+    }
+
+    GetMorphWeights ()
+    {
+        return this.morphWeights;
     }
 
     VertexCount ()
@@ -251,6 +297,19 @@ SetNormal (index, normal)
         for (let i = 0; i < this.TriangleCount (); i++) {
             let triangle = this.GetTriangle (i);
             cloned.AddTriangle (triangle.Clone ());
+        }
+
+        if (this.skinIndices !== null && this.skinWeights !== null) {
+            cloned.SetSkinData (new Uint16Array (this.skinIndices), new Float32Array (this.skinWeights));
+        }
+
+        if (this.morphTargets !== null) {
+            let clonedTargets = this.morphTargets.map ((t) => ({
+                positions : t.positions ? new Float32Array (t.positions) : null,
+                normals : t.normals ? new Float32Array (t.normals) : null
+            }));
+            let clonedWeights = this.morphWeights ? this.morphWeights.slice () : null;
+            cloned.SetMorphTargets (clonedTargets, clonedWeights);
         }
 
         return cloned;
