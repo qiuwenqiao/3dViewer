@@ -923,3 +923,109 @@ test('ImporterGltf 按 glTF 2.0 规范静态求值骨骼蒙皮（JOINTS_0/WEIGHT
   assert.ok(Math.abs(box.min.y - 20) < 1e-4 && Math.abs(box.max.y - 21) < 1e-4);
   assert.ok(Math.abs(box.min.z - 30) < 1e-4);
 });
+
+test('ImporterGltf 与 ConvertModelToThreeObject 解析并驱动 glTF 2.0 节点动画（LINEAR/STEP/CUBICSPLINE 与初始零缩放保护）', async () => {
+  const pos = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+  const times = new Float32Array([0, 2]);
+  // LINEAR 平移: t=0 -> (0,0,0), t=2 -> (10,0,0)，在 t=1 应精确为 (5,0,0)
+  const transVals = new Float32Array([0, 0, 0, 10, 0, 0]);
+  // STEP 缩放: t=0 -> (1,1,1), t=2 -> (3,3,3)，在 t=1 应保持 (1,1,1)
+  const scaleVals = new Float32Array([1, 1, 1, 3, 3, 3]);
+  // CUBICSPLINE 旋转: t=0 单位四元数 (0,0,0,1), t=2 绕 Z 转 90° (0,0,sin45,cos45)，零切线
+  const s45 = Math.SQRT1_2;
+  const rotCubicVals = new Float32Array([
+    0, 0, 0, 0,  0, 0, 0, 1,    0, 0, 0, 0,
+    0, 0, 0, 0,  0, 0, s45, s45, 0, 0, 0, 0,
+  ]);
+
+  const arrays = [pos, times, transVals, scaleVals, rotCubicVals];
+  const totalBytes = arrays.reduce((s, a) => s + a.byteLength, 0);
+  const bin = new Uint8Array(totalBytes);
+  const offsets = [];
+  let off = 0;
+  for (const a of arrays) {
+    offsets.push(off);
+    bin.set(new Uint8Array(a.buffer, a.byteOffset, a.byteLength), off);
+    off += a.byteLength;
+  }
+
+  // 故意给节点一个含特殊字符的名称以及 scale=[0,0,0] 与非单位初始旋转，验证 UUID 绑定与初始 TRS 不丢失
+  const initRot = [0, s45, 0, s45];
+  const gltf = {
+    asset: {version: '2.0'},
+    scenes: [{nodes: [0]}],
+    nodes: [
+      {
+        name: 'piston.001/left:arm[0]',
+        mesh: 0,
+        translation: [1, 2, 3],
+        rotation: initRot,
+        scale: [0, 0, 0],
+      },
+    ],
+    meshes: [{primitives: [{attributes: {POSITION: 0}}]}],
+    animations: [
+      {
+        name: 'EngineCycle',
+        channels: [
+          {sampler: 0, target: {node: 0, path: 'translation'}},
+          {sampler: 1, target: {node: 0, path: 'scale'}},
+          {sampler: 2, target: {node: 0, path: 'rotation'}},
+        ],
+        samplers: [
+          {input: 1, output: 2, interpolation: 'LINEAR'},
+          {input: 1, output: 3, interpolation: 'STEP'},
+          {input: 1, output: 4, interpolation: 'CUBICSPLINE'},
+        ],
+      },
+    ],
+    accessors: [
+      {bufferView: 0, componentType: 5126, count: 3, type: 'VEC3'},
+      {bufferView: 1, componentType: 5126, count: 2, type: 'SCALAR', min: [0], max: [2]},
+      {bufferView: 2, componentType: 5126, count: 2, type: 'VEC3'},
+      {bufferView: 3, componentType: 5126, count: 2, type: 'VEC3'},
+      {bufferView: 4, componentType: 5126, count: 6, type: 'VEC4'},
+    ],
+    bufferViews: arrays.map((a, i) => ({buffer: 0, byteOffset: offsets[i], byteLength: a.byteLength})),
+    buffers: [{byteLength: bin.byteLength}],
+  };
+
+  const model = await importGlbFromJsonAndBin(gltf, bin);
+  assert.equal(model.AnimationCount(), 1);
+  assert.equal(model.GetAnimation(0).name, 'EngineCycle');
+  assert.equal(model.GetAnimation(0).tracks.length, 3);
+
+  const threeObj = await new Promise(resolve => {
+    ConvertModelToThreeObject(model, new ModelToThreeConversionParams(), new ModelToThreeConversionOutput(), {
+      onTextureLoaded: () => {},
+      onModelLoaded: obj => resolve(obj),
+    });
+  });
+
+  const clips = threeObj.userData.animations;
+  assert.equal(clips.length, 1);
+  assert.equal(clips[0].name, 'EngineCycle');
+  assert.ok(Math.abs(clips[0].duration - 2.0) < 1e-6);
+
+  const targetNode = threeObj.children[0];
+  // 初始静态姿态即使 scale=[0,0,0] 也完整保留初始旋转
+  assert.ok(Math.abs(targetNode.quaternion.y - s45) < 1e-5 && Math.abs(targetNode.quaternion.w - s45) < 1e-5);
+  assert.equal(threeObj.userData.animationRestTransforms.length, 1);
+
+  const mixer = new THREE.AnimationMixer(threeObj);
+  const action = mixer.clipAction(clips[0]);
+  action.play();
+  mixer.setTime(1.0);
+
+  // t=1.0: LINEAR translation=(5,0,0), STEP scale=(1,1,1), CUBICSPLINE rotation 为归一化四元数且绕 Z 约 45°
+  assert.ok(Math.abs(targetNode.position.x - 5.0) < 1e-4, `期望 x=5，实测 ${targetNode.position.x}`);
+  assert.ok(Math.abs(targetNode.scale.x - 1.0) < 1e-4 && Math.abs(targetNode.scale.y - 1.0) < 1e-4);
+  const qLen = Math.hypot(
+    targetNode.quaternion.x,
+    targetNode.quaternion.y,
+    targetNode.quaternion.z,
+    targetNode.quaternion.w,
+  );
+  assert.ok(Math.abs(qLen - 1.0) < 1e-4, `CUBICSPLINE 旋转四元数必须单位化，实测模长 ${qLen}`);
+  assert.ok(targetNode.quaternion.z > 0.3 && targetNode.quaternion.z < 0.45, `期望绕 Z 约 45° (z≈0.3827)，实测 ${targetNode.quaternion.z}`);
+});

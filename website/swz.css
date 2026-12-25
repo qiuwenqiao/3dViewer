@@ -86,6 +86,7 @@ div.ov_dialog, div.ov_popup { border-radius: 10px }
 #toolbar .ov_toolbar_button.selected { color: var(--action); background: var(--accent) }
 #toolbar .ov_toolbar_separator:has(+ .swz-modes) { display: none }
 #toolbar .ov_toolbar_separator { flex: none; margin: 0 8px; height: 22px }
+#toolbar .ov_toolbar_hidden { display: none !important }
 .swz-modes {
     margin-left: auto;
     padding: 3px;

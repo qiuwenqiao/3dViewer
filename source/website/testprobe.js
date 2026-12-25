@@ -114,7 +114,44 @@ export function createViewerTestProbe(website) {
             }
           : null,
         warning: warningEl && !warningEl.hidden ? warningEl.textContent || '' : '',
+        animationCount: viewer.GetAnimationNames ? viewer.GetAnimationNames().length : 0,
+        animationPlaying: viewer.IsAnimationPlaying ? viewer.IsAnimationPlaying() : false,
       };
+    },
+
+    getAnimationState() {
+      const viewer = website.viewer;
+      if (!viewer) return null;
+      return {
+        hasAnimation: viewer.HasAnimation(),
+        isPlaying: viewer.IsAnimationPlaying(),
+        activeIndex: viewer.GetActiveAnimationIndex(),
+        names: viewer.GetAnimationNames(),
+        time: viewer.GetAnimationTime(),
+      };
+    },
+
+    setAnimationPlaying(playing) {
+      const viewer = website.viewer;
+      if (!viewer) return false;
+      if (playing) {
+        viewer.PlayAnimation();
+      } else {
+        viewer.PauseAnimation();
+      }
+      return viewer.IsAnimationPlaying();
+    },
+
+    setAnimationTime(time) {
+      const viewer = website.viewer;
+      if (!viewer) return;
+      viewer.SetAnimationTime(time);
+    },
+
+    resetAnimationToRest() {
+      const viewer = website.viewer;
+      if (!viewer) return;
+      viewer.ResetAnimationToRest();
     },
 
     setOrthographicView(spec) {
@@ -128,11 +165,17 @@ export function createViewerTestProbe(website) {
         space = 'file',
         background = [30, 41, 59, 255],
         unlit = false,
+        keepAnimation = false,
       } = spec;
 
       const viewer = website.viewer;
       if (!viewer || !website.model) {
         throw new Error('模型尚未加载完成，无法设置正交相机');
+      }
+
+      // 静态视觉回归基准以 glTF 初始静态姿态为准，自动暂停并复位动画
+      if (!keepAnimation && viewer.HasAnimation()) {
+        viewer.ResetAnimationToRest();
       }
 
       // 将画布锁定到左上角精确物理像素尺寸，避免标题栏与侧栏占用视口高度

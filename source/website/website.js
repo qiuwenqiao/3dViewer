@@ -198,6 +198,8 @@ export class Website
         this.uiState = WebsiteUIState.Undefined;
         this.layouter = new WebsiteLayouter (this.parameters, this.navigator, this.sidebar, this.viewer, this.measureTool);
         this.model = null;
+        this.animationButton = null;
+        this.animationSeparator = null;
     }
 
     Load ()
@@ -300,6 +302,9 @@ export class Website
         this.navigator.FillTree (importResult);
         this.sidebar.UpdateControlsVisibility ();
         this.FitModelToWindow (true);
+        if (this.viewer.HasAnimation ()) {
+            this.viewer.PlayAnimation ();
+        }
     }
 
     OnModelClicked (button, mouseCoordinates)
@@ -590,11 +595,32 @@ export class Website
     {
         let canvas = AddDomElement (this.parameters.viewerDiv, 'canvas');
         this.viewer.Init (canvas);
+        this.viewer.SetAnimationStateChangeHandler ((state) => {
+            this.UpdateAnimationButton (state);
+        });
         this.viewer.SetEdgeSettings (this.settings.edgeSettings);
         this.viewer.SetBackgroundColor (this.settings.backgroundColor);
         this.viewer.SetNavigationMode (this.cameraSettings.navigationMode);
         this.viewer.SetProjectionMode (this.cameraSettings.projectionMode);
         this.UpdateEnvironmentMap ();
+    }
+
+    UpdateAnimationButton (state)
+    {
+        if (this.animationButton === null) {
+            return;
+        }
+        let hasAnimation = Boolean (state && state.hasAnimation);
+        let isPlaying = Boolean (state && state.isPlaying);
+        this.animationButton.SetVisible (hasAnimation);
+        if (this.animationSeparator !== null) {
+            this.animationSeparator.classList.toggle ('ov_toolbar_hidden', !hasAnimation);
+        }
+        if (hasAnimation) {
+            this.animationButton.SetImage (isPlaying ? 'pause' : 'play');
+            this.animationButton.SetTitle (isPlaying ? Loc ('Pause animation') : Loc ('Play animation'));
+            this.animationButton.SetSelected (isPlaying);
+        }
     }
 
     InitToolbar ()
@@ -696,6 +722,12 @@ export class Website
             this.measureTool.SetActive (isSelected);
         });
         this.measureTool.SetButton (measureToolButton);
+        this.animationSeparator = this.toolbar.AddSeparator ();
+        this.animationSeparator.classList.add ('only_full_width', 'only_on_model', 'ov_toolbar_hidden');
+        this.animationButton = AddButton (this.toolbar, 'play', Loc ('Play animation'), ['only_on_model'], () => {
+            this.viewer.ToggleAnimation ();
+        });
+        this.animationButton.SetVisible (false);
         AddSeparator (this.toolbar, ['only_full_width', 'only_on_model']);
         EnumeratePlugins (PluginType.Toolbar, (plugin) => {
             plugin.registerButtons ({

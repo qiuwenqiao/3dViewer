@@ -84,16 +84,26 @@ export function InstallTooltip (element, text)
         return;
     }
 
+    element.dataset.ovTooltip = text;
     let tooltip = null;
     element.addEventListener ('mouseover', () => {
-        tooltip = AddDiv (document.body, 'ov_tooltip', text);
+        let currentText = element.dataset.ovTooltip ?? text;
+        tooltip = AddDiv (document.body, 'ov_tooltip', currentText);
         let offset = CalculateOffset (element, tooltip);
         tooltip.style.left = offset.left + 'px';
         tooltip.style.top = offset.top + 'px';
     });
     element.addEventListener ('mouseout', () => {
-        tooltip.remove ();
+        if (tooltip !== null) {
+            tooltip.remove ();
+            tooltip = null;
+        }
     });
+}
+
+export function UpdateTooltip (element, text)
+{
+    element.dataset.ovTooltip = text;
 }
 
 export function CopyToClipboard (text)
@@ -125,13 +135,28 @@ export function DownloadArrayBufferAsFile (arrayBuffer, fileName)
     DownloadUrlAsFile (url, fileName);
 }
 
+const INLINE_SVG_ICONS = {
+    play : '<svg viewBox="0 0 18 18" width="18" height="18" fill="currentColor" aria-hidden="true" style="display:block"><path d="M5.2 3.5c0-.62.68-1 1.2-.68l8.1 4.9c.52.31.52 1.05 0 1.36l-8.1 4.9c-.52.32-1.2-.06-1.2-.68V3.5z"/></svg>',
+    pause : '<svg viewBox="0 0 18 18" width="18" height="18" fill="currentColor" aria-hidden="true" style="display:block"><rect x="4.4" y="3.4" width="3.2" height="11.2" rx="0.9"/><rect x="10.4" y="3.4" width="3.2" height="11.2" rx="0.9"/></svg>'
+};
+
+function RenderIconContent (iconDiv, iconName)
+{
+    iconDiv.innerHTML = '';
+    if (INLINE_SVG_ICONS[iconName]) {
+        iconDiv.innerHTML = INLINE_SVG_ICONS[iconName];
+    } else {
+        AddDomElement (iconDiv, 'i', 'icon icon-' + iconName);
+    }
+}
+
 export function CreateSvgIconElement (iconName, className)
 {
     let iconDiv = CreateDiv ('ov_svg_icon');
     if (className) {
         iconDiv.classList.add (className);
     }
-    AddDomElement (iconDiv, 'i', 'icon icon-' + iconName);
+    RenderIconContent (iconDiv, iconName);
     return iconDiv;
 }
 
@@ -144,8 +169,7 @@ export function AddSvgIconElement (parentElement, iconName, className)
 
 export function SetSvgIconImageElement (iconElement, iconName)
 {
-    let iconDiv = iconElement.firstChild;
-    iconDiv.className = 'icon icon-' + iconName;
+    RenderIconContent (iconElement, iconName);
 }
 
 export function CreateInlineColorCircle (color)

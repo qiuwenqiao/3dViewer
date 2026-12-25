@@ -238,6 +238,11 @@ div.ov_toolbar div.ov_toolbar_separator
 	float: left;
 }
 
+div.ov_toolbar .ov_toolbar_hidden
+{
+	display: none !important;
+}
+
 div.pcr-app
 {
 	color: var(--ov_dialog_foreground_color);

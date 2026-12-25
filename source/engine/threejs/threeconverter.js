@@ -80,14 +80,24 @@ export class ThreeNodeTree
 	{
 		this.model = model;
 		this.threeNodeItems = [];
+		this.nodeIdToThreeNode = new Map ();
 		this.AddNode (model.GetRootNode (), threeRootNode);
 	}
 
 	AddNode (node, threeNode)
 	{
-		let matrix = node.GetTransformation ().GetMatrix ();
-		let threeMatrix = new THREE.Matrix4 ().fromArray (matrix.Get ());
-		threeNode.applyMatrix4 (threeMatrix);
+		this.nodeIdToThreeNode.set (node.GetId (), threeNode);
+		let trs = node.GetTRS ();
+		if (trs !== null) {
+			threeNode.position.set (trs.translation[0], trs.translation[1], trs.translation[2]);
+			threeNode.quaternion.set (trs.rotation[0], trs.rotation[1], trs.rotation[2], trs.rotation[3]);
+			threeNode.scale.set (trs.scale[0], trs.scale[1], trs.scale[2]);
+			threeNode.updateMatrix ();
+		} else {
+			let matrix = node.GetTransformation ().GetMatrix ();
+			let threeMatrix = new THREE.Matrix4 ().fromArray (matrix.Get ());
+			threeNode.applyMatrix4 (threeMatrix);
+		}
 
 		for (let childNode of node.GetChildNodes ()) {
 			let threeChildNode = new THREE.Object3D ();
@@ -108,6 +118,152 @@ export class ThreeNodeTree
 	{
 		return this.threeNodeItems;
 	}
+
+	GetThreeNode (nodeId)
+	{
+		return this.nodeIdToThreeNode.get (nodeId) || null;
+	}
+}
+
+class GltfCubicSplineInterpolant extends THREE.Interpolant
+{
+	constructor (parameterPositions, sampleValues, sampleSize, resultBuffer)
+	{
+		super (parameterPositions, sampleValues, sampleSize, resultBuffer);
+	}
+
+	copySampleValue_ (index)
+	{
+		const result = this.resultBuffer;
+		const values = this.sampleValues;
+		const valueSize = this.valueSize;
+		const offset = index * valueSize * 3 + valueSize;
+		for (let i = 0; i !== valueSize; i++) {
+			result[i] = values[offset + i];
+		}
+		return result;
+	}
+
+	interpolate_ (i1, t0, t, t1)
+	{
+		const result = this.resultBuffer;
+		const values = this.sampleValues;
+		const stride = this.valueSize;
+		const stride2 = stride * 2;
+		const stride3 = stride * 3;
+		const td = t1 - t0;
+		const p = (t - t0) / td;
+		const pp = p * p;
+		const ppp = pp * p;
+		const offset1 = i1 * stride3;
+		const offset0 = offset1 - stride3;
+		const s2 = -2 * ppp + 3 * pp;
+		const s3 = ppp - pp;
+		const s0 = 1 - s2;
+		const s1 = s3 - pp + p;
+		for (let i = 0; i !== stride; i++) {
+			const p0 = values[offset0 + i + stride];
+			const m0 = values[offset0 + i + stride2] * td;
+			const p1 = values[offset1 + i + stride];
+			const m1 = values[offset1 + i] * td;
+			result[i] = s0 * p0 + s1 * m0 + s2 * p1 + s3 * m1;
+		}
+		return result;
+	}
+}
+
+const CUBIC_SPLINE_QUATERNION = new THREE.Quaternion ();
+
+class GltfCubicSplineQuaternionInterpolant extends GltfCubicSplineInterpolant
+{
+	interpolate_ (i1, t0, t, t1)
+	{
+		const result = super.interpolate_ (i1, t0, t, t1);
+		CUBIC_SPLINE_QUATERNION.fromArray (result).normalize ().toArray (result);
+		return result;
+	}
+}
+
+function ConvertModelAnimationsToThreeClips (model, nodeTree)
+{
+	let modelAnimations = model.GetAnimations ();
+	if (!Array.isArray (modelAnimations) || modelAnimations.length === 0) {
+		return { clips : [], restTransforms : [] };
+	}
+
+	let clips = [];
+	let restNodeMap = new Map ();
+
+	for (let anim of modelAnimations) {
+		let threeTracks = [];
+		for (let track of anim.tracks) {
+			let threeNode = nodeTree.GetThreeNode (track.nodeId);
+			if (threeNode === null) {
+				continue;
+			}
+			let threeTrack = null;
+			let interpolationMode = track.interpolation === 'STEP'
+				? THREE.InterpolateDiscrete
+				: THREE.InterpolateLinear;
+
+			if (track.path === 'translation') {
+				threeTrack = new THREE.VectorKeyframeTrack (
+					threeNode.uuid + '.position',
+					track.times,
+					track.values,
+					interpolationMode
+				);
+			} else if (track.path === 'rotation') {
+				threeTrack = new THREE.QuaternionKeyframeTrack (
+					threeNode.uuid + '.quaternion',
+					track.times,
+					track.values,
+					interpolationMode
+				);
+			} else if (track.path === 'scale') {
+				threeTrack = new THREE.VectorKeyframeTrack (
+					threeNode.uuid + '.scale',
+					track.times,
+					track.values,
+					interpolationMode
+				);
+			}
+
+			if (threeTrack === null) {
+				continue;
+			}
+
+			if (track.interpolation === 'CUBICSPLINE') {
+				threeTrack.createInterpolant = function InterpolantFactoryMethodGLTFCubicSpline (result) {
+					const InterpolantClass = (this instanceof THREE.QuaternionKeyframeTrack)
+						? GltfCubicSplineQuaternionInterpolant
+						: GltfCubicSplineInterpolant;
+					return new InterpolantClass (this.times, this.values, this.getValueSize () / 3, result);
+				};
+				threeTrack.createInterpolant.isInterpolantFactoryMethodGLTFCubicSpline = true;
+			}
+
+			if (!restNodeMap.has (threeNode)) {
+				restNodeMap.set (threeNode, {
+					node : threeNode,
+					position : threeNode.position.clone (),
+					quaternion : threeNode.quaternion.clone (),
+					scale : threeNode.scale.clone ()
+				});
+			}
+
+			threeTracks.push (threeTrack);
+		}
+
+		if (threeTracks.length > 0) {
+			clips.push (new THREE.AnimationClip (anim.name, -1, threeTracks));
+		}
+	}
+
+	return {
+		clips : clips,
+		restTransforms : Array.from (restNodeMap.values ())
+	};
 }
 
 export function ApplyLinearVertexColorShader (threeMaterial)
@@ -866,6 +1022,11 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 	{
 		let nodeTree = new ThreeNodeTree (model, threeRootNode);
 		let threeNodeItems = nodeTree.GetNodeItems ();
+		let convertedAnimations = ConvertModelAnimationsToThreeClips (model, nodeTree);
+		if (convertedAnimations.clips.length > 0) {
+			threeRootNode.userData.animations = convertedAnimations.clips;
+			threeRootNode.userData.animationRestTransforms = convertedAnimations.restTransforms;
+		}
 
 		RunTasksBatch (threeNodeItems.length, 100, {
 			runTask : (firstMeshInstanceIndex, lastMeshInstanceIndex, onReady) => {

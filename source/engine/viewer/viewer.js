@@ -183,6 +183,15 @@ export class Viewer
         this.settings = {
             animationSteps : 40
         };
+        this.animationMixer = null;
+        this.animationClips = [];
+        this.animationRestTransforms = [];
+        this.activeAnimationIndex = 0;
+        this.activeAnimationAction = null;
+        this.isAnimationPlaying = false;
+        this.animationFrameId = null;
+        this.animationLastTimestamp = null;
+        this.onAnimationStateChange = null;
     }
 
     Init (canvas)
@@ -429,11 +438,232 @@ export class Viewer
 
     SetMainObject (object)
     {
+        this.ClearAnimation ();
         const shadingType = GetShadingTypeOfObject (object);
         this.mainModel.SetMainObject (object);
         this.shadingModel.SetShadingType (shadingType);
 
+        if (object && Array.isArray (object.userData?.animations) && object.userData.animations.length > 0) {
+            this.animationClips = object.userData.animations;
+            this.animationRestTransforms = object.userData.animationRestTransforms || [];
+            this.animationMixer = new THREE.AnimationMixer (object);
+            this.activeAnimationIndex = 0;
+            this.activeAnimationAction = null;
+        }
+        this.NotifyAnimationStateChange ();
+
         this.Render ();
+    }
+
+    SetAnimationStateChangeHandler (onAnimationStateChange)
+    {
+        this.onAnimationStateChange = onAnimationStateChange;
+    }
+
+    NotifyAnimationStateChange ()
+    {
+        if (this.onAnimationStateChange !== null) {
+            this.onAnimationStateChange ({
+                hasAnimation : this.HasAnimation (),
+                isPlaying : this.isAnimationPlaying,
+                activeIndex : this.activeAnimationIndex,
+                names : this.GetAnimationNames ()
+            });
+        }
+    }
+
+    HasAnimation ()
+    {
+        return this.animationMixer !== null && this.animationClips.length > 0;
+    }
+
+    GetAnimationNames ()
+    {
+        return this.animationClips.map ((clip) => clip.name || '');
+    }
+
+    GetActiveAnimationIndex ()
+    {
+        return this.activeAnimationIndex;
+    }
+
+    IsAnimationPlaying ()
+    {
+        return this.isAnimationPlaying;
+    }
+
+    GetAnimationTime ()
+    {
+        return this.activeAnimationAction !== null ? this.activeAnimationAction.time : 0.0;
+    }
+
+    EnsureActiveAnimationAction ()
+    {
+        if (!this.HasAnimation ()) {
+            return null;
+        }
+        if (this.activeAnimationAction === null) {
+            let clip = this.animationClips[this.activeAnimationIndex];
+            let action = this.animationMixer.clipAction (clip);
+            action.setLoop (THREE.LoopRepeat, Infinity);
+            action.play ();
+            this.activeAnimationAction = action;
+        }
+        return this.activeAnimationAction;
+    }
+
+    SetActiveAnimation (index)
+    {
+        if (!this.HasAnimation () || index < 0 || index >= this.animationClips.length) {
+            return;
+        }
+        let wasPlaying = this.isAnimationPlaying;
+        this.animationMixer.stopAllAction ();
+        this.activeAnimationIndex = index;
+        this.activeAnimationAction = null;
+        let action = this.EnsureActiveAnimationAction ();
+        if (action !== null) {
+            action.paused = false;
+            this.animationMixer.setTime (0.0);
+            action.paused = !wasPlaying;
+        }
+        this.mainModel.SyncEdgeTransforms ();
+        this.Render ();
+        this.NotifyAnimationStateChange ();
+    }
+
+    PlayAnimation ()
+    {
+        if (!this.HasAnimation ()) {
+            return;
+        }
+        let action = this.EnsureActiveAnimationAction ();
+        if (action === null) {
+            return;
+        }
+        action.paused = false;
+        this.isAnimationPlaying = true;
+        this.animationMixer.update (0.0);
+        this.mainModel.SyncEdgeTransforms ();
+        this.Render ();
+        this.StartAnimationLoop ();
+        this.NotifyAnimationStateChange ();
+    }
+
+    PauseAnimation ()
+    {
+        this.StopAnimationLoop ();
+        if (this.activeAnimationAction !== null) {
+            this.activeAnimationAction.paused = true;
+        }
+        if (this.isAnimationPlaying) {
+            this.isAnimationPlaying = false;
+            this.NotifyAnimationStateChange ();
+        }
+    }
+
+    ToggleAnimation ()
+    {
+        if (!this.HasAnimation ()) {
+            return false;
+        }
+        if (this.isAnimationPlaying) {
+            this.PauseAnimation ();
+        } else {
+            this.PlayAnimation ();
+        }
+        return this.isAnimationPlaying;
+    }
+
+    SetAnimationTime (time)
+    {
+        if (!this.HasAnimation ()) {
+            return;
+        }
+        let action = this.EnsureActiveAnimationAction ();
+        if (action === null) {
+            return;
+        }
+        let wasPaused = action.paused;
+        action.paused = false;
+        this.animationMixer.setTime (time);
+        action.paused = wasPaused;
+        this.mainModel.SyncEdgeTransforms ();
+        this.Render ();
+    }
+
+    ResetAnimationToRest ()
+    {
+        this.StopAnimationLoop ();
+        let wasPlaying = this.isAnimationPlaying;
+        this.isAnimationPlaying = false;
+        if (this.animationMixer !== null) {
+            this.animationMixer.stopAllAction ();
+            this.activeAnimationAction = null;
+        }
+        for (let item of this.animationRestTransforms) {
+            item.node.position.copy (item.position);
+            item.node.quaternion.copy (item.quaternion);
+            item.node.scale.copy (item.scale);
+            item.node.updateMatrix ();
+        }
+        this.mainModel.UpdateWorldMatrix ();
+        this.mainModel.SyncEdgeTransforms ();
+        this.Render ();
+        if (wasPlaying) {
+            this.NotifyAnimationStateChange ();
+        }
+    }
+
+    StartAnimationLoop ()
+    {
+        if (this.animationFrameId !== null || typeof requestAnimationFrame !== 'function') {
+            return;
+        }
+        this.animationLastTimestamp = null;
+        const step = (timestamp) => {
+            this.animationFrameId = null;
+            if (!this.isAnimationPlaying || this.animationMixer === null) {
+                return;
+            }
+            if (this.animationLastTimestamp !== null) {
+                let delta = (timestamp - this.animationLastTimestamp) / 1000.0;
+                if (delta > 0.0) {
+                    this.animationMixer.update (Math.min (delta, 0.1));
+                    this.mainModel.SyncEdgeTransforms ();
+                    this.Render ();
+                }
+            }
+            this.animationLastTimestamp = timestamp;
+            this.animationFrameId = requestAnimationFrame (step);
+        };
+        this.animationFrameId = requestAnimationFrame (step);
+    }
+
+    StopAnimationLoop ()
+    {
+        if (this.animationFrameId !== null && typeof cancelAnimationFrame === 'function') {
+            cancelAnimationFrame (this.animationFrameId);
+        }
+        this.animationFrameId = null;
+        this.animationLastTimestamp = null;
+    }
+
+    ClearAnimation ()
+    {
+        this.StopAnimationLoop ();
+        if (this.animationMixer !== null) {
+            let root = this.animationMixer.getRoot ();
+            this.animationMixer.stopAllAction ();
+            this.animationMixer.uncacheRoot (root);
+        }
+        this.animationMixer = null;
+        this.animationClips = [];
+        this.animationRestTransforms = [];
+        this.activeAnimationIndex = 0;
+        this.activeAnimationAction = null;
+        this.isAnimationPlaying = false;
+        this.NotifyAnimationStateChange ();
     }
 
     AddExtraObject (object)
@@ -444,6 +674,7 @@ export class Viewer
 
     Clear ()
     {
+        this.ClearAnimation ();
         this.mainModel.Clear ();
         this.extraModel.Clear ();
         this.Render ();

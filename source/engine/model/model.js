@@ -12,6 +12,28 @@ export class Model extends ModelObject3D
         this.root = new Node ();
         this.materials = [];
         this.meshes = [];
+        this.animations = [];
+    }
+
+    AddAnimation (animation)
+    {
+        this.animations.push (animation);
+        return this.animations.length - 1;
+    }
+
+    AnimationCount ()
+    {
+        return this.animations.length;
+    }
+
+    GetAnimation (index)
+    {
+        return this.animations[index];
+    }
+
+    GetAnimations ()
+    {
+        return this.animations;
     }
 
     GetUnit ()

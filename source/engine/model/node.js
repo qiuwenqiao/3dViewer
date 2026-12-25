@@ -22,6 +22,7 @@ export class Node
         this.name = '';
         this.parent = null;
         this.transformation = new Transformation ();
+        this.trs = null;
 
         this.childNodes = [];
         this.meshIndices = [];
@@ -84,6 +85,20 @@ export class Node
     SetTransformation (transformation)
     {
         this.transformation = transformation;
+    }
+
+    SetTRS (translation, rotation, scale)
+    {
+        this.trs = {
+            translation : translation,
+            rotation : rotation,
+            scale : scale
+        };
+    }
+
+    GetTRS ()
+    {
+        return this.trs;
     }
 
     AddChildNode (node)

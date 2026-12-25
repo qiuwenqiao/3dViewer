@@ -1,5 +1,5 @@
 import { AddDiv, CreateDiv } from '../engine/viewer/domutils.js';
-import { AddSvgIconElement, InstallTooltip } from './utils.js';
+import { AddSvgIconElement, InstallTooltip, SetSvgIconImageElement, UpdateTooltip } from './utils.js';
 
 export class ToolbarButton
 {
@@ -57,6 +57,27 @@ export class ToolbarButton
         } else {
             this.buttonDiv.classList.remove ('selected');
         }
+    }
+
+    SetImage (image)
+    {
+        this.image = image;
+        SetSvgIconImageElement (this.buttonImg, this.image);
+    }
+
+    SetTitle (imageTitle)
+    {
+        this.imageTitle = imageTitle;
+        this.buttonDiv.setAttribute ('alt', this.imageTitle);
+        if (this.buttonDiv.hasAttribute ('aria-label')) {
+            this.buttonDiv.setAttribute ('aria-label', this.imageTitle);
+        }
+        UpdateTooltip (this.buttonDiv, this.imageTitle);
+    }
+
+    SetVisible (visible)
+    {
+        this.buttonDiv.classList.toggle ('ov_toolbar_hidden', !visible);
     }
 }
 

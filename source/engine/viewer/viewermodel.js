@@ -153,6 +153,22 @@ export class ViewerMainModel
         this.edgeModel.UpdateWorldMatrix ();
     }
 
+    SyncEdgeTransforms ()
+    {
+        if (this.edgeModel.IsEmpty ()) {
+            return;
+        }
+        this.mainModel.UpdateWorldMatrix ();
+        this.EnumerateEdges ((edge) => {
+            let sourceMesh = edge.__swzEdgeSourceMesh;
+            if (sourceMesh) {
+                edge.matrixAutoUpdate = false;
+                edge.matrix.copy (sourceMesh.matrixWorld);
+                edge.matrixWorldNeedsUpdate = true;
+            }
+        });
+    }
+
     SetEdgeSettings (edgeSettings)
     {
         let needToGenerate = false;
@@ -193,6 +209,7 @@ export class ViewerMainModel
             }));
             line.applyMatrix4 (mesh.matrixWorld);
             line.userData = mesh.userData;
+            line.__swzEdgeSourceMesh = mesh;
             line.visible = mesh.visible;
             this.edgeModel.AddObject (line);
         });

@@ -686,6 +686,7 @@ export class ImporterGltf extends ImporterBase
         this.bufferContents = null;
         this.imageIndexToTextureParams = null;
         this.importedMeshMap = null;
+        this.gltfNodeIndexToModelNode = null;
     }
 
     ResetContent ()
@@ -693,6 +694,7 @@ export class ImporterGltf extends ImporterBase
         this.bufferContents = [];
         this.imageIndexToTextureParams = new Map ();
         this.importedMeshMap = new Map ();
+        this.gltfNodeIndexToModelNode = new Map ();
     }
 
     ImportContent (fileContent, onFinish)
@@ -819,6 +821,7 @@ export class ImporterGltf extends ImporterBase
         this.ImportProperties (this.model, gltf.asset, Loc ('Asset properties'));
         if (gltf.scenes !== undefined && gltf.scenes.length > 0) {
             this.ImportScene (gltf);
+            this.ImportAnimations (gltf);
         } else if (gltf.meshes !== undefined) {
             for (let i = 0; i < gltf.meshes.length; i++) {
                 this.GetOrImportMesh (gltf, i);
@@ -1560,13 +1563,127 @@ export class ImporterGltf extends ImporterBase
         let rootNode = this.model.GetRootNode ();
         for (let nodeIndex of scene.nodes) {
             let gltfNode = gltf.nodes[nodeIndex];
-            this.ImportNode (gltf, gltfNode, rootNode, nodeWorldMatrices);
+            this.ImportNode (gltf, gltfNode, rootNode, nodeWorldMatrices, nodeIndex);
         }
 
         this.ImportProperties (this.model, scene.extras, Loc ('Scene properties'));
     }
 
-    ImportNode (gltf, gltfNode, parentNode, nodeWorldMatrices = null)
+    ImportAnimations (gltf)
+    {
+        if (!Array.isArray (gltf.animations) || gltf.animations.length === 0) {
+            return;
+        }
+        for (let animIndex = 0; animIndex < gltf.animations.length; animIndex++) {
+            let gltfAnim = gltf.animations[animIndex];
+            if (!Array.isArray (gltfAnim.channels) || !Array.isArray (gltfAnim.samplers)) {
+                continue;
+            }
+            let tracks = [];
+            for (let channel of gltfAnim.channels) {
+                if (!channel || !channel.target || channel.target.node === undefined || channel.sampler === undefined) {
+                    continue;
+                }
+                let path = channel.target.path;
+                if (path !== 'translation' && path !== 'rotation' && path !== 'scale') {
+                    continue;
+                }
+                let targetNode = this.gltfNodeIndexToModelNode.get (channel.target.node);
+                if (targetNode === undefined) {
+                    continue;
+                }
+                let sampler = gltfAnim.samplers[channel.sampler];
+                if (!sampler || sampler.input === undefined || sampler.output === undefined) {
+                    continue;
+                }
+                let inputAccessor = gltf.accessors?.[sampler.input];
+                let outputAccessor = gltf.accessors?.[sampler.output];
+                if (!inputAccessor || !outputAccessor || inputAccessor.count === 0) {
+                    continue;
+                }
+                let inputReader = this.GetReaderFromAccessor (gltf, inputAccessor);
+                let outputReader = this.GetReaderFromAccessor (gltf, outputAccessor);
+                if (inputReader === null || outputReader === null) {
+                    continue;
+                }
+                // glTF 2.0 规范：整数类型的动画输出采样值按 normalized 解码
+                if (outputAccessor.componentType !== GltfComponentType.FLOAT) {
+                    outputReader.SetNormalized (true);
+                }
+
+                let times = new Float32Array (inputAccessor.count);
+                let tIdx = 0;
+                inputReader.EnumerateData ((t) => {
+                    times[tIdx++] = t;
+                });
+
+                let interpolation = sampler.interpolation || 'LINEAR';
+                if (interpolation !== 'LINEAR' && interpolation !== 'STEP' && interpolation !== 'CUBICSPLINE') {
+                    interpolation = 'LINEAR';
+                }
+
+                let stride = (path === 'rotation') ? 4 : 3;
+                let expectedCount = interpolation === 'CUBICSPLINE' ? times.length * 3 : times.length;
+                if (outputAccessor.count < expectedCount) {
+                    continue;
+                }
+
+                let values = new Float32Array (expectedCount * stride);
+                let vIdx = 0;
+                outputReader.EnumerateData ((d) => {
+                    if (vIdx >= expectedCount) {
+                        return;
+                    }
+                    let base = vIdx * stride;
+                    if (stride === 4) {
+                        let x = d.x, y = d.y, z = d.z, w = d.w;
+                        // CUBICSPLINE 的切线分量（索引 mod 3 !== 1）不可归一化，仅单位化关键帧四元数值本身
+                        let isKeyframeValue = (interpolation !== 'CUBICSPLINE') || (vIdx % 3 === 1);
+                        if (isKeyframeValue) {
+                            let len = Math.hypot (x, y, z, w);
+                            if (len > 1e-9) {
+                                x /= len;
+                                y /= len;
+                                z /= len;
+                                w /= len;
+                            } else {
+                                x = 0.0;
+                                y = 0.0;
+                                z = 0.0;
+                                w = 1.0;
+                            }
+                        }
+                        values[base] = x;
+                        values[base + 1] = y;
+                        values[base + 2] = z;
+                        values[base + 3] = w;
+                    } else {
+                        values[base] = d.x;
+                        values[base + 1] = d.y;
+                        values[base + 2] = d.z;
+                    }
+                    vIdx += 1;
+                });
+
+                tracks.push ({
+                    nodeId : targetNode.GetId (),
+                    path : path,
+                    interpolation : interpolation,
+                    times : times,
+                    values : values
+                });
+            }
+
+            if (tracks.length > 0) {
+                this.model.AddAnimation ({
+                    name : gltfAnim.name || ('Animation_' + animIndex),
+                    tracks : tracks
+                });
+            }
+        }
+    }
+
+    ImportNode (gltf, gltfNode, parentNode, nodeWorldMatrices = null, gltfNodeIndex = null)
     {
         if (gltfNode.children === undefined && gltfNode.mesh === undefined) {
             return;
@@ -1577,12 +1694,22 @@ export class ImporterGltf extends ImporterBase
             node.SetName (gltfNode.name);
         }
         node.SetTransformation (new Transformation (this.GetGltfNodeLocalMatrix (gltfNode)));
+        if (gltfNode.matrix === undefined && (gltfNode.translation !== undefined || gltfNode.rotation !== undefined || gltfNode.scale !== undefined)) {
+            node.SetTRS (
+                gltfNode.translation !== undefined ? gltfNode.translation.slice (0, 3) : [0.0, 0.0, 0.0],
+                gltfNode.rotation !== undefined ? gltfNode.rotation.slice (0, 4) : [0.0, 0.0, 0.0, 1.0],
+                gltfNode.scale !== undefined ? gltfNode.scale.slice (0, 3) : [1.0, 1.0, 1.0]
+            );
+        }
         parentNode.AddChildNode (node);
+        if (gltfNodeIndex !== null && gltfNodeIndex !== undefined) {
+            this.gltfNodeIndexToModelNode.set (gltfNodeIndex, node);
+        }
 
         if (gltfNode.children !== undefined) {
             for (let childIndex of gltfNode.children) {
                 let childGltfNode = gltf.nodes[childIndex];
-                this.ImportNode (gltf, childGltfNode, node, nodeWorldMatrices);
+                this.ImportNode (gltf, childGltfNode, node, nodeWorldMatrices, childIndex);
             }
         }
 

@@ -588,3 +588,145 @@ test('glTF alphaMode=MASK(alphaCutoff=0.75) 按完全不透明输出且细黑边
   }
   expect(foundDarkBorder).toBe(true);
 });
+
+test('带关键帧动画的 glTF 模型默认自动循环播放、工具栏可暂停恢复，且无动画模型隐藏该按钮', async ({page}) => {
+  await page.setViewportSize({width: 1280, height: 720});
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => Boolean(window.modelViewer && window.modelViewerTest));
+
+  // 1. 打开一个带动画的 glTF：绿色方块在 0..1s 从 x=-1 平移到 x=+1，1..2s 返回 x=-1
+  await page.evaluate(async () => {
+    const pos = new Float32Array([-0.3, -0.3, 0, 0.3, -0.3, 0, 0.3, 0.3, 0, -0.3, 0.3, 0]);
+    const idx = new Uint16Array([0, 1, 2, 0, 2, 3]);
+    const times = new Float32Array([0, 1, 2]);
+    const trans = new Float32Array([-1, 0, 0, 1, 0, 0, -1, 0, 0]);
+    const arrays = [pos, idx, times, trans];
+    const bin = new Uint8Array(arrays.reduce((s, a) => s + a.byteLength, 0));
+    const offsets = [];
+    let off = 0;
+    for (const a of arrays) {
+      offsets.push(off);
+      bin.set(new Uint8Array(a.buffer, a.byteOffset, a.byteLength), off);
+      off += a.byteLength;
+    }
+    const binB64 = btoa(String.fromCharCode(...bin));
+    const gltf = {
+      asset: {version: '2.0'},
+      extensionsUsed: ['KHR_materials_unlit'],
+      scenes: [{nodes: [0]}],
+      nodes: [{name: 'Mover', mesh: 0, translation: [-1, 0, 0]}],
+      meshes: [{primitives: [{attributes: {POSITION: 0}, indices: 1, material: 0}]}],
+      materials: [{pbrMetallicRoughness: {baseColorFactor: [0, 1, 0, 1]}, extensions: {KHR_materials_unlit: {}}}],
+      animations: [
+        {
+          name: 'SlideX',
+          channels: [{sampler: 0, target: {node: 0, path: 'translation'}}],
+          samplers: [{input: 2, output: 3, interpolation: 'LINEAR'}],
+        },
+      ],
+      accessors: [
+        {bufferView: 0, componentType: 5126, count: 4, type: 'VEC3', min: [-0.3, -0.3, 0], max: [0.3, 0.3, 0]},
+        {bufferView: 1, componentType: 5123, count: 6, type: 'SCALAR'},
+        {bufferView: 2, componentType: 5126, count: 3, type: 'SCALAR', min: [0], max: [2]},
+        {bufferView: 3, componentType: 5126, count: 3, type: 'VEC3'},
+      ],
+      bufferViews: arrays.map((a, i) => ({buffer: 0, byteOffset: offsets[i], byteLength: a.byteLength})),
+      buffers: [{byteLength: bin.byteLength, uri: 'data:application/octet-stream;base64,' + binB64}],
+    };
+    await window.modelViewer.openFile(new File([JSON.stringify(gltf)], 'animated_box.gltf'));
+  });
+
+  // 默认自动播放，且工具栏显示“暂停动画”按钮
+  const pauseBtn = page.getByRole('button', {name: '暂停动画', exact: true});
+  await expect(pauseBtn).toBeVisible();
+  const state1 = await page.evaluate(() => window.modelViewerTest.getAnimationState());
+  expect(state1.hasAnimation).toBe(true);
+  expect(state1.isPlaying).toBe(true);
+  expect(state1.names).toEqual(['SlideX']);
+
+  // 等待动画真实推进
+  await page.waitForFunction(() => window.modelViewerTest.getAnimationState().time > 0.08, {timeout: 3000});
+
+  // 2. 点击暂停按钮后，按钮切换为“播放动画”且时间停止推进
+  await pauseBtn.click();
+  const playBtn = page.getByRole('button', {name: '播放动画', exact: true});
+  await expect(playBtn).toBeVisible();
+  const pausedTime = await page.evaluate(() => {
+    const s = window.modelViewerTest.getAnimationState();
+    return {isPlaying: s.isPlaying, time: s.time};
+  });
+  expect(pausedTime.isPlaying).toBe(false);
+  await page.waitForTimeout(150);
+  const pausedTimeLater = await page.evaluate(() => window.modelViewerTest.getAnimationState().time);
+  expect(Math.abs(pausedTimeLater - pausedTime.time)).toBeLessThan(1e-6);
+
+  // 3. 再次点击播放按钮，动画恢复推进
+  await playBtn.click();
+  await expect(pauseBtn).toBeVisible();
+  await page.waitForFunction(
+    prev => window.modelViewerTest.getAnimationState().time !== prev,
+    pausedTime.time,
+    {timeout: 3000},
+  );
+
+  // 4. 验证动画帧渲染到真实画布：在 t=1.0 时方块移动到右侧 x=+1，而 setOrthographicView 默认复位到静态初始姿态 x=-1
+  const {PNG} = await import('pngjs');
+  await page.setViewportSize({width: 256, height: 256});
+  await page.evaluate(() => {
+    window.modelViewerTest.setOrthographicView({
+      center: [0, 0, 0],
+      up: [0, 1, 0],
+      right: [1, 0, 0],
+      unit: 3.0 / 256,
+      size: [256, 256],
+      unlit: true,
+      keepAnimation: true,
+    });
+    window.modelViewerTest.setAnimationPlaying(false);
+    window.modelViewerTest.setAnimationTime(1.0);
+  });
+  const atEnd = PNG.sync.read(await page.screenshot({type: 'png', clip: {x: 0, y: 0, width: 256, height: 256}}));
+  // x=+1 投影在像素 x = 128 + 1 / (3/256) ≈ 213
+  const rightPx = (128 * 256 + 213) * 4;
+  const leftPx = (128 * 256 + 43) * 4;
+  expect(atEnd.data[rightPx + 1]).toBeGreaterThan(200);
+  expect(atEnd.data[leftPx + 1]).toBeLessThan(80);
+
+  // 不传 keepAnimation 时，setOrthographicView 应自动复位到初始静态姿态 x=-1
+  await page.evaluate(() => {
+    window.modelViewerTest.setOrthographicView({
+      center: [0, 0, 0],
+      up: [0, 1, 0],
+      right: [1, 0, 0],
+      unit: 3.0 / 256,
+      size: [256, 256],
+      unlit: true,
+    });
+  });
+  const atRest = PNG.sync.read(await page.screenshot({type: 'png', clip: {x: 0, y: 0, width: 256, height: 256}}));
+  expect(atRest.data[leftPx + 1]).toBeGreaterThan(200);
+  expect(atRest.data[rightPx + 1]).toBeLessThan(80);
+
+  // 5. 切回无动画模型时，动画按钮自动隐藏
+  await page.setViewportSize({width: 1280, height: 720});
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => Boolean(window.modelViewer && window.modelViewerTest));
+  await page.evaluate(async () => {
+    const pos = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+    const b64 = btoa(String.fromCharCode(...new Uint8Array(pos.buffer)));
+    const gltf = {
+      asset: {version: '2.0'},
+      scenes: [{nodes: [0]}],
+      nodes: [{mesh: 0}],
+      meshes: [{primitives: [{attributes: {POSITION: 0}}]}],
+      accessors: [{bufferView: 0, componentType: 5126, count: 3, type: 'VEC3'}],
+      bufferViews: [{buffer: 0, byteLength: pos.byteLength}],
+      buffers: [{byteLength: pos.byteLength, uri: 'data:application/octet-stream;base64,' + b64}],
+    };
+    await window.modelViewer.openFile(new File([JSON.stringify(gltf)], 'static_tri.gltf'));
+  });
+  const staticState = await page.evaluate(() => window.modelViewerTest.getAnimationState());
+  expect(staticState.hasAnimation).toBe(false);
+  await expect(page.getByRole('button', {name: '暂停动画', exact: true})).toBeHidden();
+  await expect(page.getByRole('button', {name: '播放动画', exact: true})).toBeHidden();
+});
