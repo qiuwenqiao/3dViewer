@@ -1,0 +1,257 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  为自动化视觉回归与端到端测试提供只读场景摘要、精确正交相机同步、投影矩阵回读与无光照本征色切换。
+import * as THREE from 'three';
+import {Coord3D} from '../engine/geometry/coord3d.js';
+import {RGBColor} from '../engine/model/color.js';
+import {ApplyLinearVertexColorShader} from '../engine/threejs/threeconverter.js';
+import {Camera, ProjectionMode} from '../engine/viewer/camera.js';
+import {EdgeSettings} from '../engine/viewer/viewermodel.js';
+
+export function createViewerTestProbe(website) {
+  let fullscreenLocked = false;
+
+  function getRootObject() {
+    return website.viewer?.mainModel?.mainModel?.GetRootObject?.() ?? null;
+  }
+
+  function setUnlitMaterials(unlit) {
+    const mainModel = website.viewer?.mainModel;
+    if (!mainModel) return;
+    mainModel.EnumerateMeshes(mesh => {
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      if (unlit) {
+        if (!mesh.userData.__swzShadedMaterials) {
+          mesh.userData.__swzShadedMaterials = mesh.material;
+        }
+        const srcList = Array.isArray(mesh.userData.__swzShadedMaterials)
+          ? mesh.userData.__swzShadedMaterials
+          : [mesh.userData.__swzShadedMaterials];
+        const basicList = srcList.map(mat => {
+          const basic = new THREE.MeshBasicMaterial({
+            color: mat.color ? mat.color.clone() : new THREE.Color(1, 1, 1),
+            map: mat.map || null,
+            vertexColors: Boolean(mat.vertexColors),
+            opacity: typeof mat.opacity === 'number' ? mat.opacity : 1.0,
+            transparent: Boolean(mat.transparent),
+            alphaTest: typeof mat.alphaTest === 'number' ? mat.alphaTest : 0,
+            depthWrite: mat.depthWrite ?? true,
+            side: mat.side ?? THREE.DoubleSide,
+          });
+          if (mat.userData?.linearVertexColors) {
+            ApplyLinearVertexColorShader(basic);
+          }
+          return basic;
+        });
+        mesh.material = Array.isArray(mesh.userData.__swzShadedMaterials) ? basicList : basicList[0];
+      } else if (mesh.userData.__swzShadedMaterials) {
+        const prev = Array.isArray(mats) ? mats : [mats];
+        mesh.material = mesh.userData.__swzShadedMaterials;
+        mesh.userData.__swzShadedMaterials = null;
+        for (const m of prev) {
+          if (m?.type === 'MeshBasicMaterial') m.dispose();
+        }
+      }
+    });
+  }
+
+  function getFileToSceneTransform(unitScale = 1, space = 'file') {
+    const m = new THREE.Matrix4().makeScale(unitScale, unitScale, unitScale);
+    if (space === 'file') {
+      const root = getRootObject();
+      if (root) {
+        const rot = new THREE.Matrix4().makeRotationFromQuaternion(root.quaternion);
+        m.premultiply(rot);
+      }
+    }
+    return m;
+  }
+
+  return {
+    getModelSummary() {
+      const model = website.model;
+      const viewer = website.viewer;
+      if (!model || !viewer) return null;
+      const root = getRootObject();
+      const box = viewer.GetBoundingBox(() => true);
+      const materials = [];
+      for (let i = 0; i < model.MaterialCount(); i++) {
+        const mat = model.GetMaterial(i);
+        materials.push({
+          index: i,
+          name: mat.name || '',
+          type: mat.type,
+          color: mat.color ? [mat.color.r, mat.color.g, mat.color.b] : null,
+          opacity: typeof mat.opacity === 'number' ? mat.opacity : 1,
+          transparent: Boolean(mat.transparent),
+          hasDiffuseMap: Boolean(mat.diffuseMap),
+        });
+      }
+      const warningEl = document.getElementById('part_warning');
+      return {
+        unit: model.GetUnit(),
+        meshCount: model.MeshCount(),
+        meshInstanceCount: model.MeshInstanceCount(),
+        vertexCount: model.VertexCount(),
+        triangleCount: model.TriangleCount(),
+        materialCount: model.MaterialCount(),
+        materials,
+        upVector: root
+          ? (() => {
+              const q = root.quaternion;
+              return [q.x, q.y, q.z, q.w];
+            })()
+          : [0, 0, 0, 1],
+        sceneBox: box
+          ? {
+              min: [box.min.x, box.min.y, box.min.z],
+              max: [box.max.x, box.max.y, box.max.z],
+              size: [box.max.x - box.min.x, box.max.y - box.min.y, box.max.z - box.min.z],
+              center: [
+                (box.min.x + box.max.x) * 0.5,
+                (box.min.y + box.max.y) * 0.5,
+                (box.min.z + box.max.z) * 0.5,
+              ],
+            }
+          : null,
+        warning: warningEl && !warningEl.hidden ? warningEl.textContent || '' : '',
+      };
+    },
+
+    setOrthographicView(spec) {
+      const {
+        center,
+        up,
+        right,
+        unit,
+        size: [width, height],
+        unitScale = 1,
+        space = 'file',
+        background = [30, 41, 59, 255],
+        unlit = false,
+      } = spec;
+
+      const viewer = website.viewer;
+      if (!viewer || !website.model) {
+        throw new Error('模型尚未加载完成，无法设置正交相机');
+      }
+
+      // 将画布锁定到左上角精确物理像素尺寸，避免标题栏与侧栏占用视口高度
+      if (!fullscreenLocked) {
+        fullscreenLocked = true;
+        const header = document.getElementById('header');
+        const left = document.getElementById('main_left_container');
+        const rightPane = document.getElementById('main_right_container');
+        const intro = document.getElementById('intro');
+        if (header) header.style.display = 'none';
+        if (left) left.style.display = 'none';
+        if (rightPane) rightPane.style.display = 'none';
+        if (intro) intro.style.display = 'none';
+        const main = document.getElementById('main');
+        const mainViewer = document.getElementById('main_viewer');
+        document.documentElement.style.setProperty('background', 'transparent', 'important');
+        document.body.style.setProperty('background', 'transparent', 'important');
+        for (const el of [main, mainViewer]) {
+          if (el) {
+            el.style.position = 'fixed';
+            el.style.left = '0';
+            el.style.top = '0';
+            el.style.margin = '0';
+            el.style.padding = '0';
+            el.style.setProperty('background', 'transparent', 'important');
+          }
+        }
+        viewer.canvas.style.borderRadius = '0';
+      }
+
+      const main = document.getElementById('main');
+      const mainViewer = document.getElementById('main_viewer');
+      for (const el of [main, mainViewer]) {
+        if (el) {
+          el.style.width = `${width}px`;
+          el.style.height = `${height}px`;
+        }
+      }
+
+      viewer.renderer.setPixelRatio(1);
+      viewer.ResizeRenderer(width, height);
+      viewer.SetEdgeSettings(new EdgeSettings(false, new RGBColor(0, 0, 0), 1));
+
+      const bgColor = new THREE.Color(background[0] / 255, background[1] / 255, background[2] / 255);
+      const bgAlpha = (background[3] ?? 255) / 255;
+      viewer.renderer.setClearColor(bgColor, bgAlpha);
+
+      const fileToScene = getFileToSceneTransform(unitScale, space);
+      const rotOnly = new THREE.Matrix4().extractRotation(fileToScene);
+
+      const cVec = new THREE.Vector3().fromArray(center).applyMatrix4(fileToScene);
+      const uVec = new THREE.Vector3().fromArray(up).applyMatrix4(rotOnly).normalize();
+      const rVec = new THREE.Vector3().fromArray(right).applyMatrix4(rotOnly).normalize();
+      const nVec = new THREE.Vector3().crossVectors(rVec, uVec).normalize();
+
+      const effectiveUnit = unit * unitScale;
+      const fov = 45.0;
+      const frustumHalfHeight = (height * effectiveUnit) * 0.5;
+      const sphere = viewer.GetBoundingSphere(() => true);
+      const sceneRadius = Math.max(sphere ? sphere.radius : 1, frustumHalfHeight, 1e-3);
+      const dist = Math.max(
+        frustumHalfHeight / Math.tan((0.5 * fov * Math.PI) / 180.0),
+        sceneRadius * 4.0,
+      );
+      // 由实际距离反解等效 fov，确保 viewer.Render() 计算出的正交半高严格等于 frustumHalfHeight
+      const effectiveFov = (2.0 * Math.atan(frustumHalfHeight / dist) * 180.0) / Math.PI;
+      const eyeVec = cVec.clone().addScaledVector(nVec, dist);
+
+      viewer.SetProjectionMode(ProjectionMode.Orthographic);
+      const depthSpan = Math.max(sceneRadius * 8.0, frustumHalfHeight * 12.0, 10.0);
+      viewer.camera.near = Math.max(1e-4, dist - depthSpan);
+      viewer.camera.far = dist + depthSpan;
+      viewer.cameraValidator.ForceUpdate();
+
+      setUnlitMaterials(Boolean(unlit));
+
+      const cam = new Camera(
+        new Coord3D(eyeVec.x, eyeVec.y, eyeVec.z),
+        new Coord3D(cVec.x, cVec.y, cVec.z),
+        new Coord3D(uVec.x, uVec.y, uVec.z),
+        effectiveFov,
+      );
+      viewer.SetCamera(cam);
+      viewer.cameraValidator.ForceUpdate();
+      viewer.Render();
+
+      return this.getProjection(unitScale, space);
+    },
+
+    getProjection(unitScale = 1, space = 'file') {
+      const viewer = website.viewer;
+      const rect = viewer.canvas.getBoundingClientRect();
+      const w = viewer.canvas.width;
+      const h = viewer.canvas.height;
+      viewer.camera.updateMatrixWorld(true);
+      const fileToScene = getFileToSceneTransform(unitScale, space);
+      const pv = new THREE.Matrix4()
+        .multiplyMatrices(viewer.camera.projectionMatrix, viewer.camera.matrixWorldInverse)
+        .multiply(fileToScene);
+      const e = pv.elements; // Three.js 列主序: row r, col c -> e[c * 4 + r]
+      const rowX = [e[0], e[4], e[8], e[12]];
+      const rowY = [e[1], e[5], e[9], e[13]];
+      return {
+        rect: [rect.x, rect.y, rect.width, rect.height],
+        size: [w, h],
+        pixelRatio: viewer.renderer.getPixelRatio(),
+        x: [
+          0.5 * w * rowX[0],
+          0.5 * w * rowX[1],
+          0.5 * w * rowX[2],
+          0.5 * w * (rowX[3] + 1.0),
+        ],
+        y: [
+          -0.5 * h * rowY[0],
+          -0.5 * h * rowY[1],
+          -0.5 * h * rowY[2],
+          0.5 * h * (1.0 - rowY[3]),
+        ],
+      };
+    },
+  };
+}

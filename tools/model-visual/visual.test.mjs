@@ -1,0 +1,170 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  验证三维视觉回归套件的格式路由、正交投影矩阵校验、分层图像比对（轮廓/孔洞/本征色）与复核台账状态机。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {PNG} from 'pngjs';
+import {BACKGROUND_RGB, ENGINES, formatRule, orthonormalBasis} from './formats.mjs';
+import {compareModelImages} from './compare.mjs';
+import {verifyProjection} from './replay.mjs';
+import {decideFrame, indexReviews, summarizeFrames} from './policy.mjs';
+import {checkDefaultUpOrientation} from './audit.mjs';
+
+function makeSolidImage(w, h, drawFn) {
+  const png = new PNG({width: w, height: h});
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      const rgba = drawFn(x, y) || [...BACKGROUND_RGB, 255];
+      png.data[i] = rgba[0];
+      png.data[i + 1] = rgba[1];
+      png.data[i + 2] = rgba[2];
+      png.data[i + 3] = rgba[3] ?? 255;
+    }
+  }
+  return png;
+}
+
+test('formatRule 按三维格式精确路由主基准与双核仲裁基准，并拒绝暂未启用的 ipt/3dm', () => {
+  assert.equal(formatRule('gear.SLDPRT').primary, ENGINES.EDRAWINGS);
+  assert.equal(formatRule('gear.SLDPRT').expectedUp, 'Y');
+  assert.equal(formatRule('assy.step').primary, ENGINES.EDRAWINGS);
+  assert.equal(formatRule('assy.step').alternate, ENGINES.FREECAD);
+  assert.equal(formatRule('helmet.glb').primary, ENGINES.BLENDER);
+  assert.equal(formatRule('house.ifc').primary, ENGINES.FREECAD);
+  assert.equal(formatRule('part.3mf').primary, ENGINES.F3D);
+  assert.throws(() => formatRule('part.ipt'), /未启用或不支持/);
+  assert.throws(() => formatRule('curve.3dm'), /未启用或不支持/);
+});
+
+test('compareModelImages 容许不同引擎的光照明暗梯度与左下角 eDrawings 坐标轴，准确捕获缺面与颜色丢失', () => {
+  // 原生图：金色矩形零件（带明暗渐变）+ 左下角 eDrawings 坐标轴噪点
+  const native = makeSolidImage(256, 256, (x, y) => {
+    if (x < 90 && y > 180) return [255, 0, 0, 255]; // 模拟 eDrawings 左下角 Triad
+    if (x >= 70 && x <= 190 && y >= 60 && y <= 170) {
+      const shade = 0.65 + 0.35 * ((x - 70) / 120);
+      return [Math.round(230 * shade), Math.round(180 * shade), Math.round(50 * shade), 255];
+    }
+    return null;
+  });
+
+  // 查看器图 1：不同光照方向的金色同轮廓矩形（带 1px 边缘偏移）-> 应判定一致
+  const viewerMatched = makeSolidImage(256, 256, (x, y) => {
+    if (x >= 71 && x <= 190 && y >= 60 && y <= 171) {
+      const shade = 0.70 + 0.25 * ((171 - y) / 111);
+      return [Math.round(225 * shade), Math.round(176 * shade), Math.round(48 * shade), 255];
+    }
+    return null;
+  });
+  const okRes = compareModelImages(native, viewerMatched, {engine: ENGINES.EDRAWINGS});
+  assert.equal(okRes.passed, true, JSON.stringify(okRes.findings));
+
+  // 查看器图 2：轮廓正确但丢失零件颜色退化为默认浅灰 -> 应捕获 color 差异
+  const viewerGray = makeSolidImage(256, 256, (x, y) => {
+    if (x >= 70 && x <= 190 && y >= 60 && y <= 170) {
+      return [190, 192, 195, 255];
+    }
+    return null;
+  });
+  const colorRes = compareModelImages(native, viewerGray, {engine: ENGINES.EDRAWINGS});
+  assert.equal(colorRes.passed, false);
+  assert.ok(colorRes.findings.color?.regions > 0);
+
+  // 查看器图 3：中间缺失一块 20x20 孔洞 -> 应捕获 missing 差异
+  const viewerHole = makeSolidImage(256, 256, (x, y) => {
+    if (x >= 115 && x <= 140 && y >= 100 && y <= 125) return null;
+    if (x >= 70 && x <= 190 && y >= 60 && y <= 170) {
+      return [210, 165, 45, 255];
+    }
+    return null;
+  });
+  const holeRes = compareModelImages(native, viewerHole, {engine: ENGINES.EDRAWINGS});
+  assert.equal(holeRes.passed, false);
+  assert.ok(holeRes.findings.missing?.regions > 0);
+
+  // 无光照纯色通道：容许高频贴图边缘 1px 采样微移，同时严格捕获面颜色错误
+  const makeStripedUnlit = shiftX =>
+    makeSolidImage(256, 256, (x, y) => {
+      if (x < 70 || x > 190 || y < 60 || y > 170) return [0, 0, 0, 0];
+      return ((x + shiftX) >> 2) % 2 === 0 ? [240, 240, 240, 255] : [25, 25, 25, 255];
+    });
+  const unlitShiftOk = compareModelImages(makeStripedUnlit(0), makeStripedUnlit(1), {
+    engine: ENGINES.BLENDER,
+    nativeUnlitImg: makeStripedUnlit(0),
+    viewerUnlitImg: makeStripedUnlit(1),
+  });
+  assert.equal(unlitShiftOk.passed, true, JSON.stringify(unlitShiftOk.findings));
+
+  // 平面模型侧视零厚度空画面 (planarEdgeOn) 应正常放行
+  const emptyRgba = makeSolidImage(128, 128, () => [0, 0, 0, 0]);
+  const planarOk = compareModelImages(emptyRgba, emptyRgba, {planarEdgeOn: true});
+  assert.equal(planarOk.passed, true);
+});
+
+test('verifyProjection 严格核对三维世界坐标到画布像素的正交轴向与中心', () => {
+  const {right, up} = orthonormalBasis([1, 1, 1], [0, 1, 0]);
+  const unit = 0.5;
+  const center = [10, 20, 30];
+  const w = 512, h = 512;
+  const ox = w / 2 - (right[0] * center[0] + right[1] * center[1] + right[2] * center[2]) / unit;
+  const oy = h / 2 + (up[0] * center[0] + up[1] * center[1] + up[2] * center[2]) / unit;
+  const actual = {
+    rect: [0, 0, w, h],
+    size: [w, h],
+    pixelRatio: 1,
+    x: [right[0] / unit, right[1] / unit, right[2] / unit, ox],
+    y: [-up[0] / unit, -up[1] / unit, -up[2] / unit, oy],
+  };
+  verifyProjection({view: 'iso', size: [w, h], center, right, up, unit}, actual);
+  assert.throws(
+    () =>
+      verifyProjection(
+        {view: 'iso', size: [w, h], center, right, up, unit},
+        {...actual, x: [actual.x[0], actual.x[1], actual.x[2], ox + 2.0]},
+      ),
+    /投影中心偏移/,
+  );
+});
+
+test('checkDefaultUpOrientation 捕获 SolidWorks 零件被按 Z-up 错误旋转 90 度的问题', () => {
+  const sldRule = formatRule('bracket.sldprt');
+  assert.equal(checkDefaultUpOrientation(sldRule, {upVector: [0, 0, 0, 1]}), null);
+  assert.match(
+    checkDefaultUpOrientation(sldRule, {upVector: [-Math.SQRT1_2, 0, 0, Math.SQRT1_2]}),
+    /默认上方向错误/,
+  );
+});
+
+test('policy 状态机强制要求 fixed 关联仓库中真实存在的回归测试用例', () => {
+  const id = 'a'.repeat(64);
+  const evidence = {id, view: 'iso', engine: ENGINES.EDRAWINGS, findings: {color: {regions: 1}}};
+  const defectRow = {
+    evidence,
+    category: 'defect',
+    approved: false,
+    reviewer: 'swz',
+    reason: '零件面颜色丢失',
+  };
+  const idx = indexReviews([defectRow]);
+  const pending = decideFrame({id, view: 'iso', status: 'matched', evidence}, idx);
+  assert.equal(pending.status, 'pending');
+  assert.match(pending.error, /尚未登记修复及对应代码回归用例/);
+
+  assert.throws(
+    () =>
+      indexReviews([
+        defectRow,
+        {
+          evidence,
+          category: 'fixed',
+          approved: false,
+          reviewer: 'swz',
+          reason: '已修复',
+          test: {file: 'tests/unit/nonexistent.test.mjs', name: 'missing'},
+        },
+      ]),
+    /不存在/,
+  );
+
+  const summary = summarizeFrames(new Map([[id, ['iso']]]), [pending]);
+  assert.equal(summary.verdict, 'blocked');
+});

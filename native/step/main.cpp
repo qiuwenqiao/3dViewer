@@ -1,0 +1,144 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  将单个 STEP 或隔离硬链接沙盒内的多文件 STEP 装配转换为预览 GLB。
+//       所有输入输出均严格限定在服务端分配的独立工作目录内，禁止越权访问沙盒外路径。
+#include <BRepBndLib.hxx>
+#include <BRepMesh_IncrementalMesh.hxx>
+#include <BRep_Tool.hxx>
+#include <RWGltf_CafWriter.hxx>
+#include <STEPCAFControl_Reader.hxx>
+#include <STEPConstruct_ExternRefs.hxx>
+#include <TDocStd_Document.hxx>
+#include <TopExp_Explorer.hxx>
+#include <TopoDS.hxx>
+#include <XCAFDoc_DocumentTool.hxx>
+#include <XCAFDoc_ShapeTool.hxx>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+
+namespace fs = std::filesystem;
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  判断目标路径是否在沙盒根目录内部，防止恶意 STEP 外部引用逃逸到工作目录外
+//Params: [IN] root 规范化后的沙盒根目录
+//        [IN] candidate 待校验路径
+//Result: candidate 位于 root 内部时返回 true
+static bool isInsideSandbox(const fs::path& root, const fs::path& candidate) {
+    std::error_code ec;
+    fs::path canonRoot = fs::weakly_canonical(root, ec);
+    if (ec) return false;
+    fs::path canonCand = fs::weakly_canonical(candidate, ec);
+    if (ec) return false;
+    auto rIt = canonRoot.begin();
+    auto cIt = canonCand.begin();
+    for (; rIt != canonRoot.end(); ++rIt, ++cIt) {
+        if (cIt == canonCand.end() || *rIt != *cIt) return false;
+    }
+    return true;
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  使用与网页 STEP 导入器相同的弦高和角度公差离散化实体
+//Params: [IN/OUT] shape 写入三角网格的自由形状
+//        [OUT] hasTriangulatedFace 至少存在一个有效三角面时置为 true
+//Result: 网格化失败或有面缺失时返回 false，避免缓存残缺装配
+static bool meshShape(const TopoDS_Shape& shape, bool& hasTriangulatedFace) {
+    Bnd_Box box;
+    BRepBndLib::Add(shape, box, false);
+    if (box.IsVoid()) return true; // STEP 装配允许仅含定位信息或缺失外参的空节点。
+    double x, y, z, xmax, ymax, zmax;
+    box.Get(x, y, z, xmax, ymax, zmax);
+    double deflection = ((xmax - x) + (ymax - y) + (zmax - z)) / 3.0 * 0.001;
+    if (deflection < Precision::Confusion()) deflection = 1.0;
+    BRepMesh_IncrementalMesh mesh(shape, deflection, false, 0.5, true);
+    if (!mesh.IsDone()) return false;
+    for (TopExp_Explorer face(shape, TopAbs_FACE); face.More(); face.Next()) {
+        TopLoc_Location location;
+        if (BRep_Tool::Triangulation(TopoDS::Face(face.Current()), location).IsNull()) return false;
+        hasTriangulatedFace = true;
+    }
+    return true;
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  支持两种调用模式：
+//       1. 默认无参模式：读取当前目录 input（禁止外参），输出 preview.glb（兼容旧版）
+//       2. 多文件沙盒模式：--root-file <rel_path> --out <out_glb>，仅允许读取沙盒根目录内已授权外参
+//Result: 0 表示导出完成，非零表示启动、安全校验、导入、网格化或导出失败
+int main(int argc, char* argv[]) try {
+#ifdef _WIN32
+    // 父进程设置好作业对象的资源限制后才允许开始解析。
+    if (std::cin.get() != '1') return 1;
+#endif
+    std::string rootRel;
+    std::string outPath = "preview.glb";
+    bool sandboxMode = false;
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--root-file" && i + 1 < argc) {
+            rootRel = argv[++i];
+            sandboxMode = true;
+        } else if (arg == "--out" && i + 1 < argc) {
+            outPath = argv[++i];
+        } else {
+            return 1;
+        }
+    }
+
+    Handle(TDocStd_Document) doc = new TDocStd_Document("XmlXCAF");
+    XCAFDoc_DocumentTool::SetLengthUnit(doc, 1.0, UnitsMethods_LengthUnit_Millimeter);
+    STEPCAFControl_Reader reader;
+    reader.SetColorMode(true);
+    reader.SetNameMode(true);
+
+    if (!sandboxMode) {
+        std::ifstream input("input", std::ios::binary);
+        if (!input || reader.ChangeReader().ReadStream("model.stp", input) != IFSelect_RetDone) return 2;
+        // 单文件模式仅允许本次授权的单个原件，禁止装配引用工作目录以外的文件。
+        STEPConstruct_ExternRefs refs(reader.ChangeReader().WS());
+        refs.LoadExternRefs();
+        if (refs.NbExternRefs() != 0 || !reader.Transfer(doc)) return 3;
+    } else {
+        fs::path sandboxRoot = fs::current_path();
+        fs::path rootFile = sandboxRoot / fs::path(rootRel);
+        if (!isInsideSandbox(sandboxRoot, rootFile) || !fs::is_regular_file(rootFile)) return 2;
+        if (reader.ReadFile(rootFile.string().c_str()) != IFSelect_RetDone) return 2;
+        // 二次核验所有声明的外部引用：仅允许指向沙盒内部文件或真正缺失的条目（跳过），绝不越出沙盒根目录。
+        STEPConstruct_ExternRefs refs(reader.ChangeReader().WS());
+        refs.LoadExternRefs();
+        fs::path rootParent = rootFile.parent_path();
+        for (int i = 1; i <= refs.NbExternRefs(); ++i) {
+            const char* rawName = refs.FileName(i);
+            if (!rawName || rawName[0] == '\0') continue;
+            fs::path refPath(rawName);
+            fs::path resolved = refPath.is_absolute() ? refPath : (rootParent / refPath);
+            if (fs::exists(resolved) && !isInsideSandbox(sandboxRoot, resolved)) {
+                return 3;
+            }
+        }
+        if (!reader.Transfer(doc)) return 3;
+    }
+
+    auto shapes = XCAFDoc_DocumentTool::ShapeTool(doc->Main());
+    TDF_LabelSequence labels;
+    shapes->GetFreeShapes(labels);
+    if (labels.IsEmpty()) return 4;
+    bool hasTriangulatedFace = false;
+    for (int i = 1; i <= labels.Length(); ++i) {
+        if (!meshShape(shapes->GetShape(labels.Value(i)), hasTriangulatedFace)) return 5;
+    }
+    if (!hasTriangulatedFace) return 5;
+
+    RWGltf_CafWriter writer(outPath.c_str(), true);
+    auto& coordinates = writer.ChangeCoordinateSystemConverter();
+    coordinates.SetInputCoordinateSystem(RWMesh_CoordinateSystem_Yup);
+    coordinates.SetOutputCoordinateSystem(RWMesh_CoordinateSystem_Yup);
+    coordinates.SetInputLengthUnit(0.001);
+    coordinates.SetOutputLengthUnit(1.0);
+    writer.SetMergeFaces(true);
+    TColStd_IndexedDataMapOfStringString info;
+    return writer.Perform(doc, info, Message_ProgressRange()) ? 0 : 6;
+} catch (...) {
+    return 7;
+}

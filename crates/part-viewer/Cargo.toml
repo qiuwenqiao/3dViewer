@@ -1,0 +1,18 @@
+[package]
+name = "swz-part-viewer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+cadmpeg-container = "=0.7.10"
+cadmpeg-core = "=0.7.10"
+cadmpeg-ir = "=0.7.10"
+cadmpeg-codec-inventor = "=0.7.10"
+cadmpeg-codec-sldprt = "=0.7.10"
+cadmpeg-tessellate = "=0.7.10"
+miniz_oxide = "=0.9.1"
+wasm-bindgen = "=0.2.126"

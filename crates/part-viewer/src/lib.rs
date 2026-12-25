@@ -1,0 +1,765 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  在浏览器工作线程中读取 Inventor 和 SolidWorks 零件，输出毫米制三角网格与面颜色。
+
+use std::collections::{HashMap, HashSet};
+use std::io::Cursor;
+
+use cadmpeg_codec_inventor::InventorCodec;
+use cadmpeg_codec_sldprt::SldprtCodec;
+use cadmpeg_container::compound::{CompoundEntry, CompoundSnapshot};
+use cadmpeg_core::decode::{
+    DecodeArena, DecodeContext, DecodeDemand, DecodeDepth, DecodePolicy, NativeDemand,
+};
+use cadmpeg_ir::appearance::AppearanceTarget;
+use cadmpeg_ir::codec::ContentDigest;
+use cadmpeg_ir::geometry::analytic::SphereSurface;
+use cadmpeg_ir::geometry::{SolvedSurfaceGeometry, SurfaceGeometry};
+use cadmpeg_ir::ids::{AppearanceId, BodyId, FaceId, ProductDefinitionId};
+use cadmpeg_ir::report::Severity;
+use cadmpeg_ir::tessellation::{ColorAddressing, Meshed, Tessellation, TessellationId};
+use cadmpeg_ir::topology::{Color, Sense};
+use cadmpeg_ir::{CadIr, Codec, DecodeFailure, DecodeResult};
+use cadmpeg_tessellate::{Options, Tessellator};
+use wasm_bindgen::prelude::*;
+
+#[wasm_bindgen(getter_with_clone)]
+#[derive(Default)]
+pub struct PartMesh {
+    pub positions: Vec<f32>,
+    pub normals: Vec<f32>,
+    pub indices: Vec<u32>,
+    /// 连续同色三角形闭区间 [first0, last0, first1, last1, ...]，对应 Online3DViewer brep_faces。
+    pub color_ranges: Vec<u32>,
+    /// 与 color_ranges 一一对应的 RGBA 浮点颜色 [r, g, b, a, ...]，分量范围 0.0..=1.0。
+    pub color_values: Vec<f32>,
+    pub warning: String,
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  索引当前配置下的外观绑定、面色、体色和拓扑归属，用于按优先级解析面颜色。
+struct ColorPalette<'a> {
+    tess_colors: HashMap<&'a TessellationId, Color>,
+    group_colors: HashMap<(&'a TessellationId, &'a str), Color>,
+    face_binding_colors: HashMap<&'a FaceId, Color>,
+    body_binding_colors: HashMap<&'a BodyId, Color>,
+    definition_binding_colors: HashMap<&'a ProductDefinitionId, Color>,
+    face_colors: HashMap<&'a FaceId, Color>,
+    body_colors: HashMap<&'a BodyId, Color>,
+    face_to_body: HashMap<&'a FaceId, &'a BodyId>,
+    default_definition_color: Option<Color>,
+}
+
+fn color_rgb8(c: Color) -> [u8; 3] {
+    [
+        (c.r.get().clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c.g.get().clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c.b.get().clamp(0.0, 1.0) * 255.0).round() as u8,
+    ]
+}
+
+impl<'a> ColorPalette<'a> {
+    fn from_ir(ir: &'a CadIr) -> Self {
+        let appearances: HashMap<&AppearanceId, Color> = ir
+            .model
+            .appearances
+            .iter()
+            .filter_map(|appearance| {
+                let mut color = appearance.base_color?;
+                if color.a.get() >= 0.999
+                    && let Some(transp) = appearance
+                        .properties
+                        .iter()
+                        .find(|(k, _)| k.as_str() == "generic_transparency")
+                        .map(|(_, v)| v.get())
+                    && (0.0..=1.0).contains(&transp)
+                    && transp > 1e-4
+                {
+                    let [r, g, b] = color_rgb8(color);
+                    let alpha = ((1.0 - transp).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    color = Color::from_rgba8(r, g, b, alpha);
+                }
+                Some((&appearance.id, color))
+            })
+            .collect();
+
+        let mut tess_colors = HashMap::new();
+        let mut group_colors = HashMap::new();
+        let mut face_binding_colors = HashMap::new();
+        let mut body_binding_colors = HashMap::new();
+        let mut definition_binding_colors = HashMap::new();
+
+        for binding in &ir.model.appearance_bindings {
+            if binding.target.state.is_some() || binding.target.path.is_some() {
+                continue;
+            }
+            let Some(&color) = appearances.get(&binding.appearance) else {
+                continue;
+            };
+            match &binding.target.entity {
+                AppearanceTarget::Tessellation(id) => {
+                    tess_colors.insert(id, color);
+                }
+                AppearanceTarget::TriangleGroup {
+                    tessellation,
+                    group,
+                } => {
+                    group_colors.insert((tessellation, group.as_str()), color);
+                }
+                AppearanceTarget::Face(id) => {
+                    face_binding_colors.insert(id, color);
+                }
+                AppearanceTarget::Body(id) => {
+                    body_binding_colors.insert(id, color);
+                }
+                AppearanceTarget::Definition(id) => {
+                    definition_binding_colors.insert(id, color);
+                }
+                _ => {}
+            }
+        }
+
+        let face_colors: HashMap<&FaceId, Color> = ir
+            .geometry
+            .faces
+            .iter()
+            .filter_map(|face| Some((&face.id, face.color?)))
+            .collect();
+        let body_colors: HashMap<&BodyId, Color> = ir
+            .geometry
+            .bodies
+            .iter()
+            .filter_map(|body| Some((&body.id, body.color?)))
+            .collect();
+
+        let region_to_body: HashMap<_, _> = ir
+            .geometry
+            .regions
+            .iter()
+            .map(|region| (&region.id, &region.body))
+            .collect();
+        let shell_to_body: HashMap<_, _> = ir
+            .geometry
+            .shells
+            .iter()
+            .filter_map(|shell| Some((&shell.id, *region_to_body.get(&shell.region)?)))
+            .collect();
+        let face_to_body: HashMap<_, _> = ir
+            .geometry
+            .faces
+            .iter()
+            .filter_map(|face| Some((&face.id, *shell_to_body.get(&face.shell)?)))
+            .collect();
+
+        let default_definition_color = if definition_binding_colors.len() == 1 {
+            definition_binding_colors.values().next().copied()
+        } else {
+            None
+        };
+
+        Self {
+            tess_colors,
+            group_colors,
+            face_binding_colors,
+            body_binding_colors,
+            definition_binding_colors,
+            face_colors,
+            body_colors,
+            face_to_body,
+            default_definition_color,
+        }
+    }
+
+    fn resolve_body(&self, body: &BodyId) -> Option<Color> {
+        self.body_binding_colors
+            .get(body)
+            .copied()
+            .or_else(|| self.body_colors.get(body).copied())
+            .or(self.default_definition_color)
+    }
+
+    fn resolve_face(&self, face: &FaceId) -> Option<Color> {
+        self.face_binding_colors
+            .get(face)
+            .copied()
+            .or_else(|| self.face_colors.get(face).copied())
+            .or_else(|| {
+                self.face_to_body
+                    .get(face)
+                    .and_then(|body| self.resolve_body(body))
+            })
+            .or(self.default_definition_color)
+    }
+
+    fn resolve_mesh(&self, mesh: &Tessellation) -> Option<Color> {
+        if let Some(&color) = self.tess_colors.get(&mesh.id) {
+            return Some(color);
+        }
+        match &mesh.of {
+            Meshed::Body { body, faces } => {
+                if let [face] = faces.as_slice() {
+                    return self
+                        .face_binding_colors
+                        .get(face)
+                        .copied()
+                        .or_else(|| self.face_colors.get(face).copied())
+                        .or_else(|| self.resolve_body(body));
+                }
+                if !faces.is_empty() {
+                    let mut iter = faces.iter().map(|face| {
+                        self.face_binding_colors
+                            .get(face)
+                            .copied()
+                            .or_else(|| self.face_colors.get(face).copied())
+                    });
+                    if let Some(Some(first)) = iter.next()
+                        && iter.all(|other| other == Some(first))
+                    {
+                        return Some(first);
+                    }
+                }
+                self.resolve_body(body)
+            }
+            Meshed::Definition {
+                definition, color, ..
+            } => color
+                .or_else(|| self.definition_binding_colors.get(definition).copied())
+                .or(self.default_definition_color),
+            Meshed::Display { definition } => self
+                .definition_binding_colors
+                .get(definition)
+                .copied()
+                .or(self.default_definition_color),
+            Meshed::Presentation { .. } | Meshed::Unresolved => self.default_definition_color,
+        }
+    }
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  记录一段连续三角形的颜色，自动合并相邻且完全同色的区间以减少材质查找和传输量。
+fn push_color_range(result: &mut PartMesh, first: u32, last: u32, color: Option<Color>) {
+    let Some(color) = color else {
+        return;
+    };
+    if first > last {
+        return;
+    }
+    let rgba = [
+        color.r.get() as f32,
+        color.g.get() as f32,
+        color.b.get() as f32,
+        color.a.get() as f32,
+    ];
+    if let (Some(prev_last), true) = (result.color_ranges.last_mut(), result.color_values.len() >= 4)
+    {
+        let tail = &result.color_values[result.color_values.len() - 4..];
+        if *prev_last + 1 == first && tail == rgba {
+            *prev_last = last;
+            return;
+        }
+    }
+    result.color_ranges.push(first);
+    result.color_ranges.push(last);
+    result.color_values.extend(rgba);
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  读取当前零件的几何数据，沿用解析器的资源限制和完整性检查。
+//Params: [IN] codec 对应文件格式的解析器
+//        [IN] bytes 原文件字节
+//Result: 成功返回模型与解析报告，失败返回格式或资源错误。
+//Note:  预览无需建模历史、回写记录和内容摘要。
+fn read_part(codec: &dyn Codec, bytes: &[u8]) -> Result<DecodeResult, DecodeFailure> {
+    let arena = DecodeArena::new();
+    let demand = DecodeDemand::at(DecodeDepth::Geometry).with_native(NativeDemand::None);
+    let policy = DecodePolicy::default();
+    let (ctx, root) = DecodeContext::read_root(&mut Cursor::new(bytes), &arena, &policy, demand)?;
+    let result = codec.decode_with_context(&ctx, root, &Default::default(), ContentDigest::Omit);
+    ctx.finish_session()?;
+    result
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  合并当前配置保存的显示网格，保留每个面的独立顶点和对应的面/体颜色区间。
+//Params: [IN] ir 解析得到的零件模型
+//Result: 没有可用的显示三角形时返回空网格。
+fn display_mesh(ir: &CadIr) -> PartMesh {
+    let mut result = PartMesh::default();
+    let palette = ColorPalette::from_ir(ir);
+    for mesh in &ir.model.tessellations {
+        if mesh.state.is_some() || mesh.triangle_count() == 0 {
+            continue;
+        }
+        let base = (result.positions.len() / 3) as u32;
+        let tri_start = (result.indices.len() / 3) as u32;
+        for p in mesh.vertices() {
+            result
+                .positions
+                .extend([p.x as f32, p.y as f32, p.z as f32]);
+        }
+        for n in mesh.vertex_normals() {
+            result.normals.extend([n.x as f32, n.y as f32, n.z as f32]);
+        }
+
+        let fallback_color = palette.resolve_mesh(mesh);
+        if let Some(mesh_colors) = mesh.colors() {
+            for (tri_idx, triangle) in mesh.triangles().into_iter().enumerate() {
+                let global_tri = tri_start + tri_idx as u32;
+                result.indices.extend(triangle.map(|i| base + i));
+                let color = match mesh_colors.addressing {
+                    ColorAddressing::Triangle => mesh_colors.values.get(tri_idx).copied(),
+                    ColorAddressing::Corner => mesh_colors.values.get(tri_idx * 3).copied(),
+                    ColorAddressing::Vertex => {
+                        mesh_colors.values.get(triangle[0] as usize).copied()
+                    }
+                }
+                .or(fallback_color);
+                push_color_range(&mut result, global_tri, global_tri, color);
+            }
+        } else if !mesh.triangle_groups().is_empty() {
+            let triangles = mesh.triangles();
+            for group in mesh.triangle_groups() {
+                let group_start = (result.indices.len() / 3) as u32;
+                for &ordinal in &group.triangles {
+                    if let Some(&triangle) = triangles.get(ordinal as usize) {
+                        result.indices.extend(triangle.map(|i| base + i));
+                    }
+                }
+                let group_end = (result.indices.len() / 3) as u32;
+                if group_end > group_start {
+                    let group_color = group
+                        .source_id
+                        .as_deref()
+                        .and_then(|sid| palette.group_colors.get(&(&mesh.id, sid)).copied())
+                        .or_else(|| group.face.as_ref().and_then(|f| palette.resolve_face(f)))
+                        .or(fallback_color);
+                    push_color_range(&mut result, group_start, group_end - 1, group_color);
+                }
+            }
+        } else {
+            for triangle in mesh.triangles() {
+                result.indices.extend(triangle.map(|i| base + i));
+            }
+            let tri_end = (result.indices.len() / 3) as u32;
+            if tri_end > tri_start {
+                push_color_range(&mut result, tri_start, tri_end - 1, fallback_color);
+            }
+        }
+    }
+    result
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  统一需要从空间边界反求参数的球面半径符号，同时保持原来的面法向。
+//Params: [IN/OUT] ir 仅用于生成预览的模型
+//Note:  cadmpeg 0.7.10 的球面求值使用带符号半径，反求经纬度却按正半径计算，
+//       导致凹圆角的采样点落在球面另一侧，误差恰好为直径。
+fn normalize_spheres(ir: &mut CadIr) {
+    let geometry = &mut ir.geometry;
+    // 有原生二维参数曲线的面依赖原球面参数系，不能只改半径。
+    let parametrized_loops: HashSet<_> = geometry
+        .coedges
+        .iter()
+        .filter(|edge| !edge.pcurves.is_empty())
+        .map(|edge| &edge.owner_loop)
+        .collect();
+    let parametrized_faces: HashSet<_> = geometry
+        .loops
+        .iter()
+        .filter(|ring| {
+            parametrized_loops.contains(&ring.id) || ring.vertex_pcurves().next().is_some()
+        })
+        .map(|ring| &ring.face)
+        .collect();
+    let preserved: HashSet<_> = geometry
+        .faces
+        .iter()
+        .filter(|face| parametrized_faces.contains(&face.id))
+        .map(|face| face.surface.clone())
+        .collect();
+    let mut reversed = HashSet::new();
+    for surface in &mut geometry.surfaces {
+        if let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Sphere(sphere)) =
+            &mut surface.geometry
+            && sphere.radius().get() < 0.0
+            && !preserved.contains(&surface.id)
+        {
+            *sphere = SphereSurface::new(
+                sphere.center(),
+                *sphere.frame(),
+                sphere.radius().abs().into(),
+            );
+            reversed.insert(&surface.id);
+        }
+    }
+    for face in &mut geometry.faces {
+        if reversed.contains(&face.surface) {
+            face.sense = match face.sense {
+                Sense::Forward => Sense::Reversed,
+                Sense::Reversed => Sense::Forward,
+            };
+        }
+    }
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  对没有显示网格的零件逐面三角化，记录无法还原的面并保留面/体颜色。
+//Params: [IN] ir 含实体边界和曲面的零件模型
+//Result: 返回预览网格和缺面提示，所有面均失败时返回空网格。
+fn mesh_faces(ir: &CadIr) -> PartMesh {
+    let mut result = PartMesh::default();
+    let palette = ColorPalette::from_ir(ir);
+    let options = Options::default();
+    let mut builder = Tessellator::new(ir, options);
+    let mut uncertain = 0;
+    let mut missing = 0;
+    for face in &ir.geometry.faces {
+        let Ok(mesh) = builder.face(&face.id) else {
+            missing += 1;
+            continue;
+        };
+        if mesh.refinement_exhausted || mesh.deviation > options.chord {
+            uncertain += 1;
+        }
+        let base = (result.positions.len() / 3) as u32;
+        let tri_start = (result.indices.len() / 3) as u32;
+        for p in mesh.positions {
+            result
+                .positions
+                .extend([p.x as f32, p.y as f32, p.z as f32]);
+        }
+        for n in mesh.normals {
+            result.normals.extend([n.x as f32, n.y as f32, n.z as f32]);
+        }
+        for triangle in mesh.triangles {
+            result.indices.extend(triangle.map(|i| base + i as u32));
+        }
+        let tri_end = (result.indices.len() / 3) as u32;
+        if tri_end > tri_start {
+            let color = palette.resolve_face(&face.id);
+            push_color_range(&mut result, tri_start, tri_end - 1, color);
+        }
+    }
+    if missing != 0 {
+        result.warning = format!("有 {missing} 个面无法显示，模型不完整。");
+    }
+    if uncertain != 0 {
+        result
+            .warning
+            .push_str(&format!("有 {uncertain} 个面的预览精度未确认。"));
+    }
+    result
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  从 SolidWorks 原生块或 OLE2 流中提取 moVisualProperties_c 材质透明度，补齐 cadmpeg 0.7.10 丢弃的 Alpha。
+fn scan_visual_payload_alphas(
+    payload: &[u8],
+    by_name_rgb: &mut HashMap<(String, [u8; 3]), u8>,
+    by_rgb: &mut HashMap<[u8; 3], u8>,
+) {
+    const CLASS_TAG: &[u8] = b"moVisualProperties_c";
+    if payload.len() < 72 {
+        return;
+    }
+    for name_hdr in 16..payload.len().saturating_sub(52) {
+        if payload.get(name_hdr..name_hdr + 3) != Some(&[0xff, 0xfe, 0xff]) {
+            continue;
+        }
+        let p_off = name_hdr - 16;
+        let is_class = p_off >= CLASS_TAG.len()
+            && &payload[p_off - CLASS_TAG.len()..p_off] == CLASS_TAG;
+        let is_inline = if p_off >= 2 {
+            let tag = u16::from_le_bytes([payload[p_off - 2], payload[p_off - 1]]);
+            let idx = tag & 0x00ff;
+            (tag & 0xff00) == 0x8000 && idx != 0 && idx != 0xff
+        } else {
+            false
+        };
+        if !is_class && !is_inline {
+            continue;
+        }
+        let packed = u32::from_le_bytes([
+            payload[p_off],
+            payload[p_off + 1],
+            payload[p_off + 2],
+            payload[p_off + 3],
+        ]);
+        let [r, g, b, hi] = packed.to_le_bytes();
+        if hi != 0 {
+            continue;
+        }
+        let char_count = usize::from(payload[name_hdr + 3]);
+        let Some(name_bytes_len) = char_count.checked_mul(2) else {
+            continue;
+        };
+        let name_start = name_hdr + 4;
+        let Some(after) = name_start.checked_add(name_bytes_len) else {
+            continue;
+        };
+        if after + 48 > payload.len() {
+            continue;
+        }
+        // SolidWorks 材质标量紧跟在 UTF-16LE 名称之后：6 个 f64 依次为 [ambient, diffuse, specular, shininess, transparency, emission]
+        let mut scalars = [0.0f64; 6];
+        let mut valid = true;
+        for (k, slot) in scalars.iter_mut().enumerate() {
+            let off = after + k * 8;
+            let val = f64::from_le_bytes(payload[off..off + 8].try_into().unwrap());
+            if !val.is_finite() || !(-1e-3..=2.0).contains(&val) {
+                valid = false;
+                break;
+            }
+            *slot = val;
+        }
+        if !valid {
+            continue;
+        }
+        let transparency = scalars[4].clamp(0.0, 1.0);
+        let alpha = ((1.0 - transparency) * 255.0).round() as u8;
+
+        let u16_units: Vec<u16> = payload[name_start..after]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let Ok(decoded) = String::from_utf16(&u16_units) else {
+            continue;
+        };
+        let trimmed = decoded.trim();
+        let norm_name = if trimmed.is_empty() {
+            "SolidWorks appearance".to_owned()
+        } else {
+            trimmed.to_owned()
+        };
+
+        let rgb = [r, g, b];
+        by_name_rgb
+            .entry((norm_name, rgb))
+            .and_modify(|prev| {
+                if alpha < *prev {
+                    *prev = alpha;
+                }
+            })
+            .or_insert(alpha);
+        by_rgb
+            .entry(rgb)
+            .and_modify(|prev| {
+                if alpha < *prev {
+                    *prev = alpha;
+                }
+            })
+            .or_insert(alpha);
+    }
+}
+
+fn extract_sldprt_alphas(
+    bytes: &[u8],
+) -> (HashMap<(String, [u8; 3]), u8>, HashMap<[u8; 3], u8>) {
+    const NATIVE_MARKER: [u8; 6] = [0x14, 0x00, 0x06, 0x00, 0x08, 0x00];
+    const OLE_MAGIC: [u8; 8] = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
+    const ZLB_MAGIC: [u8; 16] = [
+        0x23, 0x1d, 0xd5, 0x71, 0xda, 0x81, 0x48, 0xa2, 0xa8, 0x58, 0x98, 0xb2, 0x1b, 0x89, 0xef,
+        0x99,
+    ];
+
+    let mut by_name_rgb = HashMap::new();
+    let mut by_rgb = HashMap::new();
+
+    if bytes.starts_with(&OLE_MAGIC) {
+        let arena = DecodeArena::new();
+        let demand = DecodeDemand::at(DecodeDepth::Geometry).with_native(NativeDemand::None);
+        let policy = DecodePolicy::default();
+        if let Ok((ctx, root)) =
+            DecodeContext::read_root(&mut Cursor::new(bytes), &arena, &policy, demand)
+            && let Ok(cfb) = CompoundSnapshot::new(&ctx, root)
+        {
+            for entry in cfb.entries() {
+                let CompoundEntry::Stream(stream) = entry else {
+                    continue;
+                };
+                let Ok(view) = cfb.open_part(&ctx, stream) else {
+                    continue;
+                };
+                let raw = view.window();
+                if raw.len() > 24
+                    && raw.starts_with(&ZLB_MAGIC)
+                    && let Ok(dec) = miniz_oxide::inflate::decompress_to_vec_zlib(&raw[24..])
+                {
+                    scan_visual_payload_alphas(&dec, &mut by_name_rgb, &mut by_rgb);
+                } else {
+                    scan_visual_payload_alphas(raw, &mut by_name_rgb, &mut by_rgb);
+                }
+            }
+        }
+    } else {
+        let mut i = 0;
+        while i + 26 <= bytes.len() {
+            if bytes[i..i + 6] == NATIVE_MARKER {
+                let comp_sz =
+                    u32::from_le_bytes(bytes[i + 14..i + 18].try_into().unwrap()) as usize;
+                let uncomp_sz =
+                    u32::from_le_bytes(bytes[i + 18..i + 22].try_into().unwrap()) as usize;
+                let pre_sz =
+                    u32::from_le_bytes(bytes[i + 22..i + 26].try_into().unwrap()) as usize;
+                if comp_sz > 0
+                    && uncomp_sz > 0
+                    && uncomp_sz <= 64 * 1024 * 1024
+                    && let Some(start) = (i + 26).checked_add(pre_sz)
+                    && let Some(end) = start.checked_add(comp_sz)
+                    && end <= bytes.len()
+                    && let Ok(dec) = miniz_oxide::inflate::decompress_to_vec(&bytes[start..end])
+                {
+                    scan_visual_payload_alphas(&dec, &mut by_name_rgb, &mut by_rgb);
+                }
+            }
+            i += 1;
+        }
+    }
+    (by_name_rgb, by_rgb)
+}
+
+fn apply_sldprt_visual_transparency(ir: &mut CadIr, bytes: &[u8]) {
+    let (by_name_rgb, by_rgb) = extract_sldprt_alphas(bytes);
+    if by_rgb.values().all(|&a| a == 255) {
+        return;
+    }
+    for appearance in &mut ir.model.appearances {
+        let Some(c) = appearance.base_color else {
+            continue;
+        };
+        if c.a.get() < 0.999 {
+            continue;
+        }
+        let rgb = color_rgb8(c);
+        let alpha = appearance
+            .name
+            .as_ref()
+            .and_then(|n| by_name_rgb.get(&(n.clone(), rgb)).copied())
+            .or_else(|| by_rgb.get(&rgb).copied())
+            .unwrap_or(255);
+        if alpha < 255 {
+            appearance.base_color = Some(Color::from_rgba8(rgb[0], rgb[1], rgb[2], alpha));
+        }
+    }
+    for face in &mut ir.geometry.faces {
+        if let Some(c) = face.color
+            && c.a.get() >= 0.999
+        {
+            let rgb = color_rgb8(c);
+            if let Some(&alpha) = by_rgb.get(&rgb)
+                && alpha < 255
+            {
+                face.color = Some(Color::from_rgba8(rgb[0], rgb[1], rgb[2], alpha));
+            }
+        }
+    }
+    for body in &mut ir.geometry.bodies {
+        if let Some(c) = body.color
+            && c.a.get() >= 0.999
+        {
+            let rgb = color_rgb8(c);
+            if let Some(&alpha) = by_rgb.get(&rgb)
+                && alpha < 255
+            {
+                body.color = Some(Color::from_rgba8(rgb[0], rgb[1], rgb[2], alpha));
+            }
+        }
+    }
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  为 Online3DViewer 解码单个零件，优先使用原软件保存的显示网格。
+//Params: [IN] extension 小写扩展名，不含点号
+//        [IN] bytes 原文件字节
+//Result: 成功返回网格与颜色区间，不支持、文件损坏或没有三角形时返回错误。
+#[wasm_bindgen]
+pub fn decode(extension: &str, bytes: &[u8]) -> Result<PartMesh, String> {
+    let codec: &dyn Codec = match extension {
+        "ipt" => &InventorCodec,
+        "sldprt" => &SldprtCodec,
+        _ => return Err("不支持的零件格式".into()),
+    };
+    let part = read_part(codec, bytes).map_err(|e| format!("零件解析失败，{e}"))?;
+    let (mut ir, report, _) = part.into_parts();
+    if extension == "sldprt" {
+        apply_sldprt_visual_transparency(&mut ir, bytes);
+    }
+    let mut result = display_mesh(&ir);
+    if result.indices.is_empty() {
+        normalize_spheres(&mut ir);
+        result = mesh_faces(&ir);
+    }
+    if result.indices.is_empty() {
+        return Err("文件中没有可显示的三维零件。".into());
+    }
+    if report
+        .losses
+        .iter()
+        .any(|loss| loss.severity >= Severity::Error)
+    {
+        result.warning.push_str("部分数据无法解析，请核对原图。");
+    }
+    if result.normals.len() != result.positions.len() {
+        result.normals.clear();
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merges_adjacent_same_color_ranges() {
+        let mut mesh = PartMesh::default();
+        let gold = Color::from_rgba8(251, 205, 68, 255);
+        let red = Color::from_rgba8(255, 0, 0, 255);
+        push_color_range(&mut mesh, 0, 9, Some(gold));
+        push_color_range(&mut mesh, 10, 19, Some(gold));
+        push_color_range(&mut mesh, 20, 24, Some(red));
+        push_color_range(&mut mesh, 30, 35, Some(red));
+        assert_eq!(mesh.color_ranges, vec![0, 19, 20, 24, 30, 35]);
+        assert_eq!(mesh.color_values.len(), 12);
+    }
+
+    #[test]
+    fn decodes_sldprt_glass_and_surface_transparency() {
+        // 1. 独立构造最小 moVisualProperties_c 材质载荷，确保无外部样本时仍可确定性校验透明度提取
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"moVisualProperties_c");
+        payload.extend_from_slice(&0x00ff_0000u32.to_le_bytes()); // RGB(0, 0, 255)
+        payload.extend_from_slice(&[0u8; 12]);
+        payload.extend_from_slice(&[0xff, 0xfe, 0xff, 5]);
+        for ch in "Glass".encode_utf16() {
+            payload.extend_from_slice(&ch.to_le_bytes());
+        }
+        for scalar in [1.0f64, 1.0, 0.5, 0.4, 0.63, 0.0] {
+            payload.extend_from_slice(&scalar.to_le_bytes());
+        }
+        payload.extend_from_slice(&[0u8; 16]);
+
+        let mut by_name = HashMap::new();
+        let mut by_rgb = HashMap::new();
+        scan_visual_payload_alphas(&payload, &mut by_name, &mut by_rgb);
+        assert_eq!(by_name.get(&("Glass".to_owned(), [0, 0, 255])), Some(&94));
+
+        // 2. 若本机存在真实 GlassBox.SLDPRT，端到端验证解码出的半透明与不透明面区间
+        let glass_path = std::path::Path::new(r"E:\code\swz\3D\Lesson03\Case Study\GlassBox.SLDPRT");
+        if glass_path.exists() {
+            let bytes = std::fs::read(glass_path).expect("read GlassBox.SLDPRT");
+            let mesh = decode("sldprt", &bytes).expect("decode GlassBox.SLDPRT");
+            let alphas: Vec<f32> = mesh
+                .color_values
+                .chunks_exact(4)
+                .map(|c| c[3])
+                .collect();
+            assert!(
+                alphas.iter().any(|&a| (a - 0.37).abs() < 0.03),
+                "GlassBox 玻璃面透明度应约为 alpha=0.37 (transparency=0.63)，实测 alphas={alphas:?}"
+            );
+            assert!(
+                alphas.iter().any(|&a| (a - 1.0).abs() < 1e-4),
+                "GlassBox 内部金属支架应保持不透明 alpha=1.0，实测 alphas={alphas:?}"
+            );
+        }
+    }
+}

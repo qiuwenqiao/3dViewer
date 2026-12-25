@@ -1,0 +1,167 @@
+/* //////////////////////////////////////////////////////////////////////////
+   Desc: 将守望者的基础主题应用到三维预览，画布颜色和尺寸仍由查看器管理。 */
+:root:has(.selected .icon-light_mode) { color-scheme: light }
+:root:has(.selected .icon-dark_mode) { color-scheme: dark }
+
+/* 查看器切换主题时会在根节点写入行内变量，在控件所在的下一级映射工作台配色。 */
+body {
+    --ov_foreground_color: var(--ink);
+    --ov_background_color: var(--surface);
+    --ov_icon_color: var(--fg);
+    --ov_light_icon_color: var(--mut);
+    --ov_selected_icon_color: var(--action);
+    --ov_button_color: var(--action);
+    --ov_button_hover_color: color-mix(in srgb, var(--action) 85%, var(--ink));
+    --ov_button_text_color: light-dark(white, #0e1726);
+    --ov_outline_button_color: var(--field);
+    --ov_outline_button_text_color: var(--action);
+    --ov_outline_button_hover_color: var(--weak);
+    --ov_hover_color: var(--weak);
+    --ov_hover_text_color: var(--action);
+    --ov_toolbar_background_color: var(--surface);
+    --ov_toolbar_selected_color: var(--accent);
+    --ov_toolbar_separator_color: var(--border);
+    --ov_treeview_selected_color: var(--accent);
+    --ov_dialog_foreground_color: var(--ink);
+    --ov_dialog_background_color: var(--surface);
+    --ov_dialog_control_border_color: var(--field);
+    --ov_border_color: var(--border);
+    --ov_shadow: 0 4px 18px var(--shadow);
+}
+body, input, select, textarea, button { font: inherit; font-variant-numeric: tabular-nums }
+div.ov_svg_icon { line-height: 1 }
+div.ov_tooltip { font-size: 13px; border: 1px solid var(--border) }
+div.ov_dialog, div.ov_popup { border-radius: 10px }
+[role=button]:focus-visible { outline: 2px solid var(--action); outline-offset: -2px }
+#part_warning {
+    position: fixed;
+    top: 62px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 10;
+    padding: 7px 12px;
+    background: light-dark(#f7ebd0, #493316);
+    color: light-dark(#7d4911, #ffe1ae);
+    border-radius: 6px;
+}
+
+/* 标题栏和工具组保持单行，避免切换模型时改变画布的可用高度。 */
+.swz-bar {
+    display: flex;
+    align-items: center;
+    padding: 0 18px;
+    height: 58px;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+}
+.swz-brand { display: flex; align-items: flex-end; gap: 7px; letter-spacing: .5px }
+.swz-brand b { font-size: 18px; line-height: 1 }
+.swz-brand .swz-reg { font-size: .55em; font-weight: 400; line-height: 0; margin-left: 1px; letter-spacing: 0; vertical-align: super; opacity: .82 }
+.swz-brand img { width: 30px; height: 30px }
+#swz-name {
+    font-weight: 600;
+    width: 10vw;
+    max-width: 240px;
+    padding-left: 16px;
+    margin: 0 16px;
+    border-left: 1px solid var(--field);
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+#toolbar { flex: 1; min-width: 0 }
+#toolbar .ov_toolbar, .swz-modes { display: flex; align-items: center; gap: 2px }
+@media (min-width: 801px) {
+    #toolbar .ov_toolbar_button.only_on_model { display: var(--ov_only_on_model_display, flex) }
+}
+#toolbar .ov_toolbar_button {
+    align-items: center;
+    gap: 6px;
+    color: var(--fg);
+    padding: 7px 10px;
+    border-radius: 6px;
+    font-size: 13px;
+    line-height: 20px;
+}
+#toolbar .ov_toolbar_button .ov_svg_icon { color: inherit }
+#toolbar .ov_toolbar_button.selected { color: var(--action); background: var(--accent) }
+#toolbar .ov_toolbar_separator:has(+ .swz-modes) { display: none }
+#toolbar .ov_toolbar_separator { flex: none; margin: 0 8px; height: 22px }
+.swz-modes {
+    margin-left: auto;
+    padding: 3px;
+    background: var(--weak);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+}
+#toolbar .swz-modes .ov_toolbar_button { padding: 5px 7px; color: var(--mut) }
+#toolbar .swz-modes .selected { color: var(--action); background: var(--surface); box-shadow: 0 1px 3px var(--shadow) }
+#toolbar .ov_toolbar_button:hover { color: var(--action) }
+@media (min-width: 1200px) {
+    #toolbar .only_on_model.ov_toolbar_button::after { content: attr(alt) }
+}
+@media (min-width: 1200px) and (max-width: 1279px) {
+    #toolbar .ov_toolbar_button { padding-inline: 7px }
+}
+@media (max-width: 1199px) {
+    #swz-name { flex: 1; min-width: 0; max-width: 320px }
+    #toolbar { flex: 1 0 auto }
+}
+@media (max-width: 800px) {
+    .swz-bar { height: 46px; padding: 0 8px }
+    .swz-brand b { display: none }
+    .swz-brand img { width: 24px; height: 24px }
+    #swz-name { margin: 0 8px; padding-left: 0; border: none }
+    #toolbar { flex: 1 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none }
+    #toolbar::-webkit-scrollbar { display: none }
+    #toolbar .ov_toolbar_button { padding: 6px }
+    #toolbar .ov_toolbar_separator { margin: 0 4px }
+}
+@media (max-width: 640px) {
+    .swz-bar { height: 44px; padding: 0 6px }
+    .swz-brand, #swz-name { display: none }
+    #part_warning {
+        top: 50px;
+        max-width: calc(100vw - 24px);
+        white-space: normal;
+        text-align: center;
+    }
+}
+
+div.intro { border: none }
+
+/* 上游按整数像素逐项扣减标题、按钮和页脚，缩放时舍入误差会让外层多出滚动条。
+   由浏览器分配树列表的剩余高度，内容过长时仍由列表自身滚动。 */
+#main_navigator .ov_panel_set_content > div {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+}
+#main_navigator .ov_panel_set_content > div > * { flex: none }
+#main_navigator .ov_panel_set_content > div > .ov_navigator_tree_panel { flex: 1 1 0; min-height: 0 }
+
+div.ov_panel_set_menu .ov_panel_set_menu_button[alt] {
+    width: 40px;
+    height: auto;
+    margin: 0 6px 4px;
+    padding: 8px 0;
+    text-align: center;
+    border-radius: 7px;
+}
+.ov_panel_set_menu_button::after { content: attr(alt); display: block; line-height: 16px; font-size: 12px; margin-top: 5px }
+.ov_panel_set_menu_button.selected, .ov_navigator_button:has(.selected) { background: var(--accent) }
+div.ov_navigator_tree_title, div.ov_sidebar_title { font-size: 15px; font-weight: 600; padding-top: 6px }
+div.ov_navigator_button, div.ov_tree_item_button { border-radius: 6px }
+div.ov_navigator_button:hover, div.ov_tree_item_button:hover { background: var(--accent); color: var(--action) }
+div.ov_tree_view .ov_tree_item.selected { color: var(--action) }
+div.ov_panel_button { border-radius: 7px; background: var(--weak) }
+div.ov_panel_button_text { padding: 5px 9px; line-height: 18px }
+div.ov_property_table div.ov_property_table_cell { padding: 5px 0 }
+div.ov_property_table div.ov_property_table_name { width: 41%; color: var(--mut) }
+div.ov_property_table div.ov_property_table_value { width: 59%; text-align: right; font-weight: 500 }
+div.ov_property_table div.ov_property_table_row.group { font-weight: 600; padding-top: 6px }
+div.ov_property_table div.ov_property_table_row.ingroup { margin-left: 0 }
+div.ov_toggle.on { background: var(--action); border-color: var(--action) }
+div.main_splitter:hover { background: linear-gradient(var(--field),var(--field)) center / 2px 100% no-repeat }
+@media (min-width: 801px) {
+    #main_viewer canvas { border-radius: 9px }
+}

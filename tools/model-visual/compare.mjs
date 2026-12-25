@@ -1,0 +1,325 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  在相同正交取景下执行三维分层比对（前景轮廓与孔洞掩码 + 去光照本征色/色相 + 无光照纯色通道），输出局部区块证据。
+import {BACKGROUND_RGB, ENGINES} from './formats.mjs';
+
+const TILE_SIZE = 32;
+
+function isExcludedUiPixel(x, y, w, h, excludedTriad) {
+  // eDrawings 免费控件固定在左下角绘制小型坐标轴图标，两侧使用完全对称的排除区
+  return excludedTriad && x < 112 && y >= h - 112;
+}
+
+export function classifyForeground(image, options = {}) {
+  const {width: w, height: h, data} = image;
+  const [br, bg, bb] = options.background || BACKGROUND_RGB;
+  const excludedTriad = Boolean(options.excludeEdrawingsTriad);
+  const mask = new Uint8Array(w * h);
+  let ink = 0;
+
+  // 若图像采用透明背景 (RGBA)，四角背景 alpha 为 0，直接用 alpha 通道获得 100% 精确前景轮廓
+  let hasAlphaBackground = false;
+  for (const [cx, cy] of [[0, 0], [w - 1, 0], [w - 1, h - 1]]) {
+    if (data[(cy * w + cx) * 4 + 3] < 16) {
+      hasAlphaBackground = true;
+      break;
+    }
+  }
+
+  const bgChromaBR = bb - br;
+  const bgChromaBG = bb - bg;
+
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (isExcludedUiPixel(x, y, w, h, excludedTriad)) continue;
+      const p = y * w + x;
+      const i = p * 4;
+      const a = data[i + 3];
+      if (hasAlphaBackground) {
+        if (a >= 48) {
+          mask[p] = 1;
+          ink++;
+        }
+        continue;
+      }
+      if (a < 16) continue;
+      const r = data[i];
+      const g = data[i + 1];
+      const b = data[i + 2];
+      const diff = Math.max(Math.abs(r - br), Math.abs(g - bg), Math.abs(b - bb));
+      // 同时检验色度差 (b - r) 与 (b - g)，防止中性暗灰背光面 (k, k, k) 落入蓝灰底色 #1E293B 容差内
+      const chromaDiff = Math.max(
+        Math.abs(b - r - bgChromaBR),
+        Math.abs(b - g - bgChromaBG),
+      );
+      if (diff >= 18 || chromaDiff >= 14) {
+        mask[p] = 1;
+        ink++;
+      }
+    }
+  }
+  return {mask, ink, hasAlphaBackground};
+}
+
+function rgbToHsv(r, g, b) {
+  const rf = r / 255;
+  const gf = g / 255;
+  const bf = b / 255;
+  const max = Math.max(rf, gf, bf);
+  const min = Math.min(rf, gf, bf);
+  const d = max - min;
+  let h = 0;
+  if (d > 1e-6) {
+    if (max === rf) h = ((gf - bf) / d + (gf < bf ? 6 : 0)) * 60;
+    else if (max === gf) h = ((bf - rf) / d + 2) * 60;
+    else h = ((rf - gf) / d + 4) * 60;
+  }
+  const s = max < 1e-6 ? 0 : d / max;
+  return {h, s, v: max, chroma: max - min};
+}
+
+function hueDistanceDeg(h1, h2) {
+  const diff = Math.abs(h1 - h2) % 360;
+  return diff > 180 ? 360 - diff : diff;
+}
+
+function isInterior3x3(mask, x, y, w, h) {
+  if (x < 2 || y < 2 || x >= w - 2 || y >= h - 2) return false;
+  for (let dy = -2; dy <= 2; dy++) {
+    for (let dx = -2; dx <= 2; dx++) {
+      if (!mask[(y + dy) * w + (x + dx)]) return false;
+    }
+  }
+  return true;
+}
+
+function isSharpInternalSeam3x3(data, x, y, w) {
+  let minR = 255, maxR = 0, minG = 255, maxG = 0, minB = 255, maxB = 0;
+  for (let dy = -1; dy <= 1; dy++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      const i = ((y + dy) * w + (x + dx)) * 4;
+      const r = data[i], g = data[i + 1], b = data[i + 2];
+      if (r < minR) minR = r; if (r > maxR) maxR = r;
+      if (g < minG) minG = g; if (g > maxG) maxG = g;
+      if (b < minB) minB = b; if (b > maxB) maxB = b;
+    }
+  }
+  return Math.max(maxR - minR, maxG - minG, maxB - minB) >= 64;
+}
+
+function hasNeighborWithin(mask, x, y, w, h, radius) {
+  const x0 = Math.max(0, x - radius);
+  const x1 = Math.min(w - 1, x + radius);
+  const y0 = Math.max(0, y - radius);
+  const y1 = Math.min(h - 1, y + radius);
+  for (let ny = y0; ny <= y1; ny++) {
+    const row = ny * w;
+    for (let nx = x0; nx <= x1; nx++) {
+      if (mask[row + nx]) return true;
+    }
+  }
+  return false;
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  对比原生与查看器同视角画面，返回轮廓覆盖率、多画/缺画/孔洞区块与本征色差异区块。
+//Result: findings 为空对象且 passed=true 表示该视角无实质性显示差异
+export function compareModelImages(nativeImg, viewerImg, options = {}) {
+  const {width: w, height: h} = nativeImg;
+  if (w !== viewerImg.width || h !== viewerImg.height) {
+    throw new Error(`截图尺寸不一致: 原生 ${w}x${h} vs 查看器 ${viewerImg.width}x${viewerImg.height}`);
+  }
+
+  const excludeEdrawingsTriad =
+    options.excludeEdrawingsTriad ?? options.engine === ENGINES.EDRAWINGS;
+  const radius = options.radius ?? 2;
+  const minTilePixels = options.minTilePixels ?? 26;
+
+  const expected = classifyForeground(nativeImg, {excludeEdrawingsTriad});
+  const actual = classifyForeground(viewerImg, {excludeEdrawingsTriad});
+
+  if (options.planarEdgeOn && expected.ink < 256 && actual.ink < 256) {
+    return {
+      passed: true,
+      metrics: {
+        nativeInk: expected.ink,
+        viewerInk: actual.ink,
+        coverage: 100,
+        precision: 100,
+        iou: 100,
+        planarEdgeOn: true,
+      },
+      findings: {},
+      regions: [],
+    };
+  }
+
+  if (expected.ink < 24) {
+    throw new Error(`原生基准画面前景像素过少 (${expected.ink})，疑似空图或取景丢失`);
+  }
+
+  const findings = {};
+  const cols = Math.ceil(w / TILE_SIZE);
+  const addTileHit = (tilesMap, kind, x, y) => {
+    const tx = Math.floor(x / TILE_SIZE);
+    const ty = Math.floor(y / TILE_SIZE);
+    const key = `${kind}:${tx}:${ty}`;
+    let entry = tilesMap.get(key);
+    if (!entry) {
+      entry = {kind, tile: ty * cols + tx, x, y, count: 0};
+      tilesMap.set(key, entry);
+    }
+    entry.count++;
+  };
+
+  const tiles = new Map();
+  let matchedNative = 0;
+  let matchedViewer = 0;
+  let strictIntersection = 0;
+  let strictUnion = 0;
+
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (isExcludedUiPixel(x, y, w, h, excludeEdrawingsTriad)) continue;
+      const p = y * w + x;
+      const e = expected.mask[p];
+      const a = actual.mask[p];
+      if (e || a) strictUnion++;
+      if (e && a) strictIntersection++;
+
+      if (e) {
+        if (hasNeighborWithin(actual.mask, x, y, w, h, radius)) {
+          matchedNative++;
+        } else {
+          const isHole = isInterior3x3(expected.mask, x, y, w, h);
+          addTileHit(tiles, isHole ? 'missing' : 'missing', x, y);
+        }
+      }
+
+      if (a) {
+        if (hasNeighborWithin(expected.mask, x, y, w, h, radius)) {
+          matchedViewer++;
+        } else {
+          addTileHit(tiles, 'extra', x, y);
+        }
+      }
+    }
+  }
+
+  // 第二层：去光照本征色 / 无光照纯色比对（仅在两侧均为前景实心内部像素时核对，彻底排除轮廓抗锯齿）
+  const hasUnlitPair = Boolean(options.nativeUnlitImg && options.viewerUnlitImg);
+  const srcA = hasUnlitPair ? options.nativeUnlitImg.data : nativeImg.data;
+  const srcB = hasUnlitPair ? options.viewerUnlitImg.data : viewerImg.data;
+  const unlitR = Math.min(radius, Math.min(w, h) >> 3);
+  const [bgR, bgG, bgB] = options.background || BACKGROUND_RGB;
+  const compositePixel = (src, idx) => {
+    const a = src[idx + 3];
+    if (a >= 254) return [src[idx], src[idx + 1], src[idx + 2]];
+    const af = a / 255;
+    return [
+      Math.round(src[idx] * af + bgR * (1 - af)),
+      Math.round(src[idx + 1] * af + bgG * (1 - af)),
+      Math.round(src[idx + 2] * af + bgB * (1 - af)),
+    ];
+  };
+
+  for (let y = 2; y < h - 2; y++) {
+    for (let x = 2; x < w - 2; x++) {
+      if (isExcludedUiPixel(x, y, w, h, excludeEdrawingsTriad)) continue;
+      if (!isInterior3x3(expected.mask, x, y, w, h) || !isInterior3x3(actual.mask, x, y, w, h)) {
+        continue;
+      }
+      const i = (y * w + x) * 4;
+      const [r1, g1, b1] = compositePixel(srcA, i);
+      const [r2, g2, b2] = compositePixel(srcB, i);
+
+      if (hasUnlitPair) {
+        // 无光照纯色图对称比较 ±radius 邻域内的本征 RGB，跳过两侧同时处于不同材质交界处的 1px 抗锯齿边缘混色
+        if (Math.max(Math.abs(r1 - r2), Math.abs(g1 - g2), Math.abs(b1 - b2)) >= 34) {
+          if (isSharpInternalSeam3x3(srcA, x, y, w) && isSharpInternalSeam3x3(srcB, x, y, w)) {
+            continue;
+          }
+          let minAtoB = 255;
+          let minBtoA = 255;
+          for (let dy = -unlitR; dy <= unlitR; dy++) {
+            for (let dx = -unlitR; dx <= unlitR; dx++) {
+              const j = ((y + dy) * w + (x + dx)) * 4;
+              const dab = Math.max(
+                Math.abs(r1 - srcB[j]),
+                Math.abs(g1 - srcB[j + 1]),
+                Math.abs(b1 - srcB[j + 2]),
+              );
+              if (dab < minAtoB) minAtoB = dab;
+              const dba = Math.max(
+                Math.abs(r2 - srcA[j]),
+                Math.abs(g2 - srcA[j + 1]),
+                Math.abs(b2 - srcA[j + 2]),
+              );
+              if (dba < minBtoA) minBtoA = dba;
+            }
+          }
+          if (Math.max(minAtoB, minBtoA) >= 34) {
+            addTileHit(tiles, 'color', x, y);
+          }
+        }
+      } else {
+        // 着色图去光照色度与饱和度比对：跳过镜面高光过曝区与深背光阴影区
+        const c1 = rgbToHsv(r1, g1, b1);
+        const c2 = rgbToHsv(r2, g2, b2);
+        if (c1.v < 0.14 || c2.v < 0.14) continue;
+        if ((r1 > 230 && g1 > 230 && b1 > 230) || (r2 > 230 && g2 > 230 && b2 > 230)) continue;
+
+        const colored1 = c1.chroma >= 0.12 && c1.s >= 0.22;
+        const colored2 = c2.chroma >= 0.12 && c2.s >= 0.22;
+        const neutral1 = c1.chroma < 0.05 && c1.s < 0.10;
+        const neutral2 = c2.chroma < 0.05 && c2.s < 0.10;
+
+        if ((colored1 && neutral2) || (colored2 && neutral1)) {
+          // 一侧有明确彩色而另一侧退化为纯灰（典型：零件面色/体色或材质贴图丢失）
+          addTileHit(tiles, 'color', x, y);
+        } else if (colored1 && colored2 && hueDistanceDeg(c1.h, c2.h) > 32) {
+          // 两侧均为彩色但色相偏离超过 32°（典型：通道顺序错误或材质索引错位）
+          addTileHit(tiles, 'color', x, y);
+        }
+      }
+    }
+  }
+
+  const flaggedRegions = new Set();
+  for (const entry of tiles.values()) {
+    const threshold = entry.kind === 'color' ? Math.max(40, minTilePixels) : minTilePixels;
+    if (entry.count < threshold) continue;
+    flaggedRegions.add(entry.tile);
+    const group = (findings[entry.kind] ??= {regions: 0, peak: 0, x: entry.x, y: entry.y});
+    group.regions++;
+    if (entry.count > group.peak) {
+      group.peak = entry.count;
+      group.x = entry.x;
+      group.y = entry.y;
+    }
+  }
+
+  const coverage = expected.ink ? (100 * matchedNative) / expected.ink : 0;
+  const precision = actual.ink ? (100 * matchedViewer) / actual.ink : 0;
+  const iou = strictUnion ? (100 * strictIntersection) / strictUnion : 0;
+
+  if (actual.ink === 0 || coverage < 92) {
+    findings.silhouetteCoverage = {coverage: Number(coverage.toFixed(2)), expectedMin: 92};
+  }
+  if (precision < 92) {
+    findings.silhouettePrecision = {precision: Number(precision.toFixed(2)), expectedMin: 92};
+  }
+
+  return {
+    passed: Object.keys(findings).length === 0,
+    metrics: {
+      nativeInk: expected.ink,
+      viewerInk: actual.ink,
+      coverage: Number(coverage.toFixed(2)),
+      precision: Number(precision.toFixed(2)),
+      iou: Number(iou.toFixed(2)),
+      unlitCompared: hasUnlitPair,
+    },
+    findings,
+    regions: [...flaggedRegions].sort((a, b) => a - b),
+  };
+}

@@ -1,0 +1,20 @@
+/* //////////////////////////////////////////////////////////////////////////
+   Desc: 工作台与内嵌三维查看器共用的主题色和基础排版。 */
+:root{
+ color-scheme:light dark;
+ --ink:light-dark(#21201d,#e9effb);
+ --fg:light-dark(#3f3d37,#c8d6ea);
+ --mut:light-dark(#706c63,#a3b4cc);
+ --bg:light-dark(#f2f0ea,#0e1726);
+ --surface:light-dark(#faf9f6,#192435);
+ --surface-frost:light-dark(rgb(252 251 249 / .88),#192435);
+ --weak:light-dark(#f5f3ee,#202e42);
+ --border:light-dark(#e8e4dc,#313e53);
+ --field:light-dark(#dbd6cc,#455267);
+ --action:light-dark(#245ae0,#8bb3ff);
+ --accent:light-dark(#eeeae1,#263d60);
+ --shadow:light-dark(#2c282018,#03060d8a);
+ --frost-edge:light-dark(rgb(255 255 255 / .78),transparent);
+ font:400 14px/1.55 'Segoe UI','PingFang SC','Microsoft YaHei UI','Microsoft YaHei',sans-serif;
+ color:var(--ink);background:var(--surface);font-variant-numeric:tabular-nums
+}
