@@ -9,6 +9,7 @@ export class Mesh extends ModelObject3D
         this.vertexColors = [];
         this.normals = [];
         this.uvs = [];
+        this.uvs1 = [];
         this.lines = [];
         this.triangles = [];
     }
@@ -31,6 +32,11 @@ export class Mesh extends ModelObject3D
     TextureUVCount ()
     {
         return this.uvs.length;
+    }
+
+    TextureUV1Count ()
+    {
+        return this.uvs1.length;
     }
 
     LineCount ()
@@ -116,6 +122,22 @@ SetNormal (index, normal)
         return this.uvs[index];
     }
 
+    AddTextureUV1 (uv)
+    {
+        this.uvs1.push (uv);
+        return this.uvs1.length - 1;
+    }
+
+    SetTextureUV1 (index, uv)
+    {
+        this.uvs1[index] = uv;
+    }
+
+    GetTextureUV1 (index)
+    {
+        return this.uvs1[index];
+    }
+
     AddLine (line)
     {
         this.lines.push (line);
@@ -187,6 +209,11 @@ SetNormal (index, normal)
         for (let i = 0; i < this.TextureUVCount (); i++) {
             let uv = this.GetTextureUV (i);
             cloned.AddTextureUV (uv.Clone ());
+        }
+
+        for (let i = 0; i < this.TextureUV1Count (); i++) {
+            let uv1 = this.GetTextureUV1 (i);
+            cloned.AddTextureUV1 (uv1.Clone ());
         }
 
         for (let i = 0; i < this.LineCount (); i++) {

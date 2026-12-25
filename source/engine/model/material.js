@@ -12,6 +12,10 @@ export class TextureMap
         this.offset = new Coord2D (0.0, 0.0);
         this.scale = new Coord2D (1.0, 1.0);
         this.rotation = 0.0; // radians
+        this.texCoord = 0;
+        this.wrapS = 10497; // REPEAT
+        this.wrapT = 10497; // REPEAT
+        this.flipY = true;
     }
 
     IsValid ()
@@ -48,6 +52,9 @@ export class TextureMap
             return false;
         }
         if (!IsEqual (this.rotation, rhs.rotation)) {
+            return false;
+        }
+        if (this.texCoord !== rhs.texCoord || this.wrapS !== rhs.wrapS || this.wrapT !== rhs.wrapT || this.flipY !== rhs.flipY) {
             return false;
         }
         return true;
@@ -126,9 +133,13 @@ export class FaceMaterial extends MaterialBase
         this.bumpMap = null;
         this.normalMap = null;
         this.emissiveMap = null;
+        this.aoMap = null;
+        this.aoMapIntensity = 1.0;
 
         this.alphaTest = 0.0; // 0.0 .. 1.0
         this.multiplyDiffuseMap = false;
+        this.doubleSided = true;
+        this.unlit = false;
     }
 
     IsEqual (rhs)
@@ -157,10 +168,19 @@ export class FaceMaterial extends MaterialBase
         if (!TextureMapIsEqual (this.emissiveMap, rhs.emissiveMap)) {
             return false;
         }
+        if (!TextureMapIsEqual (this.aoMap, rhs.aoMap)) {
+            return false;
+        }
+        if (!IsEqual (this.aoMapIntensity, rhs.aoMapIntensity)) {
+            return false;
+        }
         if (!IsEqual (this.alphaTest, rhs.alphaTest)) {
             return false;
         }
         if (this.multiplyDiffuseMap !== rhs.multiplyDiffuseMap) {
+            return false;
+        }
+        if (this.doubleSided !== rhs.doubleSided || this.unlit !== rhs.unlit) {
             return false;
         }
         return true;

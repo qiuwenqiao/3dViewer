@@ -21,6 +21,8 @@ import {
 } from '../../source/engine/threejs/threeconverter.js';
 import {ImporterThree3mf} from '../../source/engine/import/importerthree.js';
 import {ImporterFcstd} from '../../source/engine/import/importerfcstd.js';
+import {ImporterGltf} from '../../source/engine/import/importergltf.js';
+import {ImportSettings} from '../../source/engine/import/importer.js';
 
 test('Matrix 毫米缩放同时作用于网格顶点与装配平移分量', () => {
   const localTranslate = new Matrix().CreateTranslation(1.0, 0.0, 0.0);
@@ -315,4 +317,293 @@ test('物理材质开启 COLOR_0 顶点色时注入线性插值着色器钩子',
 
   const threeMat = threeObj.children[0].material[0];
   assert.equal(threeMat.userData.linearVertexColors, true);
+});
+
+function importGlbFromJsonAndBin(gltfObj, binBytes = new Uint8Array(0)) {
+  const jsonBytes = new TextEncoder().encode(JSON.stringify(gltfObj));
+  const jsonPad = (4 - (jsonBytes.byteLength % 4)) % 4;
+  const binPad = (4 - (binBytes.byteLength % 4)) % 4;
+  const totalLen = 12 + 8 + jsonBytes.byteLength + jsonPad + (binBytes.byteLength > 0 ? 8 + binBytes.byteLength + binPad : 0);
+  const out = new ArrayBuffer(totalLen);
+  const dv = new DataView(out);
+  const u8 = new Uint8Array(out);
+  dv.setUint32(0, 0x46546c67, true);
+  dv.setUint32(4, 2, true);
+  dv.setUint32(8, totalLen, true);
+  dv.setUint32(12, jsonBytes.byteLength + jsonPad, true);
+  dv.setUint32(16, 0x4e4f534a, true);
+  u8.set(jsonBytes, 20);
+  for (let i = 0; i < jsonPad; i++) u8[20 + jsonBytes.byteLength + i] = 0x20;
+  if (binBytes.byteLength > 0) {
+    const binChunkOffset = 20 + jsonBytes.byteLength + jsonPad;
+    dv.setUint32(binChunkOffset, binBytes.byteLength + binPad, true);
+    dv.setUint32(binChunkOffset + 4, 0x004e4942, true);
+    u8.set(binBytes, binChunkOffset + 8);
+  }
+  return new Promise((resolve, reject) => {
+    const importer = new ImporterGltf();
+    importer.Import('sample.glb', 'glb', out, {
+      getDefaultLineMaterialColor: () => new RGBColor(0, 0, 0),
+      getDefaultMaterialColor: () => new RGBColor(200, 200, 200),
+      getFileBuffer: () => null,
+      onSuccess: () => {
+        const model = importer.GetModel();
+        FinalizeModel(model);
+        resolve(model);
+      },
+      onError: () => reject(new Error(importer.GetErrorMessage() || 'GLB import failed')),
+    });
+  });
+}
+
+test('ImporterGltf 支持 KHR_materials_unlit 必选扩展、无 pbr 块顶层透明属性与 alphaCutoff=0', async () => {
+  const pos = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+  const gltf = {
+    asset: {version: '2.0'},
+    extensionsUsed: ['KHR_materials_unlit'],
+    extensionsRequired: ['KHR_materials_unlit'],
+    scenes: [{nodes: [0, 1]}],
+    nodes: [{mesh: 0}, {mesh: 1}],
+    meshes: [
+      {primitives: [{attributes: {POSITION: 0}, material: 0}]},
+      {primitives: [{attributes: {POSITION: 0}, material: 1}]},
+    ],
+    materials: [
+      {
+        name: 'unlitRed',
+        pbrMetallicRoughness: {baseColorFactor: [1, 0, 0, 1]},
+        extensions: {KHR_materials_unlit: {}},
+      },
+      {
+        name: 'maskZeroNoPbr',
+        alphaMode: 'MASK',
+        alphaCutoff: 0.0,
+        emissiveFactor: [0, 1, 0],
+      },
+    ],
+    accessors: [{bufferView: 0, componentType: 5126, count: 3, type: 'VEC3'}],
+    bufferViews: [{buffer: 0, byteOffset: 0, byteLength: pos.byteLength}],
+    buffers: [{byteLength: pos.byteLength}],
+  };
+
+  const model = await importGlbFromJsonAndBin(gltf, new Uint8Array(pos.buffer));
+  const threeObj = await new Promise(resolve => {
+    ConvertModelToThreeObject(model, new ModelToThreeConversionParams(), new ModelToThreeConversionOutput(), {
+      onTextureLoaded: () => {},
+      onModelLoaded: obj => resolve(obj),
+    });
+  });
+
+  const unlitThreeMat = threeObj.children[0].children[0].material[0];
+  assert.equal(unlitThreeMat.type, 'MeshBasicMaterial');
+  assert.equal(unlitThreeMat.side, THREE.FrontSide);
+
+  const maskMat = model.GetMaterial(1);
+  assert.equal(maskMat.transparent, true);
+  assert.equal(maskMat.alphaTest, 0.0);
+  assert.equal(maskMat.emissive.g, 255);
+});
+
+test('ImporterGltf 解析 doubleSided、sampler wrapS/wrapT、TEXCOORD_1 多套 UV 与 occlusionTexture', async () => {
+  const pos = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+  const uv0 = new Float32Array([0, 0, 1, 0, 0, 1]);
+  const uv1 = new Float32Array([0.25, 0.75, 0.5, 0.75, 0.25, 0.5]);
+  // 1x1 PNG 占位字节
+  const png1x1 = new Uint8Array([
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196,
+    137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 255, 255, 63, 0, 5, 254, 2, 254, 167, 53, 129, 132, 0, 0, 0,
+    0, 73, 69, 78, 68, 174, 66, 96, 130,
+  ]);
+  const bin = new Uint8Array(pos.byteLength + uv0.byteLength + uv1.byteLength + png1x1.byteLength);
+  bin.set(new Uint8Array(pos.buffer), 0);
+  bin.set(new Uint8Array(uv0.buffer), pos.byteLength);
+  bin.set(new Uint8Array(uv1.buffer), pos.byteLength + uv0.byteLength);
+  bin.set(png1x1, pos.byteLength + uv0.byteLength + uv1.byteLength);
+
+  const gltf = {
+    asset: {version: '2.0'},
+    extensionsUsed: ['KHR_texture_transform'],
+    scenes: [{nodes: [0]}],
+    nodes: [{mesh: 0}],
+    meshes: [{primitives: [{attributes: {POSITION: 0, TEXCOORD_0: 1, TEXCOORD_1: 2}, material: 0}]}],
+    samplers: [{wrapS: 33071, wrapT: 33648}],
+    images: [{bufferView: 3, mimeType: 'image/png'}],
+    textures: [{sampler: 0, source: 0}],
+    materials: [
+      {
+        doubleSided: false,
+        occlusionTexture: {index: 0, texCoord: 1, strength: 0.65},
+        pbrMetallicRoughness: {
+          baseColorTexture: {
+            index: 0,
+            texCoord: 0,
+            extensions: {KHR_texture_transform: {texCoord: 1, scale: [0.5, 0.5]}},
+          },
+        },
+      },
+    ],
+    accessors: [
+      {bufferView: 0, componentType: 5126, count: 3, type: 'VEC3'},
+      {bufferView: 1, componentType: 5126, count: 3, type: 'VEC2'},
+      {bufferView: 2, componentType: 5126, count: 3, type: 'VEC2'},
+    ],
+    bufferViews: [
+      {buffer: 0, byteOffset: 0, byteLength: pos.byteLength},
+      {buffer: 0, byteOffset: pos.byteLength, byteLength: uv0.byteLength},
+      {buffer: 0, byteOffset: pos.byteLength + uv0.byteLength, byteLength: uv1.byteLength},
+      {buffer: 0, byteOffset: pos.byteLength + uv0.byteLength + uv1.byteLength, byteLength: png1x1.byteLength},
+    ],
+    buffers: [{byteLength: bin.byteLength}],
+  };
+
+  const model = await importGlbFromJsonAndBin(gltf, bin);
+  const mat = model.GetMaterial(0);
+  assert.equal(mat.doubleSided, false);
+  assert.equal(mat.diffuseMap.flipY, false, 'glTF 贴图必须保持左上角原点 flipY=false 以兼容 ClampToEdge/MirroredRepeat');
+  assert.equal(mat.diffuseMap.wrapS, 33071);
+  assert.equal(mat.diffuseMap.wrapT, 33648);
+  assert.equal(mat.diffuseMap.texCoord, 1, 'KHR_texture_transform.texCoord 应覆盖外层 texCoord');
+  assert.ok(mat.aoMap);
+  assert.equal(mat.aoMap.texCoord, 1);
+  assert.ok(Math.abs(mat.aoMapIntensity - 0.65) < 1e-6);
+
+  const mesh = model.GetMesh(0);
+  assert.equal(mesh.TextureUV1Count(), 3);
+  assert.ok(Math.abs(mesh.GetTextureUV1(0).x - 0.25) < 1e-6);
+  assert.ok(Math.abs(mesh.GetTextureUV1(0).y - 0.75) < 1e-6, 'glTF UV V 分量应保持非负 [0,1] 原值不取反');
+});
+
+test('共享材质在部分网格含 COLOR_0 时保留顶点色且不抹除 baseColorFactor，贴图 BLEND(opacity=1) 关闭 depthWrite', async () => {
+  const pos = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+  const col = new Float32Array([1, 0.2, 0.1, 0.1, 1, 0.2, 0.2, 0.1, 1]);
+  const bin = new Uint8Array(pos.byteLength + col.byteLength);
+  bin.set(new Uint8Array(pos.buffer), 0);
+  bin.set(new Uint8Array(col.buffer), pos.byteLength);
+
+  const gltf = {
+    asset: {version: '2.0'},
+    scenes: [{nodes: [0, 1]}],
+    nodes: [{mesh: 0}, {mesh: 1}],
+    meshes: [
+      {primitives: [{attributes: {POSITION: 0}, material: 0}]},
+      {primitives: [{attributes: {POSITION: 0, COLOR_0: 1}, material: 0}]},
+    ],
+    materials: [
+      {
+        alphaMode: 'BLEND',
+        doubleSided: true,
+        pbrMetallicRoughness: {baseColorFactor: [0.5, 0.25, 1.0, 1.0]},
+      },
+    ],
+    accessors: [
+      {bufferView: 0, componentType: 5126, count: 3, type: 'VEC3'},
+      {bufferView: 1, componentType: 5126, count: 3, type: 'VEC3'},
+    ],
+    bufferViews: [
+      {buffer: 0, byteOffset: 0, byteLength: pos.byteLength},
+      {buffer: 0, byteOffset: pos.byteLength, byteLength: col.byteLength},
+    ],
+    buffers: [{byteLength: bin.byteLength}],
+  };
+
+  const model = await importGlbFromJsonAndBin(gltf, bin);
+  assert.equal(model.GetMaterial(0).vertexColors, true);
+
+  const threeObj = await new Promise(resolve => {
+    ConvertModelToThreeObject(model, new ModelToThreeConversionParams(), new ModelToThreeConversionOutput(), {
+      onTextureLoaded: () => {},
+      onModelLoaded: obj => resolve(obj),
+    });
+  });
+
+  const meshNoCol = threeObj.children[0].children[0];
+  const meshWithCol = threeObj.children[1].children[0];
+  const noColAttr = meshNoCol.geometry.getAttribute('color');
+  assert.ok(noColAttr, '共享顶点色材质的无顶点色网格必须补齐 (1,1,1) 单位顶点色属性');
+  assert.deepEqual([noColAttr.getX(0), noColAttr.getY(0), noColAttr.getZ(0)], [1, 1, 1]);
+
+  const threeMat = meshWithCol.material[0];
+  assert.equal(threeMat.depthWrite, false, 'alphaMode=BLEND 即便 opacity=1 也必须关闭 depthWrite');
+  assert.equal(threeMat.side, THREE.DoubleSide);
+  assert.ok(threeMat.color.g < 0.8 && threeMat.color.b > 0.95, 'PhysicalMaterial 必须保留 baseColorFactor 不被重置为纯白');
+});
+
+test('ImporterGltf 支持 Morph Targets 静态权重（含无 bufferView 稀疏访问器）与 EXT_mesh_gpu_instancing 多实例变换', async () => {
+  const pos = new Float32Array([0, 0, 0, 1, 0, 0, 0, 0, 1]);
+  const sparseIdx = new Uint16Array([1]);
+  const sparsePad = new Uint16Array([0]); // 4-byte align
+  const sparseVal = new Float32Array([0, 2.0, 0]);
+  const instTrans = new Float32Array([0, 0, 0, 10, 5, -3, 20, 0, 4]);
+  const instScale = new Float32Array([1, 1, 1, 2, 2, 2, 0.5, 0.5, 0.5]);
+
+  const total =
+    pos.byteLength +
+    sparseIdx.byteLength +
+    sparsePad.byteLength +
+    sparseVal.byteLength +
+    instTrans.byteLength +
+    instScale.byteLength;
+  const bin = new Uint8Array(total);
+  let off = 0;
+  const append = arr => {
+    const start = off;
+    bin.set(new Uint8Array(arr.buffer), off);
+    off += arr.byteLength;
+    return start;
+  };
+  const posOff = append(pos);
+  const sIdxOff = append(sparseIdx);
+  append(sparsePad);
+  const sValOff = append(sparseVal);
+  const trOff = append(instTrans);
+  const scOff = append(instScale);
+
+  const gltf = {
+    asset: {version: '2.0'},
+    extensionsUsed: ['EXT_mesh_gpu_instancing'],
+    scenes: [{nodes: [0]}],
+    nodes: [
+      {
+        mesh: 0,
+        extensions: {
+          EXT_mesh_gpu_instancing: {attributes: {TRANSLATION: 2, SCALE: 3}},
+        },
+      },
+    ],
+    meshes: [
+      {
+        weights: [0.5],
+        primitives: [{attributes: {POSITION: 0}, targets: [{POSITION: 1}]}],
+      },
+    ],
+    accessors: [
+      {bufferView: 0, componentType: 5126, count: 3, type: 'VEC3'},
+      {
+        // 无基础 bufferView 的稀疏 morph target：仅第 1 号顶点向 +Y 偏移 2.0，乘权重 0.5 后 y=1.0
+        componentType: 5126,
+        count: 3,
+        type: 'VEC3',
+        sparse: {
+          count: 1,
+          indices: {bufferView: 1, componentType: 5123},
+          values: {bufferView: 2},
+        },
+      },
+      {bufferView: 3, componentType: 5126, count: 3, type: 'VEC3'},
+      {bufferView: 4, componentType: 5126, count: 3, type: 'VEC3'},
+    ],
+    bufferViews: [
+      {buffer: 0, byteOffset: posOff, byteLength: pos.byteLength},
+      {buffer: 0, byteOffset: sIdxOff, byteLength: sparseIdx.byteLength},
+      {buffer: 0, byteOffset: sValOff, byteLength: sparseVal.byteLength},
+      {buffer: 0, byteOffset: trOff, byteLength: instTrans.byteLength},
+      {buffer: 0, byteOffset: scOff, byteLength: instScale.byteLength},
+    ],
+    buffers: [{byteLength: bin.byteLength}],
+  };
+
+  const model = await importGlbFromJsonAndBin(gltf, bin);
+  assert.equal(model.MeshInstanceCount(), 3, 'EXT_mesh_gpu_instancing 应展开为 3 个网格实例');
+  const v1 = model.GetMesh(0).GetVertex(1);
+  assert.ok(Math.abs(v1.y - 1.0) < 1e-5, `Morph Target 稀疏权重作用后顶点 1 的 Y 应为 1.0，实测 ${v1.y}`);
 });

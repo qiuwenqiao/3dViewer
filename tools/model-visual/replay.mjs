@@ -145,7 +145,11 @@ export async function replayModel(page, origin, item, ref, outDir, tierLabel = '
     const isIfc = rule.space === 'ifc-z-to-y';
     const effectiveSpace = isIfc ? 'scene' : 'file';
     const targetView = isIfc ? adaptViewForIfc(view, summary) : view;
-    const unitScale = detectCadUnitScaleToMm(item.file, rule, ref);
+    let unitScale = detectCadUnitScaleToMm(item.file, rule, ref);
+    // CadGltfImporter 对 OpenCASCADE 导出的米制 glTF/GLB 自动放大 1000 倍并标记 Unit.Millimeter (1)
+    if ((rule.extension === 'glb' || rule.extension === 'gltf') && summary?.unit === 1) {
+      unitScale = 1000;
+    }
 
     const projection = await page.evaluate(
       spec => window.modelViewerTest.setOrthographicView(spec),

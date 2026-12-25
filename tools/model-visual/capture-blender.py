@@ -485,9 +485,26 @@ def process_job(job):
         span_y = max((c - center_b).dot(up_b) for c in corners_b) - min(
             (c - center_b).dot(up_b) for c in corners_b
         )
-        diag_b = max(size_b.length, 1e-3)
-        planar_edge_on = bool(span_x < diag_b * 1e-5 or span_y < diag_b * 1e-5)
+        diag_b = max(size_b.length, 1e-6)
         unit = max(span_x / width, span_y / height, (diag_b * 0.25) / height) * 1.12
+        # 计算全部网格三角形沿当前视线方向的投影像素总面积，准确识别多张平行零厚度测试面板的纯侧视退化视角
+        proj_area_world = 0.0
+        for m_obj in meshes:
+            mw = m_obj.matrix_world
+            verts = m_obj.data.vertices
+            m_obj.data.calc_loop_triangles()
+            for tri in m_obj.data.loop_triangles:
+                p0 = mw @ verts[tri.vertices[0]].co
+                p1 = mw @ verts[tri.vertices[1]].co
+                p2 = mw @ verts[tri.vertices[2]].co
+                area_vec = (p1 - p0).cross(p2 - p0)
+                proj_area_world += 0.5 * abs(area_vec.dot(normal_b))
+        proj_area_px2 = proj_area_world / max(unit * unit, 1e-18)
+        planar_edge_on = bool(
+            span_x < max(diag_b * 1e-3, unit * 0.75)
+            or span_y < max(diag_b * 1e-3, unit * 0.75)
+            or proj_area_px2 < 12.0
+        )
         # Blender ORTHO 相机在 width >= height 时 ortho_scale 为视口世界宽度，否则为高度
         cam_data.ortho_scale = unit * max(width, height)
 

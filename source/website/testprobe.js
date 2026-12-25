@@ -192,18 +192,18 @@ export function createViewerTestProbe(website) {
       const fov = 45.0;
       const frustumHalfHeight = (height * effectiveUnit) * 0.5;
       const sphere = viewer.GetBoundingSphere(() => true);
-      const sceneRadius = Math.max(sphere ? sphere.radius : 1, frustumHalfHeight, 1e-3);
+      const sceneRadius = Math.max(sphere ? sphere.radius : 1e-3, frustumHalfHeight, 1e-5);
       const dist = Math.max(
         frustumHalfHeight / Math.tan((0.5 * fov * Math.PI) / 180.0),
-        sceneRadius * 4.0,
+        sceneRadius * 1.6,
       );
       // 由实际距离反解等效 fov，确保 viewer.Render() 计算出的正交半高严格等于 frustumHalfHeight
       const effectiveFov = (2.0 * Math.atan(frustumHalfHeight / dist) * 180.0) / Math.PI;
       const eyeVec = cVec.clone().addScaledVector(nVec, dist);
 
       viewer.SetProjectionMode(ProjectionMode.Orthographic);
-      const depthSpan = Math.max(sceneRadius * 8.0, frustumHalfHeight * 12.0, 10.0);
-      viewer.camera.near = Math.max(1e-4, dist - depthSpan);
+      const depthSpan = Math.max(sceneRadius * 1.5, frustumHalfHeight * 1.6, 1e-5);
+      viewer.camera.near = Math.max(sceneRadius * 0.02, 1e-6, dist - depthSpan);
       viewer.camera.far = dist + depthSpan;
       viewer.cameraValidator.ForceUpdate();
 

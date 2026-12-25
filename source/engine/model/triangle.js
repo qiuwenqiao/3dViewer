@@ -18,6 +18,10 @@ export class Triangle
         this.u1 = null;
         this.u2 = null;
 
+        this.u10 = null;
+        this.u11 = null;
+        this.u12 = null;
+
         this.mat = null;
         this.curve = null;
     }
@@ -40,6 +44,11 @@ export class Triangle
     HasTextureUVs ()
     {
         return this.u0 !== null && this.u1 !== null && this.u2 !== null;
+    }
+
+    HasTextureUV1s ()
+    {
+        return this.u10 !== null && this.u11 !== null && this.u12 !== null;
     }
 
     SetVertices (v0, v1, v2)
@@ -74,6 +83,14 @@ export class Triangle
         return this;
     }
 
+    SetTextureUV1s (u0, u1, u2)
+    {
+        this.u10 = u0;
+        this.u11 = u1;
+        this.u12 = u2;
+        return this;
+    }
+
     SetMaterial (mat)
     {
         this.mat = mat;
@@ -92,6 +109,7 @@ export class Triangle
         cloned.SetVertexColors (this.c0, this.c1, this.c2);
         cloned.SetNormals (this.n0, this.n1, this.n2);
         cloned.SetTextureUVs (this.u0, this.u1, this.u2);
+        cloned.SetTextureUV1s (this.u10, this.u11, this.u12);
         cloned.SetMaterial (this.mat);
         cloned.SetCurve (this.curve);
         return cloned;

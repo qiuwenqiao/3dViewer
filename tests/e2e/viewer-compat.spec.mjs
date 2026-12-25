@@ -173,8 +173,8 @@ test('同一网格内多材质重叠半透明面随正交相机前后视角动�
         },
       ],
       materials: [
-        {alphaMode: 'BLEND', pbrMetallicRoughness: {baseColorFactor: [0, 0, 1, 0.55], metallicFactor: 0, roughnessFactor: 1}},
-        {alphaMode: 'BLEND', pbrMetallicRoughness: {baseColorFactor: [1, 0, 0, 0.55], metallicFactor: 0, roughnessFactor: 1}},
+        {alphaMode: 'BLEND', doubleSided: true, pbrMetallicRoughness: {baseColorFactor: [0, 0, 1, 0.55], metallicFactor: 0, roughnessFactor: 1}},
+        {alphaMode: 'BLEND', doubleSided: true, pbrMetallicRoughness: {baseColorFactor: [1, 0, 0, 0.55], metallicFactor: 0, roughnessFactor: 1}},
       ],
       accessors: [
         {bufferView: 0, byteOffset: 0, componentType: 5126, count: 4, type: 'VEC3', min: [-1, -1, 1], max: [1, 1, 1]},
@@ -220,4 +220,110 @@ test('同一网格内多材质重叠半透明面随正交相机前后视角动�
   });
   const backImg = PNG.sync.read(await page.screenshot({type: 'png', clip: {x: 0, y: 0, width: 256, height: 256}}));
   expect(backImg.data[mid]).toBeGreaterThan(backImg.data[mid + 2] + 40);
+});
+
+test('glTF alphaMode=OPAQUE 保留 RGBA 贴图中 alpha=0 处的原始 RGB 像素，且单面材质在正负缩放下正确背面剔除', async ({page}) => {
+  await page.setViewportSize({width: 256, height: 256});
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => Boolean(window.modelViewer && window.modelViewerTest));
+
+  const {PNG} = await import('pngjs');
+  // 构造一张 4x4 PNG：上半部分 y∈[0,1] 为纯亮洋红 (240, 40, 220, alpha=0)，下半部分 y∈[2,3] 为纯亮绿 (40, 240, 80, alpha=0)
+  // 同时设置 sampler wrapT=33071 (CLAMP_TO_EDGE) 且 UV V∈[0,1]：若误将 UV.y 取反为 [-1,0]，整块都会被钳制到顶部洋红，下半部亮绿会消失！
+  const texPng = new PNG({width: 4, height: 4});
+  for (let y = 0; y < 4; y++) {
+    for (let x = 0; x < 4; x++) {
+      const i = (y * 4 + x) * 4;
+      const isBottom = y >= 2;
+      texPng.data[i] = isBottom ? 40 : 240;
+      texPng.data[i + 1] = isBottom ? 240 : 40;
+      texPng.data[i + 2] = isBottom ? 80 : 220;
+      texPng.data[i + 3] = 0;
+    }
+  }
+  const pngB64 = PNG.sync.write(texPng).toString('base64');
+
+  await page.evaluate(async texDataB64 => {
+    // 左半边 x∈[-1.1,-0.1]：正面朝 +Z，alphaMode=OPAQUE，贴图为 alpha=0 的纯亮绿（若误用预乘解码会变成全黑）
+    // 右半边 x∈[+0.1,+1.1]：双层重叠平面（后层 z=-0.2 蓝色法向朝 +Z；前层 z=+0.2 红色原朝 +Z 经 scale=[1,1,-1] 镜像后法向朝 -Z，doubleSided=false 必须背面剔除露出后层蓝色）
+    // glTF UV (0,0) 为贴图左上角、(1,1) 为右下角：屏幕下方 y=-0.4 对应 v=1（亮绿），屏幕上方 y=+0.4 对应 v=0（洋红）
+    const quadPos = new Float32Array([-0.4, -0.4, 0, 0.4, -0.4, 0, 0.4, 0.4, 0, -0.4, 0.4, 0]);
+    const quadUv = new Float32Array([0, 1, 1, 1, 1, 0, 0, 0]);
+    const quadIdx = new Uint16Array([0, 1, 2, 0, 2, 3]);
+    const bin = new Uint8Array(quadPos.byteLength + quadUv.byteLength + quadIdx.byteLength);
+    bin.set(new Uint8Array(quadPos.buffer), 0);
+    bin.set(new Uint8Array(quadUv.buffer), quadPos.byteLength);
+    bin.set(new Uint8Array(quadIdx.buffer), quadPos.byteLength + quadUv.byteLength);
+    const binB64 = btoa(String.fromCharCode(...bin));
+
+    const gltf = {
+      asset: {version: '2.0'},
+      extensionsUsed: ['KHR_materials_unlit'],
+      scenes: [{nodes: [0, 1, 2]}],
+      nodes: [
+        {mesh: 0, translation: [-0.6, 0, 0]},
+        {mesh: 1, translation: [0.6, 0, -0.2]},
+        {mesh: 2, translation: [0.6, 0, 0.2], scale: [1, 1, -1]},
+      ],
+      meshes: [
+        {primitives: [{attributes: {POSITION: 0, TEXCOORD_0: 1}, indices: 2, material: 0}]},
+        {primitives: [{attributes: {POSITION: 0}, indices: 2, material: 1}]},
+        {primitives: [{attributes: {POSITION: 0}, indices: 2, material: 2}]},
+      ],
+      samplers: [{wrapS: 33071, wrapT: 33071}],
+      images: [{uri: 'data:image/png;base64,' + texDataB64}],
+      textures: [{sampler: 0, source: 0}],
+      materials: [
+        {
+          alphaMode: 'OPAQUE',
+          doubleSided: false,
+          pbrMetallicRoughness: {baseColorTexture: {index: 0}},
+          extensions: {KHR_materials_unlit: {}},
+        },
+        {
+          doubleSided: false,
+          pbrMetallicRoughness: {baseColorFactor: [0, 0.2, 1, 1]},
+          extensions: {KHR_materials_unlit: {}},
+        },
+        {
+          doubleSided: false,
+          pbrMetallicRoughness: {baseColorFactor: [1, 0, 0, 1]},
+          extensions: {KHR_materials_unlit: {}},
+        },
+      ],
+      accessors: [
+        {bufferView: 0, componentType: 5126, count: 4, type: 'VEC3', min: [-0.4, -0.4, 0], max: [0.4, 0.4, 0]},
+        {bufferView: 1, componentType: 5126, count: 4, type: 'VEC2'},
+        {bufferView: 2, componentType: 5123, count: 6, type: 'SCALAR'},
+      ],
+      bufferViews: [
+        {buffer: 0, byteOffset: 0, byteLength: quadPos.byteLength},
+        {buffer: 0, byteOffset: quadPos.byteLength, byteLength: quadUv.byteLength},
+        {buffer: 0, byteOffset: quadPos.byteLength + quadUv.byteLength, byteLength: quadIdx.byteLength},
+      ],
+      buffers: [{byteLength: bin.byteLength, uri: 'data:application/octet-stream;base64,' + binB64}],
+    };
+    await window.modelViewer.openFile(new File([JSON.stringify(gltf)], 'opaque_cull.gltf'));
+    window.modelViewerTest.setOrthographicView({
+      center: [0, 0, 0],
+      up: [0, 1, 0],
+      right: [1, 0, 0],
+      unit: 2.4 / 256,
+      size: [256, 256],
+      unlit: false,
+    });
+  }, pngB64);
+
+  const shot = PNG.sync.read(await page.screenshot({type: 'png', clip: {x: 0, y: 0, width: 256, height: 256}}));
+  // 左侧方块上半部 (x=64, y=108 -> v<0.5) 应为洋红，下半部 (x=64, y=148 -> v>0.5) 在 CLAMP_TO_EDGE + OPAQUE(alpha=0) 下必须保持亮绿
+  const leftTop = (108 * 256 + 64) * 4;
+  const leftBot = (148 * 256 + 64) * 4;
+  expect(shot.data[leftTop]).toBeGreaterThan(200);
+  expect(shot.data[leftTop + 1]).toBeLessThan(80);
+  expect(shot.data[leftBot + 1]).toBeGreaterThan(200);
+  expect(shot.data[leftBot]).toBeLessThan(80);
+  // 右侧方块中心 x≈192, y=128：scale=[-1,1,1] 翻转绕序的前层红面因 doubleSided=false 被背面剔除，应露出后层蓝面
+  const rightIdx = (128 * 256 + 192) * 4;
+  expect(shot.data[rightIdx + 2]).toBeGreaterThan(200);
+  expect(shot.data[rightIdx]).toBeLessThan(30);
 });

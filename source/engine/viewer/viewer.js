@@ -54,19 +54,27 @@ export function TraverseThreeObject (object, processor)
 export function GetShadingTypeOfObject (mainObject)
 {
     let shadingType = null;
+    let hasBasicMesh = false;
     TraverseThreeObject (mainObject, (obj) => {
         if (obj.isMesh) {
-            for (const material of obj.material) {
+            const materials = Array.isArray (obj.material) ? obj.material : [obj.material];
+            for (const material of materials) {
                 if (material.type === 'MeshPhongMaterial') {
                     shadingType = ShadingType.Phong;
+                    return false;
                 } else if (material.type === 'MeshStandardMaterial') {
                     shadingType = ShadingType.Physical;
+                    return false;
+                } else if (material.type === 'MeshBasicMaterial') {
+                    hasBasicMesh = true;
                 }
-                return false;
             }
         }
         return true;
     });
+    if (shadingType === null && hasBasicMesh) {
+        shadingType = ShadingType.Physical;
+    }
     return shadingType;
 }
 

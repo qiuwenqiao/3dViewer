@@ -41,8 +41,8 @@ class ModelFinalizer
                 let hasVertexColors = triangle.HasVertexColors ();
                 if (!materialHasVertexColors.has (triangle.mat)) {
                     materialHasVertexColors.set (triangle.mat, hasVertexColors);
-                } else if (!hasVertexColors) {
-                    materialHasVertexColors.set (triangle.mat, false);
+                } else if (hasVertexColors) {
+                    materialHasVertexColors.set (triangle.mat, true);
                 }
             }
         }
