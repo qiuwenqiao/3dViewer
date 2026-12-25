@@ -67,7 +67,7 @@ export function verifyProjection(view, actual, unitScale = 1, space = 'file') {
 //Desc:  自动收集多文件网格格式（如 OBJ 的 .mtl 与贴图、glTF 的 .bin 与贴图）的同目录伴随资源。
 export function companionAssets(mainFilePath) {
   const ext = extname(mainFilePath).toLowerCase();
-  if (!['.obj', '.gltf', '.dae', '.fbx'].includes(ext)) return [];
+  if (!['.obj', '.gltf', '.dae', '.fbx', '.3ds'].includes(ext)) return [];
   const dir = dirname(mainFilePath);
   const mainBase = basename(mainFilePath);
   const companions = [];

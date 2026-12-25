@@ -14,6 +14,10 @@ export class Triangle
         this.n1 = null;
         this.n2 = null;
 
+        this.t0 = null;
+        this.t1 = null;
+        this.t2 = null;
+
         this.u0 = null;
         this.u1 = null;
         this.u2 = null;
@@ -39,6 +43,11 @@ export class Triangle
     HasNormals ()
     {
         return this.n0 !== null && this.n1 !== null && this.n2 !== null;
+    }
+
+    HasTangents ()
+    {
+        return this.t0 !== null && this.t1 !== null && this.t2 !== null;
     }
 
     HasTextureUVs ()
@@ -75,6 +84,14 @@ export class Triangle
         return this;
     }
 
+    SetTangents (t0, t1, t2)
+    {
+        this.t0 = t0;
+        this.t1 = t1;
+        this.t2 = t2;
+        return this;
+    }
+
     SetTextureUVs (u0, u1, u2)
     {
         this.u0 = u0;
@@ -108,6 +125,7 @@ export class Triangle
         let cloned = new Triangle (this.v0, this.v1, this.v2);
         cloned.SetVertexColors (this.c0, this.c1, this.c2);
         cloned.SetNormals (this.n0, this.n1, this.n2);
+        cloned.SetTangents (this.t0, this.t1, this.t2);
         cloned.SetTextureUVs (this.u0, this.u1, this.u2);
         cloned.SetTextureUV1s (this.u10, this.u11, this.u12);
         cloned.SetMaterial (this.mat);

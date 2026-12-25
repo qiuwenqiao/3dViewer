@@ -743,7 +743,8 @@ mod tests {
         assert_eq!(by_name.get(&("Glass".to_owned(), [0, 0, 255])), Some(&94));
 
         // 2. 若本机存在真实 GlassBox.SLDPRT，端到端验证解码出的半透明与不透明面区间
-        let glass_path = std::path::Path::new(r"E:\code\swz\3D\Lesson03\Case Study\GlassBox.SLDPRT");
+        let glass_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../sample/sldprt/Lesson03/Case Study/GlassBox.SLDPRT");
         if glass_path.exists() {
             let bytes = std::fs::read(glass_path).expect("read GlassBox.SLDPRT");
             let mesh = decode("sldprt", &bytes).expect("decode GlassBox.SLDPRT");

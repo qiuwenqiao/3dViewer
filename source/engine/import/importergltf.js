@@ -7,8 +7,8 @@ import { ArrayToQuaternion } from '../geometry/quaternion.js';
 import { Transformation } from '../geometry/transformation.js';
 import { BinaryReader } from '../io/binaryreader.js';
 import { ArrayBufferToUtf8String, Base64DataURIToArrayBuffer, GetFileExtensionFromMimeType } from '../io/bufferutils.js';
-import { RGBColor, ColorComponentFromFloat, RGBColorFromFloatComponents, LinearToSRGB } from '../model/color.js';
-import { PhongMaterial, PhysicalMaterial, TextureMap } from '../model/material.js';
+import { RGBColor, ColorComponentFromFloat, RGBColorFromFloatComponents, LinearToSRGB, SRGBToLinear } from '../model/color.js';
+import { PhysicalMaterial, TextureMap } from '../model/material.js';
 import { Mesh } from '../model/mesh.js';
 import { Node } from '../model/node.js';
 import { Property, PropertyGroup, PropertyType } from '../model/property.js';
@@ -55,6 +55,53 @@ const GltfConstants =
     JSON_CHUNK_TYPE : 0x4E4F534A,
     BINARY_CHUNK_TYPE : 0x004E4942
 };
+
+function Clamp01 (v)
+{
+    return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
+}
+
+export function ConvertSpecGlossFactorsToMetalRough (diffuseFactor, specularFactor, glossinessFactor)
+{
+    const dielectricSpecular = 0.04;
+    const epsilon = 1e-6;
+
+    let dr = diffuseFactor[0];
+    let dg = diffuseFactor[1];
+    let db = diffuseFactor[2];
+    let da = diffuseFactor.length > 3 ? diffuseFactor[3] : 1.0;
+
+    let sr = specularFactor[0];
+    let sg = specularFactor[1];
+    let sb = specularFactor[2];
+
+    let oneMinusSpecularStrength = 1.0 - Math.max (sr, sg, sb);
+    let diffuseBrightness = Math.sqrt (0.299 * dr * dr + 0.587 * dg * dg + 0.114 * db * db);
+    let specularBrightness = Math.sqrt (0.299 * sr * sr + 0.587 * sg * sg + 0.114 * sb * sb);
+
+    let metallic = 0.0;
+    if (specularBrightness >= dielectricSpecular) {
+        let a = dielectricSpecular;
+        let b = diffuseBrightness * oneMinusSpecularStrength / (1.0 - dielectricSpecular) + specularBrightness - 2.0 * dielectricSpecular;
+        let c = dielectricSpecular - specularBrightness;
+        let d = Math.max (b * b - 4.0 * a * c, 0.0);
+        metallic = Clamp01 ((-b + Math.sqrt (d)) / (2.0 * a));
+    }
+
+    let diffuseScale = oneMinusSpecularStrength / (1.0 - dielectricSpecular) / Math.max (1.0 - metallic, epsilon);
+    let invMetallic = 1.0 / Math.max (metallic, epsilon);
+    let metalLerp = metallic * metallic;
+
+    let baseR = Clamp01 ((dr * diffuseScale) * (1.0 - metalLerp) + ((sr - dielectricSpecular * (1.0 - metallic)) * invMetallic) * metalLerp);
+    let baseG = Clamp01 ((dg * diffuseScale) * (1.0 - metalLerp) + ((sg - dielectricSpecular * (1.0 - metallic)) * invMetallic) * metalLerp);
+    let baseB = Clamp01 ((db * diffuseScale) * (1.0 - metalLerp) + ((sb - dielectricSpecular * (1.0 - metallic)) * invMetallic) * metalLerp);
+
+    return {
+        baseColor : [baseR, baseG, baseB, da],
+        metalness : metallic,
+        roughness : Clamp01 (1.0 - glossinessFactor)
+    };
+}
 
 function GetGltfColor (color)
 {
@@ -169,6 +216,8 @@ class GltfBufferReader
                 return new Coord3D (0.0, 0.0, 0.0);
             } else if (this.dataType === GltfDataType.VEC4) {
                 return new Coord4D (0.0, 0.0, 0.0, 0.0);
+            } else if (this.dataType === GltfDataType.MAT4) {
+                return new Matrix ().CreateIdentity ();
             }
             return null;
         }
@@ -194,6 +243,13 @@ class GltfBufferReader
             let w = this.ReadComponent ();
             this.SkipBytesByStride (4);
             return new Coord4D (x, y, z, w);
+        } else if (this.dataType === GltfDataType.MAT4) {
+            let values = new Array (16);
+            for (let i = 0; i < 16; i++) {
+                values[i] = this.ReadComponent ();
+            }
+            this.SkipBytesByStride (16);
+            return new Matrix (values);
         }
         return null;
     }
@@ -304,6 +360,9 @@ class GltfExtensions
             'KHR_draco_mesh_compression',
             'KHR_materials_pbrSpecularGlossiness',
             'KHR_materials_unlit',
+            'KHR_materials_clearcoat',
+            'KHR_materials_transmission',
+            'KHR_materials_ior',
             'KHR_texture_transform',
             'KHR_mesh_quantization',
             'EXT_mesh_gpu_instancing',
@@ -356,35 +415,74 @@ class GltfExtensions
             material.unlit = true;
         }
 
+        let khrClearcoat = gltfMaterial.extensions.KHR_materials_clearcoat;
+        if (khrClearcoat !== undefined) {
+            material.clearcoat = khrClearcoat.clearcoatFactor ?? 0.0;
+            if (khrClearcoat.clearcoatTexture !== undefined) {
+                material.clearcoatMap = imporTextureFn (khrClearcoat.clearcoatTexture);
+            }
+            material.clearcoatRoughness = khrClearcoat.clearcoatRoughnessFactor ?? 0.0;
+            if (khrClearcoat.clearcoatRoughnessTexture !== undefined) {
+                material.clearcoatRoughnessMap = imporTextureFn (khrClearcoat.clearcoatRoughnessTexture);
+            }
+            if (khrClearcoat.clearcoatNormalTexture !== undefined) {
+                material.clearcoatNormalMap = imporTextureFn (khrClearcoat.clearcoatNormalTexture);
+                material.clearcoatNormalScale = khrClearcoat.clearcoatNormalTexture.scale ?? 1.0;
+            }
+        }
+
+        let khrTransmission = gltfMaterial.extensions.KHR_materials_transmission;
+        if (khrTransmission !== undefined) {
+            material.transmission = khrTransmission.transmissionFactor ?? 0.0;
+            if (khrTransmission.transmissionTexture !== undefined) {
+                material.transmissionMap = imporTextureFn (khrTransmission.transmissionTexture);
+            }
+        }
+
+        let khrIor = gltfMaterial.extensions.KHR_materials_ior;
+        if (khrIor !== undefined && khrIor.ior !== undefined) {
+            material.ior = khrIor.ior;
+        }
+
         let khrSpecularGlossiness = gltfMaterial.extensions.KHR_materials_pbrSpecularGlossiness;
-        if (khrSpecularGlossiness === undefined) {
-            return null;
+        if (khrSpecularGlossiness !== undefined) {
+            let diffuseFactor = khrSpecularGlossiness.diffuseFactor ?? [1.0, 1.0, 1.0, 1.0];
+            let specularFactor = khrSpecularGlossiness.specularFactor ?? [1.0, 1.0, 1.0];
+            let glossinessFactor = khrSpecularGlossiness.glossinessFactor ?? 1.0;
+            let diffuseMap = imporTextureFn (khrSpecularGlossiness.diffuseTexture);
+            let specGlossMap = imporTextureFn (khrSpecularGlossiness.specularGlossinessTexture);
+
+            let converted = ConvertSpecGlossFactorsToMetalRough (diffuseFactor, specularFactor, glossinessFactor);
+            material.opacity = diffuseFactor.length > 3 ? diffuseFactor[3] : 1.0;
+
+            let maxSpec = Math.max (specularFactor[0], specularFactor[1], specularFactor[2]);
+            if (specGlossMap !== null || (diffuseMap !== null && maxSpec > 0.04)) {
+                material.color = GetGltfColor (converted.baseColor);
+                material.metalness = converted.metalness;
+                material.roughness = converted.roughness;
+                material.diffuseMap = diffuseMap;
+                material.multiplyDiffuseMap = (diffuseMap !== null);
+                material.specGlossParams = {
+                    diffuseFactor : diffuseFactor.slice (),
+                    specularFactor : specularFactor.slice (),
+                    glossinessFactor : glossinessFactor,
+                    diffuseMap : diffuseMap,
+                    specularGlossinessMap : specGlossMap
+                };
+            } else if (diffuseMap !== null) {
+                material.color = GetGltfColor (diffuseFactor);
+                material.diffuseMap = diffuseMap;
+                material.multiplyDiffuseMap = true;
+                material.metalness = 0.0;
+                material.roughness = Clamp01 (1.0 - glossinessFactor);
+            } else {
+                material.color = GetGltfColor (converted.baseColor);
+                material.metalness = converted.metalness;
+                material.roughness = converted.roughness;
+            }
         }
 
-        let phongMaterial = new PhongMaterial ();
-        let diffuseColor = khrSpecularGlossiness.diffuseFactor;
-        if (diffuseColor !== undefined) {
-            phongMaterial.color = GetGltfColor (diffuseColor);
-            phongMaterial.opacity = diffuseColor[3];
-        }
-        let diffuseTexture = khrSpecularGlossiness.diffuseTexture;
-        if (diffuseTexture !== undefined) {
-            phongMaterial.diffuseMap = imporTextureFn (diffuseTexture);
-        }
-        let specularColor = khrSpecularGlossiness.specularFactor;
-        if (specularColor !== undefined) {
-            phongMaterial.specular = GetGltfColor (specularColor);
-        }
-        let specularTexture = khrSpecularGlossiness.specularGlossinessTexture;
-        if (specularTexture !== undefined) {
-            phongMaterial.specularMap = imporTextureFn (specularTexture);
-        }
-        let glossiness = khrSpecularGlossiness.glossinessFactor;
-        if (glossiness !== undefined) {
-            phongMaterial.shininess = glossiness;
-        }
-
-        return phongMaterial;
+        return null;
     }
 
     ProcessTexture (gltfTexture, texture)
@@ -481,6 +579,7 @@ class GltfExtensions
         let hasVertices = (extensionParams.attributes.POSITION !== undefined);
         let hasVertexColors = (extensionParams.attributes.COLOR_0 !== undefined);
         let hasNormals = (extensionParams.attributes.NORMAL !== undefined);
+        let hasTangents = (extensionParams.attributes.TANGENT !== undefined);
         let hasUVs = (extensionParams.attributes.TEXCOORD_0 !== undefined);
         let hasUV1s = (extensionParams.attributes.TEXCOORD_1 !== undefined);
 
@@ -491,6 +590,7 @@ class GltfExtensions
         let vertexOffset = mesh.VertexCount ();
         let vertexColorOffset = mesh.VertexColorCount ();
         let normalOffset = mesh.NormalCount ();
+        let tangentOffset = mesh.TangentCount ();
         let uvOffset = mesh.TextureUVCount ();
         let uv1Offset = mesh.TextureUV1Count ();
 
@@ -524,6 +624,15 @@ class GltfExtensions
             });
         }
 
+        if (hasTangents) {
+            EnumerateComponents (this.draco, decoder, dracoMesh, extensionParams.attributes.TANGENT, (tangent) => {
+                mesh.AddTangent (tangent);
+            });
+            if (mesh.TangentCount () - tangentOffset !== (mesh.VertexCount () - vertexOffset)) {
+                hasTangents = false;
+            }
+        }
+
         if (hasUVs) {
             EnumerateComponents (this.draco, decoder, dracoMesh, extensionParams.attributes.TEXCOORD_0, (uv) => {
                 mesh.AddTextureUV (uv);
@@ -546,7 +655,7 @@ class GltfExtensions
             let v0 = indexArray[i];
             let v1 = indexArray[i + 1];
             let v2 = indexArray[i + 2];
-            importer.AddTriangle (primitive, mesh, v0, v1, v2, hasVertexColors, hasNormals, hasUVs, vertexOffset, vertexColorOffset, normalOffset, uvOffset, hasUV1s, uv1Offset);
+            importer.AddTriangle (primitive, mesh, v0, v1, v2, hasVertexColors, hasNormals, hasUVs, vertexOffset, vertexColorOffset, normalOffset, uvOffset, hasUV1s, uv1Offset, null, hasTangents, tangentOffset);
         }
         this.draco._free (indexDataPtr);
 
@@ -576,12 +685,14 @@ export class ImporterGltf extends ImporterBase
     {
         this.bufferContents = null;
         this.imageIndexToTextureParams = null;
+        this.importedMeshMap = null;
     }
 
     ResetContent ()
     {
         this.bufferContents = [];
         this.imageIndexToTextureParams = new Map ();
+        this.importedMeshMap = new Map ();
     }
 
     ImportContent (fileContent, onFinish)
@@ -705,15 +816,23 @@ export class ImporterGltf extends ImporterBase
             }
         }
 
-        let meshes = gltf.meshes;
-        if (meshes !== undefined) {
-            for (let mesh of meshes) {
-                this.ImportMesh (gltf, mesh);
+        this.ImportProperties (this.model, gltf.asset, Loc ('Asset properties'));
+        if (gltf.scenes !== undefined && gltf.scenes.length > 0) {
+            this.ImportScene (gltf);
+        } else if (gltf.meshes !== undefined) {
+            for (let i = 0; i < gltf.meshes.length; i++) {
+                this.GetOrImportMesh (gltf, i);
             }
         }
+    }
 
-        this.ImportProperties (this.model, gltf.asset, Loc ('Asset properties'));
-        this.ImportScene (gltf);
+    GetOrImportMesh (gltf, gltfMeshIndex)
+    {
+        if (!this.importedMeshMap.has (gltfMeshIndex)) {
+            let modelMeshIndex = this.ImportMesh (gltf, gltf.meshes[gltfMeshIndex]);
+            this.importedMeshMap.set (gltfMeshIndex, modelMeshIndex);
+        }
+        return this.importedMeshMap.get (gltfMeshIndex);
     }
 
     ImportProperties (modelObject, gltfObject, propertyGroupName)
@@ -767,6 +886,8 @@ export class ImporterGltf extends ImporterBase
         material.doubleSided = Boolean (gltfMaterial.doubleSided);
 
         material.color = GetGltfColor ([1.0, 1.0, 1.0]);
+        material.metalness = 1.0;
+        material.roughness = 1.0;
         if (gltfMaterial.pbrMetallicRoughness !== undefined) {
             let baseColor = gltfMaterial.pbrMetallicRoughness.baseColorFactor;
             if (baseColor !== undefined) {
@@ -793,7 +914,12 @@ export class ImporterGltf extends ImporterBase
         if (emissiveColor !== undefined) {
             material.emissive = GetGltfColor (emissiveColor);
         }
-        material.normalMap = this.ImportTexture (gltf, gltfMaterial.normalTexture);
+        if (gltfMaterial.normalTexture !== undefined) {
+            material.normalMap = this.ImportTexture (gltf, gltfMaterial.normalTexture);
+            if (gltfMaterial.normalTexture.scale !== undefined) {
+                material.normalScale = gltfMaterial.normalTexture.scale;
+            }
+        }
         material.emissiveMap = this.ImportTexture (gltf, gltfMaterial.emissiveTexture);
         if (gltfMaterial.occlusionTexture !== undefined) {
             material.aoMap = this.ImportTexture (gltf, gltfMaterial.occlusionTexture);
@@ -807,7 +933,8 @@ export class ImporterGltf extends ImporterBase
             if (alphaMode === 'BLEND') {
                 material.transparent = true;
             } else if (alphaMode === 'MASK') {
-                material.transparent = true;
+                // glTF 2.0 §3.9.4: MASK 材质通过 alphaCutoff 的片元必须以完全不透明输出，不得启用 alpha 混合
+                material.transparent = false;
                 material.alphaTest = gltfMaterial.alphaCutoff ?? 0.5;
             }
         }
@@ -883,7 +1010,7 @@ export class ImporterGltf extends ImporterBase
         return texture;
     }
 
-    ImportMesh (gltf, gltfMesh, overrideWeights = null)
+    ImportMesh (gltf, gltfMesh, overrideWeights = null, skinJointMatrices = null)
     {
         let mesh = new Mesh ();
 
@@ -895,14 +1022,14 @@ export class ImporterGltf extends ImporterBase
         let activeWeights = overrideWeights !== null ? overrideWeights : (gltfMesh.weights || null);
         for (let i = 0; i < gltfMesh.primitives.length; i++) {
             let primitive = gltfMesh.primitives[i];
-            this.ImportPrimitive (gltf, primitive, mesh, activeWeights);
+            this.ImportPrimitive (gltf, primitive, mesh, activeWeights, skinJointMatrices);
         }
 
         this.ImportProperties (mesh, gltfMesh.extras, Loc ('Mesh properties'));
         return meshIndex;
     }
 
-    ImportPrimitive (gltf, primitive, mesh, morphWeights = null)
+    ImportPrimitive (gltf, primitive, mesh, morphWeights = null, skinJointMatrices = null)
     {
         function HasAttribute (gltf, primitive, attributeName)
         {
@@ -928,6 +1055,7 @@ export class ImporterGltf extends ImporterBase
         let hasVertices = HasAttribute (gltf, primitive, 'POSITION');
         let hasVertexColors = HasAttribute (gltf, primitive, 'COLOR_0');
         let hasNormals = HasAttribute (gltf, primitive, 'NORMAL');
+        let hasTangents = HasAttribute (gltf, primitive, 'TANGENT');
         let hasUVs = HasAttribute (gltf, primitive, 'TEXCOORD_0');
         let hasUV1s = HasAttribute (gltf, primitive, 'TEXCOORD_1');
         let hasIndices = (primitive.indices !== undefined);
@@ -943,6 +1071,7 @@ export class ImporterGltf extends ImporterBase
         let vertexOffset = mesh.VertexCount ();
         let vertexColorOffset = mesh.VertexColorCount ();
         let normalOffset = mesh.NormalCount ();
+        let tangentOffset = mesh.TangentCount ();
         let uvOffset = mesh.TextureUVCount ();
         let uv1Offset = mesh.TextureUV1Count ();
 
@@ -1010,6 +1139,7 @@ export class ImporterGltf extends ImporterBase
 
         if (morphedPositionsWithoutTargetNormals) {
             hasNormals = false;
+            hasTangents = false;
         }
 
         if (hasNormals) {
@@ -1051,6 +1181,58 @@ export class ImporterGltf extends ImporterBase
                     }
                 }
             }
+        }
+
+        if (hasTangents) {
+            let accessor = gltf.accessors[primitive.attributes.TANGENT];
+            let reader = this.GetReaderFromAccessor (gltf, accessor);
+            if (reader === null) {
+                hasTangents = false;
+            } else {
+                reader.EnumerateData ((data) => {
+                    mesh.AddTangent (data);
+                });
+                if (mesh.TangentCount () - tangentOffset !== vertexCount) {
+                    hasTangents = false;
+                } else if (Array.isArray (primitive.targets) && Array.isArray (morphWeights)) {
+                    let morphedTangent = false;
+                    for (let tIdx = 0; tIdx < primitive.targets.length; tIdx++) {
+                        let weight = morphWeights[tIdx] || 0.0;
+                        let target = primitive.targets[tIdx];
+                        if (Math.abs (weight) >= 1e-9 && target.TANGENT !== undefined) {
+                            let tTanReader = this.GetReaderFromAccessor (gltf, gltf.accessors[target.TANGENT]);
+                            if (tTanReader !== null) {
+                                let localIdx = 0;
+                                tTanReader.EnumerateData ((delta) => {
+                                    if (localIdx < vertexCount) {
+                                        let t = mesh.GetTangent (tangentOffset + localIdx);
+                                        t.x += delta.x * weight;
+                                        t.y += delta.y * weight;
+                                        t.z += delta.z * weight;
+                                    }
+                                    localIdx += 1;
+                                });
+                                morphedTangent = true;
+                            }
+                        }
+                    }
+                    if (morphedTangent) {
+                        for (let i = 0; i < vertexCount; i++) {
+                            let t = mesh.GetTangent (tangentOffset + i);
+                            let len = Math.hypot (t.x, t.y, t.z);
+                            if (len > 1e-9) {
+                                t.x /= len;
+                                t.y /= len;
+                                t.z /= len;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (Array.isArray (skinJointMatrices) && skinJointMatrices.length > 0 && HasAttribute (gltf, primitive, 'JOINTS_0') && HasAttribute (gltf, primitive, 'WEIGHTS_0')) {
+            this.ApplySkinningToPrimitive (gltf, primitive, mesh, vertexOffset, normalOffset, tangentOffset, vertexCount, hasNormals, hasTangents, skinJointMatrices);
         }
 
         if (hasUVs) {
@@ -1105,7 +1287,7 @@ export class ImporterGltf extends ImporterBase
                 let v0 = vertexIndices[i];
                 let v1 = vertexIndices[i + 1];
                 let v2 = vertexIndices[i + 2];
-                this.AddTriangle (primitive, mesh, v0, v1, v2, hasVertexColors, hasNormals, hasUVs, vertexOffset, vertexColorOffset, normalOffset, uvOffset, hasUV1s, uv1Offset, curveGroup);
+                this.AddTriangle (primitive, mesh, v0, v1, v2, hasVertexColors, hasNormals, hasUVs, vertexOffset, vertexColorOffset, normalOffset, uvOffset, hasUV1s, uv1Offset, curveGroup, hasTangents, tangentOffset);
             }
         } else if (mode === GltfRenderMode.TRIANGLE_STRIP) {
             for (let i = 0; i < vertexIndices.length - 2; i++) {
@@ -1117,19 +1299,138 @@ export class ImporterGltf extends ImporterBase
                     v1 = v2;
                     v2 = tmp;
                 }
-                this.AddTriangle (primitive, mesh, v0, v1, v2, hasVertexColors, hasNormals, hasUVs, vertexOffset, vertexColorOffset, normalOffset, uvOffset, hasUV1s, uv1Offset, curveGroup);
+                this.AddTriangle (primitive, mesh, v0, v1, v2, hasVertexColors, hasNormals, hasUVs, vertexOffset, vertexColorOffset, normalOffset, uvOffset, hasUV1s, uv1Offset, curveGroup, hasTangents, tangentOffset);
             }
         } else if (mode === GltfRenderMode.TRIANGLE_FAN) {
             for (let i = 1; i < vertexIndices.length - 1; i++) {
                 let v0 = vertexIndices[0];
                 let v1 = vertexIndices[i];
                 let v2 = vertexIndices[i + 1];
-                this.AddTriangle (primitive, mesh, v0, v1, v2, hasVertexColors, hasNormals, hasUVs, vertexOffset, vertexColorOffset, normalOffset, uvOffset, hasUV1s, uv1Offset, curveGroup);
+                this.AddTriangle (primitive, mesh, v0, v1, v2, hasVertexColors, hasNormals, hasUVs, vertexOffset, vertexColorOffset, normalOffset, uvOffset, hasUV1s, uv1Offset, curveGroup, hasTangents, tangentOffset);
             }
         }
     }
 
-    AddTriangle (primitive, mesh, v0, v1, v2, hasVertexColors, hasNormals, hasUVs, vertexOffset, vertexColorOffset, normalOffset, uvOffset, hasUV1s = false, uv1Offset = 0, curveGroup = null)
+    ApplySkinningToPrimitive (gltf, primitive, mesh, vertexOffset, normalOffset, tangentOffset, vertexCount, hasNormals, hasTangents, skinJointMatrices)
+    {
+        const readSet = (jName, wName) => {
+            let jIdx = primitive.attributes[jName];
+            let wIdx = primitive.attributes[wName];
+            if (jIdx === undefined || wIdx === undefined) {
+                return null;
+            }
+            let jReader = this.GetReaderFromAccessor (gltf, gltf.accessors[jIdx]);
+            let wReader = this.GetReaderFromAccessor (gltf, gltf.accessors[wIdx]);
+            if (jReader === null || wReader === null) {
+                return null;
+            }
+            jReader.SetNormalized (false);
+            let joints = [];
+            let weights = [];
+            jReader.EnumerateData ((d) => joints.push ([d.x, d.y, d.z, d.w]));
+            wReader.EnumerateData ((d) => weights.push ([d.x, d.y, d.z, d.w]));
+            if (joints.length < vertexCount || weights.length < vertexCount) {
+                return null;
+            }
+            return { joints, weights };
+        };
+
+        let sets = [];
+        let set0 = readSet ('JOINTS_0', 'WEIGHTS_0');
+        if (set0 === null) {
+            return;
+        }
+        sets.push (set0);
+        let set1 = readSet ('JOINTS_1', 'WEIGHTS_1');
+        if (set1 !== null) {
+            sets.push (set1);
+        }
+
+        let skinMat = new Float64Array (16);
+        for (let i = 0; i < vertexCount; i++) {
+            let totalWeight = 0.0;
+            for (let s = 0; s < sets.length; s++) {
+                let w = sets[s].weights[i];
+                totalWeight += w[0] + w[1] + w[2] + w[3];
+            }
+            if (totalWeight <= 1e-9) {
+                continue;
+            }
+            skinMat.fill (0.0);
+            let invWeight = 1.0 / totalWeight;
+            for (let s = 0; s < sets.length; s++) {
+                let j = sets[s].joints[i];
+                let w = sets[s].weights[i];
+                for (let k = 0; k < 4; k++) {
+                    let wk = w[k] * invWeight;
+                    if (wk === 0.0) {
+                        continue;
+                    }
+                    let jm = skinJointMatrices[j[k]];
+                    if (!jm) {
+                        continue;
+                    }
+                    let jmArr = jm.Get ();
+                    for (let m = 0; m < 16; m++) {
+                        skinMat[m] += jmArr[m] * wk;
+                    }
+                }
+            }
+
+            let v = mesh.GetVertex (vertexOffset + i);
+            let vx = v.x, vy = v.y, vz = v.z;
+            v.x = skinMat[0] * vx + skinMat[4] * vy + skinMat[8] * vz + skinMat[12];
+            v.y = skinMat[1] * vx + skinMat[5] * vy + skinMat[9] * vz + skinMat[13];
+            v.z = skinMat[2] * vx + skinMat[6] * vy + skinMat[10] * vz + skinMat[14];
+
+            if (hasNormals) {
+                let a00 = skinMat[0], a01 = skinMat[4], a02 = skinMat[8];
+                let a10 = skinMat[1], a11 = skinMat[5], a12 = skinMat[9];
+                let a20 = skinMat[2], a21 = skinMat[6], a22 = skinMat[10];
+
+                let c00 = a11 * a22 - a12 * a21;
+                let c01 = -(a10 * a22 - a12 * a20);
+                let c02 = a10 * a21 - a11 * a20;
+                let c10 = -(a01 * a22 - a02 * a21);
+                let c11 = a00 * a22 - a02 * a20;
+                let c12 = -(a00 * a21 - a01 * a20);
+                let c20 = a01 * a12 - a02 * a11;
+                let c21 = -(a00 * a12 - a02 * a10);
+                let c22 = a00 * a11 - a01 * a10;
+
+                let det = a00 * c00 + a01 * c01 + a02 * c02;
+                let sign = det < 0.0 ? -1.0 : 1.0;
+
+                let n = mesh.GetNormal (normalOffset + i);
+                let nx = n.x, ny = n.y, nz = n.z;
+                let rx = (c00 * nx + c01 * ny + c02 * nz) * sign;
+                let ry = (c10 * nx + c11 * ny + c12 * nz) * sign;
+                let rz = (c20 * nx + c21 * ny + c22 * nz) * sign;
+                let nLen = Math.hypot (rx, ry, rz);
+                if (nLen > 1e-9) {
+                    n.x = rx / nLen;
+                    n.y = ry / nLen;
+                    n.z = rz / nLen;
+                }
+            }
+
+            if (hasTangents) {
+                let t = mesh.GetTangent (tangentOffset + i);
+                let tx = t.x, ty = t.y, tz = t.z;
+                let rx = skinMat[0] * tx + skinMat[4] * ty + skinMat[8] * tz;
+                let ry = skinMat[1] * tx + skinMat[5] * ty + skinMat[9] * tz;
+                let rz = skinMat[2] * tx + skinMat[6] * ty + skinMat[10] * tz;
+                let tLen = Math.hypot (rx, ry, rz);
+                if (tLen > 1e-9) {
+                    t.x = rx / tLen;
+                    t.y = ry / tLen;
+                    t.z = rz / tLen;
+                }
+            }
+        }
+    }
+
+    AddTriangle (primitive, mesh, v0, v1, v2, hasVertexColors, hasNormals, hasUVs, vertexOffset, vertexColorOffset, normalOffset, uvOffset, hasUV1s = false, uv1Offset = 0, curveGroup = null, hasTangents = false, tangentOffset = 0)
     {
         let triangle = new Triangle (
             vertexOffset + v0,
@@ -1148,6 +1449,13 @@ export class ImporterGltf extends ImporterBase
                 normalOffset + v0,
                 normalOffset + v1,
                 normalOffset + v2
+            );
+        }
+        if (hasTangents) {
+            triangle.SetTangents (
+                tangentOffset + v0,
+                tangentOffset + v1,
+                tangentOffset + v2
             );
         }
         if (hasUVs) {
@@ -1173,6 +1481,74 @@ export class ImporterGltf extends ImporterBase
         mesh.AddTriangle (triangle);
     }
 
+    GetGltfNodeLocalMatrix (gltfNode)
+    {
+        let matrix = new Matrix ().CreateIdentity ();
+        if (gltfNode.matrix !== undefined) {
+            matrix.Set (gltfNode.matrix);
+        } else {
+            let translation = gltfNode.translation !== undefined ? gltfNode.translation : [0.0, 0.0, 0.0];
+            let rotation = gltfNode.rotation !== undefined ? gltfNode.rotation : [0.0, 0.0, 0.0, 1.0];
+            let scale = gltfNode.scale !== undefined ? gltfNode.scale : [1.0, 1.0, 1.0];
+            matrix.ComposeTRS (
+                ArrayToCoord3D (translation),
+                ArrayToQuaternion (rotation),
+                ArrayToCoord3D (scale)
+            );
+        }
+        return matrix;
+    }
+
+    ComputeNodeWorldMatrices (gltf, scene)
+    {
+        let worldMatrices = new Map ();
+        let identity = new Matrix ().CreateIdentity ();
+        const visit = (nodeIndex, parentWorld) => {
+            let gltfNode = gltf.nodes[nodeIndex];
+            if (gltfNode === undefined) {
+                return;
+            }
+            let localMat = this.GetGltfNodeLocalMatrix (gltfNode);
+            let worldMat = localMat.MultiplyMatrix (parentWorld);
+            worldMatrices.set (nodeIndex, worldMat);
+            if (gltfNode.children !== undefined) {
+                for (let childIndex of gltfNode.children) {
+                    visit (childIndex, worldMat);
+                }
+            }
+        };
+        if (scene.nodes !== undefined) {
+            for (let nodeIndex of scene.nodes) {
+                visit (nodeIndex, identity);
+            }
+        }
+        return worldMatrices;
+    }
+
+    BuildSkinJointMatrices (gltf, skin, nodeWorldMatrices)
+    {
+        if (skin === undefined || !Array.isArray (skin.joints)) {
+            return null;
+        }
+        let ibms = [];
+        if (skin.inverseBindMatrices !== undefined && gltf.accessors?.[skin.inverseBindMatrices] !== undefined) {
+            let reader = this.GetReaderFromAccessor (gltf, gltf.accessors[skin.inverseBindMatrices]);
+            if (reader !== null) {
+                reader.EnumerateData ((m) => ibms.push (m));
+            }
+        }
+        let identity = new Matrix ().CreateIdentity ();
+        let jointMatrices = [];
+        for (let k = 0; k < skin.joints.length; k++) {
+            let jointNodeIndex = skin.joints[k];
+            let jointWorld = nodeWorldMatrices.get (jointNodeIndex) || identity;
+            let ibm = ibms[k] || identity;
+            // Matrix.MultiplyMatrix(B) computes B * A, so ibm.MultiplyMatrix(jointWorld) = jointWorld * ibm
+            jointMatrices.push (ibm.MultiplyMatrix (jointWorld));
+        }
+        return jointMatrices;
+    }
+
     ImportScene (gltf)
     {
         let scene = this.GetDefaultScene (gltf);
@@ -1180,44 +1556,18 @@ export class ImporterGltf extends ImporterBase
             return;
         }
 
+        let nodeWorldMatrices = this.ComputeNodeWorldMatrices (gltf, scene);
         let rootNode = this.model.GetRootNode ();
         for (let nodeIndex of scene.nodes) {
             let gltfNode = gltf.nodes[nodeIndex];
-            this.ImportNode (gltf, gltfNode, rootNode);
+            this.ImportNode (gltf, gltfNode, rootNode, nodeWorldMatrices);
         }
 
         this.ImportProperties (this.model, scene.extras, Loc ('Scene properties'));
     }
 
-    ImportNode (gltf, gltfNode, parentNode)
+    ImportNode (gltf, gltfNode, parentNode, nodeWorldMatrices = null)
     {
-        function GetNodeTransformation (gltfNode)
-        {
-            let matrix = new Matrix ().CreateIdentity ();
-            if (gltfNode.matrix !== undefined) {
-                matrix.Set (gltfNode.matrix);
-            } else {
-                let translation = [0.0, 0.0, 0.0];
-                let rotation = [0.0, 0.0, 0.0, 1.0];
-                let scale = [1.0, 1.0, 1.0];
-                if (gltfNode.translation !== undefined) {
-                    translation = gltfNode.translation;
-                }
-                if (gltfNode.rotation !== undefined) {
-                    rotation = gltfNode.rotation;
-                }
-                if (gltfNode.scale !== undefined) {
-                    scale = gltfNode.scale;
-                }
-                matrix.ComposeTRS (
-                    ArrayToCoord3D (translation),
-                    ArrayToQuaternion (rotation),
-                    ArrayToCoord3D (scale)
-                );
-            }
-            return new Transformation (matrix);
-        }
-
         if (gltfNode.children === undefined && gltfNode.mesh === undefined) {
             return;
         }
@@ -1226,24 +1576,44 @@ export class ImporterGltf extends ImporterBase
         if (gltfNode.name !== undefined) {
             node.SetName (gltfNode.name);
         }
-        node.SetTransformation (GetNodeTransformation (gltfNode));
+        node.SetTransformation (new Transformation (this.GetGltfNodeLocalMatrix (gltfNode)));
         parentNode.AddChildNode (node);
 
         if (gltfNode.children !== undefined) {
             for (let childIndex of gltfNode.children) {
                 let childGltfNode = gltf.nodes[childIndex];
-                this.ImportNode (gltf, childGltfNode, node);
+                this.ImportNode (gltf, childGltfNode, node, nodeWorldMatrices);
             }
         }
 
         if (gltfNode.mesh !== undefined) {
-            let targetMeshIndex = gltfNode.mesh;
             let gltfMesh = gltf.meshes[gltfNode.mesh];
-            if (Array.isArray (gltfNode.weights) && gltfMesh !== undefined) {
+            let hasSkin = (gltfNode.skin !== undefined && gltf.skins !== undefined && gltf.skins[gltfNode.skin] !== undefined);
+            let skinJointMatrices = hasSkin && nodeWorldMatrices !== null
+                ? this.BuildSkinJointMatrices (gltf, gltf.skins[gltfNode.skin], nodeWorldMatrices)
+                : null;
+
+            let targetMeshIndex;
+            if (skinJointMatrices !== null) {
+                targetMeshIndex = this.ImportMesh (gltf, gltfMesh, gltfNode.weights || null, skinJointMatrices);
+            } else if (Array.isArray (gltfNode.weights) && gltfMesh !== undefined) {
                 targetMeshIndex = this.ImportMesh (gltf, gltfMesh, gltfNode.weights);
+            } else {
+                targetMeshIndex = this.GetOrImportMesh (gltf, gltfNode.mesh);
             }
             let mesh = this.model.GetMesh (targetMeshIndex);
             this.ImportProperties (mesh, gltfNode.extras, Loc ('Node properties'));
+
+            // Per glTF 2.0 section 3.7.3.1, skinned mesh vertices are transformed solely by joint matrices in world space
+            if (skinJointMatrices !== null) {
+                let skinNode = new Node ();
+                if (gltfNode.name !== undefined) {
+                    skinNode.SetName (gltfNode.name);
+                }
+                skinNode.AddMeshIndex (targetMeshIndex);
+                this.model.GetRootNode ().AddChildNode (skinNode);
+                return;
+            }
 
             let instExt = gltfNode.extensions?.EXT_mesh_gpu_instancing;
             if (instExt !== undefined && instExt.attributes !== undefined) {

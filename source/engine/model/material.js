@@ -132,6 +132,7 @@ export class FaceMaterial extends MaterialBase
         this.diffuseMap = null;
         this.bumpMap = null;
         this.normalMap = null;
+        this.normalScale = 1.0;
         this.emissiveMap = null;
         this.aoMap = null;
         this.aoMapIntensity = 1.0;
@@ -163,6 +164,9 @@ export class FaceMaterial extends MaterialBase
             return false;
         }
         if (!TextureMapIsEqual (this.normalMap, rhs.normalMap)) {
+            return false;
+        }
+        if (!IsEqual (this.normalScale, rhs.normalScale)) {
             return false;
         }
         if (!TextureMapIsEqual (this.emissiveMap, rhs.emissiveMap)) {
@@ -229,6 +233,19 @@ export class PhysicalMaterial extends FaceMaterial
         this.metalness = 0.0; // 0.0 .. 1.0
         this.roughness = 1.0; // 0.0 .. 1.0
         this.metalnessMap = null;
+
+        this.clearcoat = 0.0;
+        this.clearcoatMap = null;
+        this.clearcoatRoughness = 0.0;
+        this.clearcoatRoughnessMap = null;
+        this.clearcoatNormalMap = null;
+        this.clearcoatNormalScale = 1.0;
+
+        this.transmission = 0.0;
+        this.transmissionMap = null;
+        this.ior = 1.5;
+
+        this.specGlossParams = null;
     }
 
     IsEqual (rhs)
@@ -243,6 +260,36 @@ export class PhysicalMaterial extends FaceMaterial
             return false;
         }
         if (!TextureMapIsEqual (this.metalnessMap, rhs.metalnessMap)) {
+            return false;
+        }
+        if (!IsEqual (this.clearcoat, rhs.clearcoat)) {
+            return false;
+        }
+        if (!TextureMapIsEqual (this.clearcoatMap, rhs.clearcoatMap)) {
+            return false;
+        }
+        if (!IsEqual (this.clearcoatRoughness, rhs.clearcoatRoughness)) {
+            return false;
+        }
+        if (!TextureMapIsEqual (this.clearcoatRoughnessMap, rhs.clearcoatRoughnessMap)) {
+            return false;
+        }
+        if (!TextureMapIsEqual (this.clearcoatNormalMap, rhs.clearcoatNormalMap)) {
+            return false;
+        }
+        if (!IsEqual (this.clearcoatNormalScale, rhs.clearcoatNormalScale)) {
+            return false;
+        }
+        if (!IsEqual (this.transmission, rhs.transmission)) {
+            return false;
+        }
+        if (!TextureMapIsEqual (this.transmissionMap, rhs.transmissionMap)) {
+            return false;
+        }
+        if (!IsEqual (this.ior, rhs.ior)) {
+            return false;
+        }
+        if (this.specGlossParams !== rhs.specGlossParams) {
             return false;
         }
         return true;

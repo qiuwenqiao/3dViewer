@@ -9,19 +9,23 @@ import {Matrix} from '../../source/engine/geometry/matrix.js';
 import {Transformation} from '../../source/engine/geometry/transformation.js';
 import {Loc, SetLanguageCode, SetLocalizedStrings} from '../../source/engine/core/localization.js';
 import {RGBColor} from '../../source/engine/model/color.js';
-import {PhongMaterial, PhysicalMaterial} from '../../source/engine/model/material.js';
+import {MaterialType, PhongMaterial, PhysicalMaterial} from '../../source/engine/model/material.js';
 import {Mesh} from '../../source/engine/model/mesh.js';
 import {Model} from '../../source/engine/model/model.js';
 import {Triangle} from '../../source/engine/model/triangle.js';
 import {FinalizeModel} from '../../source/engine/model/modelfinalization.js';
 import {
   ConvertModelToThreeObject,
+  MaterialGeometryType,
   ModelToThreeConversionOutput,
   ModelToThreeConversionParams,
+  ThreeMaterialHandler,
 } from '../../source/engine/threejs/threeconverter.js';
 import {ImporterThree3mf} from '../../source/engine/import/importerthree.js';
 import {ImporterFcstd} from '../../source/engine/import/importerfcstd.js';
-import {ImporterGltf} from '../../source/engine/import/importergltf.js';
+import {ImporterGltf, ConvertSpecGlossFactorsToMetalRough} from '../../source/engine/import/importergltf.js';
+import {GetShadingTypeOfObject} from '../../source/engine/viewer/viewer.js';
+import {ShadingType} from '../../source/engine/threejs/threeutils.js';
 import {ImportSettings} from '../../source/engine/import/importer.js';
 
 test('Matrix 毫米缩放同时作用于网格顶点与装配平移分量', () => {
@@ -399,7 +403,7 @@ test('ImporterGltf 支持 KHR_materials_unlit 必选扩展、无 pbr 块顶层�
   assert.equal(unlitThreeMat.side, THREE.FrontSide);
 
   const maskMat = model.GetMaterial(1);
-  assert.equal(maskMat.transparent, true);
+  assert.equal(maskMat.transparent, false, 'glTF alphaMode=MASK 按规范必须以不透明裁切渲染，不得开启 alpha 混合');
   assert.equal(maskMat.alphaTest, 0.0);
   assert.equal(maskMat.emissive.g, 255);
 });
@@ -606,4 +610,316 @@ test('ImporterGltf 支持 Morph Targets 静态权重（含无 bufferView 稀疏�
   assert.equal(model.MeshInstanceCount(), 3, 'EXT_mesh_gpu_instancing 应展开为 3 个网格实例');
   const v1 = model.GetMesh(0).GetVertex(1);
   assert.ok(Math.abs(v1.y - 1.0) < 1e-5, `Morph Target 稀疏权重作用后顶点 1 的 Y 应为 1.0，实测 ${v1.y}`);
+});
+
+test('ImporterGltf 遵循 glTF metallicFactor 默认 1.0、保留贴图因子并映射 Clearcoat/Transmission/IOR 至 MeshPhysicalMaterial', async () => {
+  const pos = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+  const uv = new Float32Array([0, 0, 1, 0, 0, 1]);
+  const png1x1 = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    'base64',
+  );
+  const bin = new Uint8Array(pos.byteLength + uv.byteLength + png1x1.byteLength);
+  bin.set(new Uint8Array(pos.buffer), 0);
+  bin.set(new Uint8Array(uv.buffer), pos.byteLength);
+  bin.set(png1x1, pos.byteLength + uv.byteLength);
+
+  const gltf = {
+    asset: {version: '2.0'},
+    extensionsUsed: ['KHR_materials_clearcoat', 'KHR_materials_transmission', 'KHR_materials_ior'],
+    scenes: [{nodes: [0, 1]}],
+    nodes: [{mesh: 0}, {mesh: 1}],
+    meshes: [
+      {primitives: [{attributes: {POSITION: 0, TEXCOORD_0: 1}, material: 0}]},
+      {primitives: [{attributes: {POSITION: 0, TEXCOORD_0: 1}, material: 1}]},
+    ],
+    images: [{bufferView: 2, mimeType: 'image/png'}],
+    textures: [{source: 0}],
+    materials: [
+      {
+        name: 'GoldDefaultMetal',
+        pbrMetallicRoughness: {baseColorFactor: [0.9, 0.6, 0.2, 1], roughnessFactor: 0.2},
+      },
+      {
+        name: 'GlassClearcoat',
+        pbrMetallicRoughness: {
+          metallicFactor: 0,
+          roughnessFactor: 0.35,
+          metallicRoughnessTexture: {index: 0},
+        },
+        extensions: {
+          KHR_materials_clearcoat: {clearcoatFactor: 0.9, clearcoatRoughnessFactor: 0.05},
+          KHR_materials_transmission: {transmissionFactor: 1.0},
+          KHR_materials_ior: {ior: 1.45},
+        },
+      },
+    ],
+    accessors: [
+      {bufferView: 0, componentType: 5126, count: 3, type: 'VEC3'},
+      {bufferView: 1, componentType: 5126, count: 3, type: 'VEC2'},
+    ],
+    bufferViews: [
+      {buffer: 0, byteOffset: 0, byteLength: pos.byteLength},
+      {buffer: 0, byteOffset: pos.byteLength, byteLength: uv.byteLength},
+      {buffer: 0, byteOffset: pos.byteLength + uv.byteLength, byteLength: png1x1.byteLength},
+    ],
+    buffers: [{byteLength: bin.byteLength}],
+  };
+
+  const model = await importGlbFromJsonAndBin(gltf, bin);
+  const goldMat = model.GetMaterial(0);
+  assert.equal(goldMat.metalness, 1.0, '省略 metallicFactor 时 glTF 2.0 规范默认应为 1.0');
+  assert.ok(Math.abs(goldMat.roughness - 0.2) < 1e-6);
+
+  const glassMat = model.GetMaterial(1);
+  assert.equal(glassMat.metalness, 0.0);
+  assert.ok(Math.abs(glassMat.roughness - 0.35) < 1e-6);
+  assert.ok(Math.abs(glassMat.clearcoat - 0.9) < 1e-6);
+  assert.ok(Math.abs(glassMat.clearcoatRoughness - 0.05) < 1e-6);
+  assert.ok(Math.abs(glassMat.transmission - 1.0) < 1e-6);
+  assert.ok(Math.abs(glassMat.ior - 1.45) < 1e-6);
+
+  // 在无 createImageBitmap 的纯 Node 环境下使用 ThreeMaterialHandler 验证材质映射与着色模式识别
+  const dummyState = {OnTextureNeeded() {}, OnTextureLoaded() {}, OnModelLoaded() {}};
+  const handler = new ThreeMaterialHandler(
+    model,
+    dummyState,
+    new ModelToThreeConversionParams(),
+    new ModelToThreeConversionOutput(),
+  );
+  // 绕过无 DOM 的 TextureLoader 异步加载，仅验证材质创建与属性映射
+  handler.LoadFaceTexture = (_mat, tex, onLoaded) => {
+    if (tex && tex.IsValid()) onLoaded(new THREE.Texture());
+  };
+  const threeGlass = handler.GetThreeMaterial(1, MaterialGeometryType.Face, true);
+  assert.equal(threeGlass.type, 'MeshPhysicalMaterial');
+  assert.equal(threeGlass.metalness, 0.0, '加载 metallicRoughnessTexture 时不得覆盖 metallicFactor=0');
+  assert.ok(Math.abs(threeGlass.roughness - 0.35) < 1e-6, '加载 metallicRoughnessTexture 时不得覆盖 roughnessFactor');
+  assert.ok(Math.abs(threeGlass.transmission - 1.0) < 1e-6);
+  assert.ok(Math.abs(threeGlass.clearcoat - 0.9) < 1e-6);
+  assert.ok(Math.abs(threeGlass.ior - 1.45) < 1e-6);
+
+  const testMesh = new THREE.Mesh(new THREE.BufferGeometry(), threeGlass);
+  assert.equal(GetShadingTypeOfObject(testMesh), ShadingType.Physical, 'GetShadingTypeOfObject 必须识别 MeshPhysicalMaterial');
+});
+
+test('KHR_materials_pbrSpecularGlossiness 按物理公式转换为 PhysicalMaterial 且保留法线/自发光/AO 顶层属性', async () => {
+  // 1. 纯金属金色（diffuse=0, specular=[0.85, 0.65, 0.2], glossiness=0.8）
+  const metalConv = ConvertSpecGlossFactorsToMetalRough([0, 0, 0, 1], [0.85, 0.65, 0.2], 0.8);
+  assert.ok(metalConv.metalness > 0.95, `金属 SpecGloss 的 metalness 应接近 1，实测 ${metalConv.metalness}`);
+  assert.ok(Math.abs(metalConv.roughness - 0.2) < 1e-6);
+  assert.ok(metalConv.baseColor[0] > 0.8 && metalConv.baseColor[1] > 0.6 && metalConv.baseColor[2] > 0.15);
+
+  // 2. 纯非金属电介质（diffuse=[0.6, 0.1, 0.1], specular=[0.02, 0.02, 0.02], glossiness=0.25）
+  const dielConv = ConvertSpecGlossFactorsToMetalRough([0.6, 0.1, 0.1, 1], [0.02, 0.02, 0.02], 0.25);
+  assert.equal(dielConv.metalness, 0.0);
+  assert.ok(Math.abs(dielConv.roughness - 0.75) < 1e-6);
+
+  // 3. GLB 导入验证保留顶层 normalMap/aoMap/emissiveMap/doubleSided 且记录 specGlossParams
+  const pos = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+  const uv = new Float32Array([0, 0, 1, 0, 0, 1]);
+  const png1x1 = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    'base64',
+  );
+  const bin = new Uint8Array(pos.byteLength + uv.byteLength + png1x1.byteLength);
+  bin.set(new Uint8Array(pos.buffer), 0);
+  bin.set(new Uint8Array(uv.buffer), pos.byteLength);
+  bin.set(png1x1, pos.byteLength + uv.byteLength);
+
+  const gltf = {
+    asset: {version: '2.0'},
+    extensionsUsed: ['KHR_materials_pbrSpecularGlossiness'],
+    extensionsRequired: ['KHR_materials_pbrSpecularGlossiness'],
+    scenes: [{nodes: [0]}],
+    nodes: [{mesh: 0}],
+    meshes: [{primitives: [{attributes: {POSITION: 0, TEXCOORD_0: 1}, material: 0}]}],
+    images: [{bufferView: 2, mimeType: 'image/png'}],
+    textures: [{source: 0}],
+    materials: [
+      {
+        name: 'BottleSpecGloss',
+        doubleSided: false,
+        normalTexture: {index: 0, scale: 0.8},
+        occlusionTexture: {index: 0, strength: 0.7},
+        emissiveFactor: [0.5, 0.5, 0.5],
+        emissiveTexture: {index: 0},
+        extensions: {
+          KHR_materials_pbrSpecularGlossiness: {
+            diffuseTexture: {index: 0},
+            specularGlossinessTexture: {index: 0},
+          },
+        },
+      },
+    ],
+    accessors: [
+      {bufferView: 0, componentType: 5126, count: 3, type: 'VEC3'},
+      {bufferView: 1, componentType: 5126, count: 3, type: 'VEC2'},
+    ],
+    bufferViews: [
+      {buffer: 0, byteOffset: 0, byteLength: pos.byteLength},
+      {buffer: 0, byteOffset: pos.byteLength, byteLength: uv.byteLength},
+      {buffer: 0, byteOffset: pos.byteLength + uv.byteLength, byteLength: png1x1.byteLength},
+    ],
+    buffers: [{byteLength: bin.byteLength}],
+  };
+
+  const model = await importGlbFromJsonAndBin(gltf, bin);
+  const mat = model.GetMaterial(0);
+  assert.equal(mat.type, MaterialType.Physical, 'SpecGloss 材质应转为 PhysicalMaterial 避免在 PBR 场景被丢弃');
+  assert.equal(mat.doubleSided, false);
+  assert.ok(mat.normalMap && Math.abs(mat.normalScale - 0.8) < 1e-6);
+  assert.ok(mat.aoMap && Math.abs(mat.aoMapIntensity - 0.7) < 1e-6);
+  assert.ok(mat.emissiveMap);
+  assert.ok(mat.specGlossParams && mat.specGlossParams.specularGlossinessMap);
+});
+
+test('ImporterGltf 导入顶点 TANGENT 与 normalScale，无切线网格对 flipY=false 法线贴图自动反转 normalScale.y', async () => {
+  const pos = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+  const norm = new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]);
+  const tan = new Float32Array([1, 0, 0, -1, 1, 0, 0, -1, 1, 0, 0, -1]);
+  const uv = new Float32Array([0, 0, 1, 0, 0, 1]);
+  const png1x1 = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    'base64',
+  );
+  const bin = new Uint8Array(pos.byteLength + norm.byteLength + tan.byteLength + uv.byteLength + png1x1.byteLength);
+  let off = 0;
+  const push = a => {
+    const s = off;
+    bin.set(new Uint8Array(a.buffer, a.byteOffset, a.byteLength), off);
+    off += a.byteLength;
+    return s;
+  };
+  const pOff = push(pos);
+  const nOff = push(norm);
+  const tOff = push(tan);
+  const uOff = push(uv);
+  const imgOff = push(png1x1);
+
+  const gltf = {
+    asset: {version: '2.0'},
+    scenes: [{nodes: [0, 1]}],
+    nodes: [{mesh: 0}, {mesh: 1}],
+    meshes: [
+      {primitives: [{attributes: {POSITION: 0, NORMAL: 1, TANGENT: 2, TEXCOORD_0: 3}, material: 0}]},
+      {primitives: [{attributes: {POSITION: 0, NORMAL: 1, TEXCOORD_0: 3}, material: 0}]},
+    ],
+    images: [{bufferView: 4, mimeType: 'image/png'}],
+    textures: [{source: 0}],
+    materials: [{normalTexture: {index: 0, scale: 1.5}}],
+    accessors: [
+      {bufferView: 0, componentType: 5126, count: 3, type: 'VEC3'},
+      {bufferView: 1, componentType: 5126, count: 3, type: 'VEC3'},
+      {bufferView: 2, componentType: 5126, count: 3, type: 'VEC4'},
+      {bufferView: 3, componentType: 5126, count: 3, type: 'VEC2'},
+    ],
+    bufferViews: [
+      {buffer: 0, byteOffset: pOff, byteLength: pos.byteLength},
+      {buffer: 0, byteOffset: nOff, byteLength: norm.byteLength},
+      {buffer: 0, byteOffset: tOff, byteLength: tan.byteLength},
+      {buffer: 0, byteOffset: uOff, byteLength: uv.byteLength},
+      {buffer: 0, byteOffset: imgOff, byteLength: png1x1.byteLength},
+    ],
+    buffers: [{byteLength: bin.byteLength}],
+  };
+
+  const model = await importGlbFromJsonAndBin(gltf, bin);
+  const mWithTan = model.GetMesh(0);
+  const mNoTan = model.GetMesh(1);
+  assert.equal(mWithTan.TangentCount(), 3);
+  assert.equal(mWithTan.GetTangent(0).w, -1, '应完整保留切线手性分量 w=-1');
+  assert.equal(mNoTan.TangentCount(), 0);
+
+  const dummyState = {OnTextureNeeded() {}, OnTextureLoaded() {}, OnModelLoaded() {}};
+  const handler = new ThreeMaterialHandler(
+    model,
+    dummyState,
+    new ModelToThreeConversionParams(),
+    new ModelToThreeConversionOutput(),
+  );
+  handler.LoadFaceTexture = (_mat, tex, onLoaded) => {
+    if (tex && tex.IsValid()) onLoaded(new THREE.Texture());
+  };
+  const matWithTan = handler.GetThreeMaterial(0, MaterialGeometryType.Face, true);
+  const matNoTan = handler.GetThreeMaterial(0, MaterialGeometryType.Face, false);
+  assert.notEqual(matWithTan, matNoTan, '同材质共享于有/无切线网格时应分别维护 normalScale.y 符号');
+  assert.ok(Math.abs(matWithTan.normalScale.x - 1.5) < 1e-6 && Math.abs(matWithTan.normalScale.y - 1.5) < 1e-6);
+  assert.ok(Math.abs(matNoTan.normalScale.x - 1.5) < 1e-6 && Math.abs(matNoTan.normalScale.y + 1.5) < 1e-6);
+});
+
+test('ImporterGltf 按 glTF 2.0 规范静态求值骨骼蒙皮（JOINTS_0/WEIGHTS_0/inverseBindMatrices）并忽略蒙皮节点自身变换', async () => {
+  // 顶点初始在 (0,0,0), (1,0,0), (0,1,0)；关节 0 的世界矩阵为平移 (10,20,30)，IBM 为平移 (-1,0,0)
+  // 因此 jointWorld * IBM = 平移 (9,20,30)。同时故意在蒙皮网格节点上加 translation=[999,0,0] 验证其被规范忽略！
+  const pos = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+  const norm = new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]);
+  const joints = new Uint16Array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+  const weights = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+  const ibm = new Float32Array([
+    1, 0, 0, 0,
+    0, 1, 0, 0,
+    0, 0, 1, 0,
+    -1, 0, 0, 1,
+  ]);
+
+  const bin = new Uint8Array(pos.byteLength + norm.byteLength + joints.byteLength + weights.byteLength + ibm.byteLength);
+  let off = 0;
+  const push = a => {
+    const s = off;
+    bin.set(new Uint8Array(a.buffer, a.byteOffset, a.byteLength), off);
+    off += a.byteLength;
+    return s;
+  };
+  const pOff = push(pos);
+  const nOff = push(norm);
+  const jOff = push(joints);
+  const wOff = push(weights);
+  const iOff = push(ibm);
+
+  const gltf = {
+    asset: {version: '2.0'},
+    scenes: [{nodes: [0, 1]}],
+    nodes: [
+      {name: 'SkinnedMeshNode', mesh: 0, skin: 0, translation: [999, 0, 0]},
+      {name: 'JointRoot', translation: [10, 20, 30]},
+    ],
+    skins: [{joints: [1], inverseBindMatrices: 4}],
+    meshes: [
+      {
+        primitives: [
+          {attributes: {POSITION: 0, NORMAL: 1, JOINTS_0: 2, WEIGHTS_0: 3}},
+        ],
+      },
+    ],
+    accessors: [
+      {bufferView: 0, componentType: 5126, count: 3, type: 'VEC3'},
+      {bufferView: 1, componentType: 5126, count: 3, type: 'VEC3'},
+      {bufferView: 2, componentType: 5123, count: 3, type: 'VEC4'},
+      {bufferView: 3, componentType: 5126, count: 3, type: 'VEC4'},
+      {bufferView: 4, componentType: 5126, count: 1, type: 'MAT4'},
+    ],
+    bufferViews: [
+      {buffer: 0, byteOffset: pOff, byteLength: pos.byteLength},
+      {buffer: 0, byteOffset: nOff, byteLength: norm.byteLength},
+      {buffer: 0, byteOffset: jOff, byteLength: joints.byteLength},
+      {buffer: 0, byteOffset: wOff, byteLength: weights.byteLength},
+      {buffer: 0, byteOffset: iOff, byteLength: ibm.byteLength},
+    ],
+    buffers: [{byteLength: bin.byteLength}],
+  };
+
+  const model = await importGlbFromJsonAndBin(gltf, bin);
+  assert.equal(model.MeshInstanceCount(), 1);
+  const threeObj = await new Promise(resolve => {
+    ConvertModelToThreeObject(model, new ModelToThreeConversionParams(), new ModelToThreeConversionOutput(), {
+      onTextureLoaded: () => {},
+      onModelLoaded: obj => resolve(obj),
+    });
+  });
+  threeObj.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(threeObj);
+  // 原 [0..1, 0..1, 0] 经 jointWorld(10,20,30) * IBM(-1,0,0) = (9,20,30) 后应落在 [9..10, 20..21, 30]
+  assert.ok(Math.abs(box.min.x - 9) < 1e-4 && Math.abs(box.max.x - 10) < 1e-4, `期望 x∈[9,10]，实测 [${box.min.x}, ${box.max.x}]`);
+  assert.ok(Math.abs(box.min.y - 20) < 1e-4 && Math.abs(box.max.y - 21) < 1e-4);
+  assert.ok(Math.abs(box.min.z - 30) < 1e-4);
 });

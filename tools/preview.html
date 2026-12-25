@@ -1,0 +1,632 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>3dViewer 本地模型预览与权威基准对照工作台</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+      background: #0f172a;
+      color: #e2e8f0;
+    }
+    .layout {
+      display: flex;
+      width: 100%;
+      height: 100%;
+    }
+    .sidebar {
+      width: 264px;
+      min-width: 220px;
+      background: #111827;
+      border-right: 1px solid #1f2937;
+      display: flex;
+      flex-direction: column;
+      flex-shrink: 0;
+    }
+    .sidebar-header {
+      padding: 12px;
+      border-bottom: 1px solid #1f2937;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .title-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .title {
+      font-size: 14px;
+      font-weight: 600;
+      color: #f8fafc;
+    }
+    .btn {
+      background: #2563eb;
+      color: #fff;
+      border: none;
+      border-radius: 6px;
+      padding: 5px 9px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .btn:hover { background: #1d4ed8; }
+    .btn.secondary {
+      background: #1e293b;
+      color: #cbd5e1;
+      border: 1px solid #334155;
+    }
+    .btn.secondary:hover { background: #334155; color: #fff; }
+    .btn.secondary.active {
+      background: #2563eb;
+      color: #fff;
+      border-color: #2563eb;
+    }
+    .search {
+      width: 100%;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid #334155;
+      background: #0f172a;
+      color: #f8fafc;
+      font-size: 12px;
+      outline: none;
+    }
+    .search:focus { border-color: #3b82f6; }
+    .hint {
+      font-size: 11px;
+      color: #94a3b8;
+      line-height: 1.4;
+    }
+    .list {
+      flex: 1;
+      overflow-y: auto;
+      padding: 6px;
+    }
+    .group-title {
+      font-size: 11px;
+      font-weight: 600;
+      color: #94a3b8;
+      padding: 8px 6px 4px;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+    .item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 8px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 12px;
+      color: #cbd5e1;
+      gap: 6px;
+    }
+    .item:hover { background: #1e293b; color: #fff; }
+    .item.active { background: #1d4ed8; color: #fff; }
+    .ref-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #334155;
+      flex-shrink: 0;
+    }
+    .ref-dot.ready { background: #22c55e; }
+    .item-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1;
+    }
+    .item-ext {
+      font-size: 10px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: #1e293b;
+      color: #94a3b8;
+      flex-shrink: 0;
+    }
+    .item.active .item-ext { background: rgba(255,255,255,0.2); color: #fff; }
+    .stage {
+      flex: 1;
+      position: relative;
+      background: #0f172a;
+      min-width: 300px;
+    }
+    iframe {
+      width: 100%;
+      height: 100%;
+      border: none;
+      display: block;
+    }
+    .ref-pane {
+      width: 440px;
+      min-width: 340px;
+      max-width: 48vw;
+      background: #111827;
+      border-left: 1px solid #1f2937;
+      display: flex;
+      flex-direction: column;
+      flex-shrink: 0;
+    }
+    .ref-pane.collapsed { display: none; }
+    .ref-header {
+      padding: 10px 12px;
+      border-bottom: 1px solid #1f2937;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .ref-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .ref-badge {
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: #1e293b;
+      color: #38bdf8;
+      border: 1px solid #334155;
+    }
+    .ref-controls {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .tab-group {
+      display: flex;
+      gap: 4px;
+    }
+    .ref-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .ref-empty {
+      margin: auto;
+      text-align: center;
+      color: #64748b;
+      font-size: 13px;
+      padding: 24px;
+      line-height: 1.6;
+    }
+    .ref-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+    }
+    .ref-grid.single {
+      grid-template-columns: 1fr;
+    }
+    .ref-card {
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 8px;
+      overflow: hidden;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+    }
+    .ref-card:hover { border-color: #60a5fa; }
+    .ref-card.selected { border-color: #3b82f6; box-shadow: 0 0 0 1px #3b82f6; }
+    .ref-card-label {
+      padding: 5px 8px;
+      font-size: 11px;
+      font-weight: 600;
+      color: #cbd5e1;
+      background: #0f172a;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .ref-card img {
+      width: 100%;
+      aspect-ratio: 1 / 1;
+      object-fit: contain;
+      display: block;
+      background: #1e293b;
+    }
+    .drop-overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.82);
+      border: 3px dashed #3b82f6;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 9999;
+      pointer-events: none;
+      font-size: 18px;
+      font-weight: 600;
+      color: #93c5fd;
+    }
+    .drop-overlay.visible { display: flex; }
+    .status {
+      padding: 6px 12px;
+      font-size: 11px;
+      color: #94a3b8;
+      border-top: 1px solid #1f2937;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .status.error { color: #f87171; }
+  </style>
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <div class="title-row">
+          <span class="title">本地模型预览</span>
+          <div style="display:flex;gap:4px;">
+            <button class="btn secondary active" id="toggleRefBtn" type="button" title="展开/折叠右侧权威基准对照">对照</button>
+            <button class="btn" id="pickBtn" type="button">打开文件</button>
+          </div>
+          <input id="fileInput" type="file" multiple hidden>
+        </div>
+        <input class="search" id="searchInput" type="search" placeholder="搜索文件名（如 glb / Helmet / ClearCoat）...">
+        <div class="hint">绿点表示已有权威基准图；可直接拖入本地模型到窗口任意位置</div>
+      </div>
+      <div class="list" id="sampleList"></div>
+      <div class="status" id="statusBar">正在初始化查看器...</div>
+    </aside>
+
+    <main class="stage">
+      <iframe id="viewerFrame" src="/3d/website/index.html"></iframe>
+    </main>
+
+    <aside class="ref-pane" id="refPane">
+      <div class="ref-header">
+        <div class="ref-meta">
+          <span class="title">权威标准基准对照</span>
+          <span class="ref-badge" id="refEngineBadge">未选择模型</span>
+        </div>
+        <div class="ref-controls">
+          <div class="tab-group" id="viewTabs">
+            <button class="btn secondary active" data-view="all" type="button">四视角</button>
+            <button class="btn secondary" data-view="iso" type="button">等轴测</button>
+            <button class="btn secondary" data-view="front" type="button">正视</button>
+            <button class="btn secondary" data-view="right" type="button">右视</button>
+            <button class="btn secondary" data-view="top" type="button">俯视</button>
+          </div>
+          <div class="tab-group" id="channelTabs">
+            <button class="btn secondary active" data-channel="shaded" type="button">着色</button>
+            <button class="btn secondary" data-channel="unlit" type="button">无光照</button>
+          </div>
+        </div>
+      </div>
+      <div class="ref-body" id="refBody">
+        <div class="ref-empty">选择左侧模型或拖入本地文件后，<br>此处自动展示对应的权威参照软件正交四视角基准图。</div>
+      </div>
+    </aside>
+  </div>
+  <div class="drop-overlay" id="dropOverlay">释放鼠标以在 3dViewer 中打开模型</div>
+
+  <script>
+    const frame = document.getElementById('viewerFrame');
+    const listEl = document.getElementById('sampleList');
+    const searchEl = document.getElementById('searchInput');
+    const statusEl = document.getElementById('statusBar');
+    const overlayEl = document.getElementById('dropOverlay');
+    const fileInput = document.getElementById('fileInput');
+    const pickBtn = document.getElementById('pickBtn');
+    const toggleRefBtn = document.getElementById('toggleRefBtn');
+    const refPane = document.getElementById('refPane');
+    const refEngineBadge = document.getElementById('refEngineBadge');
+    const refBody = document.getElementById('refBody');
+    const viewTabs = document.getElementById('viewTabs');
+    const channelTabs = document.getElementById('channelTabs');
+
+    const VIEW_LABELS = {
+      iso: '等轴测 (iso)',
+      front: '正视 (front)',
+      right: '右视 (right)',
+      top: '俯视 (top)',
+    };
+
+    let allSamples = [];
+    let activeRelPath = null;
+    let viewerReadyPromise = null;
+    let dragCounter = 0;
+    let currentRef = null;
+    let selectedView = 'all';
+    let selectedChannel = 'shaded';
+
+    function setStatus(text, isError = false) {
+      statusEl.textContent = text;
+      statusEl.classList.toggle('error', isError);
+    }
+
+    function waitForViewer() {
+      if (viewerReadyPromise) return viewerReadyPromise;
+      viewerReadyPromise = new Promise(resolve => {
+        const check = () => {
+          try {
+            if (frame.contentWindow && frame.contentWindow.modelViewer) {
+              bindIframeDrop(frame.contentWindow);
+              resolve(frame.contentWindow.modelViewer);
+              return;
+            }
+          } catch {}
+          setTimeout(check, 50);
+        };
+        check();
+      });
+      return viewerReadyPromise;
+    }
+
+    function bindDropEvents(win) {
+      win.addEventListener('dragenter', e => {
+        if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
+        e.preventDefault();
+        dragCounter++;
+        overlayEl.classList.add('visible');
+      }, true);
+
+      win.addEventListener('dragover', e => {
+        if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'copy';
+      }, true);
+
+      win.addEventListener('dragleave', e => {
+        if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
+        e.preventDefault();
+        dragCounter = Math.max(0, dragCounter - 1);
+        if (dragCounter === 0) overlayEl.classList.remove('visible');
+      }, true);
+
+      win.addEventListener('drop', async e => {
+        e.preventDefault();
+        e.stopPropagation();
+        dragCounter = 0;
+        overlayEl.classList.remove('visible');
+        const files = Array.from(e.dataTransfer?.files || []);
+        if (files.length > 0) {
+          await openLocalFiles(files);
+        }
+      }, true);
+    }
+
+    function bindIframeDrop(iframeWin) {
+      if (iframeWin.__swzPreviewDropBound) return;
+      iframeWin.__swzPreviewDropBound = true;
+      bindDropEvents(iframeWin);
+    }
+
+    bindDropEvents(window);
+
+    async function sha256Hex(file) {
+      const buf = await file.arrayBuffer();
+      const digest = await crypto.subtle.digest('SHA-256', buf);
+      return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
+    }
+
+    async function loadReferenceForSha(sha) {
+      currentRef = null;
+      refEngineBadge.textContent = '查询基准中...';
+      if (!sha) {
+        renderReference();
+        return;
+      }
+      try {
+        const res = await fetch('/api/reference?sha=' + encodeURIComponent(sha));
+        if (res.ok) {
+          const data = await res.json();
+          if (data.found && data.reference) {
+            currentRef = data.reference;
+          }
+        }
+      } catch {}
+      renderReference();
+    }
+
+    function renderReference() {
+      const tier = currentRef?.primary || currentRef?.alternate || null;
+      if (!tier) {
+        refEngineBadge.textContent = '暂无基准图';
+        refBody.innerHTML = '<div class="ref-empty">当前模型尚未在本地基准库中采集权威参照图。<br>（列表带绿点的模型均已采集 Blender 4.2 / eDrawings / FreeCAD / F3D 基准）</div>';
+        return;
+      }
+
+      refEngineBadge.textContent = tier.engine + (tier.build ? ` (${tier.build.split(' ')[0]})` : '');
+      const frames = selectedView === 'all'
+        ? tier.frames
+        : tier.frames.filter(f => f.view === selectedView);
+
+      const grid = document.createElement('div');
+      grid.className = 'ref-grid' + (selectedView !== 'all' ? ' single' : '');
+
+      for (const f of frames) {
+        const useUnlit = selectedChannel === 'unlit' && Boolean(f.unlitUrl);
+        const imgUrl = useUnlit ? f.unlitUrl : f.url;
+        const card = document.createElement('div');
+        card.className = 'ref-card' + (selectedView === f.view ? ' selected' : '');
+        card.title = selectedView === 'all' ? '点击放大此视角' : '点击返回四视角全览';
+
+        const label = document.createElement('div');
+        label.className = 'ref-card-label';
+        const modeTag = selectedChannel === 'unlit'
+          ? (f.unlitUrl ? '无光照本征色' : '无光照不可用，显示着色')
+          : '正交着色';
+        label.innerHTML = `<span>${VIEW_LABELS[f.view] || f.view}</span><span style="color:#94a3b8;font-weight:400;">${modeTag}</span>`;
+
+        const img = document.createElement('img');
+        img.src = imgUrl;
+        img.alt = `${tier.engine} ${f.view}`;
+
+        card.appendChild(label);
+        card.appendChild(img);
+        card.addEventListener('click', () => {
+          selectedView = selectedView === 'all' ? f.view : 'all';
+          syncTabButtons();
+          renderReference();
+        });
+        grid.appendChild(card);
+      }
+
+      refBody.innerHTML = '';
+      refBody.appendChild(grid);
+    }
+
+    function syncTabButtons() {
+      for (const btn of viewTabs.querySelectorAll('button')) {
+        btn.classList.toggle('active', btn.dataset.view === selectedView);
+      }
+      for (const btn of channelTabs.querySelectorAll('button')) {
+        btn.classList.toggle('active', btn.dataset.channel === selectedChannel);
+      }
+    }
+
+    viewTabs.addEventListener('click', e => {
+      const btn = e.target.closest('button[data-view]');
+      if (!btn) return;
+      selectedView = btn.dataset.view;
+      syncTabButtons();
+      renderReference();
+    });
+
+    channelTabs.addEventListener('click', e => {
+      const btn = e.target.closest('button[data-channel]');
+      if (!btn) return;
+      selectedChannel = btn.dataset.channel;
+      syncTabButtons();
+      renderReference();
+    });
+
+    toggleRefBtn.addEventListener('click', () => {
+      const collapsed = refPane.classList.toggle('collapsed');
+      toggleRefBtn.classList.toggle('active', !collapsed);
+    });
+
+    const MODEL_EXTS = new Set([
+      'glb', 'gltf', 'stp', 'step', 'igs', 'iges', 'sldprt', 'fcstd', 'brep', 'brp',
+      'ifc', 'obj', 'fbx', 'dae', 'stl', 'ply', 'bim', 'off', '3mf', 'amf', '3ds', 'wrl'
+    ]);
+
+    async function openLocalFiles(files) {
+      if (!files.length) return;
+      const main = files.find(f => MODEL_EXTS.has((f.name.split('.').pop() || '').toLowerCase())) || files[0];
+      const extras = files.filter(f => f !== main);
+      activeRelPath = null;
+      renderList();
+      setStatus(`正在加载 ${main.name}...`);
+      sha256Hex(main).then(loadReferenceForSha).catch(() => loadReferenceForSha(null));
+      try {
+        const mv = await waitForViewer();
+        await mv.openFile(main, main.name, { extraFiles: extras });
+        setStatus(`已打开本地文件：${main.name}`);
+      } catch (err) {
+        setStatus(`打开失败：${err.message || err}`, true);
+      }
+    }
+
+    async function openSample(sample) {
+      activeRelPath = sample.relPath;
+      location.hash = 'file=' + encodeURIComponent(sample.relPath);
+      renderList();
+      setStatus(`正在加载 ${sample.name}...`);
+      loadReferenceForSha(sample.sha256);
+      try {
+        const resp = await fetch('/api/sample-file?path=' + encodeURIComponent(sample.relPath));
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const blob = await resp.blob();
+        const file = new File([blob], sample.name);
+        const extraFiles = [];
+        for (const comp of sample.companions || []) {
+          const cr = await fetch('/api/sample-file?path=' + encodeURIComponent(comp.relPath));
+          if (cr.ok) {
+            extraFiles.push(new File([await cr.blob()], comp.name));
+          }
+        }
+        const mv = await waitForViewer();
+        await mv.openFile(file, sample.name, { extraFiles });
+        setStatus(`已加载：${sample.relPath} (${(sample.size / 1024).toFixed(1)} KB)`);
+      } catch (err) {
+        setStatus(`加载失败：${err.message || err}`, true);
+      }
+    }
+
+    function renderList() {
+      const q = searchEl.value.trim().toLowerCase();
+      const filtered = q
+        ? allSamples.filter(s => s.relPath.toLowerCase().includes(q))
+        : allSamples;
+
+      const groups = new Map();
+      for (const s of filtered) {
+        const list = groups.get(s.group) || [];
+        list.push(s);
+        groups.set(s.group, list);
+      }
+
+      listEl.innerHTML = '';
+      for (const [group, items] of groups.entries()) {
+        const gt = document.createElement('div');
+        gt.className = 'group-title';
+        gt.textContent = `${group} (${items.length})`;
+        listEl.appendChild(gt);
+
+        for (const s of items) {
+          const el = document.createElement('div');
+          el.className = 'item' + (s.relPath === activeRelPath ? ' active' : '');
+          el.title = s.relPath + (s.hasRef ? '（已采集权威基准图）' : '（暂无基准图）');
+          el.innerHTML = `<span class="ref-dot${s.hasRef ? ' ready' : ''}"></span><span class="item-name"></span><span class="item-ext"></span>`;
+          el.querySelector('.item-name').textContent = s.name;
+          el.querySelector('.item-ext').textContent = s.ext;
+          el.addEventListener('click', () => openSample(s));
+          listEl.appendChild(el);
+        }
+      }
+      if (!filtered.length) {
+        listEl.innerHTML = '<div class="group-title">无匹配模型，可直接拖入本地文件预览</div>';
+      }
+    }
+
+    pickBtn.addEventListener('click', () => fileInput.click());
+    fileInput.addEventListener('change', async () => {
+      const files = Array.from(fileInput.files || []);
+      fileInput.value = '';
+      await openLocalFiles(files);
+    });
+    searchEl.addEventListener('input', renderList);
+
+    async function init() {
+      await waitForViewer();
+      setStatus('查看器就绪，点击左侧模型或拖入文件开始对照');
+      try {
+        const res = await fetch('/api/samples');
+        if (res.ok) {
+          const data = await res.json();
+          allSamples = data.samples || [];
+          renderList();
+          const hashMatch = /^#file=(.+)$/.exec(location.hash);
+          if (hashMatch) {
+            const target = decodeURIComponent(hashMatch[1]);
+            const found = allSamples.find(s => s.relPath === target);
+            if (found) await openSample(found);
+          }
+        }
+      } catch {}
+    }
+
+    init();
+  </script>
+</body>
+</html>

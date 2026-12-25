@@ -62,7 +62,7 @@ export function GetShadingTypeOfObject (mainObject)
                 if (material.type === 'MeshPhongMaterial') {
                     shadingType = ShadingType.Phong;
                     return false;
-                } else if (material.type === 'MeshStandardMaterial') {
+                } else if (material.type === 'MeshStandardMaterial' || material.type === 'MeshPhysicalMaterial') {
                     shadingType = ShadingType.Physical;
                     return false;
                 } else if (material.type === 'MeshBasicMaterial') {

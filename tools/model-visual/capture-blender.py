@@ -248,7 +248,13 @@ def load_model(filepath, ext):
     ident = Matrix.Identity(4)
 
     if ext in ("glb", "gltf"):
-        bpy.ops.import_scene.gltf(filepath=filepath)
+        bpy.ops.import_scene.gltf(filepath=filepath, disable_bone_shape=True)
+        # 静态三维模型基准对比以 glTF 初始节点/骨骼静态姿态为准，清除 Blender 自动绑定的第 1 帧动画覆盖
+        for obj in list(bpy.context.scene.objects):
+            if obj.animation_data and obj.animation_data.action:
+                obj.animation_data_clear()
+                if obj.type == "ARMATURE":
+                    obj.data.pose_position = "REST"
         return y_up_to_file, "Y"
     if ext == "obj":
         bpy.ops.wm.obj_import(filepath=filepath, forward_axis="Y", up_axis="Z")
@@ -392,7 +398,10 @@ def process_job(job):
     file_to_bl = bl_to_file.inverted()
     bpy.context.view_layer.update()
 
-    meshes = [o for o in bpy.context.scene.objects if o.type == "MESH" and len(o.data.vertices) > 0]
+    meshes = [
+        o for o in bpy.context.scene.objects
+        if o.type == "MESH" and not o.hide_render and len(o.data.vertices) > 0
+    ]
     if not meshes:
         raise RuntimeError("Blender 导入后未发现非空三角网格")
 
@@ -531,15 +540,30 @@ def process_job(job):
             "orthoScale": cam_data.ortho_scale,
         })
 
+    # 检查材质是否存在 Specular Tint 贴图（如 KHR_materials_pbrSpecularGlossiness），该类材质金属反照率编码在 Specular Tint 中，仅直连 Base Color 无法代表无光照本征色
+    has_specular_tint_map = False
+    for obj in meshes:
+        for slot in obj.material_slots:
+            mat = slot.material
+            if not mat or not mat.use_nodes:
+                continue
+            bsdf = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+            if bsdf and "Specular Tint" in bsdf.inputs and bsdf.inputs["Specular Tint"].is_linked:
+                has_specular_tint_map = True
+                break
+        if has_specular_tint_map:
+            break
+
     # 第二遍导出纯无光照本征色通道 (<view>.unlit.png)
-    wbg.inputs[1].default_value = 0.0
-    key_light.energy = 0.0
-    switch_materials_unlit(meshes)
-    for spec in view_specs:
-        cam_data.ortho_scale = spec["orthoScale"]
-        cam_obj.matrix_world = spec["pose"]
-        scene.render.filepath = os.path.join(out_dir, f"{spec['view']}.unlit.png")
-        bpy.ops.render.render(write_still=True)
+    if not has_specular_tint_map:
+        wbg.inputs[1].default_value = 0.0
+        key_light.energy = 0.0
+        switch_materials_unlit(meshes)
+        for spec in view_specs:
+            cam_data.ortho_scale = spec["orthoScale"]
+            cam_obj.matrix_world = spec["pose"]
+            scene.render.filepath = os.path.join(out_dir, f"{spec['view']}.unlit.png")
+            bpy.ops.render.render(write_still=True)
 
     frames = []
     for spec in view_specs:
@@ -552,7 +576,7 @@ def process_job(job):
             "normal": spec["normal"],
             "unit": spec["unit"],
             "planarEdgeOn": spec["planarEdgeOn"],
-            "hasUnlit": True,
+            "hasUnlit": not has_specular_tint_map,
         })
 
     meta = {

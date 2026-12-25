@@ -327,3 +327,264 @@ test('glTF alphaMode=OPAQUE 保留 RGBA 贴图中 alpha=0 处的原始 RGB 像�
   expect(shot.data[rightIdx + 2]).toBeGreaterThan(200);
   expect(shot.data[rightIdx]).toBeLessThan(30);
 });
+
+test('glTF SpecGloss 金属贴图正确转换不发黑，且 KHR_materials_transmission 透射后方红色背景', async ({page}) => {
+  await page.setViewportSize({width: 256, height: 256});
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => Boolean(window.modelViewer && window.modelViewerTest));
+
+  const {PNG} = await import('pngjs');
+  const makeSolidPngB64 = (r, g, b, a) => {
+    const img = new PNG({width: 4, height: 4});
+    for (let i = 0; i < img.data.length; i += 4) {
+      img.data[i] = r;
+      img.data[i + 1] = g;
+      img.data[i + 2] = b;
+      img.data[i + 3] = a;
+    }
+    return PNG.sync.write(img).toString('base64');
+  };
+  const blackDiffB64 = makeSolidPngB64(0, 0, 0, 255);
+  const goldSpecGlossB64 = makeSolidPngB64(235, 210, 80, 180);
+  const mrWhiteB64 = makeSolidPngB64(255, 255, 255, 255);
+
+  await page.evaluate(
+    async ({diffB64, sgB64, mrB64}) => {
+      const quadPos = new Float32Array([-0.4, -0.4, 0, 0.4, -0.4, 0, 0.4, 0.4, 0, -0.4, 0.4, 0]);
+      const quadNorm = new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1]);
+      const quadUv = new Float32Array([0, 1, 1, 1, 1, 0, 0, 0]);
+      const quadIdx = new Uint16Array([0, 1, 2, 0, 2, 3]);
+      const bin = new Uint8Array(quadPos.byteLength + quadNorm.byteLength + quadUv.byteLength + quadIdx.byteLength);
+      let off = 0;
+      const put = a => {
+        const s = off;
+        bin.set(new Uint8Array(a.buffer), off);
+        off += a.byteLength;
+        return s;
+      };
+      const pOff = put(quadPos);
+      const nOff = put(quadNorm);
+      const uOff = put(quadUv);
+      const iOff = put(quadIdx);
+      const binB64 = btoa(String.fromCharCode(...bin));
+
+      const gltf = {
+        asset: {version: '2.0'},
+        extensionsUsed: ['KHR_materials_pbrSpecularGlossiness', 'KHR_materials_transmission', 'KHR_materials_unlit'],
+        scenes: [{nodes: [0, 1, 2]}],
+        nodes: [
+          // 左侧：纯金属 SpecGloss 方块（diffuse=黑, specular=亮金）；若未转换则渲染为全黑
+          {mesh: 0, translation: [-0.6, 0, 0]},
+          // 右侧后层：亮红背景板
+          {mesh: 1, translation: [0.6, 0, -0.3]},
+          // 右侧前层：transmissionFactor=1 且 metallicFactor=0 + metallicRoughnessTexture(全白)；若误覆写 metalness=1 或缺失透射会挡住红色背景
+          {mesh: 2, translation: [0.6, 0, 0.2]},
+        ],
+        meshes: [
+          {primitives: [{attributes: {POSITION: 0, NORMAL: 1, TEXCOORD_0: 2}, indices: 3, material: 0}]},
+          {primitives: [{attributes: {POSITION: 0, NORMAL: 1, TEXCOORD_0: 2}, indices: 3, material: 1}]},
+          {primitives: [{attributes: {POSITION: 0, NORMAL: 1, TEXCOORD_0: 2}, indices: 3, material: 2}]},
+        ],
+        images: [
+          {uri: 'data:image/png;base64,' + diffB64},
+          {uri: 'data:image/png;base64,' + sgB64},
+          {uri: 'data:image/png;base64,' + mrB64},
+        ],
+        textures: [{source: 0}, {source: 1}, {source: 2}],
+        materials: [
+          {
+            extensions: {
+              KHR_materials_pbrSpecularGlossiness: {
+                diffuseTexture: {index: 0},
+                specularGlossinessTexture: {index: 1},
+              },
+            },
+          },
+          {
+            pbrMetallicRoughness: {baseColorFactor: [1, 0.05, 0.05, 1]},
+            extensions: {KHR_materials_unlit: {}},
+          },
+          {
+            pbrMetallicRoughness: {
+              baseColorFactor: [1, 1, 1, 1],
+              metallicFactor: 0,
+              roughnessFactor: 0.05,
+              metallicRoughnessTexture: {index: 2},
+            },
+            extensions: {
+              KHR_materials_transmission: {transmissionFactor: 1.0},
+            },
+          },
+        ],
+        accessors: [
+          {bufferView: 0, componentType: 5126, count: 4, type: 'VEC3', min: [-0.4, -0.4, 0], max: [0.4, 0.4, 0]},
+          {bufferView: 1, componentType: 5126, count: 4, type: 'VEC3'},
+          {bufferView: 2, componentType: 5126, count: 4, type: 'VEC2'},
+          {bufferView: 3, componentType: 5123, count: 6, type: 'SCALAR'},
+        ],
+        bufferViews: [
+          {buffer: 0, byteOffset: pOff, byteLength: quadPos.byteLength},
+          {buffer: 0, byteOffset: nOff, byteLength: quadNorm.byteLength},
+          {buffer: 0, byteOffset: uOff, byteLength: quadUv.byteLength},
+          {buffer: 0, byteOffset: iOff, byteLength: quadIdx.byteLength},
+        ],
+        buffers: [{byteLength: bin.byteLength, uri: 'data:application/octet-stream;base64,' + binB64}],
+      };
+
+      await window.modelViewer.openFile(new File([JSON.stringify(gltf)], 'specgloss_trans.gltf'));
+      window.modelViewerTest.setOrthographicView({
+        center: [0, 0, 0],
+        up: [0, 1, 0],
+        right: [1, 0, 0],
+        unit: 2.4 / 256,
+        size: [256, 256],
+        unlit: true,
+      });
+    },
+    {diffB64: blackDiffB64, sgB64: goldSpecGlossB64, mrB64: mrWhiteB64},
+  );
+
+  const unlitShot = PNG.sync.read(await page.screenshot({type: 'png', clip: {x: 0, y: 0, width: 256, height: 256}}));
+  // 左侧 SpecGloss 金色金属中心 (x=64, y=128) 转换后的本征色必须为明亮金色而不是未转换时的纯黑 (0,0,0)
+  const leftIdx = (128 * 256 + 64) * 4;
+  expect(unlitShot.data[leftIdx]).toBeGreaterThan(200);
+  expect(unlitShot.data[leftIdx + 1]).toBeGreaterThan(180);
+  expect(unlitShot.data[leftIdx + 2]).toBeLessThan(120);
+
+  await page.evaluate(() => {
+    window.modelViewerTest.setOrthographicView({
+      center: [0, 0, 0],
+      up: [0, 0.95, -0.3122499],
+      right: [1, 0, 0],
+      unit: 2.4 / 256,
+      size: [256, 256],
+      unlit: false,
+    });
+  });
+
+  const shot = PNG.sync.read(await page.screenshot({type: 'png', clip: {x: 0, y: 0, width: 256, height: 256}}));
+  expect(shot.data[leftIdx]).toBeGreaterThan(50);
+  expect(shot.data[leftIdx + 1]).toBeGreaterThan(40);
+  expect(shot.data[leftIdx]).toBeGreaterThan(shot.data[leftIdx + 2] + 15);
+
+  // 右侧 Transmission 玻璃中心 (x=192, y=128) 必须透射出后方红色背景板（R 显著大于 G、B）
+  const rightIdx = (128 * 256 + 192) * 4;
+  expect(shot.data[rightIdx]).toBeGreaterThan(140);
+  expect(shot.data[rightIdx]).toBeGreaterThan(shot.data[rightIdx + 1] + 80);
+  expect(shot.data[rightIdx]).toBeGreaterThan(shot.data[rightIdx + 2] + 80);
+});
+
+test('glTF alphaMode=MASK(alphaCutoff=0.75) 按完全不透明输出且细黑边框不被 mipmap 裁切丢失', async ({page}) => {
+  await page.setViewportSize({width: 256, height: 256});
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => Boolean(window.modelViewer && window.modelViewerTest));
+
+  const {PNG} = await import('pngjs');
+  // 构造 256x256 PNG：
+  // - 顶部区域 y∈[0,127] 为透明背景 (alpha=0)，中央有一条 6px 宽纯黑不透明竖线 x∈[125,130] (alpha=255)
+  //   在 64px 宽目标投影下（4:1 缩小），开启盒式 mipmap 会将 6px 黑线 alpha 稀释到 <0.75 而丢失
+  // - 底部区域 y∈[128,255] 为纯绿 (0,240,0, alpha=204 ≈ 0.80 >= 0.75)，置于纯红背景板前：
+  //   若误设 transparent=true 会混入 20% 后方纯红 (R≈48)，按 glTF 规范必须输出 100% 不透明纯绿 (R<15)
+  const texPng = new PNG({width: 256, height: 256});
+  for (let y = 0; y < 256; y++) {
+    for (let x = 0; x < 256; x++) {
+      const i = (y * 256 + x) * 4;
+      if (y >= 128) {
+        texPng.data[i] = 0;
+        texPng.data[i + 1] = 240;
+        texPng.data[i + 2] = 0;
+        texPng.data[i + 3] = 204;
+      } else if (x >= 125 && x <= 130) {
+        texPng.data[i] = 0;
+        texPng.data[i + 1] = 0;
+        texPng.data[i + 2] = 0;
+        texPng.data[i + 3] = 255;
+      } else {
+        texPng.data[i] = 255;
+        texPng.data[i + 1] = 255;
+        texPng.data[i + 2] = 255;
+        texPng.data[i + 3] = 0;
+      }
+    }
+  }
+  const pngB64 = PNG.sync.write(texPng).toString('base64');
+
+  await page.evaluate(async texDataB64 => {
+    const quadPos = new Float32Array([-0.5, -0.5, 0, 0.5, -0.5, 0, 0.5, 0.5, 0, -0.5, 0.5, 0]);
+    const quadUv = new Float32Array([0, 1, 1, 1, 1, 0, 0, 0]);
+    const quadIdx = new Uint16Array([0, 1, 2, 0, 2, 3]);
+    const bin = new Uint8Array(quadPos.byteLength + quadUv.byteLength + quadIdx.byteLength);
+    bin.set(new Uint8Array(quadPos.buffer), 0);
+    bin.set(new Uint8Array(quadUv.buffer), quadPos.byteLength);
+    bin.set(new Uint8Array(quadIdx.buffer), quadPos.byteLength + quadUv.byteLength);
+    const binB64 = btoa(String.fromCharCode(...bin));
+
+    const gltf = {
+      asset: {version: '2.0'},
+      extensionsUsed: ['KHR_materials_unlit'],
+      scenes: [{nodes: [0, 1]}],
+      nodes: [
+        {mesh: 0, translation: [0, 0, -0.2], scale: [1.5, 1.5, 1]},
+        {mesh: 1, translation: [0, 0, 0.1]},
+      ],
+      meshes: [
+        {primitives: [{attributes: {POSITION: 0}, indices: 2, material: 0}]},
+        {primitives: [{attributes: {POSITION: 0, TEXCOORD_0: 1}, indices: 2, material: 1}]},
+      ],
+      images: [{uri: 'data:image/png;base64,' + texDataB64}],
+      textures: [{source: 0}],
+      materials: [
+        {
+          pbrMetallicRoughness: {baseColorFactor: [1, 0, 0, 1]},
+          extensions: {KHR_materials_unlit: {}},
+        },
+        {
+          alphaMode: 'MASK',
+          alphaCutoff: 0.75,
+          doubleSided: true,
+          pbrMetallicRoughness: {baseColorTexture: {index: 0}},
+          extensions: {KHR_materials_unlit: {}},
+        },
+      ],
+      accessors: [
+        {bufferView: 0, componentType: 5126, count: 4, type: 'VEC3', min: [-0.5, -0.5, 0], max: [0.5, 0.5, 0]},
+        {bufferView: 1, componentType: 5126, count: 4, type: 'VEC2'},
+        {bufferView: 2, componentType: 5123, count: 6, type: 'SCALAR'},
+      ],
+      bufferViews: [
+        {buffer: 0, byteOffset: 0, byteLength: quadPos.byteLength},
+        {buffer: 0, byteOffset: quadPos.byteLength, byteLength: quadUv.byteLength},
+        {buffer: 0, byteOffset: quadPos.byteLength + quadUv.byteLength, byteLength: quadIdx.byteLength},
+      ],
+      buffers: [{byteLength: bin.byteLength, uri: 'data:application/octet-stream;base64,' + binB64}],
+    };
+
+    await window.modelViewer.openFile(new File([JSON.stringify(gltf)], 'mask_cutoff75.gltf'));
+    // 使宽度 1.0 的 MASK 方块仅投影为 64px 宽（4:1 缩小），验证细黑线不被 mipmap 裁切
+    window.modelViewerTest.setOrthographicView({
+      center: [0, 0, 0],
+      up: [0, 1, 0],
+      right: [1, 0, 0],
+      unit: 4.0 / 256,
+      size: [256, 256],
+      unlit: false,
+    });
+  }, pngB64);
+
+  const shot = PNG.sync.read(await page.screenshot({type: 'png', clip: {x: 0, y: 0, width: 256, height: 256}}));
+  // 1. 下半部绿色 MASK 区域 (x=128, y=144)：alpha=0.80 >= 0.75 必须完全不透明，不透出后方红色背景
+  const greenIdx = (144 * 256 + 128) * 4;
+  expect(shot.data[greenIdx]).toBeLessThan(15);
+  expect(shot.data[greenIdx + 1]).toBeGreaterThan(220);
+
+  // 2. 上半部中央细黑线 (y=112, x∈[126..130]) 必须保留黑色像素（不被 mipmap 裁切露出纯红背景）
+  let foundDarkBorder = false;
+  for (let x = 126; x <= 130; x++) {
+    const i = (112 * 256 + x) * 4;
+    if (shot.data[i] < 40 && shot.data[i + 1] < 40 && shot.data[i + 2] < 40) {
+      foundDarkBorder = true;
+      break;
+    }
+  }
+  expect(foundDarkBorder).toBe(true);
+});

@@ -1,12 +1,19 @@
 import { RunTasksBatch } from '../core/taskrunner.js';
 import { IsEqual } from '../geometry/geometry.js';
 import { CreateObjectUrl, CreateObjectUrlWithMimeType } from '../io/bufferutils.js';
+import { ConvertSpecGlossFactorsToMetalRough } from '../import/importergltf.js';
+import { LinearToSRGB, SRGBToLinear } from '../model/color.js';
 import { MaterialSource, MaterialType } from '../model/material.js';
 import { MeshInstance, MeshInstanceId } from '../model/meshinstance.js';
 import { IsEmptyMesh } from '../model/meshutils.js';
 import { ConvertColorToThreeColor, GetShadingType, ShadingType } from './threeutils.js';
 
 import * as THREE from 'three';
+
+const SRGB_BYTE_TO_LINEAR = new Float32Array (256);
+for (let i = 0; i < 256; i++) {
+	SRGB_BYTE_TO_LINEAR[i] = SRGBToLinear (i / 255.0);
+}
 
 export const MaterialGeometryType =
 {
@@ -138,13 +145,36 @@ export class ThreeMaterialHandler
 		this.shadingType = GetShadingType (model);
 		this.modelToThreeLineMaterial = new Map ();
 		this.modelToThreeMaterial = new Map ();
+		this.modelToThreeMaterialNoTangent = new Map ();
 	}
 
-	GetThreeMaterial (modelMaterialIndex, geometryType)
+	NeedsDerivativeNormalFlip (materialIndex)
+	{
+		let material = this.model.GetMaterial (materialIndex);
+		if (!material || material.unlit) {
+			return false;
+		}
+		if (material.normalMap !== null && material.normalMap.flipY === false) {
+			return true;
+		}
+		if (material.type === MaterialType.Physical && material.clearcoatNormalMap !== null && material.clearcoatNormalMap.flipY === false) {
+			return true;
+		}
+		return false;
+	}
+
+	GetThreeMaterial (modelMaterialIndex, geometryType, hasTangents = true)
 	{
 		if (geometryType === MaterialGeometryType.Face) {
+			if (!hasTangents && this.NeedsDerivativeNormalFlip (modelMaterialIndex)) {
+				if (!this.modelToThreeMaterialNoTangent.has (modelMaterialIndex)) {
+					let threeMaterial = this.CreateThreeFaceMaterial (modelMaterialIndex, false);
+					this.modelToThreeMaterialNoTangent.set (modelMaterialIndex, threeMaterial);
+				}
+				return this.modelToThreeMaterialNoTangent.get (modelMaterialIndex);
+			}
 			if (!this.modelToThreeMaterial.has (modelMaterialIndex)) {
-				let threeMaterial = this.CreateThreeFaceMaterial (modelMaterialIndex);
+				let threeMaterial = this.CreateThreeFaceMaterial (modelMaterialIndex, true);
 				this.modelToThreeMaterial.set (modelMaterialIndex, threeMaterial);
 			}
 			return this.modelToThreeMaterial.get (modelMaterialIndex);
@@ -159,7 +189,7 @@ export class ThreeMaterialHandler
 		}
 	}
 
-	CreateThreeFaceMaterial (materialIndex)
+	CreateThreeFaceMaterial (materialIndex, hasTangents = true)
 	{
 		let material = this.model.GetMaterial (materialIndex);
 		let baseColor = ConvertColorToThreeColor (material.color);
@@ -183,6 +213,7 @@ export class ThreeMaterialHandler
 		}
 
 		let threeMaterial = null;
+		let useSpecGlossTextures = false;
 		if (material.unlit) {
 			threeMaterial = new THREE.MeshBasicMaterial (materialParams);
 			if (material.vertexColors && material.type === MaterialType.Physical) {
@@ -202,28 +233,71 @@ export class ThreeMaterialHandler
 				});
 			}
 		} else if (this.shadingType === ShadingType.Physical) {
-			threeMaterial = new THREE.MeshStandardMaterial (materialParams);
+			let usePhysicalExt = (
+				material.type === MaterialType.Physical && (
+					material.clearcoat > 0.0 ||
+					material.clearcoatMap !== null ||
+					material.transmission > 0.0 ||
+					material.transmissionMap !== null ||
+					!IsEqual (material.ior, 1.5)
+				)
+			);
+			threeMaterial = usePhysicalExt
+				? new THREE.MeshPhysicalMaterial (materialParams)
+				: new THREE.MeshStandardMaterial (materialParams);
 			if (material.vertexColors) {
 				ApplyLinearVertexColorShader (threeMaterial);
 			}
 			if (material.type === MaterialType.Physical) {
 				threeMaterial.metalness = material.metalness;
 				threeMaterial.roughness = material.roughness;
-				this.LoadFaceTexture (threeMaterial, material.metalnessMap, (threeTexture) => {
-					threeMaterial.metalness = 1.0;
-					threeMaterial.roughness = 1.0;
-					threeMaterial.metalnessMap = threeTexture;
-					threeMaterial.roughnessMap = threeTexture;
-				});
+				if (material.specGlossParams !== null) {
+					useSpecGlossTextures = true;
+					this.LoadSpecGlossTextures (threeMaterial, material.specGlossParams);
+				} else {
+					this.LoadFaceTexture (threeMaterial, material.metalnessMap, (threeTexture) => {
+						threeMaterial.metalnessMap = threeTexture;
+						threeMaterial.roughnessMap = threeTexture;
+					});
+				}
+				if (usePhysicalExt) {
+					threeMaterial.clearcoat = material.clearcoat;
+					threeMaterial.clearcoatRoughness = material.clearcoatRoughness;
+					threeMaterial.transmission = material.transmission;
+					threeMaterial.ior = material.ior;
+					this.LoadFaceTexture (threeMaterial, material.clearcoatMap, (threeTexture) => {
+						threeMaterial.clearcoatMap = threeTexture;
+					});
+					this.LoadFaceTexture (threeMaterial, material.clearcoatRoughnessMap, (threeTexture) => {
+						threeMaterial.clearcoatRoughnessMap = threeTexture;
+					});
+					this.LoadFaceTexture (threeMaterial, material.clearcoatNormalMap, (threeTexture) => {
+						let ccScale = material.clearcoatNormalScale ?? 1.0;
+						let ccSignY = (!hasTangents && material.clearcoatNormalMap.flipY === false) ? -1.0 : 1.0;
+						threeMaterial.clearcoatNormalScale = new THREE.Vector2 (ccScale, ccScale * ccSignY);
+						threeMaterial.clearcoatNormalMap = threeTexture;
+					});
+					this.LoadFaceTexture (threeMaterial, material.transmissionMap, (threeTexture) => {
+						threeMaterial.transmissionMap = threeTexture;
+					});
+				}
 			}
 		}
 
-		this.LoadFaceTexture (threeMaterial, material.diffuseMap, (threeTexture) => {
-			if (!material.multiplyDiffuseMap) {
-				threeMaterial.color.setRGB (1.0, 1.0, 1.0);
-			}
-			threeMaterial.map = threeTexture;
-		});
+		if (!useSpecGlossTextures) {
+			this.LoadFaceTexture (threeMaterial, material.diffuseMap, (threeTexture) => {
+				if (!material.multiplyDiffuseMap) {
+					threeMaterial.color.setRGB (1.0, 1.0, 1.0);
+				}
+				if (material.alphaTest > 0.0 && !material.transparent) {
+					// 避免盒式 mipmap 降采样把高 alphaCutoff 细边框的 alpha 平均拉低至阈值以下而裁切消失
+					threeTexture.generateMipmaps = false;
+					threeTexture.minFilter = THREE.LinearFilter;
+					threeTexture.needsUpdate = true;
+				}
+				threeMaterial.map = threeTexture;
+			});
+		}
 
 		if (!material.unlit) {
 			let emissiveColor = ConvertColorToThreeColor (material.emissive);
@@ -233,6 +307,9 @@ export class ThreeMaterialHandler
 				threeMaterial.bumpMap = threeTexture;
 			});
 			this.LoadFaceTexture (threeMaterial, material.normalMap, (threeTexture) => {
+				let nScale = material.normalScale ?? 1.0;
+				let nSignY = (!hasTangents && material.normalMap.flipY === false) ? -1.0 : 1.0;
+				threeMaterial.normalScale = new THREE.Vector2 (nScale, nScale * nSignY);
 				threeMaterial.normalMap = threeTexture;
 			});
 			this.LoadFaceTexture (threeMaterial, material.emissiveMap, (threeTexture) => {
@@ -347,15 +424,151 @@ export class ThreeMaterialHandler
 		}
 		loadWithFallbackLoader ();
 	}
+
+	LoadSpecGlossTextures (threeMaterial, specGlossParams)
+	{
+		const toThreeWrapping = (wrapMode) => {
+			if (wrapMode === 33071) return THREE.ClampToEdgeWrapping;
+			if (wrapMode === 33648) return THREE.MirroredRepeatWrapping;
+			return THREE.RepeatWrapping;
+		};
+		const applyTexParams = (srcTex, dstTex) => {
+			if (!srcTex) return;
+			dstTex.wrapS = toThreeWrapping (srcTex.wrapS);
+			dstTex.wrapT = toThreeWrapping (srcTex.wrapT);
+			dstTex.channel = srcTex.texCoord || 0;
+			dstTex.rotation = srcTex.rotation;
+			dstTex.offset.x = srcTex.offset.x;
+			dstTex.offset.y = srcTex.offset.y;
+			dstTex.repeat.x = srcTex.scale.x;
+			dstTex.repeat.y = srcTex.scale.y;
+		};
+		const decodeBitmap = async (tex) => {
+			if (!tex || !tex.IsValid ()) return null;
+			let blob = new Blob ([tex.buffer], { type : tex.mimeType || 'application/octet-stream' });
+			return createImageBitmap (blob, {
+				premultiplyAlpha : 'none',
+				colorSpaceConversion : 'none',
+				imageOrientation : tex.flipY === false ? 'none' : 'flipY'
+			});
+		};
+		const extractRgba = (bitmap, width, height) => {
+			let canvas = (typeof OffscreenCanvas === 'function')
+				? new OffscreenCanvas (width, height)
+				: document.createElement ('canvas');
+			canvas.width = width;
+			canvas.height = height;
+			let ctx = canvas.getContext ('2d', { willReadFrequently : true });
+			ctx.clearRect (0, 0, width, height);
+			ctx.drawImage (bitmap, 0, 0, width, height);
+			return ctx.getImageData (0, 0, width, height).data;
+		};
+
+		if (typeof createImageBitmap !== 'function' || typeof Blob !== 'function') {
+			return;
+		}
+
+		this.stateHandler.OnTextureNeeded ();
+		Promise.all ([
+			decodeBitmap (specGlossParams.diffuseMap),
+			decodeBitmap (specGlossParams.specularGlossinessMap)
+		]).then (([diffBmp, sgBmp]) => {
+			if (!diffBmp && !sgBmp) {
+				this.stateHandler.OnTextureLoaded ();
+				return;
+			}
+			let width = Math.max (diffBmp ? diffBmp.width : 1, sgBmp ? sgBmp.width : 1);
+			let height = Math.max (diffBmp ? diffBmp.height : 1, sgBmp ? sgBmp.height : 1);
+			let diffData = diffBmp ? extractRgba (diffBmp, width, height) : null;
+			let sgData = sgBmp ? extractRgba (sgBmp, width, height) : null;
+			if (diffBmp && typeof diffBmp.close === 'function') diffBmp.close ();
+			if (sgBmp && typeof sgBmp.close === 'function') sgBmp.close ();
+
+			let pixelCount = width * height;
+			let baseOut = new Uint8Array (pixelCount * 4);
+			let mrOut = new Uint8Array (pixelCount * 4);
+			let df = specGlossParams.diffuseFactor;
+			let sf = specGlossParams.specularFactor;
+			let gf = specGlossParams.glossinessFactor;
+			let dfAlpha = df.length > 3 ? df[3] : 1.0;
+
+			let diffVec = [0.0, 0.0, 0.0, 1.0];
+			let specVec = [0.0, 0.0, 0.0];
+			for (let p = 0; p < pixelCount; p++) {
+				let o = p * 4;
+				if (diffData !== null) {
+					diffVec[0] = SRGB_BYTE_TO_LINEAR[diffData[o]] * df[0];
+					diffVec[1] = SRGB_BYTE_TO_LINEAR[diffData[o + 1]] * df[1];
+					diffVec[2] = SRGB_BYTE_TO_LINEAR[diffData[o + 2]] * df[2];
+					diffVec[3] = (diffData[o + 3] / 255.0) * dfAlpha;
+				} else {
+					diffVec[0] = df[0];
+					diffVec[1] = df[1];
+					diffVec[2] = df[2];
+					diffVec[3] = dfAlpha;
+				}
+				let gloss = gf;
+				if (sgData !== null) {
+					specVec[0] = SRGB_BYTE_TO_LINEAR[sgData[o]] * sf[0];
+					specVec[1] = SRGB_BYTE_TO_LINEAR[sgData[o + 1]] * sf[1];
+					specVec[2] = SRGB_BYTE_TO_LINEAR[sgData[o + 2]] * sf[2];
+					gloss = (sgData[o + 3] / 255.0) * gf;
+				} else {
+					specVec[0] = sf[0];
+					specVec[1] = sf[1];
+					specVec[2] = sf[2];
+				}
+
+				let res = ConvertSpecGlossFactorsToMetalRough (diffVec, specVec, gloss);
+				baseOut[o] = Math.round (LinearToSRGB (res.baseColor[0]) * 255.0);
+				baseOut[o + 1] = Math.round (LinearToSRGB (res.baseColor[1]) * 255.0);
+				baseOut[o + 2] = Math.round (LinearToSRGB (res.baseColor[2]) * 255.0);
+				baseOut[o + 3] = Math.round (Math.max (0.0, Math.min (1.0, res.baseColor[3])) * 255.0);
+
+				mrOut[o] = 0;
+				mrOut[o + 1] = Math.round (res.roughness * 255.0);
+				mrOut[o + 2] = Math.round (res.metalness * 255.0);
+				mrOut[o + 3] = 255;
+			}
+
+			let baseTex = new THREE.DataTexture (baseOut, width, height, THREE.RGBAFormat);
+			baseTex.flipY = false;
+			baseTex.generateMipmaps = true;
+			baseTex.minFilter = THREE.LinearMipmapLinearFilter;
+			baseTex.magFilter = THREE.LinearFilter;
+			applyTexParams (specGlossParams.diffuseMap || specGlossParams.specularGlossinessMap, baseTex);
+			baseTex.needsUpdate = true;
+
+			let mrTex = new THREE.DataTexture (mrOut, width, height, THREE.RGBAFormat);
+			mrTex.flipY = false;
+			mrTex.generateMipmaps = true;
+			mrTex.minFilter = THREE.LinearMipmapLinearFilter;
+			mrTex.magFilter = THREE.LinearFilter;
+			applyTexParams (specGlossParams.specularGlossinessMap || specGlossParams.diffuseMap, mrTex);
+			mrTex.needsUpdate = true;
+
+			threeMaterial.color.setRGB (1.0, 1.0, 1.0);
+			threeMaterial.map = baseTex;
+			threeMaterial.metalness = 1.0;
+			threeMaterial.roughness = 1.0;
+			threeMaterial.metalnessMap = mrTex;
+			threeMaterial.roughnessMap = mrTex;
+			threeMaterial.needsUpdate = true;
+			this.stateHandler.OnTextureLoaded ();
+		}).catch (() => {
+			this.stateHandler.OnTextureLoaded ();
+		});
+	}
 }
 
 export class ThreeMeshMaterialHandler
 {
-	constructor (threeGeometry, geometryType, materialHandler)
+	constructor (threeGeometry, geometryType, materialHandler, hasTangents = true)
 	{
 		this.threeGeometry = threeGeometry;
 		this.geometryType = geometryType;
 		this.materialHandler = materialHandler;
+		this.hasTangents = hasTangents;
 
 		this.itemVertexCount = null;
 		if (geometryType === MaterialGeometryType.Face) {
@@ -379,7 +592,7 @@ export class ThreeMeshMaterialHandler
 			}
 			this.groupStart = itemIndex;
 
-			let threeMaterial = this.materialHandler.GetThreeMaterial (materialIndex, this.geometryType);
+			let threeMaterial = this.materialHandler.GetThreeMaterial (materialIndex, this.geometryType, this.hasTangents);
 			this.meshThreeMaterials.push (threeMaterial);
 			this.meshOriginalMaterials.push (materialIndex);
 
@@ -414,11 +627,11 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		}
 		let mesh = meshInstance.mesh;
 		let threeGeometry = new THREE.BufferGeometry ();
-		let meshMaterialHandler = new ThreeMeshMaterialHandler (threeGeometry, MaterialGeometryType.Face, materialHandler);
 
 		let vertices = [];
 		let vertexColors = [];
 		let normals = [];
+		let tangents = [];
 		let uvs = [];
 		let uvs1 = [];
 
@@ -432,6 +645,17 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 				}
 			}
 		}
+		let subsetHasTangents = false;
+		if (mesh.TangentCount () > 0) {
+			for (let triangleIndex of subsetIndices) {
+				if (mesh.GetTriangle (triangleIndex).HasTangents ()) {
+					subsetHasTangents = true;
+					break;
+				}
+			}
+		}
+		let meshMaterialHandler = new ThreeMeshMaterialHandler (threeGeometry, MaterialGeometryType.Face, materialHandler, subsetHasTangents);
+
 		let meshHasUVs = (mesh.TextureUVCount () > 0);
 		let meshHasUV1s = (mesh.TextureUV1Count () > 0);
 		let processedTriangleCount = 0;
@@ -465,6 +689,23 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 			let n2 = mesh.GetNormal (triangle.n2);
 			normals.push (n0.x, n0.y, n0.z, n1.x, n1.y, n1.z, n2.x, n2.y, n2.z);
 
+			if (triangle.HasTangents ()) {
+				let t0 = mesh.GetTangent (triangle.t0);
+				let t1 = mesh.GetTangent (triangle.t1);
+				let t2 = mesh.GetTangent (triangle.t2);
+				tangents.push (
+					t0.x, t0.y, t0.z, t0.w,
+					t1.x, t1.y, t1.z, t1.w,
+					t2.x, t2.y, t2.z, t2.w
+				);
+			} else if (subsetHasTangents) {
+				tangents.push (
+					1.0, 0.0, 0.0, 1.0,
+					1.0, 0.0, 0.0, 1.0,
+					1.0, 0.0, 0.0, 1.0
+				);
+			}
+
 			if (triangle.HasTextureUVs ()) {
 				let u0 = mesh.GetTextureUV (triangle.u0);
 				let u1 = mesh.GetTextureUV (triangle.u1);
@@ -493,6 +734,9 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 			threeGeometry.setAttribute ('color', new THREE.Float32BufferAttribute (vertexColors, 3));
 		}
 		threeGeometry.setAttribute ('normal', new THREE.Float32BufferAttribute (normals, 3));
+		if (tangents.length !== 0) {
+			threeGeometry.setAttribute ('tangent', new THREE.Float32BufferAttribute (tangents, 4));
+		}
 		if (uvs.length !== 0) {
 			threeGeometry.setAttribute ('uv', new THREE.Float32BufferAttribute (uvs, 2));
 		}

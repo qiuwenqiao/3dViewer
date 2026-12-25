@@ -8,6 +8,7 @@ export class Mesh extends ModelObject3D
         this.vertices = [];
         this.vertexColors = [];
         this.normals = [];
+        this.tangents = [];
         this.uvs = [];
         this.uvs1 = [];
         this.lines = [];
@@ -27,6 +28,11 @@ export class Mesh extends ModelObject3D
     NormalCount ()
     {
         return this.normals.length;
+    }
+
+    TangentCount ()
+    {
+        return this.tangents.length;
     }
 
     TextureUVCount ()
@@ -104,6 +110,22 @@ SetNormal (index, normal)
     GetNormal (index)
     {
         return this.normals[index];
+    }
+
+    AddTangent (tangent)
+    {
+        this.tangents.push (tangent);
+        return this.tangents.length - 1;
+    }
+
+    SetTangent (index, tangent)
+    {
+        this.tangents[index] = tangent;
+    }
+
+    GetTangent (index)
+    {
+        return this.tangents[index];
     }
 
     AddTextureUV (uv)
@@ -204,6 +226,11 @@ SetNormal (index, normal)
         for (let i = 0; i < this.NormalCount (); i++) {
             let normal = this.GetNormal (i);
             cloned.AddNormal (normal.Clone ());
+        }
+
+        for (let i = 0; i < this.TangentCount (); i++) {
+            let tangent = this.GetTangent (i);
+            cloned.AddTangent (tangent.Clone ());
         }
 
         for (let i = 0; i < this.TextureUVCount (); i++) {
