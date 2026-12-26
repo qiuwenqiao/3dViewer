@@ -2,6 +2,7 @@
 //Desc:  读取 SolidWorks 显示列表及外观引用，并补齐回退三角化所需的曲线边界。
 
 mod helix;
+mod intersection;
 mod ruled;
 
 use cadmpeg_ir::CadIr;
@@ -144,6 +145,7 @@ pub(super) fn restore_boundaries(ir: &mut CadIr) {
         coedge.pcurves.retain(|p| !polar.contains(&p.pcurve));
     }
     restore_revolutions(ir);
+    intersection::restore(ir);
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -1014,6 +1016,139 @@ pub(super) fn sample_sphere_edges(ir: &CadIr, builder: &mut Tessellator<'_>) {
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  独立核验受固定修剪边限制而无法继续二分的圆柱网格。
+//Params: [IN] cylinder 正圆柱支撑面
+//        [IN] sense 外壁或内壁的方向
+//        [IN] mesh 已生成的曲面网格及其有向边界
+//        [IN] options 弦高、转角和顶点上限
+//Result: 仅在每片朝向、误差上界和完整边界均可验证时返回 true。
+fn cylinder_complete(
+    cylinder: &cadmpeg_ir::geometry::analytic::CylinderSurface,
+    sense: Sense,
+    mesh: &FaceMesh,
+    options: Options,
+) -> bool {
+    if mesh.triangles.is_empty()
+        || mesh.coedges.is_empty()
+        || mesh.positions.len() >= options.max_vertices
+    {
+        return false;
+    }
+    let origin = cylinder.origin().get();
+    let axis = *cylinder.frame().axis().as_raw();
+    let radius = cylinder.radius().get();
+    let sign = if sense == Sense::Forward { 1.0 } else { -1.0 };
+    let radial = |p: cadmpeg_ir::math::Point3| {
+        p.vector_from(origin.translated(axis, p.vector_from(origin).dot(axis)))
+    };
+    // 展开缝两侧可以使用不同索引，用实际空间坐标核对有向边，不能靠近似合并消除裂缝。
+    let key = |p: cadmpeg_ir::math::Point3| [p.x, p.y, p.z].map(f64::to_bits);
+    let mut edges = HashMap::new();
+    let cosine = options.angle.cos();
+    for &tri in &mesh.triangles {
+        let [a, b, c] = tri.map(|i| mesh.positions[i]);
+        let normal = b.vector_from(a).cross(c.vector_from(a)).scale(sign);
+        let mut min_cos = 1.0_f64;
+        let mut gap = 0.0_f64;
+        for k in 0..3 {
+            let (i, j) = (tri[k], tri[(k + 1) % 3]);
+            let (p, q) = (mesh.positions[i], mesh.positions[j]);
+            let (u, v) = (radial(p), radial(q));
+            if normal.dot(u) <= 0.0 || mesh.normals[i].dot(mesh.normals[j]) < cosine {
+                return false;
+            }
+            gap = gap.max((u.norm() - radius).abs());
+            min_cos = min_cos.min(u.dot(v) / (u.norm() * v.norm()));
+            *edges.entry((key(p), key(q))).or_insert(0_i32) += 1;
+        }
+        // 圆柱沿轴向无曲率。三顶点落在同一短弧内时，整个投影三角形
+        // 都位于最宽弦的内切半径至外圆之间，再计入顶点的径向偏差。
+        if min_cos < cosine || gap + radius * (1.0 - ((1.0 + min_cos) * 0.5).sqrt()) > options.chord
+        {
+            return false;
+        }
+    }
+    // 扣除原始修剪轮廓后，内部边必须正反成对，且不能有重叠的同向三角形。
+    for edge in &mesh.coedges {
+        for p in edge.points.windows(2) {
+            let Some(count) = edges.get_mut(&(key(p[0]), key(p[1]))) else {
+                return false;
+            };
+            *count -= 1;
+        }
+    }
+    edges
+        .iter()
+        .all(|(&(a, b), &n)| (0..=1).contains(&n) && edges.get(&(b, a)).copied().unwrap_or(0) == n)
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  修复周期圆柱展开缝穿过凹口造成的局部重叠。
+//Params: [IN] ir 零件拓扑
+//        [IN] index 零件索引
+//        [IN] face 有多个边界环的圆柱候选面
+//        [IN/OUT] mesh 仅在新接缝闭合且共享边不变时替换原网格
+//        [IN] options 预览精度与顶点上限
+//Result: 返回通过圆柱完整性校验的新网格状态，不能核实时返回 None。
+pub(super) fn restore_seam(
+    ir: &CadIr,
+    index: &ModelIndex,
+    face: &cadmpeg_ir::topology::Face,
+    mesh: &mut FaceMesh,
+    options: Options,
+) -> Option<()> {
+    let surface = index.surfaces(face.surface.as_str(), StandardIndex)?;
+    let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(c)) = &surface.geometry else {
+        return None;
+    };
+    let traces: HashMap<_, _> = mesh.coedges.iter().map(|e| (&e.coedge, e)).collect();
+    for id in face.loops.boundary()? {
+        let boundary = index.loops(id.as_str(), StandardIndex)?;
+        let LoopBoundary::Ring(ring) = &boundary.boundary else {
+            continue;
+        };
+        if ring.coedges().len() < 2 {
+            continue;
+        }
+        // 只移动绕轴一圈的边环起点。优先从角跨度最大的边展开，
+        // 避免从局部回折的短边向对侧圆边引出穿过凹口的斜缝。
+        let mut turn = 0.0;
+        let mut widest = 0.0;
+        let mut start = 0;
+        for (i, edge) in ring.coedges().iter().enumerate() {
+            let uv = &traces.get(edge)?.uv;
+            let angle = uv.last()?[0] - uv.first()?[0];
+            turn += angle;
+            if angle.abs() > widest {
+                widest = angle.abs();
+                start = i;
+            }
+        }
+        if turn.abs() < std::f64::consts::PI || start == 0 {
+            continue;
+        }
+        let mut edges = ring.coedges().to_vec();
+        edges.rotate_left(start);
+        let mut part = ir.clone();
+        let target = part.geometry.loops.iter_mut().find(|l| l.id == *id)?;
+        target.boundary = LoopBoundary::Ring(
+            cadmpeg_ir::topology::LoopRing::new(edges, ring.vertex_uses().to_vec()).ok()?,
+        );
+        if let Ok(wall) = Tessellator::new(&part, options).face(&face.id)
+            && !wall.refinement_exhausted
+            && wall.deviation <= options.chord
+            && wall.coedges.len() == traces.len()
+            && wall.coedges.iter().all(|e| traces.get(&e.coedge).is_some_and(|old| old.points == e.points))
+            && cylinder_complete(c, face.sense, &wall, options)
+        {
+            *mesh = wall;
+            return Some(());
+        }
+    }
+    None
+}
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  校正失准的修剪参数，按母线重建细分未收敛的圆柱、圆锥和直纹曲面。
 //Params: [IN] ir 需要生成预览的零件
 //        [IN] index 当前零件的几何与拓扑索引
@@ -1061,9 +1196,9 @@ pub(super) fn mesh_band(
     if let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Nurbs(n)) = &surface.geometry
         && !n.u_periodic() && !n.v_periodic()
     {
-        let axis = if n.u_degree() == 1 && n.u_count() == 2 {
+        let axis = if n.u_degree() == 1 {
             1
-        } else if n.v_degree() == 1 && n.v_count() == 2 {
+        } else if n.v_degree() == 1 {
             0
         } else {
             return None;
@@ -1076,7 +1211,35 @@ pub(super) fn mesh_band(
     {
         return Some(());
     }
-    let (origin, axis, radius, slope) = match &surface.geometry {
+    // 规则圆环优先沿母线配对，避免保留细分耗尽时积累的内部顶点。
+    if mesh_rims(index, &surface.geometry, face.sense, mesh, options).is_some() {
+        return Some(());
+    }
+    if let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(c)) = &surface.geometry
+        && cylinder_complete(c, face.sense, mesh, options)
+    {
+        mesh.refinement_exhausted = false;
+        return Some(());
+    }
+    None
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  对同轴圆柱或圆锥的上下圆边按母线配对，直接生成梯形带。
+//Params: [IN] index 零件几何索引
+//        [IN] geometry 侧壁的支撑曲面
+//        [IN] sense 面朝向
+//        [IN/OUT] mesh 待核对的边界，全部配对成功后替换侧壁三角形
+//        [IN] options 预览弦高、转角和顶点上限
+//Result: 满足精度时返回 Some，非同轴圆边或无法完整配对时返回 None。
+fn mesh_rims(
+    index: &ModelIndex,
+    geometry: &SurfaceGeometry,
+    sense: Sense,
+    mesh: &mut FaceMesh,
+    options: Options,
+) -> Option<()> {
+    let (origin, axis, radius, slope) = match geometry {
         SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(c)) => (
             c.origin().get(),
             *c.frame().axis().as_raw(),
@@ -1143,7 +1306,7 @@ pub(super) fn mesh_band(
             let i = *vertices.entry((level, key)).or_insert(positions.len());
             if i == positions.len() {
                 let normal = (radial.unit()? - axis.scale(slope)).unit()?;
-                normals.push(if face.sense == Sense::Forward {
+                normals.push(if sense == Sense::Forward {
                     normal
                 } else {
                     normal.scale(-1.0)
@@ -1279,7 +1442,124 @@ mod tests {
             include_bytes!("../../../tests/fixtures/cap-rims.sldprt"),
         )
         .unwrap();
+        // 整圆上下缘可直接按母线配对，应保留原有紧凑网格，避免细分耗尽的内部冗余点。
+        assert_eq!(mesh.indices.len() / 3, 6260);
         check_closed_mesh(&mesh);
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  风扇叶片薄端的边线接近直线，仍需按曲面法向变化给两侧面安排相同采样。
+    #[test]
+    fn blade_tip_normals_follow_surface() {
+        let raw = include_bytes!("../../../tests/fixtures/fan-rotor.sldprt");
+        let (mut ir, _, _) = crate::read_part(&crate::SldprtCodec, raw)
+            .unwrap()
+            .into_parts();
+        super::restore_boundaries(&mut ir);
+        let index = super::ModelIndex::new_model_only(&ir);
+        let options = super::Options::default();
+        let mut builder = super::Tessellator::new(&ir, options);
+        let face = &ir.geometry.faces[6];
+        let blade = builder.face(&face.id).unwrap();
+        let adjacent = builder.face(&ir.geometry.faces[3].id).unwrap();
+        let mut points = blade.coedges[2].points.clone();
+        points.reverse();
+        assert!(adjacent.coedges.iter().any(|edge| edge.points == points));
+        let mut previous = None;
+        for &[u, v] in &blade.coedges[2].uv {
+            let d = cadmpeg_ir::eval::model_surface_partials_by_id(
+                super::EvaluationAdmission::Standard,
+                &index,
+                &face.surface,
+                u,
+                v,
+            )
+            .unwrap()
+            .into_raw();
+            let normal = d.du.cross(d.dv).unit().unwrap();
+            if let Some(n) = previous {
+                assert!(normal.dot(n) >= options.angle.cos(), "薄端法向跳变过大");
+            }
+            previous = Some(normal);
+        }
+        assert!(!blade.refinement_exhausted);
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  风扇外圈带孔的圆柱面实际已达到弦高要求，缺少三角形时不能通过同一检查。
+    #[test]
+    fn trimmed_cylinder_requires_complete_mesh() {
+        let raw = include_bytes!("../../../tests/fixtures/fan-rotor.sldprt");
+        let (mut ir, _, _) = crate::read_part(&crate::SldprtCodec, raw)
+            .unwrap()
+            .into_parts();
+        super::restore_boundaries(&mut ir);
+        let index = super::ModelIndex::new_model_only(&ir);
+        let options = super::Options::default();
+        let mut builder = super::Tessellator::new(&ir, options);
+        for i in [137, 167] {
+            let face = &ir.geometry.faces[i];
+            let mut wall = builder.face(&face.id).unwrap();
+            let original = wall.triangles.clone();
+            super::mesh_band(&ir, &index, face, &mut wall, options);
+            assert!(!wall.refinement_exhausted, "圆柱面 {i} 仍报告精度告警");
+            assert_eq!(wall.triangles, original);
+            wall.triangles.pop();
+            wall.refinement_exhausted = true;
+            super::mesh_band(&ir, &index, face, &mut wall, options);
+            assert!(wall.refinement_exhausted);
+        }
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  弯头螺纹和横孔的交线不能用穿过曲面的折线代替，所有共享边均需贴合邻面。
+    #[test]
+    fn elbow_intersections_follow_both_supports() {
+        let raw = include_bytes!("../../../tests/fixtures/elbow-pole.sldprt");
+        let (mut ir, _, _) = crate::read_part(&crate::SldprtCodec, raw)
+            .unwrap()
+            .into_parts();
+        super::restore_boundaries(&mut ir);
+        crate::normalize_spheres(&mut ir);
+        let options = super::Options::default();
+        let mut builder = super::Tessellator::new(&ir, options);
+        super::sample_sphere_edges(&ir, &mut builder);
+        let mut worst = 0.0_f64;
+        for face in &ir.geometry.faces {
+            let mesh = builder.face(&face.id).unwrap();
+            assert!(!mesh.triangles.is_empty());
+            worst = worst.max(mesh.deviation);
+        }
+        assert!(worst <= options.chord, "边界偏离曲面 {worst} mm");
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  两侧螺纹面沿母线分段，端部细分也应满足精度且不产生翻转的细长三角形。
+    #[test]
+    fn elbow_thread_flanks_reach_preview_accuracy() {
+        let raw = include_bytes!("../../../tests/fixtures/elbow-pole.sldprt");
+        let (mut ir, _, _) = crate::read_part(&crate::SldprtCodec, raw)
+            .unwrap()
+            .into_parts();
+        super::restore_boundaries(&mut ir);
+        let g = &mut ir.geometry;
+        g.faces = vec![g.faces[2].clone(), g.faces[8].clone()];
+        let mesh = crate::mesh_faces(&ir, true);
+        assert_eq!(mesh.warning, "");
+        assert!(!mesh.indices.is_empty());
+        let normal = |i: u32| {
+            let j = 3 * i as usize;
+            let n = &mesh.normals[j..j + 3];
+            super::Vector3::new(n[0] as f64, n[1] as f64, n[2] as f64)
+        };
+        for tri in mesh.indices.chunks_exact(3) {
+            for k in 0..3 {
+                assert!(
+                    normal(tri[k]).dot(normal(tri[(k + 1) % 3]))
+                        >= super::Options::default().angle.cos()
+                );
+            }
+        }
     }
 
     //////////////////////////////////////////////////////////////////////////
@@ -1398,7 +1678,8 @@ mod tests {
     fn elbow_mesh_has_no_collapsed_facets_or_unused_vertices() {
         let raw = include_bytes!("../../../tests/fixtures/elbow-pole.sldprt");
         let mesh = decode("sldprt", raw).unwrap();
-        assert!(!mesh.indices.is_empty());
+        // 圆柱展开缝经过横孔附近时，不能让一侧长边跨过另一侧的交线端点。
+        check_closed_mesh(&mesh);
         let mut used = vec![false; mesh.positions.len() / 3];
         for tri in mesh.indices.chunks_exact(3) {
             let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| {

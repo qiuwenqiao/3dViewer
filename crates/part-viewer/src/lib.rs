@@ -470,6 +470,14 @@ fn mesh_faces(ir: &CadIr, solidworks: bool) -> PartMesh {
         if solidworks && mesh.refinement_exhausted && mesh.deviation <= options.chord {
             let model = index.get_or_init(|| cadmpeg_ir::index::ModelIndex::new_model_only(ir));
             sldprt::mesh_band(ir, model, face, &mut mesh, options);
+        } else if solidworks && face.loops.boundary().is_some_and(|rings| rings.len() > 1) {
+            // 每个三角形贡献三条边，内部边成对。三角形和边界段奇偶性不同，
+            // 说明即使弦高达标，展开缝两侧也没有使用同一组边。
+            let segments: usize = mesh.coedges.iter().map(|e| e.points.len().saturating_sub(1)).sum();
+            if (segments + mesh.triangles.len()) % 2 != 0 {
+                let model = index.get_or_init(|| cadmpeg_ir::index::ModelIndex::new_model_only(ir));
+                sldprt::restore_seam(ir, model, face, &mut mesh, options);
+            }
         }
         // 三角化会剔除退化片却保留其采样点，密集细分时单个面可遗留数十万个点。
         // 以实际输出的单精度坐标判定零面积，不丢弃仍有面积的小三角形。

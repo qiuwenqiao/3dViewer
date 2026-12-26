@@ -17,8 +17,53 @@ use std::collections::HashMap;
 //        [IN] axis 扫描参数的下标
 //        [IN] sign 正向面为 1，反向面为 -1
 //        [IN] facing 检查参数域中的凸耳在实际曲面上是否仍朝向面外
-//Result: 返回覆盖单环区域的三角形，非单调边界或未闭合的分割返回 None。
+//Result: 返回覆盖单环区域的三角形，无法分成单调区域或分割不完整时返回 None。
 fn triangulate(
+    uv: &[[f64; 2]],
+    axis: usize,
+    sign: f64,
+    facing: impl Fn([usize; 3]) -> bool,
+) -> Option<Vec<[usize; 3]>> {
+    if let Some(tris) = monotone(uv, axis, sign, &facing) {
+        return Some(tris);
+    }
+    // 螺纹收尾处的凹口会使扫描线同时穿过两段材料。在凹口底部
+    // 连接对侧已经过的最近顶点，两个分区的公共边仍交给后续统一细分。
+    let n = uv.len();
+    let i = (1..n - 1).find(|&k| uv[k - 1][axis] > uv[k][axis] && uv[k + 1][axis] > uv[k][axis])?;
+    let level = uv[i][axis];
+    let j = (0..n)
+        .filter(|&k| {
+            uv[k][axis] < level
+                && (uv[(k + 1) % n][axis] >= level || uv[(k + n - 1) % n][axis] >= level)
+        })
+        .max_by(|&a, &b| uv[a][axis].total_cmp(&uv[b][axis]))?;
+    let mut triangles = Vec::new();
+    for (from, to) in [(i, j), (j, i)] {
+        let mut ids: Vec<_> = (from..=if to > from { to } else { to + n })
+            .map(|k| k % n)
+            .collect();
+        if ids.len() < 3 {
+            return None;
+        }
+        let first =
+            (0..ids.len()).min_by(|&a, &b| uv[ids[a]][axis].total_cmp(&uv[ids[b]][axis]))?;
+        ids.rotate_left(first);
+        let part: Vec<_> = ids.iter().map(|&k| uv[k]).collect();
+        let tris = monotone(&part, axis, sign, |tri| facing(tri.map(|k| ids[k])))?;
+        triangles.extend(tris.into_iter().map(|tri| tri.map(|k| ids[k])));
+    }
+    Some(triangles)
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  对单个单调多边形执行双链扫描。
+//Params: [IN] uv 从扫描参数最小处开始的有向边界点
+//        [IN] axis 扫描参数的下标
+//        [IN] sign 面朝向的符号
+//        [IN] facing 检查同链三角形的空间朝向
+//Result: 成功时返回三角形，边链回折或分割不完整时返回 None。
+fn monotone(
     uv: &[[f64; 2]],
     axis: usize,
     sign: f64,
@@ -74,7 +119,7 @@ fn triangulate(
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  对沿母线方向为单段直线的样条面重排连边并校验曲面精度。
+//Desc:  对沿母线方向为一次样条的样条面重排连边并校验曲面精度。
 //Params: [IN] index 零件几何索引
 //        [IN] face 原面及其法向
 //        [IN/OUT] mesh 复用相邻面的边界点，仅在全部三角形合格时替换网格
@@ -209,4 +254,35 @@ pub(super) fn mesh_strip(
     mesh.triangles = triangles;
     mesh.refinement_exhausted = false;
     Some(())
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  还原螺纹收尾处的凹口，检查展开面只覆盖一次且没有跨越槽口。
+#[test]
+fn thread_runout_preserves_notch() {
+    let uv = [
+        [1.0, 0.2],
+        [1.0, 0.90625],
+        [1.0, 1.0],
+        [0.94444, 1.0],
+        [0.94444, 0.90569],
+        [0.0, 0.9989],
+        [0.0, 0.90396],
+        [0.0, 0.38961],
+        [0.70556, 0.22932],
+    ];
+    let triangles = triangulate(&uv, 1, 1.0, |_| true).unwrap();
+    assert_eq!(triangles.len(), uv.len() - 2);
+    let area = |[u, v]: [f64; 2], [x, y]: [f64; 2]| u * y - x * v;
+    let expected: f64 = (0..uv.len())
+        .map(|i| area(uv[i], uv[(i + 1) % uv.len()]))
+        .sum();
+    let mut actual = 0.0;
+    for tri in triangles {
+        let [a, b, c] = tri.map(|i| uv[i]);
+        let signed = area(a, b) + area(b, c) + area(c, a);
+        assert!(signed > 0.0);
+        actual += signed;
+    }
+    assert!((expected - actual).abs() < 1e-10);
 }
