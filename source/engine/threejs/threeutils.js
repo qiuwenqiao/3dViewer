@@ -131,7 +131,14 @@ export function ConvertColorToThreeColor (color)
     );
 }
 
-export function ConvertThreeGeometryToMesh (threeGeometry, materialIndex, colorConverter)
+//////////////////////////////////////////////////////////////////////////
+//Desc:  将几何属性和索引转换成查看器的三角面。
+//Params: [IN] threeGeometry 来源几何，可由多个实例共享
+//        [IN] materialIndex 统一材质编号，null 表示交给调用方分组赋值
+//        [IN] colorConverter 顶点颜色转换器，null 保持原色
+//        [IN] useVertexColors 当前实例是否使用颜色属性着色
+//Result: 新建的网格
+export function ConvertThreeGeometryToMesh (threeGeometry, materialIndex, colorConverter, useVertexColors = true)
 {
     let mesh = new Mesh ();
 
@@ -144,7 +151,7 @@ export function ConvertThreeGeometryToMesh (threeGeometry, materialIndex, colorC
         mesh.AddVertex (new Coord3D (x, y, z));
     }
 
-    let hasVertexColors = (threeGeometry.attributes.color !== undefined);
+    let hasVertexColors = useVertexColors && threeGeometry.attributes.color !== undefined;
     if (hasVertexColors) {
         let colors = threeGeometry.attributes.color.array;
         let colorItemSize = threeGeometry.attributes.color.itemSize || 3;

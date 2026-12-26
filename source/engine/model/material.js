@@ -1,3 +1,5 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  定义查看器材质和纹理属性及其相等性判断。
 import { Coord2D, CoordIsEqual2D } from '../geometry/coord2d.js';
 import { IsEqual } from '../geometry/geometry.js';
 import { RGBColor, RGBColorIsEqual } from './color.js';
@@ -199,22 +201,30 @@ export class FaceMaterial extends MaterialBase
 
 export class PhongMaterial extends FaceMaterial
 {
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  初始化 Phong 材质，默认使用漫反射色计算环境光。
     constructor ()
     {
         super (MaterialType.Phong);
 
         this.ambient = new RGBColor (0, 0, 0);
+        this.useAmbientColor = false;
+        this.alphaMap = null;
         this.specular = new RGBColor (0, 0, 0);
         this.shininess = 0.0; // 0.0 .. 1.0
         this.specularMap = null;
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  比较影响 Phong 表面显示的属性和纹理。
+    //Params: [IN] rhs 待比较材质
+    //Result: 所有显示属性相同时返回 true
     IsEqual (rhs)
     {
         if (!super.IsEqual (rhs)) {
             return false;
         }
-        if (!RGBColorIsEqual (this.ambient, rhs.ambient)) {
+        if (this.useAmbientColor !== rhs.useAmbientColor || !TextureMapIsEqual (this.alphaMap, rhs.alphaMap) || !RGBColorIsEqual (this.ambient, rhs.ambient)) {
             return false;
         }
         if (!RGBColorIsEqual (this.specular, rhs.specular)) {

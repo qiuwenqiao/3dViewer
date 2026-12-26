@@ -1024,6 +1024,11 @@ export class ThreeMaterialHandler
 		}
 	}
 
+	//////////////////////////////////////////////////////////////////////////
+	//Desc:  按模型材质建立面着色器并登记纹理加载。
+	//Params: [IN] materialIndex 模型材质索引
+	//        [IN] hasTangents 网格是否提供切线
+	//Result: 用于渲染该组面的 Three.js 材质
 	CreateThreeFaceMaterial (materialIndex, hasTangents = true)
 	{
 		let material = this.model.GetMaterial (materialIndex);
@@ -1062,6 +1067,21 @@ export class ThreeMaterialHandler
 					specularColor.setRGB (0.0, 0.0, 0.0);
 				}
 				threeMaterial.specular = specularColor;
+				if (material.useAmbientColor) {
+					// Phong 默认以漫反射色计算环境光。独立环境色只替换这一项，保留直接光和发光项。
+					AddOnBeforeCompileHook (threeMaterial, 'swz-ambient-color', (shader) => {
+						shader.uniforms.swzAmbientColor = {value : ConvertColorToThreeColor (material.ambient)};
+						shader.fragmentShader = 'uniform vec3 swzAmbientColor;\n' + shader.fragmentShader.replace (
+							'#include <lights_fragment_end>',
+							'#include <lights_fragment_end>\nreflectedLight.indirectDiffuse += getAmbientLightIrradiance(ambientLightColor) * BRDF_Lambert(swzAmbientColor - material.diffuseColor);'
+						);
+					});
+				}
+				if (material.alphaMap) {
+					this.LoadFaceTexture (threeMaterial, material.alphaMap, (texture) => {
+						threeMaterial.alphaMap = texture;
+					});
+				}
 				threeMaterial.shininess = material.shininess * 100.0;
 				this.LoadFaceTexture (threeMaterial, material.specularMap, (threeTexture) => {
 					threeMaterial.specularMap = threeTexture;
