@@ -8,9 +8,9 @@ import {Model} from '../../source/engine/model/model.js';
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  拼装一个带附加节点的三角网格，经过查看器实际加载器和模型转换。
-//Params: [IN] options 可选的 FBX 对象、连接、全局属性和几何图层
+//Params: [IN] options 可选的 FBX 对象、连接、全局属性、模型属性和几何图层
 //Result: 转换后的查看器模型
-function readFbx({objects = '', links = '', settings = '', layers = '', parent = 0} = {}) {
+function readFbx({objects = '', links = '', settings = '', layers = '', parent = 0, modelProperties = ''} = {}) {
   const source = `; FBX 7.4.0 project file
 FBXHeaderExtension: {
 	FBXVersion: 7400
@@ -32,6 +32,7 @@ ${layers}
 	}
 	Model: 2, "Model::part", "Mesh" {
 		Version: 232
+${modelProperties}
 	}
 ${objects}
 }
@@ -314,4 +315,104 @@ test('遮罩颜色不会让多材质网格丢失指定的第二个材质槽', ()
   const triangle = model.GetMesh(0).GetTriangle(0);
   assert.equal(model.GetMaterial(triangle.mat)?.name, 'second');
   assert.equal(triangle.HasVertexColors(), false);
+});
+
+test('逐控制点图层声明索引但仅提供一一对应的数据时仍能读出颜色、法线和 UV', () => {
+  const layers = `		LayerElementColor: 0 {
+			MappingInformationType: "ByVertice"
+			ReferenceInformationType: "IndexToDirect"
+			Colors: *12 {
+				a: 1,0,0,1,0,1,0,1,0,0,1,1
+			}
+		}`;
+  assert.equal(readFbx({layers}).GetMesh(0).GetVertexColor(1).g, 255);
+  const mesh = readFbx({layers: layers + `
+		LayerElementNormal: 0 {
+			MappingInformationType: "ByControlPoint"
+			ReferenceInformationType: "IndexToDirect"
+			Normals: *9 {
+				a: 0,0,1,0,0,1,0,0,1
+			}
+		}
+		LayerElementUV: 0 {
+			MappingInformationType: "ByVertice"
+			ReferenceInformationType: "IndexToDirect"
+			UV: *6 {
+				a: 0,0,1,0,0,1
+			}
+		}`}).GetMesh(0);
+  assert.equal(mesh.GetNormal(0).z, 1);
+  assert.equal(mesh.GetTextureUV(2).y, 1);
+  assert.throws(() => readFbx({layers: layers.replace('1,0,0,1,0,1,0,1,', '')}), /ColorIndex/);
+});
+
+test('灯光颜色的 XYZ 曲线不干扰网格加载', () => {
+  const model = readFbx({objects: `	AnimationCurveNode: 3, "AnimCurveNode::Color", "" {
+		Version: 100
+	}
+	AnimationCurve: 4, "AnimCurve::", "" {
+		KeyTime: *1 {
+			a: 0
+		}
+		KeyValueFloat: *1 {
+			a: 1
+		}
+	}`, links: '	C: "OP",4,3,"d|Z"'});
+  assert.equal(model.TriangleCount(), 1);
+});
+
+test('Phong 高光系数只乘入原始镜面色，旧版合成色不重复计算', () => {
+  for (const combined of [false, true]) {
+    const objects = material.replace('		}', `			P: "SpecularColor", "Color", "", "A",0.8,0.4,0
+			P: "SpecularFactor", "Number", "", "A",0.25
+			P: "Shininess", "Number", "", "A",25
+${combined ? '			P: "Specular", "ColorRGB", "", "",0.2,0.1,0' : ''}
+		}`);
+    const paint = readFbx({objects, links: paintLink}).GetMaterial(0);
+    assert.equal(paint.specular.r, 51);
+    assert.equal(paint.shininess, 0.25);
+  }
+});
+
+test('所有面角共享一项 UV 时只查一次索引', () => {
+  const mesh = readFbx({layers: `		LayerElementUV: 0 {
+			MappingInformationType: "AllSame"
+			ReferenceInformationType: "IndexToDirect"
+			UV: *4 {
+				a: 0,0,0.75,1
+			}
+			UVIndex: *1 {
+				a: 1
+			}
+		}`}).GetMesh(0);
+  assert.equal(mesh.GetTextureUV(2).x, 0.75);
+});
+
+test('Z-up 蒙皮按几何偏移、簇变换和关节姿态计算包围盒，节点位移不重复叠加', () => {
+  const model = readFbx({
+    settings: `		P: "CoordAxis", "int", "", "",0
+		P: "UpAxis", "int", "", "",2
+		P: "FrontAxis", "int", "", "",1
+		P: "FrontAxisSign", "int", "", "",-1`,
+    modelProperties: `		Properties70: {
+			P: "Lcl Translation", "Lcl Translation", "", "A",10,0,0
+			P: "GeometricTranslation", "Vector3D", "", "",4,0,0
+			P: "GeometricRotation", "Vector3D", "", "",0,0,90
+		}`,
+    objects: skin.replace('0,-1,0,1', '10,-1,0,1') + `
+	Model: 5, "Model::joint", "LimbNode" {
+		Properties70: {
+			P: "Lcl Translation", "Lcl Translation", "", "A",0,5,0
+			P: "Lcl Rotation", "Lcl Rotation", "", "A",90,0,0
+		}
+	}`,
+    links: skinLinks + '\n	C: "OO",5,4\n	C: "OO",5,0'
+  });
+  const vertices = [];
+  model.EnumerateVertices(p => vertices.push(p));
+  for (const [axis, min, max] of [['x', 11, 12], ['y', 0, 1], ['z', -2, -2]]) {
+    const values = vertices.map(p => p[axis]);
+    assert.ok(Math.abs(Math.min(...values) - min) < 1e-6);
+    assert.ok(Math.abs(Math.max(...values) - max) < 1e-6);
+  }
 });

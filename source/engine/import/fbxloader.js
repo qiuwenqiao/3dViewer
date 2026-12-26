@@ -677,10 +677,11 @@ class FBXTreeParser {
 
 			parameters.specular = ColorManagement.toWorkingColorSpace( new Color().fromArray( materialNode.Specular.value ), SRGBColorSpace );
 
-		} else if ( materialNode.SpecularColor && materialNode.SpecularColor.type === 'Color' ) {
+		} else if ( materialNode.SpecularColor && ( materialNode.SpecularColor.type === 'Color' || materialNode.SpecularColor.type === 'ColorRGB' ) ) {
 
-			// The blender exporter exports specular color here instead of in materialNode.Specular
-			parameters.specular = ColorManagement.toWorkingColorSpace( new Color().fromArray( materialNode.SpecularColor.value ), SRGBColorSpace );
+			// 旧字段 Specular 已包含强度。分开导出的颜色和系数应在转换色彩空间前合成。
+			const specular = new Color().fromArray( materialNode.SpecularColor.value ).multiplyScalar( materialNode.SpecularFactor?.value ?? 1 );
+			parameters.specular = ColorManagement.toWorkingColorSpace( specular, SRGBColorSpace );
 
 		}
 
@@ -772,6 +773,10 @@ class FBXTreeParser {
 			}
 
 		} );
+
+		// 同一贴图同时连接底色与透明通道时，漫反射采样已包含 Alpha。
+		// 保留透明混合，但不再将底色的绿色分量作为第二份遮罩。
+		if ( parameters.map && parameters.map === parameters.alphaMap ) delete parameters.alphaMap;
 
 		return parameters;
 
@@ -1793,6 +1798,11 @@ class GeometryParser {
 
 	}
 
+	//////////////////////////////////////////////////////////////////////////
+	//Desc:  收集网格控制点、属性图层和蒙皮权重。
+	//Params: [IN] geoNode FBX 几何节点
+	//        [IN] skeleton 蒙皮定义，未绑定时为 null
+	//Result: 展开多边形顶点所需的几何数据
 	parseGeoNode( geoNode, skeleton ) {
 
 		const geoInfo = {};
@@ -1800,9 +1810,10 @@ class GeometryParser {
 		geoInfo.vertexPositions = ( geoNode.Vertices !== undefined ) ? geoNode.Vertices.a : [];
 		geoInfo.vertexIndices = ( geoNode.PolygonVertexIndex !== undefined ) ? geoNode.PolygonVertexIndex.a : [];
 
+		const pointCount = geoInfo.vertexPositions.length / 3;
 		if ( geoNode.LayerElementColor ) {
 
-			geoInfo.color = this.parseVertexColors( geoNode.LayerElementColor[ 0 ] );
+			geoInfo.color = this.parseAttribute( geoNode.LayerElementColor[ 0 ], 'Colors', 'ColorIndex', 4, pointCount );
 
 		}
 
@@ -1814,7 +1825,7 @@ class GeometryParser {
 
 		if ( geoNode.LayerElementNormal ) {
 
-			geoInfo.normal = this.parseNormals( geoNode.LayerElementNormal[ 0 ] );
+			geoInfo.normal = this.parseAttribute( geoNode.LayerElementNormal[ 0 ], 'Normals', 'NormalIndex', 3, pointCount );
 
 		}
 
@@ -1827,7 +1838,7 @@ class GeometryParser {
 
 				if ( geoNode.LayerElementUV[ i ].UV ) {
 
-					geoInfo.uv.push( this.parseUVs( geoNode.LayerElementUV[ i ] ) );
+					geoInfo.uv.push( this.parseAttribute( geoNode.LayerElementUV[ i ], 'UV', 'UVIndex', 2, pointCount ) );
 
 				}
 
@@ -2375,88 +2386,47 @@ class GeometryParser {
 
 	}
 
-	// Parse normal from FBXTree.Objects.Geometry.LayerElementNormal if it exists
-	parseNormals( NormalNode ) {
+	//////////////////////////////////////////////////////////////////////////
+	//Desc:  解析法线、UV 或顶点颜色的直接数据和索引。
+	//Params: [IN] layer FBX 属性图层
+	//        [IN] field 直接数据字段名
+	//        [IN] indexField 索引字段名
+	//        [IN] dataSize 每项的分量数
+	//        [IN] pointCount 网格控制点数
+	//Result: 按图层映射方式取值的属性描述，缺少必要索引时报告错误
+	parseAttribute( layer, field, indexField, dataSize, pointCount ) {
 
-		const mappingType = NormalNode.MappingInformationType;
-		const referenceType = NormalNode.ReferenceInformationType;
-		const buffer = NormalNode.Normals.a;
-		let indexBuffer = [];
-		if ( referenceType === 'IndexToDirect' ) {
+		const mappingType = layer.MappingInformationType;
+		let referenceType = layer.ReferenceInformationType;
+		const buffer = layer[ field ].a;
+		const indices = layer[ indexField ]?.a ?? ( field === 'Normals' ? layer.NormalsIndex?.a : undefined );
 
-			if ( 'NormalIndex' in NormalNode ) {
+		// 一些导出器声明索引引用却按控制点顺序写入整张表。仅在数量完全对应时按直接引用读取。
+		if ( referenceType === 'IndexToDirect' && ! indices?.length ) {
 
-				indexBuffer = NormalNode.NormalIndex.a;
+			if ( ( mappingType !== 'ByVertice' && mappingType !== 'ByControlPoint' ) || buffer.length !== pointCount * dataSize ) {
 
-			} else if ( 'NormalsIndex' in NormalNode ) {
+				throw new Error( 'FBX 属性缺少索引：' + indexField );
 
-				indexBuffer = NormalNode.NormalsIndex.a;
+			}
+
+			referenceType = 'Direct';
+
+		}
+
+		if ( field === 'Colors' ) {
+
+			for ( let i = 0, c = new Color(); i < buffer.length; i += dataSize ) {
+
+				c.fromArray( buffer, i );
+				ColorManagement.toWorkingColorSpace( c, SRGBColorSpace );
+				c.toArray( buffer, i );
 
 			}
 
 		}
 
-		return {
-			dataSize: 3,
-			buffer: buffer,
-			indices: indexBuffer,
-			mappingType: mappingType,
-			referenceType: referenceType
-		};
-
-	}
-
-	// Parse UVs from FBXTree.Objects.Geometry.LayerElementUV if it exists
-	parseUVs( UVNode ) {
-
-		const mappingType = UVNode.MappingInformationType;
-		const referenceType = UVNode.ReferenceInformationType;
-		const buffer = UVNode.UV.a;
-		let indexBuffer = [];
-		if ( referenceType === 'IndexToDirect' ) {
-
-			indexBuffer = UVNode.UVIndex.a;
-
-		}
-
-		return {
-			dataSize: 2,
-			buffer: buffer,
-			indices: indexBuffer,
-			mappingType: mappingType,
-			referenceType: referenceType
-		};
-
-	}
-
-	// Parse Vertex Colors from FBXTree.Objects.Geometry.LayerElementColor if it exists
-	parseVertexColors( ColorNode ) {
-
-		const mappingType = ColorNode.MappingInformationType;
-		const referenceType = ColorNode.ReferenceInformationType;
-		const buffer = ColorNode.Colors.a;
-		let indexBuffer = [];
-		if ( referenceType === 'IndexToDirect' ) {
-
-			indexBuffer = ColorNode.ColorIndex.a;
-
-		}
-
-		for ( let i = 0, c = new Color(); i < buffer.length; i += 4 ) {
-
-			c.fromArray( buffer, i );
-			ColorManagement.toWorkingColorSpace( c, SRGBColorSpace );
-			c.toArray( buffer, i );
-
-		}
-
-		return {
-			dataSize: 4,
-			buffer: buffer,
-			indices: indexBuffer,
-			mappingType: mappingType,
-			referenceType: referenceType
-		};
+		return { dataSize, buffer, indices, mappingType, referenceType };
 
 	}
 
@@ -2624,9 +2594,9 @@ class AnimationParser {
 
 	}
 
-	// parse nodes in FBXTree.Objects.AnimationCurveNode
-	// each AnimationCurveNode holds data for an animation transform for a model (e.g. left arm rotation )
-	// and is referenced by an AnimationLayer
+	//////////////////////////////////////////////////////////////////////////
+	//Desc:  按完整通道名筛选支持的模型动画，避免把 Roll 等属性当成旋转。
+	//Result: 以 FBX 编号索引的变换和形变通道
 	parseAnimationCurveNodes() {
 
 		const rawCurveNodes = fbxTree.Objects.AnimationCurveNode;
@@ -2637,7 +2607,7 @@ class AnimationParser {
 
 			const rawCurveNode = rawCurveNodes[ nodeID ];
 
-			if ( rawCurveNode.attrName.match( /S|R|T|DeformPercent/ ) !== null ) {
+			if ( /^(S|R|T|DeformPercent)$/.test( rawCurveNode.attrName ) ) {
 
 				const curveNode = {
 
@@ -2657,54 +2627,29 @@ class AnimationParser {
 
 	}
 
-	// parse nodes in FBXTree.Objects.AnimationCurve and connect them up to
-	// previously parsed AnimationCurveNodes. Each AnimationCurve holds data for a single animated
-	// axis ( e.g. times and values of x rotation)
+	//////////////////////////////////////////////////////////////////////////
+	//Desc:  将关键帧分配给已收录的变换和形变通道。
+	//Params: [IN/OUT] curveNodesMap 按节点编号存放的动画通道
 	parseAnimationCurves( curveNodesMap ) {
 
 		const rawCurves = fbxTree.Objects.AnimationCurve;
+		for ( const rawCurve of Object.values( rawCurves ) ) {
 
-		// TODO: Many values are identical up to roundoff error, but won't be optimised
-		// e.g. position times: [0, 0.4, 0. 8]
-		// position values: [7.23538335023477e-7, 93.67518615722656, -0.9982695579528809, 7.23538335023477e-7, 93.67518615722656, -0.9982695579528809, 7.235384487103147e-7, 93.67520904541016, -0.9982695579528809]
-		// clearly, this should be optimised to
-		// times: [0], positions [7.23538335023477e-7, 93.67518615722656, -0.9982695579528809]
-		// this shows up in nearly every FBX file, and generally time array is length > 100
+			// 灯光颜色等属性也有 XYZ 分量，不能只凭轴名判定为模型变换。
+			for ( const parent of connections.get( rawCurve.id )?.parents ?? [] ) {
 
-		for ( const nodeID in rawCurves ) {
+				const node = curveNodesMap.get( parent.ID );
+				if ( ! node || ! parent.relationship ) continue;
 
-			const animationCurve = {
+				const axis = parent.relationship.match( /[XYZ]$/ )?.[ 0 ].toLowerCase();
+				const channel = parent.relationship.endsWith( 'DeformPercent' ) ? 'morph' : axis;
+				if ( ! channel ) continue;
 
-				id: rawCurves[ nodeID ].id,
-				times: rawCurves[ nodeID ].KeyTime.a.map( convertFBXTimeToSeconds ),
-				values: rawCurves[ nodeID ].KeyValueFloat.a,
-
-			};
-
-			const relationships = connections.get( animationCurve.id );
-
-			if ( relationships !== undefined ) {
-
-				const animationCurveID = relationships.parents[ 0 ].ID;
-				const animationCurveRelationship = relationships.parents[ 0 ].relationship;
-
-				if ( animationCurveRelationship.match( /X/ ) ) {
-
-					curveNodesMap.get( animationCurveID ).curves[ 'x' ] = animationCurve;
-
-				} else if ( animationCurveRelationship.match( /Y/ ) ) {
-
-					curveNodesMap.get( animationCurveID ).curves[ 'y' ] = animationCurve;
-
-				} else if ( animationCurveRelationship.match( /Z/ ) ) {
-
-					curveNodesMap.get( animationCurveID ).curves[ 'z' ] = animationCurve;
-
-				} else if ( animationCurveRelationship.match( /DeformPercent/ ) && curveNodesMap.has( animationCurveID ) ) {
-
-					curveNodesMap.get( animationCurveID ).curves[ 'morph' ] = animationCurve;
-
-				}
+				node.curves[ channel ] = {
+					id: rawCurve.id,
+					times: rawCurve.KeyTime.a.map( convertFBXTimeToSeconds ),
+					values: rawCurve.KeyValueFloat.a
+				};
 
 			}
 
@@ -3296,6 +3241,10 @@ class TextParser {
 
 	}
 
+	//////////////////////////////////////////////////////////////////////////
+	//Desc:  按缩进解析 ASCII FBX，连续的贴图分片由同一属性消费。
+	//Params: [IN] text 完整文件文本
+	//Result: 解析生成的 FBX 节点树
 	parse( text ) {
 
 		this.currentIndent = 0;
@@ -3305,42 +3254,59 @@ class TextParser {
 		this.currentProp = [];
 		this.currentPropName = '';
 
-		const scope = this;
-
 		const split = text.split( /[\r\n]+/ );
 
-		split.forEach( function ( line, i ) {
+		for ( let i = 0; i < split.length; i ++ ) {
+
+			const line = split[ i ];
 
 			const matchComment = line.match( /^[\s\t]*;/ );
 			const matchEmpty = line.match( /^[\s\t]*$/ );
 
-			if ( matchComment || matchEmpty ) return;
+			if ( matchComment || matchEmpty ) continue;
 
-			const matchBeginning = line.match( '^\\t{' + scope.currentIndent + '}(\\w+):(.*){', '' );
-			const matchProperty = line.match( '^\\t{' + ( scope.currentIndent ) + '}(\\w+):[\\s\\t\\r\\n](.*)' );
-			const matchEnd = line.match( '^\\t{' + ( scope.currentIndent - 1 ) + '}}' );
+			const matchBeginning = line.match( '^\\t{' + this.currentIndent + '}(\\w+):(.*){', '' );
+			const matchProperty = line.match( '^\\t{' + ( this.currentIndent ) + '}(\\w+):[\\s\\t\\r\\n](.*)' );
+			const matchEnd = line.match( '^\\t{' + ( this.currentIndent - 1 ) + '}}' );
 
 			if ( matchBeginning ) {
 
-				scope.parseNodeBegin( line, matchBeginning );
+				this.parseNodeBegin( line, matchBeginning );
 
 			} else if ( matchProperty ) {
 
-				scope.parseNodeProperty( line, matchProperty, split[ ++ i ] );
+				// 每个带引号的分片都可能有自己的 Base64 填充，按字节拼接后再生成完整的数据 URI。
+				if ( matchProperty[ 1 ] === 'Content' && matchProperty[ 2 ].trim() === ',' ) {
+
+					const parts = [];
+					let part;
+					do {
+
+						part = split[ ++ i ]?.trim().match( /^"([^"]*)",?$/ );
+						if ( ! part ) throw new Error( 'FBX 内嵌贴图分片无效' );
+						parts.push( part[ 1 ] );
+
+					} while ( part[ 0 ].endsWith( ',' ) );
+
+					matchProperty[ 2 ] = parts.length === 1 ? parts[ 0 ] : btoa( parts.map( value => atob( value ) ).join( '' ) );
+
+				}
+
+				this.parseNodeProperty( line, matchProperty );
 
 			} else if ( matchEnd ) {
 
-				scope.popStack();
+				this.popStack();
 
 			} else if ( line.match( /^[^\s\t}]/ ) ) {
 
 				// large arrays are split over multiple lines terminated with a ',' character
 				// if this is encountered the line needs to be joined to the previous line
-				scope.parseNodePropertyContinued( line );
+				this.parseNodePropertyContinued( line );
 
 			}
 
-		} );
+		}
 
 		return this.allNodes;
 
@@ -3436,19 +3402,14 @@ class TextParser {
 
 	}
 
-	parseNodeProperty( line, property, contentLine ) {
+	//////////////////////////////////////////////////////////////////////////
+	//Desc:  将属性、连接或数组写入当前节点。
+	//Params: [IN] line 属性所在行
+	//        [IN] property 属性名与已合并分片的属性值匹配结果
+	parseNodeProperty( line, property ) {
 
 		let propName = property[ 1 ].replace( /^"/, '' ).replace( /"$/, '' ).trim();
 		let propValue = property[ 2 ].replace( /^"/, '' ).replace( /"$/, '' ).trim();
-
-		// for special case: base64 image data follows "Content: ," line
-		//	Content: ,
-		//	 "/9j/4RDaRXhpZgAATU0A..."
-		if ( propName === 'Content' && propValue === ',' ) {
-
-			propValue = contentLine.replace( /"/g, '' ).replace( /,$/, '' ).trim();
-
-		}
 
 		const currentNode = this.getCurrentNode();
 		const parentName = currentNode.name;
@@ -4254,7 +4215,8 @@ function getData( polygonVertexIndex, polygonIndex, vertexIndex, infoObject ) {
 			index = vertexIndex;
 			break;
 		case 'AllSame' :
-			index = infoObject.indices[ 0 ];
+			// 所有面角都引用第一个映射项，下面统一将它换算成直接数据下标。
+			index = 0;
 			break;
 		default :
 			console.warn( 'THREE.FBXLoader: unknown attribute mapping type ' + infoObject.mappingType );

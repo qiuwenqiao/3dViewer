@@ -73,3 +73,42 @@ test('FBX 贴图保留缩放、偏移、透明通道和无底色的发光图', a
   }, source);
   expect(result).toEqual([3, 0.15, true, 255, true]);
 });
+
+test('独立编码的内嵌 PNG 分片完整解码，共用的漫反射图不再作为绿色通道遮罩', async ({page}) => {
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => Boolean(window.OV?.Engine));
+  const result = await page.evaluate(async text => {
+    const engine = window.OV.Engine;
+    const importer = new engine.ImporterThreeFbx();
+    const canvas = document.createElement('canvas');
+    canvas.width = 2;
+    canvas.height = 1;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#ff0000';
+    ctx.fillRect(1, 0, 1, 1);
+    const png = atob(canvas.toDataURL().split(',')[1]);
+    // 两段分别编码，第一段末尾有填充符，不能直接拼接编码文本。
+    const content = 'Content: ,\n "' + btoa(png.slice(0, 8)) + '",\n "' + btoa(png.slice(8)) + '"';
+    text = text.replace('ShadingModel: "Lambert"', `ShadingModel: "phong"
+		Properties70: {
+			P: "TransparencyFactor", "Number", "", "",1
+			P: "Opacity", "Number", "", "",1
+		}`).replace('Alpha_Black', 'None').replace('EmissiveColor', 'TransparentColor')
+      .replace('3dsMax|Parameters|base_color_map', 'DiffuseColor')
+      .replace('RelativeFilename: "mask.png"', 'RelativeFilename: "mask.png"\n		' + content);
+    await new Promise((resolve, reject) => importer.Import('paper.fbx', 'fbx', new TextEncoder().encode(text).buffer, {
+      getDefaultMaterialColor: () => new engine.RGBColor(200, 200, 200),
+      getDefaultLineMaterialColor: () => new engine.RGBColor(0, 0, 0),
+      getFileBuffer: () => null,
+      onSuccess: resolve,
+      onError: () => reject(new Error(importer.GetErrorMessage())),
+      onComplete: () => {}
+    }));
+    const mat = importer.GetModel().GetMaterial(0);
+    const image = await createImageBitmap(new Blob([mat.diffuseMap.buffer]));
+    ctx.clearRect(0, 0, 2, 1);
+    ctx.drawImage(image, 0, 0);
+    return [image.width, ctx.getImageData(0, 0, 1, 1).data[3], ...ctx.getImageData(1, 0, 1, 1).data, mat.transparent, mat.opacity, mat.alphaMap !== null];
+  }, source);
+  expect(result).toEqual([2, 0, 255, 0, 0, 255, true, 1, false]);
+});
