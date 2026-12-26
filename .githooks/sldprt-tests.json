@@ -1,0 +1,41 @@
+{
+  "rust": [
+    "sldprt::ruled::thread_runout_preserves_notch",
+    "sldprt::tests::blade_tip_normals_follow_surface",
+    "sldprt::tests::cylindrical_rims_reach_preview_accuracy",
+    "sldprt::tests::elbow_intersections_follow_both_supports",
+    "sldprt::tests::elbow_mesh_has_no_collapsed_facets_or_unused_vertices",
+    "sldprt::tests::elbow_thread_flanks_reach_preview_accuracy",
+    "sldprt::tests::empty_graphics_folder_preserves_solid",
+    "sldprt::tests::helical_slot_leaves_one_inner_wall",
+    "sldprt::tests::helical_slot_leaves_one_outer_wall",
+    "sldprt::tests::meridian_crossing_pole_does_not_fold",
+    "sldprt::tests::reversed_surface_edges_close_the_connector",
+    "sldprt::tests::ruled_slot_respects_normal_limit",
+    "sldprt::tests::sketch_only_reports_no_3d_part",
+    "sldprt::tests::spherical_fillets_reach_preview_accuracy",
+    "sldprt::tests::tolerant_vertex_keeps_accuracy_warning",
+    "sldprt::tests::trimmed_cylinder_requires_complete_mesh",
+    "sldprt::tests::trimmed_hole_keeps_shared_edges",
+    "tests::decodes_sldprt_glass_and_surface_transparency",
+    "tests::glass_box_preserves_transparent_and_opaque_faces",
+    "tests::merges_adjacent_same_color_ranges"
+  ],
+  "playwright": [
+    "SLDPRT 不透明面保留原始 sRGB，复用外观与带纹理名称的透明材质分开绑定",
+    "SLDPRT 螺纹只作用于带纹理坐标的面，按当前配置的 40 牙每英寸重复",
+    "SLDPRT 接受压缩流后的零填充并继续检查 CRC 和尾部数据",
+    "SLDPRT 有显示网格的图形体无需转成实体，其他分区错误仍应提示",
+    "SLDPRT 面继承所在实体的颜色，跨实体复用外观并读取当前显示状态",
+    "SLDPRT 封闭实体的透明材质只混合正面，独立显示面保留双面",
+    "SLDPRT 旧版 OLE 零件跨 ZLB 分段的面和后续面均保留",
+    "SLDPRT 圆弧旋转面在正确一侧封口 pin-tip",
+    "SLDPRT 圆弧旋转面在正确一侧封口 ball-tip",
+    "SLDPRT 圆弧旋转面在正确一侧封口 revolved-fillet",
+    "SLDPRT 无显示列表时恢复完整曲面边界 rib-round",
+    "SLDPRT 无显示列表时恢复完整曲面边界 smd-button",
+    "SLDPRT 单段 OLE 显示列表中复用的面色不继承相邻透明外观",
+    "SLDPRT 整件网格闭合且不超出端面 thread-runout",
+    "SLDPRT 整件网格闭合且不超出端面 fan-rotor"
+  ]
+}

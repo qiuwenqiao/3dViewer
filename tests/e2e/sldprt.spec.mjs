@@ -92,7 +92,7 @@ function displayPart(padding, corrupt = false, multiple = false, legacy = false,
 //Params: [IN] page 查看器页面
 //        [IN] file 零件字节
 //        [IN] property 需要检查的网格或材质属性，默认读取 RGBA
-//Result: 按三角形排列的材质属性，拒绝加载时返回 null
+//Result: 按请求返回材质、顶点或闭合性与包围盒统计，拒绝加载时返回 null
 async function readFaces(page, file, property = 'rgba') {
   await page.goto('/3d/website/index.html');
   await page.waitForFunction(() => Boolean(window.modelViewer));
@@ -108,6 +108,37 @@ async function readFaces(page, file, property = 'rgba') {
     if (!loaded) return null;
     const model = importer.GetModel();
     const mesh = model.GetMesh(0);
+    if (property === 'geometry') {
+      // 不同面的法向可不同，按纳米精度合并同一空间点再检查有向边。
+      const min = [Infinity, Infinity, Infinity];
+      const max = [-Infinity, -Infinity, -Infinity];
+      const vertices = Array.from({length: mesh.VertexCount()}, (_, i) => {
+        const {x, y, z} = mesh.GetVertex(i);
+        return [x, y, z].map((v, axis) => {
+          min[axis] = Math.min(min[axis], v);
+          max[axis] = Math.max(max[axis], v);
+          return Math.round(v * 1e6);
+        }).join(',');
+      });
+      const edges = new Map();
+      for (let i = 0; i < mesh.TriangleCount(); i++) {
+        const {v0, v1, v2} = mesh.GetTriangle(i);
+        const tri = [vertices[v0], vertices[v1], vertices[v2]];
+        for (let j = 0; j < 3; j++) {
+          const a = tri[j];
+          const b = tri[(j + 1) % 3];
+          const key = a < b ? a + '|' + b : b + '|' + a;
+          const counts = edges.get(key) ?? [0, 0];
+          counts[a < b ? 0 : 1]++;
+          edges.set(key, counts);
+        }
+      }
+      let unpaired = 0;
+      for (const [forward, reverse] of edges.values()) {
+        if (forward !== 1 || reverse !== 1) unpaired++;
+      }
+      return {min, max, edges: edges.size, unpaired};
+    }
     if (property === 'vertices') {
       return Array.from({length: mesh.VertexCount()}, (_, i) => {
         const {x, y, z} = mesh.GetVertex(i);
@@ -247,3 +278,21 @@ for (const [name, minimum] of [['rib-round', 11012], ['smd-button', 559]]) {
 test('SLDPRT 单段 OLE 显示列表中复用的面色不继承相邻透明外观', async ({page}) => {
   expect(await readFaces(page, compoundPart(false))).toEqual([[192, 0, 0, 255], [192, 0, 0, 255], [48, 80, 128, 102]]);
 });
+
+// 在发布版 WASM 上校验整件，弯头螺纹不得越过端面，风扇叶尖与轮毂不得开缝。
+for (const [name, lower, upper] of [
+  ['thread-runout', [-9.1, -6.7, -9.1], [9.1, 2, 9.1]],
+  ['fan-rotor', [-59.75, -59.75, -19], [59.75, 59.75, 19]],
+]) {
+  test('SLDPRT 整件网格闭合且不超出端面 ' + name, async ({page}) => {
+    const file = readFileSync(new URL('../fixtures/' + name + '.sldprt', import.meta.url));
+    const mesh = await readFaces(page, file, 'geometry');
+    expect(mesh.edges).toBeGreaterThan(0);
+    expect(mesh.unpaired).toBe(0);
+    for (let axis = 0; axis < 3; axis++) {
+      expect(mesh.min[axis]).toBeCloseTo(lower[axis], 4);
+      expect(mesh.max[axis]).toBeCloseTo(upper[axis], 4);
+    }
+    await expect(page.locator('#part_warning')).toHaveText('');
+  });
+}

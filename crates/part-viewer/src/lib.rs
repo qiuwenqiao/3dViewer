@@ -860,9 +860,10 @@ mod tests {
         assert_eq!(mesh.color_values.len(), 12);
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  验证外观记录中的透明度转换为玻璃材质的 alpha 通道。
     #[test]
     fn decodes_sldprt_glass_and_surface_transparency() {
-        // 1. 独立构造最小 moVisualProperties_c 材质载荷，确保无外部样本时仍可确定性校验透明度提取
         let mut payload = Vec::new();
         payload.extend_from_slice(b"moVisualProperties_c");
         payload.extend_from_slice(&0x00ff_0000u32.to_le_bytes()); // RGB(0, 0, 255)
@@ -880,26 +881,17 @@ mod tests {
         let mut by_rgb = HashMap::new();
         scan_visual_payload_alphas(&payload, &mut by_name, &mut by_rgb);
         assert_eq!(by_name.get(&("Glass".to_owned(), [0, 0, 255])), Some(&94));
+    }
 
-        // 2. 若本机存在真实 GlassBox.SLDPRT，端到端验证解码出的半透明与不透明面区间
-        let glass_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../sample/sldprt/Lesson03/Case Study/GlassBox.SLDPRT");
-        if glass_path.exists() {
-            let bytes = std::fs::read(glass_path).expect("read GlassBox.SLDPRT");
-            let mesh = decode("sldprt", &bytes).expect("decode GlassBox.SLDPRT");
-            let alphas: Vec<f32> = mesh
-                .color_values
-                .chunks_exact(4)
-                .map(|c| c[3])
-                .collect();
-            assert!(
-                alphas.iter().any(|&a| (a - 0.37).abs() < 0.03),
-                "GlassBox 玻璃面透明度应约为 alpha=0.37 (transparency=0.63)，实测 alphas={alphas:?}"
-            );
-            assert!(
-                alphas.iter().any(|&a| (a - 1.0).abs() < 1e-4),
-                "GlassBox 内部金属支架应保持不透明 alpha=1.0，实测 alphas={alphas:?}"
-            );
-        }
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  通过玻璃箱的显示列表、外观和配置分区校验玻璃与金属支架的透明度。
+    #[test]
+    fn glass_box_preserves_transparent_and_opaque_faces() {
+        let bytes = include_bytes!("../../../tests/fixtures/glass-box.sldprt");
+        let mesh = decode("sldprt", bytes).expect("玻璃箱应加载成功");
+        assert_eq!(mesh.warning, "");
+        let mut alphas = mesh.color_values.chunks_exact(4).map(|rgba| rgba[3]);
+        assert!(alphas.clone().any(|a| (a - 0.37).abs() < 0.03), "玻璃面透明度丢失");
+        assert!(alphas.any(|a| (a - 1.0).abs() < 1e-4), "金属支架应保持不透明");
     }
 }

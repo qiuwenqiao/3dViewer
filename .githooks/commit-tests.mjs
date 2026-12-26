@@ -5,6 +5,9 @@ import {existsSync, readdirSync, readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import * as acorn from 'acorn';
 
+// 用已确认的回归用例名校验实际发现的测试，避免文件改名或参数列表缩短造成静默漏测。
+const requiredSldprt = JSON.parse(readFileSync(new URL('./sldprt-tests.json', import.meta.url), 'utf8'));
+
 const localGit = 'C:\\Users\\qiuwe\\AppData\\Local\\Atlassian\\SourceTree\\git_local\\cmd\\git.exe';
 const gitBin = existsSync(localGit) ? localGit : 'git';
 const cargoBin = join(process.env.USERPROFILE || process.env.HOME || '', '.cargo', 'bin');
@@ -83,6 +86,21 @@ export function rustNames(listing) {
   return names;
 }
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  核实 SLDPRT 必测用例仍在运行器收集的清单中，缺失时列出用例名并中止提交。
+//Params: [IN] runner 清单所属的 rust 或 playwright 运行器
+//        [IN] names 运行器实际收集的用例名称，允许新增测试
+export function checkSldprtTests(runner, names) {
+  const actual = new Set(names);
+  const missing = requiredSldprt[runner].filter(name => !actual.has(name));
+  if (missing.length) {
+    throw new Error(`缺少 SLDPRT ${runner} 回归用例: ${missing.join(', ')}`);
+  }
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  检查零件库是否存在忽略或缺失的用例，并按需核实实际通过数。
+//Params: [IN] execute 为 false 时只收集测试，供 Lint 使用
 function rustTests(execute) {
   const targets = [['swz-part-viewer', '--lib']];
   for (const target of targets) {
@@ -91,8 +109,9 @@ function rustTests(execute) {
     if (ignored.length) {
       throw new Error(`${target.join(' ')} 存在未批准的 #[ignore] 用例: ${ignored.join(', ')}`);
     }
-    if (!execute) continue;
     const all = rustNames(run('cargo', [...args, '--list']));
+    checkSldprtTests('rust', all);
+    if (!execute) continue;
     if (!all.length) throw new Error(`Rust 普通用例清单为空 ${target.join(' ')}`);
     const output = run('cargo', args);
     const summary = output.match(/^test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;.*$/m);
@@ -142,18 +161,32 @@ function runNodeTests() {
   console.log(`node-test ${passed} passed, 0 skipped`);
 }
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  从 Playwright 收集或执行结果中核对全部零件用例，包括循环生成的每个样本。
+//Params: [IN] args Playwright 命令行参数，--list 只收集测试，不启动浏览器
+//Result: 已核对用例名称的 JSON 报告
+function playwrightReport(args) {
+  const output = run(process.execPath, ['node_modules/@playwright/test/cli.js', ...args, '--reporter=json']);
+  const report = JSON.parse(output);
+  const names = report.suites
+    .filter(suite => suite.file === 'sldprt.spec.mjs')
+    .flatMap(suite => suite.specs.map(spec => spec.title));
+  checkSldprtTests('playwright', names);
+  return report;
+}
+
 if (import.meta.main) {
   const [mode, ...args] = process.argv.slice(2);
   if (mode === 'lint') {
     lintSources();
     rustTests(false);
+    playwrightReport(['test', '--config=playwright.commit.config.ts', '--list']);
   } else if (mode === 'rust') {
     rustTests(true);
   } else if (mode === 'node-test') {
     runNodeTests();
   } else if (mode === 'playwright') {
-    const output = run(process.execPath, ['node_modules/@playwright/test/cli.js', ...args, '--reporter=json']);
-    const count = passedPlaywright(JSON.parse(output));
+    const count = passedPlaywright(playwrightReport(args));
     console.log(`playwright ${count} passed, 0 skipped`);
   } else {
     throw new Error('未知的提交测试入口 ' + mode);

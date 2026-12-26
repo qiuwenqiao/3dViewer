@@ -1403,7 +1403,7 @@ mod tests {
     }
 
     //////////////////////////////////////////////////////////////////////////
-    //Desc:  验证闭合实体每条边恰好被两个三角形使用，且无退化边和精度告警。
+    //Desc:  验证闭合实体的每条边正反各使用一次，且无退化边和精度告警。
     //Params: [IN] mesh 解码后的毫米制网格，按纳米精度合并同一空间点
     fn check_closed_mesh(mesh: &crate::PartMesh) {
         let mut uses = std::collections::HashMap::new();
@@ -1414,11 +1414,30 @@ mod tests {
             });
             for (a, b) in [(a, b), (b, c), (c, a)] {
                 assert_ne!(a, b);
-                *uses.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+                let counts = uses.entry((a.min(b), a.max(b))).or_insert([0, 0]);
+                counts[usize::from(a > b)] += 1;
             }
         }
-        assert!(!uses.is_empty() && uses.values().all(|&count| count == 2));
+        assert!(!uses.is_empty() && uses.values().all(|&counts| counts == [1, 1]));
         assert_eq!(mesh.warning, "");
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  原始公差顶点偏离平面 0.19 毫米时仍需预览并提示真实的四个超差面。
+    #[test]
+    fn tolerant_vertex_keeps_accuracy_warning() {
+        let raw = include_bytes!("../../../tests/fixtures/tolerant-vertex.sldprt");
+        let mesh = decode("sldprt", raw).unwrap();
+        assert!(!mesh.indices.is_empty());
+        assert_eq!(mesh.warning, "有 4 个面的预览精度未确认。");
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  只有草图的零件含显示列表但没有三维面，不能把线框误读成可显示的实体。
+    #[test]
+    fn sketch_only_reports_no_3d_part() {
+        let raw = include_bytes!("../../../tests/fixtures/sketch-only.sldprt");
+        assert_eq!(decode("sldprt", raw).err().as_deref(), Some("文件中没有可显示的三维零件。"));
     }
 
     //////////////////////////////////////////////////////////////////////////
