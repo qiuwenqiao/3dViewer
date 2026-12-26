@@ -1,5 +1,6 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  将 IFC 构件网格、表面材质和属性集转换为查看器的米制模型。
+import { Vector3 } from 'three';
 import { Coord3D } from '../geometry/coord3d.js';
 import { Direction } from '../geometry/geometry.js';
 import { Matrix } from '../geometry/matrix.js';
@@ -13,6 +14,26 @@ import { HasClippedArcs, IfcIds, IfcMillimeterUnit, PrepareIfcGeometry } from '.
 import { ImporterBase } from './importerbase.js';
 import { ColorToMaterialConverter, LoadExternalLibrary } from './importerutils.js';
 import { Loc, FLoc } from '../core/localization.js';
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  根据局部法线辨别内核交付的共享索引是否已经翻面。
+//Params: [IN] vertices 每个顶点依次包含三个坐标和三个法向分量
+//        [IN] indices 局部三角形索引
+//Result: 面序与局部法向相反时返回 true，退化面不用于判断
+//Note:  内核对每个镜像实例翻转一次共用索引，同一网格的最终面序与实例数量有关。
+function ReversedIndices (vertices, indices)
+{
+    const a = new Vector3 (), b = new Vector3 (), c = new Vector3 (), normal = new Vector3 ();
+    for (let i = 0; i < indices.length; i += 3) {
+        a.fromArray (vertices, 6 * indices[i]);
+        b.fromArray (vertices, 6 * indices[i + 1]).sub (a);
+        c.fromArray (vertices, 6 * indices[i + 2]).sub (a);
+        normal.fromArray (vertices, 6 * indices[i] + 3);
+        const dot = b.cross (c).dot (normal);
+        if (dot !== 0) return dot < 0;
+    }
+    return false;
+}
 
 export class ImporterIfc extends ImporterBase
 {
@@ -163,15 +184,16 @@ export class ImporterIfc extends ImporterBase
                 transformed.MultiplyScalar (scale);
                 mesh.AddVertex (transformed);
             }
-            // TODO: normals
+            // 在实例坐标中恢复外向面序，普通和镜像实例不能共用翻面后的方向。
+            const reverse = (matrix.Determinant () < 0) !== ReversedIndices (ifcVertices, ifcIndices);
             for (let i = 0; i < ifcIndices.length; i += 3) {
                 const v0 = ifcIndices[i];
                 const v1 = ifcIndices[i + 1];
                 const v2 = ifcIndices[i + 2];
                 const triangle = new Triangle (
                     vertexOffset + v0,
-                    vertexOffset + v1,
-                    vertexOffset + v2
+                    vertexOffset + (reverse ? v2 : v1),
+                    vertexOffset + (reverse ? v1 : v2)
                 );
                 triangle.SetMaterial (materialIndex);
                 mesh.AddTriangle (triangle);

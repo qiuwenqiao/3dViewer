@@ -39,7 +39,7 @@ END-ISO-10303-21;`;
 //Desc:  从导入完成的模型读取可量测的几何和属性，导入异常应及时结束。
 //Params: [IN] page 测试页面
 //        [IN] source IFC 文本
-//Result: 模型各轴跨度、表面积、三角面数及构件属性
+//Result: 模型各轴跨度、表面积、有向体积、颜色及构件属性
 async function inspect(page, source) {
   await page.goto('/3d/website/index.html');
   await page.waitForFunction(() => Boolean(window.modelViewer));
@@ -66,7 +66,7 @@ async function inspect(page, source) {
     });
     const properties = Array.from({length: mesh.PropertyGroupCount()}, (_, i) => mesh.GetPropertyGroup(i).properties).flat();
     const {r, g, b} = model.GetMaterial(mesh.GetTriangle(0).mat).color;
-    return {size, area: engine.CalculateSurfaceArea(model), color: [r, g, b], properties};
+    return {size, area: engine.CalculateSurfaceArea(model), volume: engine.CalculateVolume(model), color: [r, g, b], properties};
   }, source);
 }
 
@@ -409,9 +409,116 @@ test('分段参考曲线扫掠保留封闭截面并随横坡转动', async ({pag
   // 末端截面宽度为竖向边、横向边在水平方向的投影之和。
   expect(part.size[2]).toBeCloseTo(3 * 0.6 + 0.5 * 0.8);
   expect(part.area).toBeGreaterThan(142);
+  // 横坡只绕轴线转动，不能因侧面三角剖分给矩形增加材料。
+  expect(part.volume).toBeCloseTo(20 * 3 * 0.5, 1);
 });
 
 test('直边楼板多次半空间裁剪后表面积与文件工程量一致', async ({page}) => {
   const part = await inspect(page, readFileSync(new URL('../fixtures/ifc-slab.ifc', import.meta.url), 'utf8'));
   expect(part.area).toBeCloseTo(20.7006927436242, 4);
+});
+
+for (const [kind, profile, area, corners] of [
+  ['T', 'IFCTSHAPEPROFILEDEF(.AREA.,$,$,4.,3.,0.5,1.,0.5,$,$,$,$)', 4.5, 2],
+  ['I', 'IFCISHAPEPROFILEDEF(.AREA.,$,$,3.,4.,0.5,1.,0.5,$,$)', 7, 4],
+  ['L', 'IFCLSHAPEPROFILEDEF(.AREA.,$,$,4.,3.,0.5,0.5,$,$)', 3.25, 1],
+]) {
+  test(kind + ' 型钢的内圆角保留四分之一圆弧以外的材料', async ({page}) => {
+    const part = await inspect(page, modelText(`#19=${profile};
+#20=IFCEXTRUDEDAREASOLID(#19,#2,#9,4.);`));
+    expect(part.volume).toBeCloseTo(4 * (area + corners * 0.5 ** 2 * (1 - Math.PI / 4)), 2);
+  });
+}
+
+test('共用同一几何的镜像和普通实例均保持法线朝外', async ({page}) => {
+  const part = await inspect(page, modelText(`#10=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,3.);
+#11=IFCEXTRUDEDAREASOLID(#10,#2,#9,4.);
+#12=IFCSHAPEREPRESENTATION(#3,'Body','SweptSolid',(#11));
+#13=IFCREPRESENTATIONMAP(#2,#12);
+#14=IFCDIRECTION((0.,1.,0.));
+#15=IFCDIRECTION((1.,0.,0.));
+#16=IFCCARTESIANTRANSFORMATIONOPERATOR3DNONUNIFORM(#14,#15,#1,1.25,#9,1.,1.);
+#20=IFCMAPPEDITEM(#13,#16);
+#17=IFCCARTESIANPOINT((10.,0.,0.));
+#18=IFCCARTESIANTRANSFORMATIONOPERATOR3DNONUNIFORM($,$,#17,1.25,$,1.,1.);
+#19=IFCMAPPEDITEM(#13,#18);`).replace('(#20));', '(#20,#19));'));
+  expect(part.volume).toBeCloseTo(2 * 2 * 3 * 4 * 1.25);
+});
+
+const sectionRoute = `#10=IFCCARTESIANPOINT((0.,0.));
+#11=IFCDIRECTION((1.,0.));
+#12=IFCVECTOR(#11,1.);
+#13=IFCLINE(#10,#12);
+#14=IFCAXIS2PLACEMENT2D(#10,#11);
+#15=IFCCURVESEGMENT(.CONTINUOUS.,#14,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(20.),#13);
+#16=IFCCOMPOSITECURVE((#15),.F.);
+#17=IFCGRADIENTCURVE((#15),.F.,#16,$);
+#18=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),0.,0.,$,#17);
+#19=IFCAXIS2PLACEMENTLINEAR(#18,$,$);
+#24=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(10.),2.,0.,$,#17);
+#25=IFCAXIS2PLACEMENTLINEAR(#24,$,$);
+#26=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(20.),0.,0.,$,#17);
+#27=IFCAXIS2PLACEMENTLINEAR(#26,$,$);`;
+
+test('水平分段实体按里程插值宽度并保留中间截面的横向偏移', async ({page}) => {
+  const part = await inspect(page, modelText(sectionRoute + `
+#28=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,1.);
+#29=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,4.,1.);
+#20=IFCSECTIONEDSOLIDHORIZONTAL(#17,(#28,#29,#28),(#19,#25,#27));`, 'IFC4X3_ADD2'));
+  expect(part.size[2]).toBeCloseTo(5);
+  expect(part.volume).toBeCloseTo(60);
+});
+
+test('有纵坡时默认截面垂直于路线切向，里程仍按水平距离取值', async ({page}) => {
+  const slope = sectionRoute.replace('#17=IFCGRADIENTCURVE((#15)', `#30=IFCDIRECTION((0.8,0.6));
+#31=IFCAXIS2PLACEMENT2D(#10,#30);
+#32=IFCCURVESEGMENT(.CONTINUOUS.,#31,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(25.),#13);
+#17=IFCGRADIENTCURVE((#32)`);
+  const part = await inspect(page, modelText(slope + `
+#28=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,1.);
+#20=IFCSECTIONEDSOLIDHORIZONTAL(#17,(#28,#28),(#19,#27));`, 'IFC4X3_ADD2'));
+  expect(part.volume).toBeCloseTo(2 * 1 * 25);
+  expect(part.size[0]).toBeCloseTo(20.6);
+  expect(part.size[1]).toBeCloseTo(15.8);
+});
+
+test('分段曲面按展开宽度累加并连接各站的同名横断点', async ({page}) => {
+  const part = await inspect(page, modelText(sectionRoute + `
+#28=IFCCARTESIANPOINT((3.,0.));
+#29=IFCOPENCROSSPROFILEDEF(.CURVE.,$,.T.,(3.,3.),(0.,0.),('L','C','R'),#28);
+#30=IFCCARTESIANPOINT((4.,0.));
+#31=IFCOPENCROSSPROFILEDEF(.CURVE.,$,.T.,(4.,4.),(0.,0.),('L','C','R'),#30);
+#20=IFCSECTIONEDSURFACE(#17,(#19,#25,#27),(#29,#31,#31));`, 'IFC4X3_ADD2'));
+  expect(part.area).toBeCloseTo(150);
+  expect(part.size[2]).toBeCloseTo(10);
+});
+
+test('连续钢筋相邻弧段端点有微小间隙时不生成折返面', async ({page}) => {
+  const text = modelText(`#31=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#32);
+#32=IFCTRIMMEDCURVE(#33,(IFCPARAMETERVALUE(0.)),(IFCPARAMETERVALUE(10.4371052771108)),.T.,.PARAMETER.);
+#33=IFCLINE(#1,#34);
+#34=IFCVECTOR(#35,1.);
+#35=IFCDIRECTION((-0.609155825012604,0.0338196248628264,-0.792329107017628));
+#36=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#37);
+#37=IFCTRIMMEDCURVE(#38,(IFCPARAMETERVALUE(0.)),(IFCPARAMETERVALUE(0.341583423649392)),.T.,.PARAMETER.);
+#38=IFCCIRCLE(#39,84.5);
+#39=IFCAXIS2PLACEMENT3D(#40,#41,#42);
+#40=IFCCARTESIANPOINT((60.526336426237,-3.43680736457152,-59.853041865043));
+#41=IFCDIRECTION((-0.0561477224475746,-0.998422320385019,0.000550836585670598));
+#42=IFCDIRECTION((-0.791060436450442,0.0448230201027517,0.610093667195214));
+#43=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#44);
+#44=IFCTRIMMEDCURVE(#45,(IFCPARAMETERVALUE(0.)),(IFCPARAMETERVALUE(0.314114288429841)),.T.,.PARAMETER.);
+#45=IFCCIRCLE(#46,66.5);
+#46=IFCAXIS2PLACEMENT3D(#47,#48,#49);
+#47=IFCCARTESIANPOINT((43.4605632520088,1.26923076946147,-54.2246421073107));
+#48=IFCDIRECTION((-0.00266891400632271,-0.999854452117693,-0.0168508598728632));
+#49=IFCDIRECTION((-0.951067026676371,-0.00266853506278798,0.308973121306024));
+#30=IFCCOMPOSITECURVE((#31,#36,#43),.F.);
+#20=IFCSWEPTDISKSOLID(#30,5.,$,0.,11.092802989190033);`, 'IFC2X3')
+    .replace('.LENGTHUNIT.,$', '.LENGTHUNIT.,.MILLI.').replace('IFCBUILDINGELEMENTPROXY', 'IFCREINFORCINGBAR')
+    .replace('#8,#22,$,$);', '#8,#22,$,$,10.,$,$,.NOTDEFINED.,$);');
+  const part = await inspect(page, text);
+  const length = 10.4371052771108 + 84.5 * 0.341583423649392 + 66.5 * 0.314114288429841;
+  expect(part.volume * 1e9 / (Math.PI * 25 * length)).toBeCloseTo(1, 1);
+  expect(part.area * 1e6 / (Math.PI * 10 * (length + 5))).toBeCloseTo(1, 1);
 });

@@ -194,7 +194,7 @@ class FBXLoader extends Loader {
 		// 节点可继承 FbxNode 模板中的旋转开关。关闭时只按默认顺序解释局部旋转，
 		// 静态变换和动画轨道须使用相同的旋转空间，几何自身的旋转仍然有效。
 		const types = fbxTree.Definitions?.ObjectType;
-		const defaultActive = ( types?.Model || types )?.PropertyTemplate?.RotationActive?.value;
+		const defaultActive = types?.Model?.PropertyTemplate?.RotationActive?.value;
 		for ( const model of Object.values( fbxTree.Objects?.Model || {} ) ) {
 
 			const active = model.RotationActive?.value ?? defaultActive;
@@ -573,6 +573,21 @@ class FBXTreeParser {
 		// Ignore unused materials which don't have any connections.
 		if ( ! connections.has( ID ) ) return null;
 
+		// 导出器可省略与文件模板相同的属性。仅继承传统材质通道，节点显式值优先。
+		const template = fbxTree.Definitions?.ObjectType?.Material?.PropertyTemplate;
+		if ( template && [ 'phong', 'lambert' ].includes( type.toLowerCase() ) ) {
+
+			materialNode = {
+				DiffuseColor: template.DiffuseColor,
+				DiffuseFactor: template.DiffuseFactor,
+				SpecularColor: template.SpecularColor,
+				SpecularFactor: template.SpecularFactor,
+				Shininess: template.Shininess,
+				...materialNode
+			};
+
+		}
+
 		const parameters = this.parseParameters( materialNode, textureMap, ID );
 
 		let material;
@@ -633,8 +648,9 @@ class FBXTreeParser {
 
 		} else if ( materialNode.DiffuseColor && ( materialNode.DiffuseColor.type === 'Color' || materialNode.DiffuseColor.type === 'ColorRGB' ) ) {
 
-			// The blender exporter exports diffuse here instead of in materialNode.Diffuse
-			parameters.color = ColorManagement.toWorkingColorSpace( new Color().fromArray( materialNode.DiffuseColor.value ), SRGBColorSpace );
+			// 旧版 Diffuse 已合成强度，只有独立的 DiffuseColor 才需乘系数。
+			const diffuse = new Color().fromArray( materialNode.DiffuseColor.value ).multiplyScalar( materialNode.DiffuseFactor?.value ?? 1 );
+			parameters.color = ColorManagement.toWorkingColorSpace( diffuse, SRGBColorSpace );
 
 		}
 
@@ -3363,8 +3379,13 @@ class TextParser {
 
 		} else { // a subnode
 
-			// if the subnode already exists, append it
-			if ( nodeName in currentNode ) {
+			// 文本与二进制文件按同一类型名索引模板，首个类型也必须能通过名称查找。
+			if ( currentNode.name === 'Definitions' && nodeName === 'ObjectType' ) {
+
+				currentNode.ObjectType ??= Object.create( null );
+				currentNode.ObjectType[ attrs.id ] = node;
+
+			} else if ( nodeName in currentNode ) {
 
 				// special case Pose needs PoseNodes as an array
 				if ( nodeName === 'PoseNode' ) {

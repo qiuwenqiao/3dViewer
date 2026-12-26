@@ -460,3 +460,36 @@ test('骨骼动作晚于零时刻开始时预览保留保存的关节位置', ()
   new ImporterThreeFbx().GetMainObject(scene);
   assert.equal(joint.position.x, 0);
 });
+
+test('材质继承 Phong 模板的漫反射与镜面色，实例属性优先且合成色不再乘系数', () => {
+  const definitions = `Definitions: {
+	ObjectType: "Material" {
+		PropertyTemplate: "FbxSurfacePhong" {
+			Properties70: {
+				P: "DiffuseColor", "Color", "", "A",0.8,0.8,0.8
+				P: "DiffuseFactor", "Number", "", "A",1
+				P: "SpecularColor", "Color", "", "A",0.2,0.2,0.2
+			}
+		}
+	}
+	ObjectType: "Model" {
+		Count: 1
+	}
+}`;
+  for (const [properties, red] of [
+    ['', 204],
+    ['P: "DiffuseFactor", "Number", "", "A",0.5', 102],
+    ['P: "DiffuseColor", "Color", "", "A",0.6,0,0', 153],
+    ['P: "DiffuseFactor", "Number", "", "A",0.5\n			P: "Diffuse", "Vector3D", "Vector", "",0.2,0,0', 51],
+  ]) {
+    const objects = `	Material: 3, "Material::paint", "" {
+		ShadingModel: "phong"
+		Properties70: {
+			${properties}
+		}
+	}`;
+    const paint = readFbx({objects, links: paintLink}, text => text.replace('Objects: {', definitions + '\nObjects: {')).GetMaterial(0);
+    assert.equal(paint.color.r, red);
+    assert.equal(paint.specular.r, 51);
+  }
+});
