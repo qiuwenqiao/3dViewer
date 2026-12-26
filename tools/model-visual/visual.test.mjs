@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import {PNG} from 'pngjs';
 import {BACKGROUND_RGB, ENGINES, formatRule, orthonormalBasis} from './formats.mjs';
 import {compareModelImages} from './compare.mjs';
-import {verifyProjection} from './replay.mjs';
+import {detectCadUnitScaleToMm, verifyProjection} from './replay.mjs';
 import {decideFrame, indexReviews, summarizeFrames} from './policy.mjs';
 import {checkDefaultUpOrientation} from './audit.mjs';
 
@@ -167,4 +167,19 @@ test('policy 状态机强制要求 fixed 关联仓库中真实存在的回归测
 
   const summary = summarizeFrames(new Map([[id, ['iso']]]), [pending]);
   assert.equal(summary.verdict, 'blocked');
+});
+
+test('STEP 回放按几何上下文的长度单位取景，不受密度单位和声明位置影响', () => {
+  const units = Buffer.from(`
+    #1=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.CENTI.,.METRE.));
+    #2=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));
+    #3=(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#2,#4)));
+    #4=(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.));`);
+  const primary = {engine: ENGINES.EDRAWINGS};
+  assert.equal(detectCadUnitScaleToMm(units, formatRule('box.step'), primary), 1);
+  const inch = Buffer.from(' '.repeat(270000) + `
+    #5=(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#4,#6)));
+    #6=(CONVERSION_BASED_UNIT('INCH',#7) LENGTH_UNIT() NAMED_UNIT(#8));`);
+  assert.equal(detectCadUnitScaleToMm(inch, formatRule('gear.stp'), primary), 25.4);
+  assert.equal(detectCadUnitScaleToMm(inch, formatRule('gear.stp'), {engine: ENGINES.FREECAD}), 1);
 });

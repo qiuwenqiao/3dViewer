@@ -81,18 +81,33 @@ export function companionAssets(mainFilePath) {
   return companions;
 }
 
-function detectCadUnitScaleToMm(filePath, rule, ref) {
+//////////////////////////////////////////////////////////////////////////
+//Desc:  将原生相机的文件长度单位换算为查看器使用的毫米。
+//Params: [IN] mainBytes 原始模型字节
+//        [IN] rule 格式对应的单位规则
+//        [IN] ref 当前主基准或复核基准
+//Result: 一个相机长度单位对应的查看器单位数
+export function detectCadUnitScaleToMm(mainBytes, rule, ref) {
   if (ref.engine !== 'eDrawings 2025') {
     return rule.viewerUnitScale || 1;
   }
   if (rule.extension === 'stp' || rule.extension === 'step') {
-    // OpenCASCADE (occt-import-js) 统一把 STEP 坐标归一化为毫米，而 eDrawings 按 STEP 原件声明长度单位返回相机
-    const head = readFileSync(filePath, 'utf8').slice(0, 262144);
-    if (/CONVERSION_BASED_UNIT\s*\(\s*'INCH'/i.test(head)) return 25.4;
-    if (/CONVERSION_BASED_UNIT\s*\(\s*'FOOT'/i.test(head)) return 304.8;
-    if (/SI_UNIT\s*\(\s*\.CENTI\.\s*,\s*\.METRE\.\s*\)/i.test(head)) return 10;
-    if (/SI_UNIT\s*\(\s*\.MILLI\.\s*,\s*\.METRE\.\s*\)/i.test(head)) return 1;
-    if (/SI_UNIT\s*\(\s*\$\s*,\s*\.METRE\.\s*\)/i.test(head)) return 1000;
+    // 同一文件的密度、换算基准和几何可以使用不同长度单位。只查几何上下文
+    // 引用的单位，定义可能排在全部拓扑之后，不能只读文件头。
+    const text = mainBytes.toString('latin1');
+    const context = /GLOBAL_UNIT_ASSIGNED_CONTEXT\s*\(\s*\(([^)]+)\)/i.exec(text);
+    if (context) {
+      const assigned = new Set(context[1].match(/#\d+/g));
+      for (const [, id, definition] of text.matchAll(/(#\d+)\s*=\s*\(([^;]+)\)\s*;/g)) {
+        if (!assigned.has(id) || !/LENGTH_UNIT\s*\(/i.test(definition)) continue;
+        const name = /CONVERSION_BASED_UNIT\s*\(\s*'([^']+)'/i.exec(definition)?.[1].toUpperCase();
+        if (name === 'INCH') return 25.4;
+        if (name === 'FOOT') return 304.8;
+        if (name === 'METRE' || /SI_UNIT\s*\(\s*\$\s*,\s*\.METRE\.\s*\)/i.test(definition)) return 1000;
+        if (name === 'CENTIMETRE' || /SI_UNIT\s*\(\s*\.CENTI\.\s*,\s*\.METRE\.\s*\)/i.test(definition)) return 10;
+        break;
+      }
+    }
   }
   return rule.viewerUnitScale || 1;
 }
@@ -137,6 +152,7 @@ export async function replayModel(page, origin, item, ref, outDir, tierLabel = '
   const modelOutDir = join(outDir, 'viewer', tierLabel, item.sha256);
   mkdirSync(modelOutDir, {recursive: true});
 
+  const cadUnitScale = detectCadUnitScaleToMm(mainBytes, rule, ref);
   const frames = [];
   for (const {view} of ref.frames) {
     const [width, height] = view.size;
@@ -145,7 +161,7 @@ export async function replayModel(page, origin, item, ref, outDir, tierLabel = '
     const isIfc = rule.space === 'ifc-z-to-y';
     const effectiveSpace = isIfc ? 'scene' : 'file';
     const targetView = isIfc ? adaptViewForIfc(view, summary) : view;
-    let unitScale = detectCadUnitScaleToMm(item.file, rule, ref);
+    let unitScale = cadUnitScale;
     // CadGltfImporter 对 OpenCASCADE 导出的米制 glTF/GLB 自动放大 1000 倍并标记 Unit.Millimeter (1)
     if ((rule.extension === 'glb' || rule.extension === 'gltf') && summary?.unit === 1) {
       unitScale = 1000;

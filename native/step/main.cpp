@@ -4,6 +4,7 @@
 #include <BRepBndLib.hxx>
 #include <BRepMesh_IncrementalMesh.hxx>
 #include <BRep_Tool.hxx>
+#include <Geom_BSplineSurface.hxx>
 #include <RWGltf_CafWriter.hxx>
 #include <STEPCAFControl_Reader.hxx>
 #include <STEPConstruct_ExternRefs.hxx>
@@ -39,6 +40,28 @@ static bool isInsideSandbox(const fs::path& root, const fs::path& candidate) {
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  对一个方向只有一跨、另一方向密集绕行的有理直纹面补充横向节点。
+//Params: [IN/OUT] shape 待离散化形状，插入节点不改变曲面或参数范围
+static void refineRuledSurfaces(const TopoDS_Shape& shape) {
+    // 螺纹侧面的两排控制点之间缺少采样，OCCT 可能跨圈连边。16 等分时
+    // 实测网格内半径与实体一致，仅收紧全局弦高或法向转角无法消除跨孔三角形。
+    constexpr int divisions = 16;
+    for (TopExp_Explorer face(shape, TopAbs_FACE); face.More(); face.Next()) {
+        TopLoc_Location location;
+        auto surface = Handle(Geom_BSplineSurface)::DownCast(
+            BRep_Tool::Surface(TopoDS::Face(face.Current()), location));
+        if (surface.IsNull() || surface->UDegree() != 1 || surface->NbUPoles() != 2 ||
+            surface->VDegree() != 2 || surface->NbVPoles() <= 2 * divisions ||
+            surface->IsUPeriodic() || !surface->IsURational() || surface->IsVRational()) continue;
+        const double start = surface->UKnot(1);
+        const double step = (surface->UKnot(2) - start) / divisions;
+        for (int i = 1; i < divisions; ++i) {
+            surface->InsertUKnot(start + step * i, 1, 0.0);
+        }
+    }
+}
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  使用与网页 STEP 导入器相同的弦高和角度公差离散化实体
 //Params: [IN/OUT] shape 写入三角网格的自由形状
 //        [OUT] hasTriangulatedFace 至少存在一个有效三角面时置为 true
@@ -51,7 +74,9 @@ static bool meshShape(const TopoDS_Shape& shape, bool& hasTriangulatedFace) {
     box.Get(x, y, z, xmax, ymax, zmax);
     double deflection = ((xmax - x) + (ymax - y) + (zmax - z)) / 3.0 * 0.001;
     if (deflection < Precision::Confusion()) deflection = 1.0;
-    BRepMesh_IncrementalMesh mesh(shape, deflection, false, 0.5, true);
+    refineRuledSurfaces(shape);
+    // 与网页端一致，限制法向转角，避免螺旋 B 样条中段退化为零面积三角形。
+    BRepMesh_IncrementalMesh mesh(shape, deflection, false, 0.2, true);
     if (!mesh.IsDone()) return false;
     for (TopExp_Explorer face(shape, TopAbs_FACE); face.More(); face.Next()) {
         TopLoc_Location location;

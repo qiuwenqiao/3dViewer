@@ -52,11 +52,15 @@ def write_png_rgb(path, width, height, buf_bytes):
         )
 
 
+##########################################################################
+# Desc: 移除 FreeCAD 输出的独立线框和点，避免侧视时将描边误判为实体。
+# Params: [IN] iv_text writeInventor 导出的场景文本
+# Result: 只保留面片及其显示属性的场景文本
 def strip_inventor_lines(iv_text):
     """移除 writeInventor 生成的黑色 B-Rep 线框，只保留三角面片与法线，对齐查看器无边线模式。"""
     out = []
     idx = 0
-    pattern = re.compile(r"\b(?:IndexedLineSet|PointSet)\s*\{")
+    pattern = re.compile(r"\b(?:IndexedLineSet|LineSet|PointSet)\s*\{")
     while True:
         m = pattern.search(iv_text, idx)
         if not m:
@@ -234,6 +238,11 @@ def build_ifc_scene(filepath):
     return scene_sep, min_v, max_v, "Z"
 
 
+##########################################################################
+# Desc: 读取可见几何并在装配世界坐标系下构建正交采集场景。
+# Params: [IN] filepath 原始模型路径
+#         [IN] ext 不含点号的小写扩展名
+# Result: 场景根节点、包围盒最小点和最大点、向上轴。无可见几何时抛出异常。
 def build_cad_or_mesh_scene(filepath, ext):
     scene_sep = coin.SoSeparator()
     min_v = [float("inf")] * 3
@@ -323,11 +332,12 @@ def build_cad_or_mesh_scene(filepath, ext):
             ):
                 continue
 
-            # 叠加父级 App::Part / Assembly::AssemblyObject 全局变换（若有）
+            # Shape 已带零件自身的局部变换，只补齐所有上级容器的位姿。
+            # InList 是直接引用列表，无法表达多级装配的完整变换。
             final_shape = shape.copy()
-            for p in getattr(obj, "InList", []):
-                if p.TypeId in ("App::Part", "Assembly::AssemblyObject") and hasattr(p, "Placement"):
-                    final_shape.Placement = p.Placement.multiply(final_shape.Placement)
+            parent = obj.getParentGeoFeatureGroup()
+            if parent is not None:
+                final_shape.Placement = parent.getGlobalPlacement().multiply(final_shape.Placement)
 
             bb = final_shape.BoundBox
             if not bb.isValid() or bb.DiagonalLength > 1e9:
@@ -531,4 +541,6 @@ def main():
     os._exit(0)
 
 
-main()
+# FreeCADCmd 按脚本文件名载入模块，独立测试则只加载采集函数。
+if __name__ in ("__main__", "capture-freecad"):
+    main()
