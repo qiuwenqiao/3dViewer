@@ -1,5 +1,5 @@
 //////////////////////////////////////////////////////////////////////////
-//Desc:  沿圆柱多圈螺旋通槽两端的母线分区，分别生成带孔的端部和中间螺旋带。
+//Desc:  沿圆柱多圈螺旋槽的母线分区，分别生成带孔的端部和中间螺旋带。
 
 use cadmpeg_ir::{
     CadIr,
@@ -15,7 +15,7 @@ use cadmpeg_tessellate::{CoedgeTrace, FaceMesh, Options, Tessellator};
 use std::f64::consts::TAU;
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  将跨越多个周期的封闭槽从圆柱参数域中分离。
+//Desc:  在圆柱参数域中拆分跨越多个周期的封闭槽或端面开口槽。
 //Params: [IN] ir 原始拓扑，分区仅用于当前面的三角化
 //        [IN] index 零件的几何和拓扑索引
 //        [IN] face 螺旋槽所在面
@@ -65,30 +65,84 @@ pub(super) fn mesh_slot(
             return None;
         }
     }
-    // 槽的两端须沿母线封口，且距两端一整圈的位置各有拓扑顶点。
-    // 用已有顶点分割，不在邻面边界中间插点。
+    // 在槽端一整圈以外选用已有拓扑点分割，不在邻面边界中间插点。
     let aligned = |edge: &CoedgeTrace, angle: f64| {
-        edge.uv
-            .first()
-            .is_some_and(|uv| (uv[0] - angle).abs() < 1e-8)
+        edge.uv.first().is_some_and(|uv| (uv[0] - angle).abs() < 1e-8)
+    };
+    let samples = |edges: &[&CoedgeTrace]| {
+        let mut row = Vec::new();
+        for e in edges {
+            if !row.is_empty() {
+                row.pop();
+            }
+            row.extend(e.uv.iter().copied().zip(e.points.iter().copied()));
+        }
+        row
     };
     let mut chain: Vec<_> = edges.iter().collect();
-    let start = chain
-        .iter()
-        .position(|e| aligned(e, u[0]) && (e.uv.last().unwrap()[0] - u[0]).abs() < 1e-8)?;
-    chain.rotate_left(start);
-    let opposite = chain.iter().position(|e| aligned(e, u[1]))?;
-    let (low, high) = chain.split_at(opposite);
-    let (&bottom, up) = low.split_first()?;
-    let (&top, down) = high.split_first()?;
-    if !top.uv.iter().all(|p| (p[0] - u[1]).abs() < 1e-8)
-        || !bottom.uv.iter().all(|p| (p[0] - u[0]).abs() < 1e-8)
-    {
-        return None;
-    }
-    let a = up.iter().position(|e| aligned(e, u[1] - TAU))?;
-    let b = down.iter().position(|e| aligned(e, u[0] + TAU))?;
-    let mut result = spiral_strip(cylinder, &up[..a], &down[..b], options)?;
+    let mut sections = Vec::new();
+    let (lower, upper) = if face.sense == Sense::Forward {
+        // 外壁封闭槽两端都有母线，各留一圈接入所在端的孔环。
+        let start = chain.iter().position(|e| {
+            aligned(e, u[0]) && e.uv.iter().all(|p| (p[0] - u[0]).abs() < 1e-8)
+        })?;
+        chain.rotate_left(start);
+        let opposite = chain.iter().position(|e| aligned(e, u[1]))?;
+        let (low, high) = chain.split_at(opposite);
+        let (&bottom, up) = low.split_first()?;
+        let (&top, down) = high.split_first()?;
+        if !top.uv.iter().all(|p| (p[0] - u[1]).abs() < 1e-8) {
+            return None;
+        }
+        let a = up.iter().position(|e| aligned(e, u[1] - TAU))?;
+        let b = down.iter().position(|e| aligned(e, u[0] + TAU))?;
+        sections.push((&down[b..], bottom, up[0], down[b], ends[0].clone()));
+        sections.push((&up[a..], top, down[0], up[a], ends[1].clone()));
+        let mut upper = samples(&down[..b]);
+        upper.reverse();
+        for (uv, _) in &mut upper {
+            uv[0] -= TAU;
+        }
+        (samples(&up[..a]), upper)
+    } else {
+        // 内壁的开口槽在起点与端面圆弧相交，只有末端需要切开一圈。
+        // 从末端母线开始沿环路回到端面，再从圆弧的另一端沿螺旋线返回。
+        if !ends[0].is_empty() || ends[1].is_empty() {
+            return None;
+        }
+        let start = chain.iter().position(|e| {
+            aligned(e, u[1]) && e.uv.iter().all(|p| (p[0] - u[1]).abs() < 1e-8)
+        })?;
+        chain.rotate_left(start);
+        let (&top, rest) = chain.split_first()?;
+        // 槽端样条拟合的经度有微小偏差，按圆柱上的弧长筛选，再校验空间接缝。
+        let cut = rest.iter().position(|e| {
+            (e.uv[0][0] + TAU - u[1]).abs() * cylinder.radius().get() <= options.chord
+        })?;
+        let rim = rest.iter().position(|e| {
+            e.uv.iter().all(|p| (p[1] - v[0]).abs() < 1e-8)
+        })?;
+        if cut == 0 || cut >= rim || rim + 1 >= rest.len() {
+            return None;
+        }
+        // 端面圆弧与上一圈的槽边共用同一顶点，先把两者放到连续的经度区间。
+        let mut lower = samples(&rest[cut..rim]);
+        let mut flat = samples(&rest[rim..=rim]);
+        let join = lower.pop()?;
+        if (join.0[0] + TAU - flat.first()?.0[0]).abs() > 1e-8
+            || join.1.distance(flat.first()?.1) > 1e-8
+        {
+            return None;
+        }
+        for (uv, _) in &mut lower {
+            uv[0] += TAU;
+        }
+        lower.append(&mut flat);
+        lower.reverse();
+        sections.push((&rest[..cut], top, rest[cut], top, ends[1].clone()));
+        (lower, samples(&rest[rim + 1..]))
+    };
+    let mut result = spiral_strip(cylinder, lower, upper, face.sense, options)?;
     let vertex = |trace: &CoedgeTrace| {
         let c = index.coedges(trace.coedge.as_str(), StandardIndex)?;
         let e = index.edges(c.edge.as_str(), StandardIndex)?.ends.as_ref()?;
@@ -102,12 +156,8 @@ pub(super) fn mesh_slot(
     let seam = EdgeId::mint("swz:slot:edge#cut").ok()?;
     let use_id = CoedgeId::mint("swz:slot:coedge#cut").ok()?;
     let curve = CurveId::mint("swz:slot:curve#cut").ok()?;
-    // 首尾各一圈接入端部环路。保留原孔环和有向共边，交回网格器处理孔与端面。
-    for (tail, cap, from, mut loops) in [
-        (&down[b..], bottom, up[0], ends[0].clone()),
-        (&up[a..], top, down[0], ends[1].clone()),
-    ] {
-        let to = tail[0];
+    // 保留原孔环和有向共边，交回网格器处理孔与端面。
+    for (tail, cap, from, to, mut loops) in sections {
         let p = from.points[0];
         let dir = to.points[0].vector_from(p);
         let unit = dir.unit()?;
@@ -141,7 +191,12 @@ pub(super) fn mesh_slot(
             use_curve: None,
         });
         let mut ids: Vec<_> = tail.iter().map(|e| e.coedge.clone()).collect();
-        ids.extend([cap.coedge.clone(), use_id.clone()]);
+        if face.sense == Sense::Forward {
+            ids.push(cap.coedge.clone());
+        } else {
+            ids.insert(0, cap.coedge.clone());
+        }
+        ids.push(use_id.clone());
         g.loops
             .iter_mut()
             .find(|l| l.id == *ring)?
@@ -176,32 +231,18 @@ pub(super) fn mesh_slot(
 //////////////////////////////////////////////////////////////////////////
 //Desc:  按连续展开的极角依次连接螺旋带两侧的采样点。
 //Params: [IN] cylinder 圆柱轴和半径
-//        [IN] up 沿经度递增的下边界
-//        [IN] down 沿经度递减的上边界，比下边界多绕一圈
+//        [IN] lower 经度递增的下边界及空间采样点
+//        [IN] upper 经度递增的上边界及空间采样点
+//        [IN] sense 外壁向外、内壁向内
 //        [IN] options 允许的弦高和法向转角
-//Result: 返回法向朝外且达到预览精度的条带，边界回折或精度不足返回 None。
+//Result: 返回符合预览精度的条带，边界回折或精度不足返回 None。
 fn spiral_strip(
     cylinder: &CylinderSurface,
-    up: &[&CoedgeTrace],
-    down: &[&CoedgeTrace],
+    lower: Vec<([f64; 2], cadmpeg_ir::math::Point3)>,
+    upper: Vec<([f64; 2], cadmpeg_ir::math::Point3)>,
+    sense: Sense,
     options: Options,
 ) -> Option<FaceMesh> {
-    let samples = |edges: &[&CoedgeTrace]| {
-        let mut row = Vec::new();
-        for e in edges {
-            if !row.is_empty() {
-                row.pop();
-            }
-            row.extend(e.uv.iter().copied().zip(e.points.iter().copied()));
-        }
-        row
-    };
-    let lower = samples(up);
-    let mut upper = samples(down);
-    upper.reverse();
-    for (uv, _) in &mut upper {
-        uv[0] -= TAU;
-    }
     for row in [&lower, &upper] {
         if row.len() < 2 || row.windows(2).any(|p| p[0].0[0] >= p[1].0[0]) {
             return None;
@@ -222,6 +263,17 @@ fn spiral_strip(
     }
     let n = lower.len();
     let (mut a, mut b) = (0, 0);
+    // 开口端的上下边从同一点出发，首段只需一个三角形。
+    if sense == Sense::Reversed {
+        if positions[0].distance(positions[n]) > 1e-8 {
+            return None;
+        }
+        if lower[1].0[0] <= upper[1].0[0] {
+            a = 1;
+        } else {
+            b = 1;
+        }
+    }
     // 下一采样点极角较小的一侧先前进，使两侧分段数不同时也不会跨圈连边。
     while a + 1 < n || b + 1 < upper.len() {
         let tri = if b + 1 == upper.len() || a + 1 < n && lower[a + 1].0[0] <= upper[b + 1].0[0] {
@@ -247,6 +299,14 @@ fn spiral_strip(
             }
         }
         triangles.push(tri);
+    }
+    if sense == Sense::Reversed {
+        for normal in &mut normals {
+            *normal = normal.scale(-1.0);
+        }
+        for tri in &mut triangles {
+            tri.swap(1, 2);
+        }
     }
     Some(FaceMesh {
         positions,

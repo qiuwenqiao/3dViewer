@@ -2,6 +2,7 @@
 //Desc:  读取 SolidWorks 显示列表及外观引用，并补齐回退三角化所需的曲线边界。
 
 mod helix;
+mod ruled;
 
 use cadmpeg_ir::CadIr;
 use cadmpeg_ir::eval::{admission::EvaluationAdmission, model_curve_point_by_id};
@@ -419,12 +420,83 @@ fn length(bytes: &[u8]) -> Option<usize> {
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  保存显示列表和与当前配置对应的外观信息。
+//Desc:  保存显示列表、图形体目录状态和与当前配置对应的外观信息。
 #[derive(Default)]
 pub(super) struct Display {
     pub data: Vec<u8>,
     state: Option<usize>,
     pitch: Option<f32>,
+    pub empty_graphics_folder: Option<bool>,
+}
+
+impl Display {
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  核对特征流中的图形体目录，供解码后区分空目录和未转移的图形体。
+    //Params: [IN/OUT] self 汇总各配置的检查结果
+    //        [IN] data 解压后的 ResolvedFeatures 流
+    //Note:  同一错误码也用于实际网格丢失。有网格类、多份目录或未知记录时保留告警。
+    pub(super) fn inspect_features(&mut self, data: &[u8]) {
+        const CLASS: &[u8] = b"\xff\xff\x01\x00\x1a\x00moFeatGraphicsBodyFolder_c";
+        if data.windows(6).any(|w| w == b"moMesh") || data.windows(10).any(|w| w == b"moCompMesh") {
+            self.empty_graphics_folder = Some(false);
+        }
+        if let Some(at) = data.windows(CLASS.len()).position(|w| w == CLASS) {
+            self.empty_graphics_folder = Some(
+                self.empty_graphics_folder.is_none()
+                    && !data[at + CLASS.len()..].windows(CLASS.len()).any(|w| w == CLASS)
+                    && empty_folder_pair(&data[at + CLASS.len()..]) == Some(true),
+            );
+        }
+    }
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  校验 MFC 目录起止特征是否相邻，且没有子项或同类目录实例。
+//Params: [IN] data 从图形体目录类定义之后开始的特征流
+//Result: 仅完整匹配无子项的短引用布局时返回 Some(true)，不支持的布局返回 None。
+fn empty_folder_pair(data: &[u8]) -> Option<bool> {
+    let node = tag(data)?;
+    if !(0x8001..0xffff).contains(&node) {
+        return None;
+    }
+    let (name, open, next) = folder_record(data)?;
+    let (end, close, rest) = folder_record(next.get(2..)?)?;
+    // 结束特征通过对象编号回指开头。新类占用的编号紧邻其首个对象之前，
+    // 后续若再次引用该类，不能只靠第一对标记判断整个流。
+    let object = tag(rest)?;
+    let class = (object.checked_sub(1)? | 0x8000).to_le_bytes();
+    let suffix: Vec<_> = "___EndTag___".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    Some(
+        (0x8001..0xffff).contains(&tag(next)?)
+            && tag(&next[2..])? == node
+            && end.strip_prefix(name)? == suffix
+            && length(&open[8..])?.checked_add(1)? == length(&close[8..])?
+            && length(&open[143..])? == 0
+            && length(&close[143..])? == 1
+            && (2..0x7fff).contains(&object)
+            && rest.get(2..10)? == [0; 8]
+            && !rest.windows(2).any(|w| w == class),
+    )
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  读取无子项的 MFC 文件夹特征，限定为带短 Unicode 名称、空附加字符串的布局。
+//Params: [IN] data 从 moNodeName 短类引用开始的记录
+//Result: 返回名称字节、特征字段和下一条记录，截断或结构不符返回 None。
+fn folder_record(data: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    let string = data.get(2..)?.strip_prefix(&[0xff, 0xfe, 0xff])?;
+    let count = *string.first()?;
+    if count == 0 || count == 255 {
+        return None;
+    }
+    let (name, fields) = string[1..].split_at_checked(2 * usize::from(count))?;
+    // named 头 16 字节、空串 4 字节，随后为 block 输入头、固定字段和尾记录。
+    let (record, rest) = fields.split_at_checked(151)?;
+    (record[16..20] == [0xff, 0xfe, 0xff, 0]
+        && record[20..28] == [0; 8]
+        && record[75..84] == [0xff, 0xfe, 0xff, 0, 0, 0xff, 0xff, 0, 0]
+        && record[133..135] == [2, 0])
+        .then_some((name, record, rest))
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -942,7 +1014,7 @@ pub(super) fn sample_sphere_edges(ir: &CadIr, builder: &mut Tessellator<'_>) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  用两端圆弧的对应分段重建细分未收敛的圆柱或圆锥侧壁。
+//Desc:  校正失准的修剪参数，按母线重建细分未收敛的圆柱、圆锥和直纹曲面。
 //Params: [IN] ir 需要生成预览的零件
 //        [IN] index 当前零件的几何与拓扑索引
 //        [IN] face 侧壁所在的面及其法向
@@ -957,8 +1029,48 @@ pub(super) fn mesh_band(
     options: Options,
 ) -> Option<()> {
     let surface = index.surfaces(face.surface.as_str(), StandardIndex)?;
+    // 空间边到曲面的最短距离可能很小，但原参数曲线映射到曲面的点已超差。
+    // 仅对失准的共边改用空间采样反求参数，且不能改变与邻面共用的点列。
+    let inaccurate: HashSet<_> = mesh.coedges.iter().filter(|e| {
+        e.from_pcurve && e.points.iter().zip(&e.uv).any(|(&p, &[u, v])| {
+            cadmpeg_ir::eval::model_surface_point_by_id(
+                EvaluationAdmission::Standard, index, &face.surface, u, v,
+            ).is_ok_and(|q| q.get().distance(p) > options.chord)
+        })
+    }).map(|e| &e.coedge).collect();
+    if !inaccurate.is_empty() {
+        let mut part = ir.clone();
+        for edge in &mut part.geometry.coedges {
+            if inaccurate.contains(&edge.id) {
+                edge.pcurves.clear();
+            }
+        }
+        if let Ok(wall) = Tessellator::new(&part, options).face(&face.id)
+            && !wall.refinement_exhausted
+            && wall.deviation <= options.chord
+            && !wall.triangles.is_empty()
+            && wall.coedges.len() == mesh.coedges.len()
+            && wall.coedges.iter().zip(&mesh.coedges).all(|(a, b)| {
+                a.coedge == b.coedge && a.points == b.points
+            })
+        {
+            *mesh = wall;
+            return Some(());
+        }
+    }
+    if let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Nurbs(n)) = &surface.geometry
+        && !n.u_periodic() && !n.v_periodic()
+    {
+        let axis = if n.u_degree() == 1 && n.u_count() == 2 {
+            1
+        } else if n.v_degree() == 1 && n.v_count() == 2 {
+            0
+        } else {
+            return None;
+        };
+        return ruled::mesh_strip(index, face, mesh, axis, options);
+    }
     if let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(c)) = &surface.geometry
-        && face.sense == Sense::Forward
         && mesh.coedges.len() > 4
         && helix::mesh_slot(ir, index, face, c, mesh, options).is_some()
     {
@@ -1087,6 +1199,35 @@ mod tests {
     use crate::decode;
 
     //////////////////////////////////////////////////////////////////////////
+    //Desc:  空图形体目录不代表实体丢失，含子项或中断的目录仍需提示。
+    #[test]
+    fn empty_graphics_folder_preserves_solid() {
+        let solid = include_bytes!("../../../tests/fixtures/revolved-fillet.sldprt");
+        let folder = include_bytes!("../../../tests/fixtures/graphics-folder.bin");
+        let original = decode("sldprt", solid).unwrap();
+        let with_features = |features: &[u8]| {
+            let mut block = super::display_block(features);
+            let name = b"Contents/Config-0-ResolvedFeatures";
+            block[30..34].copy_from_slice(&(name.len() as u32).to_le_bytes());
+            block.splice(34..34 + super::DISPLAY.len(), name.iter().map(|b| b.rotate_left(4)));
+            decode("sldprt", &[&solid[..], &block[8..]].concat()).unwrap()
+        };
+        let mesh = with_features(folder);
+        assert_eq!(mesh.positions, original.positions);
+        assert_eq!(mesh.indices, original.indices);
+        assert_eq!(mesh.warning, "");
+        // 在目录结束记录前插入网格体类，模拟非空目录。
+        let child = b"\xff\xff\x01\x00\x13\x00moMeshBodyFeature_c";
+        for data in [
+            [&folder[..221], child, &folder[221..]].concat(),
+            [&folder[..221], &folder[221..], child].concat(),
+            folder[..221].to_vec(),
+        ] {
+            assert!(with_features(&data).warning.contains("部分数据无法解析"));
+        }
+    }
+
+    //////////////////////////////////////////////////////////////////////////
     //Desc:  验证反向参数边与邻面共用同一条空间边，不会在端点回折出缝隙。
     #[test]
     fn reversed_surface_edges_close_the_connector() {
@@ -1164,6 +1305,112 @@ mod tests {
         let mesh = crate::mesh_faces(&ir, true);
         assert!(!mesh.indices.is_empty());
         assert_eq!(mesh.warning, "");
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  横孔参数曲线偏离共享空间边界时，孔壁仍要达到预览精度并保留邻面采样。
+    #[test]
+    fn trimmed_hole_keeps_shared_edges() {
+        let raw = include_bytes!("../../../tests/fixtures/helical-slot.sldprt");
+        let (mut ir, _, _) = crate::read_part(&crate::SldprtCodec, raw).unwrap().into_parts();
+        super::restore_boundaries(&mut ir);
+        let g = &mut ir.geometry;
+        g.faces = vec![g.faces[19].clone()];
+        let wall = super::Tessellator::new(&ir, super::Options::default())
+            .face(&ir.geometry.faces[0].id).unwrap();
+        let mesh = crate::mesh_faces(&ir, true);
+        assert_eq!(mesh.warning, "");
+        assert!(!mesh.indices.is_empty());
+        for p in wall.coedges.iter().flat_map(|e| &e.points) {
+            assert!(mesh.positions.chunks_exact(3).any(|q| q == [p.x as f32, p.y as f32, p.z as f32]));
+        }
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  槽口的直纹曲面不能跨越多段曲率变化直接连边，窄端缺口处也要满足转角公差。
+    #[test]
+    fn ruled_slot_respects_normal_limit() {
+        let raw = include_bytes!("../../../tests/fixtures/helical-slot.sldprt");
+        let (mut ir, _, _) = crate::read_part(&crate::SldprtCodec, raw).unwrap().into_parts();
+        super::restore_boundaries(&mut ir);
+        // 夹具第 64 个面是两条二次样条之间的窄条，其中一侧还有一个凹口。
+        let g = &mut ir.geometry;
+        g.faces = vec![g.faces[63].clone()];
+        let mesh = crate::mesh_faces(&ir, true);
+        let normal = |i: u32| {
+            let j = 3 * i as usize;
+            let n = &mesh.normals[j..j + 3];
+            super::Vector3::new(n[0] as f64, n[1] as f64, n[2] as f64)
+        };
+        let limit = super::Options::default().angle.cos();
+        assert!(!mesh.indices.is_empty());
+        for tri in mesh.indices.chunks_exact(3) {
+            for k in 0..3 {
+                assert!(normal(tri[k]).dot(normal(tri[(k + 1) % 3])) >= limit);
+            }
+        }
+        assert_eq!(mesh.warning, "");
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  内孔螺旋槽从端面开口，展开后只覆盖槽间材料，并保留横孔。
+    #[test]
+    fn helical_slot_leaves_one_inner_wall() {
+        let raw = include_bytes!("../../../tests/fixtures/helical-slot.sldprt");
+        let (mut ir, _, _) = crate::read_part(&crate::SldprtCodec, raw).unwrap().into_parts();
+        super::restore_boundaries(&mut ir);
+        let g = &mut ir.geometry;
+        g.faces.retain(|f| {
+            f.sense == super::Sense::Reversed && g.surfaces.iter().any(|s| {
+                s.id == f.surface && matches!(&s.geometry,
+                    super::SurfaceGeometry::Solved(super::SolvedSurfaceGeometry::Cylinder(c))
+                        if (c.radius().get() - 5.0).abs() < 1e-6)
+            })
+        });
+        assert_eq!(g.faces.len(), 1);
+        // 将各有向边界在半径 5 mm 的展开面上积分，横孔及槽的面积自动扣除。
+        let wall = super::Tessellator::new(&ir, super::Options::default())
+            .face(&ir.geometry.faces[0].id).unwrap();
+        let expected = wall.coedges.iter().flat_map(|e| e.uv.windows(2))
+            .map(|p| 5.0 * (p[1][0] - p[0][0]) * (p[0][1] + p[1][1]) / 2.0)
+            .sum::<f64>().abs();
+        let mesh = crate::mesh_faces(&ir, true);
+        let point = |i: u32| {
+            let j = 3 * i as usize;
+            let p = &mesh.positions[j..j + 3];
+            cadmpeg_ir::math::Point3::new(p[0] as f64, p[1] as f64, p[2] as f64)
+        };
+        let mut area = 0.0;
+        for t in mesh.indices.chunks_exact(3) {
+            let [a, b, c] = [t[0], t[1], t[2]].map(point);
+            let n = b.vector_from(a).cross(c.vector_from(a));
+            assert!(n.x * a.x + n.y * a.y < 0.0, "内壁三角形翻向外侧");
+            area += n.norm() * 0.5;
+        }
+        assert!((area - expected).abs() < 1.0, "内壁面积 {area}，展开面积 {expected}");
+        assert_eq!(mesh.warning, "");
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  弯头边界的密集细分点转成单精度后会重合，输出网格应只保留有效三角形及其顶点。
+    #[test]
+    fn elbow_mesh_has_no_collapsed_facets_or_unused_vertices() {
+        let raw = include_bytes!("../../../tests/fixtures/elbow-pole.sldprt");
+        let mesh = decode("sldprt", raw).unwrap();
+        assert!(!mesh.indices.is_empty());
+        let mut used = vec![false; mesh.positions.len() / 3];
+        for tri in mesh.indices.chunks_exact(3) {
+            let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| {
+                let j = i as usize;
+                used[j] = true;
+                let p = &mesh.positions[j * 3..][..3];
+                cadmpeg_ir::math::Point3::new(p[0] as f64, p[1] as f64, p[2] as f64)
+            });
+            assert!(b.vector_from(a).cross(c.vector_from(a)).norm() > 0.0);
+        }
+        assert!(used.iter().all(|&v| v));
+        assert_eq!(mesh.positions.len(), mesh.normals.len());
     }
 
     //////////////////////////////////////////////////////////////////////////

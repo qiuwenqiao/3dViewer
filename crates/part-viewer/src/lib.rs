@@ -469,29 +469,48 @@ fn mesh_faces(ir: &CadIr, solidworks: bool) -> PartMesh {
         };
         if solidworks && mesh.refinement_exhausted && mesh.deviation <= options.chord {
             let model = index.get_or_init(|| cadmpeg_ir::index::ModelIndex::new_model_only(ir));
-            sldprt::mesh_band(ir,model, face, &mut mesh, options);
+            sldprt::mesh_band(ir, model, face, &mut mesh, options);
+        }
+        // 三角化会剔除退化片却保留其采样点，密集细分时单个面可遗留数十万个点。
+        // 以实际输出的单精度坐标判定零面积，不丢弃仍有面积的小三角形。
+        let mut indices = vec![u32::MAX; mesh.positions.len()];
+        mesh.triangles.retain(|&tri| {
+            let [a, b, c] = tri.map(|i| {
+                let p = mesh.positions[i];
+                cadmpeg_ir::math::Point3::new(p.x as f32 as f64, p.y as f32 as f64, p.z as f32 as f64)
+            });
+            if b.vector_from(a).cross(c.vector_from(a)).norm() == 0.0 {
+                return false;
+            }
+            for i in tri {
+                indices[i] = 0;
+            }
+            true
+        });
+        if mesh.triangles.is_empty() {
+            missing += 1;
+            continue;
         }
         if mesh.refinement_exhausted || mesh.deviation > options.chord {
             uncertain += 1;
         }
-        let base = (result.positions.len() / 3) as u32;
-        let tri_start = (result.indices.len() / 3) as u32;
-        for p in mesh.positions {
-            result
-                .positions
-                .extend([p.x as f32, p.y as f32, p.z as f32]);
-        }
-        for n in mesh.normals {
+        for (i, slot) in indices.iter_mut().enumerate() {
+            if *slot == u32::MAX {
+                continue;
+            }
+            *slot = (result.positions.len() / 3) as u32;
+            let p = mesh.positions[i];
+            let n = mesh.normals[i];
+            result.positions.extend([p.x as f32, p.y as f32, p.z as f32]);
             result.normals.extend([n.x as f32, n.y as f32, n.z as f32]);
         }
+        let tri_start = (result.indices.len() / 3) as u32;
         for triangle in mesh.triangles {
-            result.indices.extend(triangle.map(|i| base + i as u32));
+            result.indices.extend(triangle.map(|i| indices[i]));
         }
         let tri_end = (result.indices.len() / 3) as u32;
-        if tri_end > tri_start {
-            let color = palette.resolve_face(&face.id);
-            push_color_range(&mut result, tri_start, tri_end - 1, color);
-        }
+        let color = palette.resolve_face(&face.id);
+        push_color_range(&mut result, tri_start, tri_end - 1, color);
     }
     if missing != 0 {
         result.warning = format!("有 {missing} 个面无法显示，模型不完整。");
@@ -608,12 +627,12 @@ fn scan_visual_payload_alphas(
 //////////////////////////////////////////////////////////////////////////
 //Desc:  收集零件透明度，并保留 OLE 显示列表供面外观解析。
 //Params: [IN] bytes 原文件
-//        [IN/OUT] display_data OLE 显示列表，原生块格式沿用已读取的数据
+//        [IN/OUT] display 显示列表和图形体目录核对结果
 //        [OUT] segmented 是否需要重新解码跨段网格
 //Result: 返回按名称及颜色索引的透明度表，分段损坏时返回错误。
 fn extract_sldprt_alphas(
     bytes: &[u8],
-    display_data: &mut Vec<u8>,
+    display: &mut sldprt::Display,
     segmented: &mut bool,
 ) -> Result<(HashMap<(String, [u8; 3]), u8>, HashMap<[u8; 3], u8>), String> {
     const NATIVE_MARKER: [u8; 6] = [0x14, 0x00, 0x06, 0x00, 0x08, 0x00];
@@ -643,25 +662,32 @@ fn extract_sldprt_alphas(
                 };
                 let raw = view.window();
                 if stream.path().ends_with("/DisplayLists__ZLB") && raw.starts_with(&ZLB_MAGIC) {
-                    let (display, count) = sldprt::unpack_display(raw)
+                    let (list, count) = sldprt::unpack_display(raw)
                         .ok_or("零件显示列表压缩段不完整。")?;
-                    scan_visual_payload_alphas(&display, &mut by_name_rgb, &mut by_rgb);
+                    scan_visual_payload_alphas(&list, &mut by_name_rgb, &mut by_rgb);
                     // 单段网格也需要原始外观表才能还原面之间的对象引用。
                     *segmented = count > 1;
-                    *display_data = display;
+                    display.data = list;
                     continue;
                 }
                 if raw.len() > 24
                     && raw.starts_with(&ZLB_MAGIC)
                     && let Ok(dec) = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&raw[24..], 64 * 1024 * 1024)
                 {
+                    if stream.path().ends_with("ResolvedFeatures__ZLB") {
+                        display.inspect_features(&dec);
+                    }
                     scan_visual_payload_alphas(&dec, &mut by_name_rgb, &mut by_rgb);
                 } else {
+                    if stream.path().ends_with("ResolvedFeatures") {
+                        display.inspect_features(raw);
+                    }
                     scan_visual_payload_alphas(raw, &mut by_name_rgb, &mut by_rgb);
                 }
             }
         }
     } else {
+        let feature_suffix = (*b"ResolvedFeatures").map(|b| b.rotate_left(4));
         let mut i = 0;
         while i + 26 <= bytes.len() {
             if bytes[i..i + 6] == NATIVE_MARKER {
@@ -679,6 +705,9 @@ fn extract_sldprt_alphas(
                     && end <= bytes.len()
                     && let Ok(dec) = miniz_oxide::inflate::decompress_to_vec_with_limit(&bytes[start..end], uncomp_sz)
                 {
+                    if bytes[i + 26..start].ends_with(&feature_suffix) {
+                        display.inspect_features(&dec);
+                    }
                     scan_visual_payload_alphas(&dec, &mut by_name_rgb, &mut by_rgb);
                 }
             }
@@ -692,11 +721,11 @@ fn extract_sldprt_alphas(
 //Desc:  为没有独立显示面外观的网格补充透明度。
 //Params: [IN/OUT] ir 已解析的零件
 //        [IN] bytes 原始零件内容
-//        [IN/OUT] display_data 供面外观解析的完整显示列表
+//        [IN/OUT] display 供面外观解析的完整显示列表及图形体目录核对结果
 //Result: 是否需要重新解码跨段网格，分段损坏时返回错误。
-fn apply_sldprt_visual_transparency(ir: &mut CadIr, bytes: &[u8], display_data: &mut Vec<u8>) -> Result<bool, String> {
+fn apply_sldprt_visual_transparency(ir: &mut CadIr, bytes: &[u8], display: &mut sldprt::Display) -> Result<bool, String> {
     let mut segmented = false;
-    let (by_name_rgb, by_rgb) = extract_sldprt_alphas(bytes, display_data, &mut segmented)?;
+    let (by_name_rgb, by_rgb) = extract_sldprt_alphas(bytes, display, &mut segmented)?;
     if by_rgb.values().all(|&a| a == 255) {
         return Ok(segmented);
     }
@@ -764,7 +793,7 @@ pub fn decode(extension: &str, bytes: &[u8]) -> Result<PartMesh, String> {
     };
     let part = read_part(codec, &input).map_err(|e| format!("零件解析失败，{e}"))?;
     let (mut ir, report, _) = part.into_parts();
-    if extension == "sldprt" && apply_sldprt_visual_transparency(&mut ir, bytes, &mut display.data)? {
+    if extension == "sldprt" && apply_sldprt_visual_transparency(&mut ir, bytes, &mut display)? {
         // OLE 读取器只交付首段中的完整面，必须以整条流重新建表，不能追加分段网格。
         let (full, _, _) = read_part(codec, &sldprt::display_block(&display.data))
             .map_err(|e| format!("零件显示列表解析失败，{e}"))?.into_parts();
@@ -788,8 +817,12 @@ pub fn decode(extension: &str, bytes: &[u8]) -> Result<PartMesh, String> {
         .losses
         .iter()
         .any(|loss| {
-            // 图形体没有转成 B-rep 不影响已从原生显示列表读取的图形。
-            loss.severity >= Severity::Error && !(has_display
+            // 解码器仅凭目录类就报告未转移。只排除已显示的图形或证实为空的目录，
+            // 同码的 Parasolid 网格转移失败仍需提示。
+            let empty_folder = display.empty_graphics_folder == Some(true)
+                && !ir.geometry.bodies.is_empty()
+                && loss.message == "SolidWorks graphics body feature(s) do not transfer as B-rep geometry";
+            loss.severity >= Severity::Error && !((has_display || empty_folder)
                 && loss.code.namespace() == "sldprt"
                 && loss.code.local_code() == "geometry.mesh-body-not-transferred")
         })
