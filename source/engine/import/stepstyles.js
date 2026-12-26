@@ -86,9 +86,11 @@ async function ReadPartMeshes (text, readParts)
     while (nodes.length > 0) {
         const node = nodes.pop ();
         nodes.push (...node.children);
-        if (!node.meshes.length) continue;
+        // 同一产品有多个表示时，独立读取会保留分组，装配读取则会把这些网格合并到产品节点。
+        const indices = node.meshes.length ? node.meshes : node.children.flatMap (child => child.meshes);
+        if (!indices.length) continue;
         if (!groups.has (node.name)) groups.set (node.name, []);
-        groups.get (node.name).push (node.meshes.map (index => definitions.meshes[index]));
+        groups.get (node.name).push (indices.map (index => definitions.meshes[index]));
     }
     return groups;
 }
@@ -135,7 +137,7 @@ function CollectShells (id, children, productShells, limit)
 export async function RestoreStepStyles (buffer, result, readParts)
 {
     const text = new TextDecoder ().decode (buffer);
-    if (!/SURFACE_STYLE_TRANSPARENT|NEXT_ASSEMBLY_USAGE_OCCURRENCE|OVER_RIDING_STYLED_ITEM|TESSELLATED_SOLID/i.test (text)) return;
+    if (!/STYLED_ITEM|NEXT_ASSEMBLY_USAGE_OCCURRENCE|TESSELLATED_SOLID/i.test (text)) return;
     const entities = ReadStyleEntities (text);
     const styles = new Map ();
     const representations = new Map ();
@@ -161,11 +163,13 @@ export async function RestoreStepStyles (buffer, result, readParts)
         } else if (entity.type === 'SHAPE_REPRESENTATION_RELATIONSHIP') {
             // AP242 的离散表示可以在关系的第一端，另一端才是产品的形状入口。
             if (entities.get (first)?.type === 'TESSELLATED_SHAPE_REPRESENTATION') {
-                representations.set (second, first);
+                representations.set (second, [first]);
             } else if (['ADVANCED_BREP_SHAPE_REPRESENTATION', 'FACETED_BREP_SHAPE_REPRESENTATION',
                 'TESSELLATED_SHAPE_REPRESENTATION'].includes (entities.get (second)?.type)) {
                 // 同一个产品可同时关联实体和辅助曲面。后者没有可匹配的实体壳。
-                representations.set (first, second);
+                // 产品可按零件分组关联多个实体表示，顺序与合并后的网格列表一致。
+                if (!representations.has (first)) representations.set (first, []);
+                representations.get (first).push (second);
             }
         } else if (entity.type === 'NEXT_ASSEMBLY_USAGE_OCCURRENCE') {
             if (!children.has (first)) children.set (first, []);
@@ -197,10 +201,9 @@ export async function RestoreStepStyles (buffer, result, readParts)
 
     const productShells = new Map ();
     for (const [id, representation] of products) {
-        const shape = entities.get (representations.get (representation) || representation);
-        if (!shape) continue;
+        const shapes = representations.get (representation) || [representation];
         const shells = [];
-        for (const solidId of shape.refs) {
+        for (const solidId of shapes.flatMap (key => entities.get (key)?.refs || [])) {
             const solid = entities.get (solidId);
             if (solid?.type === 'TESSELLATED_SOLID') {
                 const faces = solid.args.match (/\(\s*(#[\d#,\s]+)\)/)?.[1].match (/#\d+/g);
@@ -214,7 +217,7 @@ export async function RestoreStepStyles (buffer, result, readParts)
                 if (shell?.type === 'ORIENTED_CLOSED_SHELL') shell = entities.get (shell.refs[0]);
                 return shell?.type === 'CLOSED_SHELL' ? shell.refs : [];
             });
-            shells.push ({ solidId, faces });
+            shells.push ({ solidId, faces, representation });
         }
         if (shells.length > 0) productShells.set (id, shells);
     }
@@ -285,7 +288,9 @@ export async function RestoreStepStyles (buffer, result, readParts)
             if (!solid) continue;
             const style = styles.get (solid.solidId);
             if (style) {
-                mesh.color ??= style.color;
+                // OCCT 可能只返回表示级颜色。单件实体的专属样式比其表示级底色更具体。
+                if (styles.has (solid.representation)) mesh.color = style.color;
+                else mesh.color ??= style.color;
                 mesh.alpha = style.alpha;
             }
             if (!shell) continue;

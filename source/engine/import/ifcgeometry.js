@@ -655,6 +655,29 @@ function ResolveEllipseEdges (api, model, read)
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  为多面体洞口读取模型允许的平面偏差，避免扣除洞口时合并相邻的薄壁。
+//Params: [IN] api web-ifc 接口
+//        [IN] model 当前模型编号
+//Result: 源文件单位下的平面偏差，缺少更精确的上下文时保持内核默认值
+export function OpeningPlaneTolerance (api, model)
+{
+    const read = ref => api.GetLine (model, ref.value);
+    let tolerance = 0.0001;
+    for (const id of IfcIds (api, model, WebIFC.IFCOPENINGELEMENT)) {
+        const opening = api.GetLine (model, id);
+        if (!opening.Representation) continue;
+        for (const ref of read (opening.Representation).Representations) {
+            const shape = read (ref);
+            if (!shape.Items.some (item => api.GetLineType (model, item.value) === WebIFC.IFCFACETEDBREP)) continue;
+            const context = read (shape.ContextOfItems);
+            const precision = (context.ParentContext ? read (context.ParentContext) : context).Precision?.value;
+            if (precision > 0) tolerance = Math.min (tolerance, precision);
+        }
+    }
+    return tolerance;
+}
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  仅取项目实际使用的毫米单位，排除文件中其他换算关系附带的单位记录。
 //Params: [IN] api web-ifc 接口
 //        [IN/OUT] model 当前模型编号，校正项目单位中误用空值的派生量纲
@@ -771,6 +794,240 @@ function IsFullCompositeSweep (solid, read)
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  在每个非空节点区间采样有理或普通 B 样条。
+//Params: [IN] curve 带节点和控制点的样条
+//        [IN] read 按引用读取实体
+//Result: 包含两端点的空间坐标序列，节点不完整时返回空数组
+function SplinePoints (curve, read)
+{
+    const degree = curve.Degree.value;
+    const poles = curve.ControlPointsList.map ((ref, i) => {
+        const [x, y, z] = read (ref).Coordinates;
+        return new Vector4 (Number (x.value), Number (y.value), Number (z?.value ?? 0), curve.WeightsData?.[i]?.value ?? 1);
+    });
+    const counts = curve.KnotMultiplicities.map (n => n.value);
+    if (degree < 1 || degree >= poles.length || counts.length !== curve.Knots.length ||
+        counts.some (n => !Number.isInteger (n) || n < 1) || counts.reduce ((a, b) => a + b, 0) !== poles.length + degree + 1) {
+        return [];
+    }
+    const knots = curve.Knots.flatMap ((k, i) => Array (counts[i]).fill (Number (k.value)));
+    const points = [];
+    const steps = degree === 1 ? 1 : 16;
+    for (let i = degree; i < poles.length; ++i) {
+        const lo = knots[i], hi = knots[i + 1];
+        if (hi <= lo) continue;
+        for (let j = 0; j < steps; ++j) {
+            const p = calcBSplinePoint (degree, knots, poles, lo + (hi - lo) * j / steps);
+            points.push (new Vector3 (p.x, p.y, p.z).divideScalar (p.w));
+        }
+    }
+    const end = calcBSplinePoint (degree, knots, poles, knots[poles.length]);
+    points.push (new Vector3 (end.x, end.y, end.z).divideScalar (end.w));
+    return points;
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  沿面环的遍历方向截取扫掠曲面的空间边线。
+//Params: [IN] oriented 有向拓扑边
+//        [IN] read 按引用读取实体
+//Result: 边线采样点及圆弧的旋转参数，不支持的曲线返回 null
+function SweepEdge (oriented, read)
+{
+    const edge = read (oriented.EdgeElement);
+    const vertex = ref => new Vector3 (...read (read (ref).VertexGeometry).Coordinates.map (c => c.value));
+    const [from, to] = oriented.Orientation.value ? [vertex (edge.EdgeStart), vertex (edge.EdgeEnd)] :
+        [vertex (edge.EdgeEnd), vertex (edge.EdgeStart)];
+    let forward = oriented.Orientation.value === edge.SameSense.value;
+    let curve = read (edge.EdgeGeometry);
+    if (curve.type === WebIFC.IFCTRIMMEDCURVE) {
+        if (!curve.SenseAgreement.value) forward = !forward;
+        curve = read (curve.BasisCurve);
+    }
+    if (curve.type === WebIFC.IFCLINE) return {points: [from, to], line: true};
+    if (curve.type === WebIFC.IFCCIRCLE) {
+        const frame = EllipseFrame (curve, read);
+        if (!frame) return null;
+        const [start, end] = [from, to].map (point => {
+            const offset = point.clone ().sub (frame.center);
+            return Math.atan2 (offset.dot (frame.y), offset.dot (frame.x));
+        });
+        let angle = end - start;
+        if (forward && angle <= 0) angle += 2 * Math.PI;
+        if (!forward && angle >= 0) angle -= 2 * Math.PI;
+        const points = ArcPoints (frame, start, start + angle);
+        points[0] = from;
+        points[points.length - 1] = to;
+        return {points, center: frame.center, normal: frame.x.cross (frame.y), angle};
+    }
+    if (curve.type !== WebIFC.IFCRATIONALBSPLINECURVEWITHKNOTS && curve.type !== WebIFC.IFCBSPLINECURVEWITHKNOTS) return null;
+    const points = SplinePoints (curve, read);
+    if (!points.length) return null;
+    if (!forward) points.reverse ();
+    // 多条边可共用一条样条，仅保留两拓扑顶点之间的采样点。
+    const nearest = p => points.reduce ((best, q, i) => q.distanceToSquared (p) < points[best].distanceToSquared (p) ? i : best, 0);
+    const first = nearest (from), last = nearest (to);
+    if (first > last) return null;
+    return {points: [from, ...points.slice (first + 1, last), to], spline: true};
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  将两条方向一致的离散截线按参数顺序连接成三角带。
+//Params: [IN] a 按面环方向取点的第一条截线
+//        [IN] b 逆面环方向取点的对侧截线
+//        [IN] distance 相邻点在扫掠方向上的间距
+//Result: 两条边界间的有向三角形
+function SweepStrip (a, b, distance)
+{
+    const parameters = points => {
+        const lengths = [0];
+        for (let i = 1; i < points.length; ++i) {
+            lengths.push (lengths[i - 1] + distance (points[i - 1], points[i]));
+        }
+        return lengths.map (v => v / lengths[lengths.length - 1]);
+    };
+    const u = parameters (a), v = parameters (b);
+    const triangles = [];
+    let i = 0, j = 0;
+    while (i + 1 < a.length || j + 1 < b.length) {
+        if (j + 1 === b.length || u[i + 1] <= v[j + 1]) {
+            triangles.push ([a[i], a[i + 1], b[j]]);
+            ++i;
+        } else {
+            triangles.push ([a[i], b[j + 1], b[j]]);
+            ++j;
+        }
+    }
+    return triangles;
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  依据空间边环生成有限的直纹面或圆弧旋转面。
+//Params: [IN] surface 拉伸面、圆柱面或旋转面的基面定义
+//        [IN] edges 沿面环排列的边线
+//        [IN] read 按引用读取实体
+//Result: 面环内的三角形，无法确定母线时返回空数组并保留原面
+function SweepTriangles (surface, edges, read)
+{
+    if (edges.length < 4 || edges.some (edge => !edge)) return [];
+    let distance = (a, b) => a.distanceTo (b);
+    if (surface.type === WebIFC.IFCSURFACEOFREVOLUTION) {
+        const placement = read (surface.AxisPosition);
+        const axis = placement.Axis ? new Vector3 (...read (placement.Axis).DirectionRatios.map (v => v.value)).normalize () :
+            new Vector3 (0, 0, 1);
+        const profile = read (surface.SweptCurve);
+        if (!profile.Curve && !profile.OuterCurve) return [];
+        let curve = read (profile.Curve || profile.OuterCurve);
+        if (curve.type === WebIFC.IFCTRIMMEDCURVE) curve = read (curve.BasisCurve);
+        if (curve.type === WebIFC.IFCCIRCLE && edges.length === 4 && edges.every (e => e.normal)) {
+            // 弯管的两条导弧与转轴同轴，截面圆弧随导弧一起转动。
+            const guideIndex = edges.findIndex (e => Math.abs (e.normal.dot (axis)) > 1 - 1e-8);
+            if (guideIndex < 0) return [];
+            const guide = edges[guideIndex];
+            const section = edges[(guideIndex + 3) % 4];
+            const triangles = [];
+            let row = section.points;
+            for (let i = 1; i < guide.points.length; ++i) {
+                const angle = guide.angle * i / (guide.points.length - 1);
+                const next = section.points.map (p => p.clone ().sub (guide.center).applyAxisAngle (guide.normal, angle).add (guide.center));
+                triangles.push (...SweepStrip (row, next, distance));
+                row = next;
+            }
+            return triangles;
+        }
+        if (curve.type !== WebIFC.IFCLINE && !(curve.Degree?.value === 1 && curve.ControlPointsList.length === 2)) return [];
+        const center = new Vector3 (...read (placement.Location).Coordinates.map (c => c.value));
+        const radial = p => p.clone ().sub (center).cross (axis);
+        distance = (a, b) => radial (a).angleTo (radial (b));
+    } else {
+        // 圆柱的斜切口由样条限定，按整圈等高拉伸会越过切口。普通圆柱仍交给内核。
+        if (surface.type === WebIFC.IFCCYLINDRICALSURFACE && !edges.some (edge => edge.spline)) return [];
+        const side = edges.find (edge => edge.line);
+        if (!side) return [];
+        const axis = side.points[1].clone ().sub (side.points[0]).normalize ();
+        // 拉伸长度由两侧的实际裁剪顶点决定。阶梯边沿拉伸方向的变化不计入截线长度。
+        distance = (a, b) => a.clone ().sub (b).cross (axis).length ();
+    }
+    // 选取相距最远的两条直母线作为条带两端，其余直边属于截线上的台阶。
+    let start, end, span = 0;
+    for (let i = 0; i < edges.length; ++i) {
+        if (!edges[i].line) continue;
+        for (let j = i + 1; j < edges.length; ++j) {
+            if (!edges[j].line) continue;
+            const d = distance (edges[i].points[0], edges[j].points[0]);
+            if (d > span) {
+                span = d;
+                start = i;
+                end = j;
+            }
+        }
+    }
+    if (!span) return [];
+    const chain = parts => parts.flatMap ((edge, i) => edge.points.slice (i ? 1 : 0));
+    const a = chain (edges.slice (start + 1, end));
+    const b = chain (edges.slice (end + 1).concat (edges.slice (0, start))).reverse ();
+    return a.length && b.length ? SweepStrip (a, b, distance) : [];
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  在原壳内替换内核漏绘或忽略裁剪的扫掠面，保留构件变换和布尔关系。
+//Params: [IN] api web-ifc 接口
+//        [IN/OUT] model 当前内存模型编号
+//        [IN] read 按引用读取实体
+function ResolveSweptFaces (api, model, read)
+{
+    if (api.GetModelSchema (model) === 'IFC2X3') return;
+    const surfaces = new Set ([...IfcIds (api, model, WebIFC.IFCSURFACEOFLINEAREXTRUSION),
+        ...IfcIds (api, model, WebIFC.IFCSURFACEOFREVOLUTION)]);
+    if (IfcIds (api, model, WebIFC.IFCBSPLINECURVEWITHKNOTS, true).length) {
+        for (const id of IfcIds (api, model, WebIFC.IFCCYLINDRICALSURFACE)) surfaces.add (id);
+    }
+    if (!surfaces.size) return;
+    const create = (type, ...args) => api.CreateIfcEntity (model, type, ...args);
+    for (const id of IfcIds (api, model, WebIFC.IFCCLOSEDSHELL)) {
+        const shell = api.GetLine (model, id);
+        const faces = [];
+        for (const ref of shell.CfsFaces) {
+            if (api.GetLineType (model, ref.value) !== WebIFC.IFCADVANCEDFACE) {
+                faces.push (ref);
+                continue;
+            }
+            const face = read (ref);
+            if (!surfaces.has (face.FaceSurface?.value) || face.Bounds.length !== 1) {
+                faces.push (ref);
+                continue;
+            }
+            const bound = read (face.Bounds[0]);
+            const loop = read (bound.Bound);
+            const edges = loop.EdgeList?.map (edge => SweepEdge (read (edge), read)) ?? [];
+            const triangles = SweepTriangles (read (face.FaceSurface), edges, read);
+            if (!triangles.length) {
+                faces.push (ref);
+                continue;
+            }
+            const vertices = new Map ();
+            for (const triangle of triangles) {
+                if (!bound.Orientation.value) triangle.reverse ();
+                const points = triangle.map (p => {
+                    if (!vertices.has (p)) {
+                        const point = create (WebIFC.IFCCARTESIANPOINT, p.toArray ().map (v => new WebIFC.IFC4X3.IfcLengthMeasure (v)));
+                        api.WriteLine (model, point);
+                        vertices.set (p, new WebIFC.Handle (point.expressID));
+                    }
+                    return vertices.get (p);
+                });
+                const polygon = create (WebIFC.IFCPOLYLOOP, points);
+                const outer = create (WebIFC.IFCFACEOUTERBOUND, polygon, new WebIFC.IFC4X3.IfcBoolean (true));
+                faces.push (create (WebIFC.IFCFACE, [outer]));
+            }
+        }
+        if (faces.length !== shell.CfsFaces.length) {
+            shell.CfsFaces = faces;
+            api.WriteLine (model, shell);
+        }
+    }
+}
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  按节点区间离散完整闭合的非有理 B 样条边，供相邻面共用。
 //Params: [IN] api web-ifc 接口
 //        [IN/OUT] model 当前模型编号，仅替换闭合边的曲线引用
@@ -791,33 +1048,10 @@ function ResolveClosedSplineEdges (api, model, read)
         if (curve.ClosedCurve.value !== true) {
             continue;
         }
-        const degree = curve.Degree.value;
-        const poles = curve.ControlPointsList.map (ref => {
-            const [x, y, z] = read (ref).Coordinates;
-            return new Vector4 (Number (x.value), Number (y.value), Number (z?.value ?? 0), 1);
-        });
-        const counts = curve.KnotMultiplicities.map (n => n.value);
-        if (degree < 1 || degree >= poles.length || counts.length !== curve.Knots.length ||
-            counts.some (n => !Number.isInteger (n) || n < 1) || counts.reduce ((a, b) => a + b, 0) !== poles.length + degree + 1) {
-            continue;
-        }
-        const knots = curve.Knots.flatMap ((k, i) => Array (counts[i]).fill (Number (k.value)));
-        const points = [];
-        const steps = degree === 1 ? 1 : 16;
-        for (let i = degree; i < poles.length; ++i) {
-            const lo = knots[i], hi = knots[i + 1];
-            if (hi <= lo) {
-                continue;
-            }
-            for (let j = 0; j < steps; ++j) {
-                const p = calcBSplinePoint (degree, knots, poles, lo + (hi - lo) * j / steps);
-                const coords = [p.x, p.y, p.z].map (n => new WebIFC.IFC4X3.IfcLengthMeasure (n / p.w));
-                points.push (api.CreateIfcEntity (model, WebIFC.IFCCARTESIANPOINT, coords));
-            }
-        }
-        if (points.length > 2) {
-            points.push (points[0]);
-            edge.EdgeGeometry = api.CreateIfcEntity (model, WebIFC.IFCPOLYLINE, points);
+        const points = SplinePoints (curve, read);
+        if (points.length > 3) {
+            points[points.length - 1] = points[0];
+            edge.EdgeGeometry = Polyline (api, model, points);
             api.WriteLine (model, edge);
         }
     }
@@ -1002,6 +1236,7 @@ export function PrepareIfcGeometry (api, model)
         }
     }
     ResolveFillets (api, model, read);
+    ResolveSweptFaces (api, model, read);
     ResolveConicTrims (api, model, read);
     ResolveEllipseEdges (api, model, read);
     ResolveGradientSweeps (api, model, read);

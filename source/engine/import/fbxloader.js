@@ -1028,11 +1028,11 @@ class FBXTreeParser {
 
 		} );
 
-		// 网格自身的几何变换已计入顶点，组和父网格上的几何偏移还需传给子件。
+		// 网格的几何变换只作用于自身顶点，层级只继承局部变换。保留无网格组的原有定位。
 		sceneGraph.traverse( function ( node ) {
 
 			const offset = modelNodes[ node.ID ]?.GeometricTranslation?.value;
-			if ( ! offset || ! node.children.length ) return;
+			if ( node.isMesh || ! offset || ! node.children.length ) return;
 			const translation = new Matrix4().makeTranslation( ...offset );
 			for ( const child of node.children ) child.applyMatrix4( translation );
 
@@ -1075,7 +1075,7 @@ class FBXTreeParser {
 					model = this.createLight( relationships );
 					break;
 				case 'Mesh':
-					model = this.createMesh( relationships, geometryMap, materialMap );
+					model = this.createMesh( id, relationships, geometryMap, materialMap );
 					break;
 				case 'Line':
 				case 'NurbsCurve':
@@ -1323,11 +1323,12 @@ class FBXTreeParser {
 
 	//////////////////////////////////////////////////////////////////////////
 	//Desc:  根据几何和材质连接建立普通或蒙皮网格。
-	//Params: [IN] relationships 模型连接
+	//Params: [IN] id 选择几何变换的模型节点编号
+	//        [IN] relationships 模型连接
 	//        [IN] geometryMap 几何索引
 	//        [IN] materialMap 材质索引
 	//Result: 含初始形变权重的网格
-	createMesh( relationships, geometryMap, materialMap ) {
+	createMesh( id, relationships, geometryMap, materialMap ) {
 
 		let model;
 		let geometry = null;
@@ -1339,7 +1340,8 @@ class FBXTreeParser {
 
 			if ( geometryMap.has( child.ID ) ) {
 
-				geometry = geometryMap.get( child.ID );
+				const entry = geometryMap.get( child.ID );
+				geometry = entry instanceof Map ? entry.get( id ) : entry;
 
 			}
 
@@ -1677,7 +1679,12 @@ class GeometryParser {
 
 	}
 
-	// Parse single node mesh geometry in FBXTree.Objects.Geometry
+	//////////////////////////////////////////////////////////////////////////
+	//Desc:  为引用同一网格的模型节点分别解析几何变换，同一变换只生成一次顶点和形变数据。
+	//Params: [IN] relationships 网格连接
+	//        [IN] geoNode 网格定义
+	//        [IN] deformers 蒙皮和形变器表
+	//Result: 按模型节点编号索引的网格，无引用时返回 undefined
 	parseMeshGeometry( relationships, geoNode, deformers ) {
 
 		const skeletons = deformers.skeletons;
@@ -1710,22 +1717,23 @@ class GeometryParser {
 
 		} );
 
-		// Assume one model and get the preRotation from that
-		// if there is more than one model associated with the geometry this may cause problems
-		const modelNode = modelNodes[ 0 ];
+		const instances = new Map();
+		const cache = new Map();
+		for ( const modelNode of modelNodes ) {
 
-		const transformData = {};
+			if ( ! modelNode ) continue;
+			const transform = generateTransform( {
+				eulerOrder: getEulerOrder( modelNode.RotationOrder?.value ),
+				translation: modelNode.GeometricTranslation?.value,
+				rotation: modelNode.GeometricRotation?.value,
+				scale: modelNode.GeometricScaling?.value
+			} );
+			const key = transform.elements.join( ',' );
+			if ( ! cache.has( key ) ) cache.set( key, this.genGeometry( geoNode, skeleton, morphTargets, transform ) );
+			instances.set( modelNode.id, cache.get( key ) );
 
-		if ( 'RotationOrder' in modelNode ) transformData.eulerOrder = getEulerOrder( modelNode.RotationOrder.value );
-		if ( 'InheritType' in modelNode ) transformData.inheritType = parseInt( modelNode.InheritType.value );
-
-		if ( 'GeometricTranslation' in modelNode ) transformData.translation = modelNode.GeometricTranslation.value;
-		if ( 'GeometricRotation' in modelNode ) transformData.rotation = modelNode.GeometricRotation.value;
-		if ( 'GeometricScaling' in modelNode ) transformData.scale = modelNode.GeometricScaling.value;
-
-		const transform = generateTransform( transformData );
-
-		return this.genGeometry( geoNode, skeleton, morphTargets, transform );
+		}
+		return instances;
 
 	}
 

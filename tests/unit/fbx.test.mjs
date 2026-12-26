@@ -493,3 +493,23 @@ test('材质继承 Phong 模板的漫反射与镜面色，实例属性优先且�
     assert.equal(paint.specular.r, 51);
   }
 });
+
+test('共享几何按各网格节点的偏移、旋转和缩放实例化，父网格几何偏移不传给子网格', () => {
+  const model = readFbx({
+    modelProperties: `		Properties70: {
+			P: "GeometricTranslation", "Vector3D", "Vector", "",40,0,0
+		}`,
+    objects: `	Model: 3, "Model::second", "Mesh" {
+		Properties70: {
+			P: "Lcl Translation", "Lcl Translation", "", "A",0,5,0
+			P: "GeometricTranslation", "Vector3D", "Vector", "",10,0,0
+			P: "GeometricRotation", "Vector3D", "Vector", "",0,0,90
+			P: "GeometricScaling", "Vector3D", "Vector", "",1,1,2
+		}
+	}`,
+    links: '	C: "OO",1,3\n	C: "OO",3,2'
+  });
+  const points = [];
+  model.EnumerateVertices(p => points.push([p.x, p.y, p.z].map(Math.round)));
+  assert.deepEqual(points, [[41, 2, 3], [42, 2, 3], [41, 3, 3], [8, 6, 6], [8, 7, 6], [7, 6, 6]]);
+});

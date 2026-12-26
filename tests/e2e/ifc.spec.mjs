@@ -533,3 +533,115 @@ test('型钢单位的派生量纲写成空值时仍按项目毫米单位加载',
   expect(part.size[1]).toBeCloseTo(2, 5);
   expect(part.size[2]).toBeCloseTo(0.22, 5);
 });
+
+test('多面体洞口的微斜背面与墙面之间保留薄层', async ({page}) => {
+  const points = [[-1,-0.6],[1,-0.6],[1,0.499903],[-1,0.499857]];
+  const sides = [[3,2,1,0],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]];
+  const vertices = [1,3].flatMap((z,k) => points.map(([x,y],i) =>
+    `#${100+4*k+i}=IFCCARTESIANPOINT((${x}.,${y},${z}.));`));
+  const faces = sides.map((ids,i) => `#${110+i}=IFCPOLYLOOP((${ids.map(j=>'#'+(100+j)).join(',')}));
+#${120+i}=IFCFACEOUTERBOUND(#${110+i},.T.);
+#${130+i}=IFCFACE((#${120+i}));`);
+  const part = await inspect(page, modelText(`#19=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,4.,1.);
+#20=IFCEXTRUDEDAREASOLID(#19,#2,#9,4.);`, 'IFC4', `${vertices.join('\n')}
+${faces.join('\n')}
+#30=IFCCLOSEDSHELL((#130,#131,#132,#133,#134,#135));
+#31=IFCFACETEDBREP(#30);
+#32=IFCSHAPEREPRESENTATION(#3,'Body','Brep',(#31));
+#33=IFCPRODUCTDEFINITIONSHAPE($,$,(#32));
+#34=IFCOPENINGELEMENT('0000000000000000000003',$,'Pocket',$,$,#8,#33,$,.OPENING.);
+#35=IFCRELVOIDSELEMENT('0000000000000000000004',$,$,$,#23,#34);`));
+  expect(part.area).toBeCloseTo(48 + 8 * 0.99988, 2);
+});
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  组合四条有向边限定的高级曲面，分别验证不同基面与边界的关系。
+//Params: [IN] geometry 四个顶点坐标 #10 至 #13、边线 #36 至 #39 和基面 #53
+//        [IN] reverseLast 最后一条边是否逆向经过
+//Result: 仅含该面的 IFC 模型文本
+function boundedFace(geometry, reverseLast = true) {
+  const last = reverseLast ? '#14,#17' : '#17,#14';
+  return modelText(`${geometry}
+#14=IFCVERTEXPOINT(#10);
+#15=IFCVERTEXPOINT(#11);
+#16=IFCVERTEXPOINT(#12);
+#17=IFCVERTEXPOINT(#13);
+#40=IFCEDGECURVE(#14,#15,#36,.T.);
+#41=IFCEDGECURVE(#15,#16,#37,.T.);
+#42=IFCEDGECURVE(#17,#16,#38,.T.);
+#43=IFCEDGECURVE(${last},#39,.T.);
+#44=IFCORIENTEDEDGE(*,*,#40,.T.);
+#45=IFCORIENTEDEDGE(*,*,#41,.T.);
+#46=IFCORIENTEDEDGE(*,*,#42,.F.);
+#47=IFCORIENTEDEDGE(*,*,#43,${reverseLast ? '.F.' : '.T.'});
+#48=IFCEDGELOOP((#44,#45,#46,#47));
+#49=IFCFACEOUTERBOUND(#48,.T.);
+#54=IFCADVANCEDFACE((#49),#53,.T.);
+#55=IFCCLOSEDSHELL((#54));
+#20=IFCADVANCEDBREP(#55);`);
+}
+
+test('四条圆弧限定的弯管旋转面按转轴扫过指定角度', async ({page}) => {
+  const part = await inspect(page, boundedFace(`#10=IFCCARTESIANPOINT((5.,0.,0.));
+#11=IFCCARTESIANPOINT((0.,5.,0.));
+#12=IFCCARTESIANPOINT((0.,3.,0.));
+#13=IFCCARTESIANPOINT((3.,0.,0.));
+#30=IFCDIRECTION((1.,0.,0.));
+#31=IFCDIRECTION((0.,1.,0.));
+#32=IFCCARTESIANPOINT((0.,4.,0.));
+#33=IFCCARTESIANPOINT((4.,0.,0.));
+#34=IFCAXIS2PLACEMENT3D(#32,#30,#31);
+#35=IFCAXIS2PLACEMENT3D(#33,#31,#30);
+#36=IFCCIRCLE(#2,5.);
+#37=IFCCIRCLE(#34,1.);
+#38=IFCCIRCLE(#2,3.);
+#39=IFCCIRCLE(#35,1.);
+#50=IFCAXIS1PLACEMENT(#1,#9);
+#51=IFCTRIMMEDCURVE(#39,(#13),(#10),.T.,.CARTESIAN.);
+#52=IFCARBITRARYCLOSEDPROFILEDEF(.CURVE.,$,#51);
+#53=IFCSURFACEOFREVOLUTION(#52,$,#50);`, false));
+  expect(part.size[1]).toBeCloseTo(1, 2);
+  expect(part.area / (2 * Math.PI ** 2)).toBeCloseTo(1, 2);
+});
+
+test('拉伸曲面以空间边界限定位置和深度，不直接绘制局部母线和名义深度', async ({page}) => {
+  const part = await inspect(page, boundedFace(`#10=IFCCARTESIANPOINT((11.,0.,0.));
+#11=IFCCARTESIANPOINT((10.,1.,0.));
+#12=IFCCARTESIANPOINT((10.,1.,2.));
+#13=IFCCARTESIANPOINT((11.,0.,2.));
+#30=IFCCARTESIANPOINT((11.,1.,0.));
+#31=IFCCARTESIANPOINT((11.,1.,2.));
+#32=IFCCARTESIANPOINT((10.,0.,0.));
+#33=IFCCARTESIANPOINT((1.,0.,0.));
+#34=IFCCARTESIANPOINT((1.,1.,0.));
+#35=IFCCARTESIANPOINT((0.,1.,0.));
+#36=IFCRATIONALBSPLINECURVEWITHKNOTS(2,(#10,#30,#11),.UNSPECIFIED.,.F.,.U.,(3,3),(0.,1.),.UNSPECIFIED.,(1.,0.70710678118655,1.));
+#38=IFCRATIONALBSPLINECURVEWITHKNOTS(2,(#13,#31,#12),.UNSPECIFIED.,.F.,.U.,(3,3),(0.,1.),.UNSPECIFIED.,(1.,0.70710678118655,1.));
+#56=IFCVECTOR(#9,1.);
+#37=IFCLINE(#11,#56);
+#39=IFCLINE(#10,#56);
+#50=IFCAXIS2PLACEMENT3D(#32,$,$);
+#51=IFCRATIONALBSPLINECURVEWITHKNOTS(2,(#33,#34,#35),.UNSPECIFIED.,.F.,.U.,(3,3),(0.,1.),.UNSPECIFIED.,(1.,0.70710678118655,1.));
+#52=IFCARBITRARYOPENPROFILEDEF(.CURVE.,$,#51);
+#53=IFCSURFACEOFLINEAREXTRUSION(#52,#50,#9,6.);`));
+  expect(part.size[1]).toBeCloseTo(2, 3);
+  expect(part.area).toBeCloseTo(Math.PI, 2);
+});
+
+test('圆柱面的倾斜样条切口只保留实际边界之间的曲面', async ({page}) => {
+  const part = await inspect(page, boundedFace(`#10=IFCCARTESIANPOINT((1.,0.,0.));
+#11=IFCCARTESIANPOINT((-1.,0.,0.));
+#12=IFCCARTESIANPOINT((-1.,0.,2.));
+#13=IFCCARTESIANPOINT((1.,0.,2.));
+#30=IFCCARTESIANPOINT((1.,1.,3.));
+#31=IFCCARTESIANPOINT((0.,1.,3.));
+#32=IFCCARTESIANPOINT((-1.,1.,3.));
+#36=IFCCIRCLE(#2,1.);
+#38=IFCRATIONALBSPLINECURVEWITHKNOTS(2,(#13,#30,#31,#32,#12),.UNSPECIFIED.,.F.,.U.,(3,2,3),(0.,0.5,1.),.UNSPECIFIED.,(1.,0.70710678118655,1.,0.70710678118655,1.));
+#56=IFCVECTOR(#9,1.);
+#37=IFCLINE(#11,#56);
+#39=IFCLINE(#10,#56);
+#53=IFCCYLINDRICALSURFACE(#2,1.);`));
+  expect(part.size[1]).toBeCloseTo(3, 3);
+  expect(part.area / (2 * Math.PI + 2)).toBeCloseTo(1, 2);
+});

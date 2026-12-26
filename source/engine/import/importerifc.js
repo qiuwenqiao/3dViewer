@@ -10,7 +10,7 @@ import { Mesh } from '../model/mesh.js';
 import { Property, PropertyGroup, PropertyType } from '../model/property.js';
 import { Unit } from '../model/unit.js';
 import { Triangle } from '../model/triangle.js';
-import { HasClippedArcs, IfcIds, IfcMillimeterUnit, PrepareIfcGeometry } from './ifcgeometry.js';
+import { HasClippedArcs, IfcIds, IfcMillimeterUnit, OpeningPlaneTolerance, PrepareIfcGeometry } from './ifcgeometry.js';
 import { ImporterBase } from './importerbase.js';
 import { ColorToMaterialConverter, LoadExternalLibrary } from './importerutils.js';
 import { Loc, FLoc } from '../core/localization.js';
@@ -108,21 +108,22 @@ export class ImporterIfc extends ImporterBase
             const budget = Math.sqrt (2000000 / (2 * Math.max (1, count)));
             const segments = Math.max (16, 4 * Math.floor (budget / 4));
             let millimeter = IfcMillimeterUnit (this.ifc, modelID);
-            // 只对两个拉伸体相减的模型调整平面公差，避免改变多面体和连续布尔运算的三角化。
+            // 仅对毫米模型的两个拉伸体相减放宽平面公差，避免改变多面体和连续布尔运算的三角化。
             const hasCut = millimeter && IfcIds (this.ifc, modelID, WebIFC.IFCBOOLEANRESULT).some (id => {
                 const cut = this.ifc.GetLine (modelID, id);
                 return cut.Operator.value === 'DIFFERENCE' &&
                     this.ifc.GetLineType (modelID, cut.FirstOperand.value) === WebIFC.IFCEXTRUDEDAREASOLID &&
                     this.ifc.GetLineType (modelID, cut.SecondOperand.value) === WebIFC.IFCEXTRUDEDAREASOLID;
             });
-            if (segments < 64 || hasCut) {
+            const tolerance = hasCut ? 0.01 : OpeningPlaneTolerance (this.ifc, modelID);
+            if (segments < 64 || tolerance !== 0.0001) {
                 this.ifc.CloseModel (modelID);
                 modelID = -1;
                 modelID = this.ifc.OpenModel (bytes, {
                     COORDINATE_TO_ORIGIN : true,
                     CIRCLE_SEGMENTS : Math.min (64, segments) + 1,
                     // 平面偏差按源文件单位计量。毫米模型中近共面的等厚切体会留下微米级薄片。
-                    TOLERANCE_PLANE_DEVIATION : hasCut ? 0.01 : 0.0001
+                    TOLERANCE_PLANE_DEVIATION : tolerance
                 });
                 if (modelID < 0) {
                     this.SetError (Loc ('Failed to open IFC model.'));

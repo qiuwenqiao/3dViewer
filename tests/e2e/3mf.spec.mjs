@@ -227,5 +227,13 @@ for (const [operation, min, max] of [['intersection', 1, 2], ['union', 0, 3]]) {
     expect(r.min.x).toBeCloseTo(min);
     expect(r.max.x).toBeCloseTo(max);
     expect(r.max.y).toBeCloseTo(operation === 'union' ? 2 : 1);
+
+    // 将第一次运算的结果整体平移后再并入原四面体，不能绕过内层运算。
+    const nested = xml.replace('</resources>', '<object id="3"><booleanshape objectid="2" operation="union" ' +
+      'transform="1 0 0 0 1 0 0 0 1 5 0 0"><boolean objectid="1"/></booleanshape></object></resources>')
+      .replace('<item objectid="2"/>', '<item objectid="3"/>');
+    const group = await inspect(page, nested);
+    expect(group.min.x).toBeCloseTo(0);
+    expect(group.max.x).toBeCloseTo(5 + max);
   });
 }

@@ -125,6 +125,17 @@ END-ISO`);
   expect(faces).toHaveLength(2);
   expect(faces[0][1]).toEqual([255, 153, 0, 1]);
   expect(faces[1][1]).toEqual([5, 204, 255, 1]);
+
+  // 同一装配子件也可通过两条关系分别引用两个实体表示。
+  const separate = bodies.replace("SHAPE_REPRESENTATION('',(#54,#10,#110)", "SHAPE_REPRESENTATION('',(#54)")
+    .replace('ENDSEC;\nEND-ISO', `#90=FACETED_BREP_SHAPE_REPRESENTATION('',(#10,#54),#11);
+#91=FACETED_BREP_SHAPE_REPRESENTATION('',(#110,#54),#11);
+#92=SHAPE_REPRESENTATION_RELATIONSHIP('','',#9,#90);
+#93=SHAPE_REPRESENTATION_RELATIONSHIP('','',#9,#91);
+ENDSEC;
+END-ISO`);
+  const split = await inspectStep(page, separate);
+  expect(split.faces).toEqual(faces);
 });
 
 test('STEP 装配中的覆盖样式作用于指定面，不能误用被覆盖的实体样式编号', async ({page}) => {
@@ -251,4 +262,11 @@ test('STEP 直线偏离拓扑端点时保留插针两端全部倒角', async ({p
   expect(faces[0]).toHaveLength(28);
   const end = 0.2936;
   expect(area).toBeCloseTo(4 * 0.64 * 8.08 + 2 * end ** 2 + 4 * (end + 0.64) * Math.hypot(0.3, 0.1732), 4);
+});
+
+test('表示级颜色不能覆盖实体的独立颜色和面色', async ({page}) => {
+  const text = tetrahedron.replace("('',(#33,#41),#11)", "('',(#33,#41,#65),#11)")
+    .replace('ENDSEC;\nEND-ISO', "#65=STYLED_ITEM('',(#42),#9);\nENDSEC;\nEND-ISO");
+  const {faces} = await inspectStep(page, text);
+  expect(faces[0]).toEqual([[5, 204, 255, 1], [255, 153, 0, 1], [255, 153, 0, 1], [255, 153, 0, 1]]);
 });

@@ -228,32 +228,39 @@ function ReadMesh (part, object, geometry, model)
 //Params: [IN] part 当前模型部件
 //        [IN] shape 布尔表达式，首项与后续项可以分别带变换
 //        [IN/OUT] model 接收操作数的显示属性
+//        [IN/OUT] active 当前递归链上的组件和布尔表达式，防止循环引用
 //Result: 只含运算结果的网格，空交集返回 null
-async function BooleanMesh (part, shape, model)
+function BooleanMesh (part, shape, model, active)
 {
-    // 复用随 web-ifc 发布的网格布尔内核，普通 3MF 无需加载该脚本。
-    await LoadExternalLibrary ('webifc');
+    if (active.has (shape)) throw new Error ('3MF 布尔对象循环引用');
+    active.add (shape);
     const operation = shape.getAttribute ('operation');
     let result = null;
     for (const ref of [shape, ...Children (shape, 'boolean')]) {
         const object = part.resources.get (ref.getAttribute ('objectid'));
         const geometry = object && Children (object, 'mesh')[0];
-        const mesh = geometry && ReadMesh (part, object, geometry, model);
-        if (!mesh) throw new Error ('3MF 布尔操作数缺少网格');
+        const nested = object && Children (object, 'booleanshape')[0];
+        // 内层结果位于所引用对象自身的坐标系，外层变换只对完成运算的结果施加一次。
+        const mesh = nested ? BooleanMesh (part, nested, model, active) :
+            geometry && ReadMesh (part, object, geometry, model);
+        if (!mesh && !nested) throw new Error ('3MF 布尔操作数缺少网格');
         const transform = ref.hasAttribute ('transform') ? ReadTransform (ref.getAttribute ('transform')) : new Transformation ();
         const reversed = transform.GetMatrix ().Determinant () < 0;
         const positions = [], indices = [];
-        mesh.EnumerateVertices (vertex => {
+        mesh?.EnumerateVertices (vertex => {
             const p = transform.TransformCoord3D (vertex);
             positions.push (p.x, p.y, p.z);
         });
-        for (let i = 0; i < mesh.TriangleCount (); ++i) {
+        for (let i = 0; mesh && i < mesh.TriangleCount (); ++i) {
             const {v0, v1, v2} = mesh.GetTriangle (i);
             indices.push (v0, reversed ? v2 : v1, reversed ? v1 : v2);
         }
         const operand = {positions, indices};
-        result = result ? globalThis.geokernel.webifcBool (operation, result, operand) : operand;
+        if (!result || (!result.indices.length && operation === 'union')) result = operand;
+        else if (result.indices.length && indices.length) result = globalThis.geokernel.webifcBool (operation, result, operand);
+        else if (operation === 'intersection') result = {positions : [], indices : []};
     }
+    active.delete (shape);
     if (!result.indices.length) return null;
     const mesh = new Mesh ();
     const {positions, indices} = result;
@@ -402,7 +409,9 @@ export async function Load3mf (content, model)
         const shape = Children (object, 'booleanshape')[0];
         if (geometry || shape) {
             if (!part.meshes.has (id)) {
-                let mesh = geometry ? ReadMesh (part, object, geometry, model) : await BooleanMesh (part, shape, model);
+                // 同一棵布尔树的操作数共用内核，普通网格无需加载。
+                if (!geometry) await LoadExternalLibrary ('webifc');
+                let mesh = geometry ? ReadMesh (part, object, geometry, model) : BooleanMesh (part, shape, model, active);
                 // 梁格可由作者另附三角网格用于预览，引用的是同部件的对象编号。
                 const display = geometry && Children (geometry, 'beamlattice')[0]?.getAttribute ('representationmesh');
                 if (!mesh && display) {
