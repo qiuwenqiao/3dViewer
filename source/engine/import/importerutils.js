@@ -68,24 +68,21 @@ export function ParametersFromLine (line, commentChar)
 	return line.split (/\s+/u);
 }
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  按 CR、LF 或 CRLF 逐行读取模型文本，忽略空行。
+//Params: [IN] str 完整文本
+//        [IN] onLine 接收去除首尾空白后的非空行
 export function ReadLines (str, onLine)
 {
-	function LineFound (line, onLine)
-	{
-		let trimmed = line.trim ();
-		if (trimmed.length > 0) {
-			onLine (trimmed);
+	// 逐行匹配，避免为大型文本模型一次性分配全部行的数组。
+	const lines = /[^\r\n]+/g;
+	let match;
+	while ((match = lines.exec (str)) !== null) {
+		const line = match[0].trim ();
+		if (line.length > 0) {
+			onLine (line);
 		}
 	}
-
-	let cursor = 0;
-	let next = str.indexOf ('\n', cursor);
-	while (next !== -1) {
-		LineFound (str.substring (cursor, next), onLine);
-		cursor = next + 1;
-		next = str.indexOf ('\n', cursor);
-	}
-	LineFound (str.substring (cursor), onLine);
 }
 
 export function IsPowerOfTwo (x)

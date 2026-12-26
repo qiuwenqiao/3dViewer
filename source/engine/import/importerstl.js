@@ -1,7 +1,7 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  读取 STL 的文本或二进制三角面。
 import { Coord3D } from '../geometry/coord3d.js';
-import { Direction, IsPositive } from '../geometry/geometry.js';
+import { Direction } from '../geometry/geometry.js';
 import { BinaryReader } from '../io/binaryreader.js';
 import { ArrayBufferToUtf8String } from '../io/bufferutils.js';
 import { Mesh } from '../model/mesh.js';
@@ -80,7 +80,7 @@ export class ImporterStl extends ImporterBase
     }
 
     //////////////////////////////////////////////////////////////////////////
-    //Desc:  解析文本 STL 的面、法线和顶点。
+    //Desc:  解析文本 STL 的面和顶点。
     //Params: [IN] line 当前行
     ProcessLine (line)
     {
@@ -103,22 +103,8 @@ export class ImporterStl extends ImporterBase
         }
 
         if (keyword === 'facet') {
+            // 文件法线可能反向或偏斜，留给模型整理阶段按顶点绕序计算面法线。
             this.triangle = new Triangle (-1, -1, -1);
-            if (parameters.length >= 5 && parameters[1] === 'normal') {
-                let normalVector = new Coord3D (
-                    parseFloat (parameters[2]),
-                    parseFloat (parameters[3]),
-                    parseFloat (parameters[4])
-                );
-                if (IsPositive (normalVector.Length ())) {
-                    let normalIndex = this.mesh.AddNormal (normalVector);
-                    this.triangle.SetNormals (
-                        normalIndex,
-                        normalIndex,
-                        normalIndex
-                    );
-                }
-            }
             return;
         }
 
@@ -151,6 +137,9 @@ export class ImporterStl extends ImporterBase
         }
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  按文件中的顶点顺序读取二进制 STL 三角面。
+    //Params: [IN] fileContent 已按面数校验长度的 STL 缓冲区
     ProcessBinary (fileContent)
     {
         function ReadVector (reader)
@@ -172,17 +161,13 @@ export class ImporterStl extends ImporterBase
         reader.Skip (80);
         let triangleCount = reader.ReadUnsignedInteger32 ();
         for (let i = 0; i < triangleCount; i++) {
-            let normalVector = ReadVector (reader);
+            // 跳过法线的三个 float32 分量，与文本 STL 一样按顶点绕序生成法线。
+            reader.Skip (12);
             let v0 = AddVertex (this.mesh, reader);
             let v1 = AddVertex (this.mesh, reader);
             let v2 = AddVertex (this.mesh, reader);
             reader.Skip (2);
-            let triangle = new Triangle (v0, v1, v2);
-            if (IsPositive (normalVector.Length ())) {
-                let normal = this.mesh.AddNormal (normalVector);
-                triangle.SetNormals (normal, normal, normal);
-            }
-            this.mesh.AddTriangle (triangle);
+            this.mesh.AddTriangle (new Triangle (v0, v1, v2));
         }
     }
 }

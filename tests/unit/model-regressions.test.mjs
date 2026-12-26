@@ -1,5 +1,5 @@
 //////////////////////////////////////////////////////////////////////////
-//Desc:  验证镜像、测量、节点可见性、动画切换和 glTF 往返数据。
+//Desc:  验证网格导入、镜像、测量、节点可见性、动画切换和 glTF 往返数据。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
@@ -15,8 +15,9 @@ import {RGBColor} from '../../source/engine/model/color.js';
 import {ImporterObj} from '../../source/engine/import/importerobj.js';
 import {ImporterPly} from '../../source/engine/import/importerply.js';
 import {ImporterOff} from '../../source/engine/import/importeroff.js';
+import {ImporterStl} from '../../source/engine/import/importerstl.js';
 import {CalculateSurfaceArea, CalculateVolume} from '../../source/engine/model/quantities.js';
-import {IsTwoManifold} from '../../source/engine/model/modelutils.js';
+import {GetBoundingBox, IsTwoManifold} from '../../source/engine/model/modelutils.js';
 import {ConvertModelToThreeObject, ModelToThreeConversionParams, ModelToThreeConversionOutput} from '../../source/engine/threejs/threeconverter.js';
 import {Viewer} from '../../source/engine/viewer/viewer.js';
 import {ViewerMainModel, EdgeSettings, IntersectionMode} from '../../source/engine/viewer/viewermodel.js';
@@ -58,7 +59,7 @@ function fixture(nodes = [{mesh: 0}], positions = [0,0,0, 1,0,0, 0,1,0]) {
 //        [IN] ext 文件扩展名
 //Result: 完成解析和网格整理的模型，解析失败时拒绝
 function read(data, ext = data instanceof ArrayBuffer ? 'glb' : 'gltf') {
-  const importer = new ({glb: ImporterGltf, gltf: ImporterGltf, obj: ImporterObj, off: ImporterOff, ply: ImporterPly})[ext]();
+  const importer = new ({glb: ImporterGltf, gltf: ImporterGltf, obj: ImporterObj, off: ImporterOff, ply: ImporterPly, stl: ImporterStl})[ext]();
   const bytes = data instanceof ArrayBuffer ? data : new TextEncoder().encode(typeof data === 'string' ? data : JSON.stringify(data)).buffer;
   return new Promise((resolve, reject) => importer.Import('test.' + ext, ext, bytes, {
     getDefaultMaterialColor: () => new RGBColor(200, 200, 200),
@@ -84,6 +85,50 @@ test('URL 中编码的百分号只解码一次', () => {
   files.FillFromInputFiles(InputFilesFromUrls(['https://example.org/100%25.glb', 'https://example.org/x%2520y.glb']));
   assert.deepEqual(files.GetFiles().map(f => f.name), ['100%.glb', 'x%20y.glb']);
 });
+
+test('纯 CR 换行的 ASCII STL 完整加载 20 毫米立方体', async () => {
+  const corners = ['0 0 0', '20 0 0', '20 20 0', '0 20 0', '0 0 20', '20 0 20', '20 20 20', '0 20 20'];
+  const lines = ['solid cube'];
+  for (const [a,b,c,d] of [[0,3,2,1], [4,5,6,7], [0,1,5,4], [1,2,6,5], [2,3,7,6], [3,0,4,7]]) {
+    for (const face of [[a,b,c], [a,c,d]]) {
+      lines.push('facet normal 0 0 0', 'outer loop', ...face.map(i => 'vertex ' + corners[i]), 'endloop', 'endfacet');
+    }
+  }
+  lines.push('endsolid cube');
+  const mesh = (await read(lines.join('\r'), 'stl')).GetMesh(0);
+  const {min, max} = GetBoundingBox(mesh);
+  assert.deepEqual([mesh.TriangleCount(), mesh.VertexCount()], [12, 36]);
+  assert.deepEqual([min.x, min.y, min.z, max.x, max.y, max.z], [0, 0, 0, 20, 20, 20]);
+});
+
+for (const binary of [false, true]) {
+  test((binary ? '二进制' : 'ASCII') + ' STL 按顶点绕序纠正反向和偏斜的面法线', async () => {
+    // 底面朝 +Z，侧面朝 +X，文件分别给出反向法线和仍在同一半球的偏斜法线。
+    const faces = [
+      [[0,0,-1], [0,0,0], [2,0,0], [0,3,0]],
+      [[0.6,0,0.8], [0,0,0], [0,3,0], [0,0,2]],
+    ];
+    const bytes = new ArrayBuffer(84 + faces.length * 50);
+    const view = new DataView(bytes);
+    view.setUint32(80, faces.length, true);
+    const lines = ['solid part'];
+    for (const [i, face] of faces.entries()) {
+      face.flat().forEach((value, j) => view.setFloat32(84 + 50 * i + 4 * j, value, true));
+      const [normal, ...vertices] = face;
+      lines.push('facet normal ' + normal.join(' '), 'outer loop', ...vertices.map(v => 'vertex ' + v.join(' ')), 'endloop', 'endfacet');
+    }
+    lines.push('endsolid part');
+    const mesh = (await read(binary ? bytes : lines.join('\r\n'), 'stl')).GetMesh(0);
+    assert.equal(mesh.TriangleCount(), 2);
+    for (const [i, axis] of ['z', 'x'].entries()) {
+      const t = mesh.GetTriangle(i);
+      for (const index of [t.n0, t.n1, t.n2]) {
+        const n = mesh.GetNormal(index);
+        assert.ok(Math.abs(n[axis] - 1) < 1e-6 && Math.abs(n.Length() - 1) < 1e-6);
+      }
+    }
+  });
+}
 
 test('镜像封闭件体积相加，导出 STL 后两个底面均朝外', async () => {
   const vertices = [[0,0,0], [1,0,0], [0,1,0], [0,0,1]];
@@ -204,7 +249,7 @@ test('OBJ 引用的两份 MTL 各自解析同名贴图，导出 GLB 后仍是两
   const importer = new Importer();
   const entries = {
     'model.obj': 'mtllib left/a.mtl\nmtllib right/b.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl A\nf 1 2 3\nusemtl B\nf 3 2 1',
-    'left/a.mtl': 'newmtl A\nmap_Kd paint.png',
+    'left/a.mtl': 'newmtl A\rmap_Kd paint.png',
     'right/b.mtl': 'newmtl B\nmap_Kd paint.png',
     'left/paint.png': 'left pixels',
     'right/paint.png': 'right pixels',
@@ -239,6 +284,17 @@ test('OBJ 引用的两份 MTL 各自解析同名贴图，导出 GLB 后仍是两
 const plyHeader = 'ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n';
 
 for (const ext of ['obj', 'off', 'ply']) {
+  test(ext + ' 纯 CR 换行保留注释后的顶点和末行三角面', async () => {
+    const body = '0 0 0\r1 0 0\r0 1 0\r3 0 1 2';
+    const model = await read({
+      obj: '# triangle\rv 0 0 0\rv 1 0 0\rv 0 1 0\rf 1 2 3',
+      off: 'OFF\r3 1 0\r# triangle\r' + body,
+      ply: plyHeader.replaceAll('\n', '\r') + 'comment triangle\r' + body,
+    }[ext], ext);
+    assert.equal(model.TriangleCount(), 1);
+    assert.ok(Math.abs(CalculateSurfaceArea(model) - 0.5) < 1e-12);
+  });
+
   test(ext + ' 凹面三角化保留缺口、面积和绕序', async () => {
     const contour = [[0,0],[3,0],[3,3],[2,3],[2,1],[1,1],[1,3],[0,3]];
     for (const vertical of [false, true]) {
@@ -288,6 +344,17 @@ for (const binary of [false, true]) {
     assert.deepEqual([mesh.GetVertex(0).x, mesh.GetVertex(1).x, mesh.GetVertex(2).y, mesh.GetTriangle(0).v2], [0,1,1,2]);
   });
 }
+
+test('二进制 PLY 的不同文件头换行符不吞掉值为 0x0A 的正文首字节', async () => {
+  const header = plyHeader.replace('ascii', 'binary_little_endian').replaceAll('float', 'uchar');
+  const body = Buffer.from([10,0,0, 0,1,0, 0,0,1, 3, 0,0,0,0, 1,0,0,0, 2,0,0,0]);
+  for (const newline of ['\r', '\r\n', '\n']) {
+    const data = Buffer.concat([Buffer.from(header.replaceAll('\n', newline)), body]);
+    const mesh = (await read(data.buffer.slice(data.byteOffset, data.byteOffset + data.length), 'ply')).GetMesh(0);
+    assert.equal(mesh.GetVertex(0).x, 10);
+    assert.equal(mesh.GetTriangle(0).v2, 2);
+  }
+});
 
 test('UTF-8 中文 PLY 注释不截断首个顶点', async () => {
   const model = await read(plyHeader.replace('element vertex', 'comment 中文\nelement vertex') +

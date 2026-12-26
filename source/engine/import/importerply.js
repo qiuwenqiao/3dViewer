@@ -180,6 +180,10 @@ export class ImporterPly extends ImporterBase
         onFinish ();
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  读取到 end_header 所在行结束，保留原始换行符。
+    //Params: [IN] fileContent PLY 文件缓冲区
+    //Result: 每字节对应一个字符的文件头，长度即正文起始偏移
     GetHeaderContent (fileContent)
     {
         let headerContent = '';
@@ -196,6 +200,13 @@ export class ImporterPly extends ImporterBase
             let char = String.fromCharCode (bufferView[bufferIndex]);
             headerContent += char;
             bufferIndex += 1;
+            if (char === '\r') {
+                // 纯 CR 文件的二进制正文也可能以 0x0A 开头，须先核对前面各行的换行方式。
+                if (bufferView[bufferIndex] === 10 && headerContent.includes ('\n')) {
+                    headerContent += '\n';
+                }
+                break;
+            }
             if (char === '\n') {
                 break;
             }
@@ -241,7 +252,7 @@ export class ImporterPly extends ImporterBase
         let reader = null;
         if (header.format === 'ascii') {
             const text = ArrayBufferToUtf8String (new Uint8Array (fileContent, headerLength));
-            tokens = text.matchAll (/^[ \t]*comment\b[^\n]*|\S+/gm);
+            tokens = text.matchAll (/^[ \t]*comment\b[^\r\n]*|\S+/gm);
         } else {
             reader = new BinaryReader (fileContent, header.format === 'binary_little_endian');
             reader.Skip (headerLength);
