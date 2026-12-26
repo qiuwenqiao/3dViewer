@@ -21,6 +21,7 @@ class CadGltfImporter extends OV.Engine.ImporterGltf {
             const scale = new OV.Engine.Matrix().CreateScale(1000, 1000, 1000);
             this.model.GetRootNode().GetTransformation().AppendMatrix(scale);
             this.model.SetUnit(OV.Engine.Unit.Millimeter);
+            this.model.isOcctModel = true;
         }
     }
 
@@ -39,7 +40,8 @@ class CadGltfImporter extends OV.Engine.ImporterGltf {
             return;
         }
         const material = new OV.Engine.PhongMaterial();
-        material.color = OV.Engine.RGBColorFromFloatComponents(color[0], color[1], color[2]);
+        // GLB 保存线性分量，须在量化到 8 位之前转为与 STEP 原件一致的 sRGB。
+        material.color = OV.Engine.RGBColorFromFloatComponents(...color.slice(0, 3).map(OV.Engine.LinearToSRGB));
         material.name = source.name ?? '';
         this.model.AddMaterial(material);
     }
@@ -152,6 +154,15 @@ function attachViewer(website) {
                 return new Promise((resolve, reject) => {
                     OV.SetWebsiteEventHandler(event => {
                         if (event === 'model_loaded') {
+                            if (website.model.isOcctModel) {
+                                // 共面的塑料盖板与嵌件按装配顺序覆盖，不能让材质排序改变遮挡关系。
+                                let order = 0;
+                                website.viewer.mainModel.EnumerateMeshes(mesh => {
+                                    const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+                                    if (!materials.some(mat => mat.transparent)) mesh.renderOrder = order++;
+                                });
+                                website.viewer.Render();
+                            }
                             // 缓存文件只供解析，文件面板和标题栏都显示用户打开的原件。
                             if (sourceName !== file.name) {
                                 const tree = website.navigator.filesPanel.treeDiv;

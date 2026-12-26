@@ -56,7 +56,10 @@ test('OpenCascade GLB 与普通 glTF 的尺寸单位、材质颜色、侧栏滚�
     await page.getByText('材质 (1)', {exact: true}).click();
     await page.getByText('paint', {exact: true}).last().click();
     const matValues = await page.locator('.ov_property_table_value').allTextContents();
-    expect(matValues.includes(cad ? '#800000' : '#bc0000')).toBe(true);
+    // OCCT 和普通 glTF 都将纯色写成线性分量，0.5 对应的 sRGB 显示值是 188。
+    expect.soft(matValues).toContain('#bc0000');
+    const orders = await page.evaluate(() => window.modelViewerTest.getViewMetrics().renderOrders);
+    expect(orders).toEqual(cad ? [0, 1] : [0, 0]);
   }
 
   // 验证主题切换与非空缩略图采集

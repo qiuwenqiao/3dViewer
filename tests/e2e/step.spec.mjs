@@ -3,79 +3,7 @@
 import {readFileSync} from 'node:fs';
 import {test, expect} from '@playwright/test';
 
-// 四面体同时包含实体底色和单面覆盖色，便于区分两条材质导入路径。
-const tetrahedron = `ISO-10303-21;
-HEADER;
-FILE_DESCRIPTION((''),'2;1');
-FILE_NAME('test.step','2026-01-01T00:00:00',(''),(''),'','','');
-FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));
-ENDSEC;
-DATA;
-#1=APPLICATION_CONTEXT('automotive design');
-#2=PRODUCT_CONTEXT('',#1,'mechanical');
-#3=PRODUCT('T','T','',(#2));
-#4=PRODUCT_DEFINITION_FORMATION('','',#3);
-#5=PRODUCT_DEFINITION_CONTEXT('part definition',#1,'design');
-#6=PRODUCT_DEFINITION('design','',#4,#5);
-#7=PRODUCT_DEFINITION_SHAPE('','',#6);
-#8=SHAPE_DEFINITION_REPRESENTATION(#7,#9);
-#9=FACETED_BREP_SHAPE_REPRESENTATION('',(#10),#11);
-#10=FACETED_BREP('',#15);
-#11=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#12,#13,#14))REPRESENTATION_CONTEXT('',''));
-#12=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));
-#13=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));
-#14=(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT());
-#15=CLOSED_SHELL('',(#20,#21,#22,#23));
-#16=CARTESIAN_POINT('',(0.,0.,0.));
-#17=CARTESIAN_POINT('',(10.,0.,0.));
-#18=CARTESIAN_POINT('',(0.,10.,0.));
-#19=CARTESIAN_POINT('',(0.,0.,10.));
-#20=FACE_SURFACE('',(#24),#50,.T.);
-#21=FACE_SURFACE('',(#25),#51,.T.);
-#22=FACE_SURFACE('',(#26),#52,.T.);
-#23=FACE_SURFACE('',(#27),#53,.T.);
-#24=FACE_OUTER_BOUND('',#28,.T.);
-#25=FACE_OUTER_BOUND('',#29,.T.);
-#26=FACE_OUTER_BOUND('',#30,.T.);
-#27=FACE_OUTER_BOUND('',#31,.T.);
-#28=POLY_LOOP('',(#16,#18,#17));
-#29=POLY_LOOP('',(#16,#17,#19));
-#30=POLY_LOOP('',(#16,#19,#18));
-#31=POLY_LOOP('',(#17,#18,#19));
-#32=MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',(#33,#41),#11);
-#33=STYLED_ITEM('',(#34),#10);
-#34=PRESENTATION_STYLE_ASSIGNMENT((#35));
-#35=SURFACE_STYLE_USAGE(.BOTH.,#36);
-#36=SURFACE_SIDE_STYLE('',(#37));
-#37=SURFACE_STYLE_FILL_AREA(#38);
-#38=FILL_AREA_STYLE('',(#39));
-#39=FILL_AREA_STYLE_COLOUR('',#40);
-#40=COLOUR_RGB('',1.,0.6,0.);
-#41=STYLED_ITEM('',(#42),#20);
-#42=PRESENTATION_STYLE_ASSIGNMENT((#43));
-#43=SURFACE_STYLE_USAGE(.BOTH.,#44);
-#44=SURFACE_SIDE_STYLE('',(#45));
-#45=SURFACE_STYLE_FILL_AREA(#46);
-#46=FILL_AREA_STYLE('',(#47));
-#47=FILL_AREA_STYLE_COLOUR('',#48);
-#48=COLOUR_RGB('',0.02,0.8,1.);
-#50=PLANE('',#54);
-#51=PLANE('',#55);
-#52=PLANE('',#56);
-#53=PLANE('',#57);
-#54=AXIS2_PLACEMENT_3D('',#16,#58,#62);
-#55=AXIS2_PLACEMENT_3D('',#16,#59,#62);
-#56=AXIS2_PLACEMENT_3D('',#16,#60,#63);
-#57=AXIS2_PLACEMENT_3D('',#17,#61,#64);
-#58=DIRECTION('',(0.,0.,-1.));
-#59=DIRECTION('',(0.,-1.,0.));
-#60=DIRECTION('',(-1.,0.,0.));
-#61=DIRECTION('',(1.,1.,1.));
-#62=DIRECTION('',(1.,0.,0.));
-#63=DIRECTION('',(0.,1.,0.));
-#64=DIRECTION('',(1.,-1.,0.));
-ENDSEC;
-END-ISO-10303-21;`;
+import {tetrahedron, standalone, linked, mapped, strips} from '../fixtures/step-samples.mjs';
 
 test('STEP 实体及覆盖面的中间色和暗色保持原文件的 sRGB 值', async ({page}) => {
   await page.goto('/3d/website/index.html');
@@ -238,51 +166,19 @@ test('OCCT 拆分交错排列的壳后，面色仍跟随原来的三角面', asy
 });
 
 test('STEP 没有产品定义时仍能从独立曲面表示提取几何', async ({page}) => {
-  const text = tetrahedron.replace(/#[1-8]=[^;]+;/g, '')
-    .replace(/#9=[^;]+;\s*#10=[^;]+;/, `#9=MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',(#10),#11);
-#10=SHELL_BASED_SURFACE_MODEL('',(#15));`).replace('CLOSED_SHELL', 'OPEN_SHELL');
-  const {area} = await inspectStep(page, text);
+  const {area} = await inspectStep(page, standalone);
   expect(area).toBeCloseTo(150 + 50 * Math.sqrt(3), 3);
 });
 
 test('STEP 制图关系连接的实体表示可从产品入口加载', async ({page}) => {
-  const text = tetrahedron.replace('#8=SHAPE_DEFINITION_REPRESENTATION(#7,#9);', `#8=SHAPE_DEFINITION_REPRESENTATION(#7,#70);
-#70=SHAPE_REPRESENTATION('',(#54),#11);
-#71=MECHANICAL_DESIGN_AND_DRAUGHTING_RELATIONSHIP('','',#70,#9);`);
-  expect((await inspectStep(page, text)).faces[0]).toHaveLength(4);
+  expect((await inspectStep(page, linked)).faces[0]).toHaveLength(4);
 });
 
 test('STEP 映射零件的多边形共用错误支承平面时保留每个实例的位置和外形', async ({page}) => {
-  const text = tetrahedron.replace(/#5[123],\.T\./g, '#50,.T.')
-    .replace("('',(#10),#11)", "('',(#10,#54),#11)")
-    .replace('ENDSEC;\nEND-ISO', `#70=PRODUCT('A','A','',(#2));
-#71=PRODUCT_DEFINITION_FORMATION('','',#70);
-#72=PRODUCT_DEFINITION('design','',#71,#5);
-#73=PRODUCT_DEFINITION_SHAPE('','',#72);
-#74=SHAPE_DEFINITION_REPRESENTATION(#73,#75);
-#75=SHAPE_REPRESENTATION('',(#76,#77),#11);
-#76=MAPPED_ITEM('',#78,#54);
-#77=MAPPED_ITEM('',#78,#79);
-#78=REPRESENTATION_MAP(#54,#9);
-#79=AXIS2_PLACEMENT_3D('',#17,#58,#62);
-#80=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#72,#6,$);
-#81=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','','',#72,#6,$);
-ENDSEC;
-END-ISO`);
-  const {bounds, area} = await inspectStep(page, text);
+  const {bounds, area} = await inspectStep(page, mapped);
   expect(bounds.map(b => b.max)).toEqual([[10, 10, 10], [20, 10, 10]]);
   expect(area).toBeCloseTo(300 + 100 * Math.sqrt(3), 3);
 });
-
-const strips = tetrahedron.replace('AUTOMOTIVE_DESIGN', 'AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF')
-  .replace(/#9=[^;]+;\s*#10=[^;]+;/, `#9=SHAPE_REPRESENTATION('',(#54),#11);
-#70=TESSELLATED_SHAPE_REPRESENTATION('',(#10),#11);
-#71=SHAPE_REPRESENTATION_RELATIONSHIP('','',#70,#9);
-#10=TESSELLATED_SOLID('',(#20),$);
-#72=COORDINATES_LIST('',7,((0.,0.,0.),(0.,1.,0.),(1.,0.,0.),(1.,1.,0.),(2.,0.,0.),(2.,1.,0.),(3.,0.,0.)));`)
-  .replace(/#15=[^;]+;/, '')
-  .replace(/#20=[\s\S]+?#32=/, `#20=COMPLEX_TRIANGULATED_FACE('',#72,7,((0.,0.,-1.)),#50,(1,2,3,4,5,6,7),((1,2,3,4),(3,4,5,6,7)),());
-#32=`);
 
 test('AP242 后续三角带比首条更长时保留末端三角形', async ({page}) => {
   const {faces, area} = await inspectStep(page, strips);

@@ -68,20 +68,22 @@ export function createViewerTestProbe(website) {
 
   return {
     //////////////////////////////////////////////////////////////////////////
-    //Desc:  读取当前相机焦点、三角网格顶点的投影深度及渲染器纹理计数。
+    //Desc:  读取当前相机焦点、网格绘制顺序、顶点投影深度及渲染器纹理计数。
     //Result: 深度在 [-1, 1] 内表示顶点未被远近裁剪面剔除
     getViewMetrics() {
       const viewer = website.viewer;
       const {x, y, z} = viewer.GetCamera().center;
       const depths = [];
+      const renderOrders = [];
       const point = new THREE.Vector3();
       viewer.mainModel.EnumerateMeshes(mesh => {
+        renderOrders.push(mesh.renderOrder);
         const positions = mesh.geometry.attributes.position;
         for (let i = 0; i < positions.count; i++) {
           depths.push(mesh.getVertexPosition(i, point).applyMatrix4(mesh.matrixWorld).project(viewer.camera).z);
         }
       });
-      return {focus: [x, y, z], depths, textures: viewer.renderer.info.memory.textures};
+      return {focus: [x, y, z], depths, renderOrders, textures: viewer.renderer.info.memory.textures};
     },
 
     getModelSummary() {

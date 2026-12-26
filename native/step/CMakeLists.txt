@@ -14,7 +14,7 @@ target_link_libraries(swz-step PRIVATE TKernel TKMath TKG3d TKG2d TKBRep TKMesh 
 if(EXISTS "${OCCT_LIB}/${CMAKE_SHARED_LIBRARY_PREFIX}TKDESTEP${CMAKE_IMPORT_LIBRARY_SUFFIX}" OR EXISTS "${OCCT_LIB}/libTKDESTEP.so")
     target_link_libraries(swz-step PRIVATE TKDESTEP TKDEGLTF TKDE)
 else()
-    target_link_libraries(swz-step PRIVATE TKXDESTEP TKSTEP TKXDE)
+    target_link_libraries(swz-step PRIVATE TKXDESTEP TKSTEP TKSTEPBase TKSTEPAttr TKXDE)
 endif()
 if(WIN32)
     target_compile_options(swz-step PRIVATE /utf-8)

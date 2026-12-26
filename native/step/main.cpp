@@ -13,6 +13,7 @@
 #include <TopoDS.hxx>
 #include <XCAFDoc_DocumentTool.hxx>
 #include <XCAFDoc_ShapeTool.hxx>
+#include "StepGeometry.hxx"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -123,7 +124,7 @@ int main(int argc, char* argv[]) try {
         // 单文件模式仅允许本次授权的单个原件，禁止装配引用工作目录以外的文件。
         STEPConstruct_ExternRefs refs(reader.ChangeReader().WS());
         refs.LoadExternRefs();
-        if (refs.NbExternRefs() != 0 || !reader.Transfer(doc)) return 3;
+        if (refs.NbExternRefs() != 0) return 3;
     } else {
         fs::path sandboxRoot = fs::current_path();
         fs::path rootFile = sandboxRoot / fs::path(rootRel);
@@ -142,8 +143,12 @@ int main(int argc, char* argv[]) try {
                 return 3;
             }
         }
-        if (!reader.Transfer(doc)) return 3;
     }
+    std::vector<Handle(StepVisual_TessellatedSolid)> solids;
+    if (!prepareGeometry(reader.ChangeReader(), sandboxMode ? rootRel : "input", solids)) return 2;
+    if (!reader.Transfer(doc)) return 3;
+    applyTessellatedColors(reader.ChangeReader(), doc, solids);
+    styleOpenSurfaces(doc);
 
     auto shapes = XCAFDoc_DocumentTool::ShapeTool(doc->Main());
     TDF_LabelSequence labels;
