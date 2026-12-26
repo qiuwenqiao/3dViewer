@@ -375,3 +375,60 @@ test('隐式函数按位置调用子函数，等值面只取求值域内的球�
   const outerRadius = 15.5 * Math.PI / 50;
   expect((await inspect(page, dense, {}, undefined, true)).hit).toBeCloseTo(Math.sqrt(outerRadius ** 2 - 0.34 ** 2 - 0.27 ** 2), 4);
 });
+
+test('3MF 梁格扩展按半径、端帽、节点球与逐梁材质生成三角网格', async ({page}) => {
+  const xml = part(`<basematerials id="6">
+      <base name="red" displaycolor="#FF0000"/>
+      <base name="blue" displaycolor="#0000FF"/>
+    </basematerials>
+    <object id="1" type="model">
+      <mesh>
+        <vertices>
+          <vertex x="0" y="0" z="0"/>
+          <vertex x="10" y="0" z="0"/>
+        </vertices>
+        <triangles/>
+        <b:beamlattice radius="1" minlength="0.01" cap="butt" ballmode="mixed" ballradius="2.5" pid="6" pindex="0">
+          <b:beams>
+            <b:beam v1="0" v2="1" r1="2" r2="1" cap1="hemisphere" cap2="butt" pid="6" p1="1"/>
+          </b:beams>
+          <b:balls>
+            <b:ball vindex="1"/>
+          </b:balls>
+        </b:beamlattice>
+      </mesh>
+    </object>`, '<item objectid="1"/>')
+    .replace('<model ', '<model xmlns:b="http://schemas.3mf.io/3dmanufacturing/beamlattice/2017/02" ');
+  const r = await inspect(page, xml);
+  // 起点半球半径 2 延伸至 x=-2，终点节点球半径 2.5 延伸至 x=12.5 且横向半径为 2.5。
+  expect(r.min.x).toBeCloseTo(-2, 1);
+  expect(r.max.x).toBeCloseTo(12.5, 1);
+  expect(r.max.y).toBeCloseTo(2.5, 1);
+  expect(r.faces.some(f => f.color?.r === 0 && f.color?.b === 255)).toBe(true);
+  expect(r.faces.some(f => f.color?.r === 255 && f.color?.b === 0)).toBe(true);
+});
+
+test('3MF 梁格裁剪模式按 clippingmesh 保留内部梁段', async ({page}) => {
+  const boxVerts = [[0,0,0],[10,0,0],[10,10,0],[0,10,0],[0,0,10],[10,0,10],[10,10,10],[0,10,10]]
+    .map(([x,y,z]) => `<vertex x="${x}" y="${y}" z="${z}"/>`).join('');
+  const boxTris = [[0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],[2,3,7],[2,7,6],[1,2,6],[1,6,5],[3,0,4],[3,4,7]]
+    .map(([a,b,c]) => `<triangle v1="${a}" v2="${b}" v3="${c}"/>`).join('');
+  const xml = part(`<object id="1" type="model"><mesh><vertices>${boxVerts}</vertices><triangles>${boxTris}</triangles></mesh></object>
+    <object id="2" type="model">
+      <mesh>
+        <vertices>
+          <vertex x="-10" y="5" z="5"/>
+          <vertex x="20" y="5" z="5"/>
+        </vertices>
+        <triangles/>
+        <b:beamlattice radius="0.5" minlength="0.01" cap="butt" clippingmode="inside" clippingmesh="1">
+          <b:beams><b:beam v1="0" v2="1"/></b:beams>
+        </b:beamlattice>
+      </mesh>
+    </object>`, '<item objectid="2"/>')
+    .replace('<model ', '<model xmlns:b="http://schemas.3mf.io/3dmanufacturing/beamlattice/2017/02" ');
+  const r = await inspect(page, xml);
+  expect(r.min.x).toBeCloseTo(0, 2);
+  expect(r.max.x).toBeCloseTo(10, 2);
+  expect(r.max.y - r.min.y).toBeCloseTo(1, 1);
+});

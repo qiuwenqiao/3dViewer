@@ -72,6 +72,7 @@ import {
 
 import * as fflate from 'three/examples/jsm/libs/fflate.module.js';
 import { NURBSCurve } from 'three/examples/jsm/curves/NURBSCurve.js';
+import { ParseFbx6Ascii, ParseFbx6Binary } from './fbx6upgrade.js';
 
 let fbxTree;
 let connections;
@@ -169,7 +170,8 @@ class FBXLoader extends Loader {
 
 		if ( isFbxFormatBinary( FBXBuffer ) ) {
 
-			fbxTree = new BinaryParser().parse( FBXBuffer );
+			const version = new DataView( FBXBuffer ).getUint32( 23, true );
+			fbxTree = version < 7000 ? ParseFbx6Binary( FBXBuffer ) : new BinaryParser().parse( FBXBuffer );
 
 		} else {
 
@@ -181,13 +183,7 @@ class FBXLoader extends Loader {
 
 			}
 
-			if ( getFbxVersion( FBXText ) < 7000 ) {
-
-				throw new Error( 'THREE.FBXLoader: FBX version not supported, FileVersion: ' + getFbxVersion( FBXText ) );
-
-			}
-
-			fbxTree = new TextParser().parse( FBXText );
+			fbxTree = getFbxVersion( FBXText ) < 7000 ? ParseFbx6Ascii( FBXText ) : new TextParser().parse( FBXText );
 
 		}
 
@@ -1535,7 +1531,15 @@ class FBXTreeParser {
 
 			}
 
-			model.bind( new Skeleton( bones, offsets ), new Matrix4() );
+			if ( model.geometry.FBX_Deformer.hasUnskinned ) {
+
+			// 未绑定任何关节的顶点保持在网格自身绑定空间，避免归一化把它们误绑到零号关节。
+			bones.push( model );
+			offsets.push( new Matrix4() );
+
+		}
+
+		model.bind( new Skeleton( bones, offsets ), new Matrix4() );
 
 		}
 
@@ -1760,12 +1764,28 @@ class GeometryParser {
 
 		if ( skeleton ) {
 
+			let hasUnskinned = false;
+			const unskinnedBone = skeleton.rawBones.length;
+			for ( let i = 0; i < buffers.vertexWeights.length; i += 4 ) {
+
+				const total = buffers.vertexWeights[ i ] + buffers.vertexWeights[ i + 1 ] +
+					buffers.vertexWeights[ i + 2 ] + buffers.vertexWeights[ i + 3 ];
+				if ( total === 0 ) {
+
+					buffers.weightsIndices[ i ] = unskinnedBone;
+					buffers.vertexWeights[ i ] = 1;
+					hasUnskinned = true;
+
+				}
+
+			}
+
 			geo.setAttribute( 'skinIndex', new Uint16BufferAttribute( buffers.weightsIndices, 4 ) );
 
 			geo.setAttribute( 'skinWeight', new Float32BufferAttribute( buffers.vertexWeights, 4 ) );
 
 			// used later to bind the skeleton to the model
-			geo.FBX_Deformer = skeleton;
+			geo.FBX_Deformer = hasUnskinned ? { ...skeleton, hasUnskinned: true } : skeleton;
 
 		}
 
@@ -3843,8 +3863,12 @@ class BinaryParser {
 
 		switch ( type ) {
 
+			case 'B':
 			case 'C':
 				return reader.getBoolean();
+
+			case 'Z':
+				return reader.getUint8();
 
 			case 'D':
 				return reader.getFloat64();
@@ -4202,31 +4226,7 @@ function isFbxFormatBinary( buffer ) {
 
 function isFbxFormatASCII( text ) {
 
-	const CORRECT = [ 'K', 'a', 'y', 'd', 'a', 'r', 'a', '\\', 'F', 'B', 'X', '\\', 'B', 'i', 'n', 'a', 'r', 'y', '\\', '\\' ];
-
-	let cursor = 0;
-
-	function read( offset ) {
-
-		const result = text[ offset - 1 ];
-		text = text.slice( cursor + offset );
-		cursor ++;
-		return result;
-
-	}
-
-	for ( let i = 0; i < CORRECT.length; ++ i ) {
-
-		const num = read( 1 );
-		if ( num === CORRECT[ i ] ) {
-
-			return false;
-
-		}
-
-	}
-
-	return true;
+	return ! text.startsWith( 'Kaydara FBX Binary' ) && /(?:^|[\r\n])\s*(?:FBXHeaderExtension|Objects)\s*:/m.test( text );
 
 }
 

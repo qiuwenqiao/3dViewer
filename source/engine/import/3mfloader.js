@@ -13,6 +13,7 @@ import { Triangle } from '../model/triangle.js';
 import { Unit } from '../model/unit.js';
 import { LevelSetMesh } from './3mfimplicit.js';
 import { DisplaceMesh } from './3mfdisplacement.js';
+import { AddBeamLattice } from './3mfbeamlattice.js';
 import { LoadExternalLibrary } from './importerutils.js';
 
 //////////////////////////////////////////////////////////////////////////
@@ -224,6 +225,8 @@ async function ReadMesh (part, object, geometry, model)
     }
     // 布尔操作数与构建项共用此入口，先在对象坐标中完成位移再应用各自的变换。
     if (geometry.localName === 'displacementmesh' && mesh.TriangleCount ()) await DisplaceMesh (part, geometry, mesh);
+    const lattice = Children (geometry, 'beamlattice')[0];
+    if (lattice) AddBeamLattice (part, object, geometry, lattice, mesh, model, ApplyProperties);
     return mesh.TriangleCount () ? mesh : null;
 }
 

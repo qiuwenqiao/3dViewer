@@ -513,3 +513,357 @@ test('共享几何按各网格节点的偏移、旋转和缩放实例化，父�
   model.EnumerateVertices(p => points.push([p.x, p.y, p.z].map(Math.round)));
   assert.deepEqual(points, [[41, 2, 3], [42, 2, 3], [41, 3, 3], [8, 6, 6], [8, 7, 6], [7, 6, 6]]);
 });
+
+test('半蒙皮网格中未绑定关节的顶点保留原始绑定姿态，不被归一化吸附到零号关节', () => {
+  const model = readFbx({
+    objects: `	Deformer: 3, "Deformer::skin", "Skin" {
+		Version: 101
+	}
+	Deformer: 4, "SubDeformer::cluster", "Cluster" {
+		Indexes: *2 {
+			a: 0,1
+		}
+		Weights: *2 {
+			a: 1,1
+		}
+		Transform: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1
+		}
+		TransformLink: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1
+		}
+	}
+	Model: 5, "Model::bone", "LimbNode" {
+		Properties70: {
+			P: "Lcl Translation", "Lcl Translation", "", "A",0,0,5
+		}
+	}`,
+    links: `	C: "OO",3,1
+	C: "OO",4,3
+	C: "OO",5,4
+	C: "OO",5,0`
+  }, text => text
+    .replace('*9', '*12')
+    .replace('1,2,3,2,2,3,1,3,3', '0,0,0,2,0,0,2,2,0,0,2,0')
+    .replace('*3', '*4')
+    .replace('0,1,-3', '0,1,2,-4'));
+  const zs = [];
+  model.EnumerateVertices(p => zs.push(Math.round(p.z * 1e4) / 1e4));
+  // 前两个顶点随关节平移到 z=5，未绑定的另两个顶点仍停留在 z=0。
+  assert.ok(zs.includes(5) && zs.includes(0));
+  assert.equal(zs.filter(z => z === 5).length, zs.filter(z => z === 0).length);
+});
+
+test('二进制 FBX 包含 Z 型无符号字节属性时正常加载并保留三角网格', () => {
+  const enc = new TextEncoder();
+  const propBytes = (type, value) => {
+    if (type === 'S') {
+      const s = enc.encode(value);
+      const b = new Uint8Array(5 + s.length);
+      b[0] = 0x53;
+      new DataView(b.buffer).setUint32(1, s.length, true);
+      b.set(s, 5);
+      return b;
+    }
+    if (type === 'Z') return new Uint8Array([0x5a, value & 0xff]);
+    if (type === 'L') {
+      const b = new Uint8Array(9);
+      b[0] = 0x4c;
+      new DataView(b.buffer).setBigInt64(1, BigInt(value), true);
+      return b;
+    }
+    if (type === 'I') {
+      const b = new Uint8Array(5);
+      b[0] = 0x49;
+      new DataView(b.buffer).setInt32(1, value, true);
+      return b;
+    }
+    if (type === 'd' || type === 'i') {
+      const itemSize = type === 'd' ? 8 : 4;
+      const b = new Uint8Array(13 + value.length * itemSize);
+      const dv = new DataView(b.buffer);
+      b[0] = type.charCodeAt(0);
+      dv.setUint32(1, value.length, true);
+      dv.setUint32(5, 0, true);
+      dv.setUint32(9, value.length * itemSize, true);
+      value.forEach((v, idx) => (type === 'd' ? dv.setFloat64(13 + idx * 8, v, true) : dv.setInt32(13 + idx * 4, v, true)));
+      return b;
+    }
+    throw new Error(type);
+  };
+  const concat = arrays => {
+    const out = new Uint8Array(arrays.reduce((n, a) => n + a.length, 0));
+    let off = 0;
+    for (const a of arrays) { out.set(a, off); off += a.length; }
+    return out;
+  };
+  const writeNode = (name, props = [], children = [], baseOffset = 0) => {
+    const nameBytes = enc.encode(name);
+    const propBuf = concat(props);
+    const headerLen = 25 + nameBytes.length;
+    let cursor = baseOffset + headerLen + propBuf.length;
+    const childBufs = [];
+    for (const child of children) {
+      const built = writeNode(child.name, child.props, child.children, cursor);
+      childBufs.push(built);
+      cursor += built.length;
+    }
+    if (children.length > 0) {
+      const nullRecord = new Uint8Array(25);
+      childBufs.push(nullRecord);
+      cursor += 25;
+    }
+    const header = new Uint8Array(headerLen);
+    const dv = new DataView(header.buffer);
+    dv.setBigUint64(0, BigInt(cursor), true);
+    dv.setBigUint64(8, BigInt(props.length), true);
+    dv.setBigUint64(16, BigInt(propBuf.length), true);
+    header[24] = nameBytes.length;
+    header.set(nameBytes, 25);
+    return concat([header, propBuf, ...childBufs]);
+  };
+  const header = new Uint8Array(27);
+  header.set(enc.encode('Kaydara FBX Binary  \0\x1a\0'));
+  new DataView(header.buffer).setUint32(23, 7500, true);
+  const topNodes = [
+    {
+      name: 'Definitions',
+      children: [{
+        name: 'ObjectType',
+        props: [propBytes('S', 'Audio')],
+        children: [{
+          name: 'PropertyTemplate',
+          props: [propBytes('S', 'FbxAudio')],
+          children: [{
+            name: 'Properties70',
+            children: [{
+              name: 'P',
+              props: [propBytes('S', 'Channels'), propBytes('S', 'UByte'), propBytes('S', ''), propBytes('S', ''), propBytes('Z', 2)]
+            }]
+          }]
+        }]
+      }]
+    },
+    {
+      name: 'Objects',
+      children: [
+        {
+          name: 'Geometry',
+          props: [propBytes('L', 1), propBytes('S', 'face\0\x01Geometry'), propBytes('S', 'Mesh')],
+          children: [
+            {name: 'Vertices', props: [propBytes('d', [0, 0, 0, 1, 0, 0, 0, 1, 0])]},
+            {name: 'PolygonVertexIndex', props: [propBytes('i', [0, 1, -3])]}
+          ]
+        },
+        {
+          name: 'Model',
+          props: [propBytes('L', 2), propBytes('S', 'part\0\x01Model'), propBytes('S', 'Mesh')],
+          children: [{name: 'Version', props: [propBytes('I', 232)]}]
+        }
+      ]
+    },
+    {
+      name: 'Connections',
+      children: [
+        {name: 'C', props: [propBytes('S', 'OO'), propBytes('L', 1), propBytes('L', 2)]},
+        {name: 'C', props: [propBytes('S', 'OO'), propBytes('L', 2), propBytes('L', 0)]}
+      ]
+    }
+  ];
+  let cursor = header.length;
+  const parts = [header];
+  for (const n of topNodes) {
+    const built = writeNode(n.name, n.props, n.children, cursor);
+    parts.push(built);
+    cursor += built.length;
+  }
+  parts.push(new Uint8Array(25));
+  const fbxBuffer = concat(parts).buffer;
+  const importer = new ImporterThreeFbx();
+  importer.model = new Model();
+  importer.ResetContent();
+  const scene = importer.CreateLoader(new LoadingManager()).parse(fbxBuffer, '');
+  importer.OnThreeObjectsLoaded(scene, () => {});
+  assert.equal(importer.GetModel().TriangleCount(), 1);
+});
+
+test('FBX 6100 ASCII（无注释头、Properties60、内嵌网格与名称连接）正常导入', () => {
+  const fbx6Ascii = `FBXHeaderExtension:  {
+	FBXHeaderVersion: 1003
+	FBXVersion: 6100
+}
+Objects:  {
+	Model: "Model::Box", "Mesh" {
+		Version: 232
+		Properties60:  {
+			Property: "Lcl Translation", "Lcl Translation", "A+",10,0,0
+		}
+		Vertices: 0,0,0,2,0,0,0,3,0
+		PolygonVertexIndex: 0,1,-3
+		LayerElementNormal: 0 {
+			Version: 101
+			MappingInformationType: "ByPolygonVertex"
+			ReferenceInformationType: "Direct"
+			Normals: 0,0,1,0,0,1,0,0,1
+		}
+	}
+	Material: "Material::Red", "" {
+		ShadingModel: "phong"
+		Properties60:  {
+			Property: "DiffuseColor", "ColorRGB", "",1,0,0
+		}
+	}
+	GlobalSettings:  {
+		Version: 1000
+		Properties60:  {
+			Property: "UpAxis", "int", "",1
+			Property: "UpAxisSign", "int", "",1
+			Property: "FrontAxis", "int", "",2
+			Property: "FrontAxisSign", "int", "",1
+			Property: "CoordAxis", "int", "",0
+			Property: "CoordAxisSign", "int", "",1
+		}
+	}
+}
+Connections:  {
+	Connect: "OO", "Model::Box", "Model::Scene"
+	Connect: "OO", "Material::Red", "Model::Box"
+}`;
+  const importer = new ImporterThreeFbx();
+  importer.model = new Model();
+  importer.ResetContent();
+  const scene = importer.CreateLoader(new LoadingManager()).parse(new TextEncoder().encode(fbx6Ascii).buffer, '');
+  importer.OnThreeObjectsLoaded(scene, () => {});
+  const model = importer.GetModel();
+  assert.equal(model.TriangleCount(), 1);
+  assert.deepEqual(firstPosition(model), [10, 0, 0]);
+  assert.equal(model.GetMaterial(0).color.r, 255);
+  assert.equal(model.GetMaterial(0).color.g, 0);
+});
+
+test('FBX 6100 二进制（含内嵌网格与 Skin/Cluster 蒙皮连接）正常导入并应用骨骼位移', () => {
+  const enc = new TextEncoder();
+  const prop = (type, value) => {
+    if (type === 'S') {
+      const s = enc.encode(value);
+      const b = new Uint8Array(5 + s.length);
+      b[0] = 0x53;
+      new DataView(b.buffer).setUint32(1, s.length, true);
+      b.set(s, 5);
+      return b;
+    }
+    if (type === 'I') {
+      const b = new Uint8Array(5);
+      b[0] = 0x49;
+      new DataView(b.buffer).setInt32(1, value, true);
+      return b;
+    }
+    if (type === 'D') {
+      const b = new Uint8Array(9);
+      b[0] = 0x44;
+      new DataView(b.buffer).setFloat64(1, value, true);
+      return b;
+    }
+    throw new Error(type);
+  };
+  const concat = arrays => {
+    const out = new Uint8Array(arrays.reduce((n, a) => n + a.length, 0));
+    let off = 0;
+    for (const a of arrays) { out.set(a, off); off += a.length; }
+    return out;
+  };
+  const writeNode6 = (name, props = [], children = [], baseOffset = 0) => {
+    const nameBytes = enc.encode(name);
+    const propBuf = concat(props);
+    const headerLen = 13 + nameBytes.length;
+    let cursor = baseOffset + headerLen + propBuf.length;
+    const childBufs = [];
+    for (const child of children) {
+      const built = writeNode6(child.name, child.props, child.children, cursor);
+      childBufs.push(built);
+      cursor += built.length;
+    }
+    if (children.length > 0) {
+      childBufs.push(new Uint8Array(13));
+      cursor += 13;
+    }
+    const header = new Uint8Array(headerLen);
+    const dv = new DataView(header.buffer);
+    dv.setUint32(0, cursor, true);
+    dv.setUint32(4, props.length, true);
+    dv.setUint32(8, propBuf.length, true);
+    header[12] = nameBytes.length;
+    header.set(nameBytes, 13);
+    return concat([header, propBuf, ...childBufs]);
+  };
+  const header = new Uint8Array(27);
+  header.set(enc.encode('Kaydara FBX Binary  \0\x1a\0'));
+  new DataView(header.buffer).setUint32(23, 6100, true);
+  const idMat = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1].map(v => prop('D', v));
+  const topNodes = [
+    {
+      name: 'Objects',
+      children: [
+        {
+          name: 'Model',
+          props: [prop('S', 'MeshA\0\x01Model'), prop('S', 'Mesh')],
+          children: [
+            {name: 'Vertices', props: [0,0,0, 1,0,0, 0,1,0].map(v => prop('D', v))},
+            {name: 'PolygonVertexIndex', props: [0,1,-3].map(v => prop('I', v))}
+          ]
+        },
+        {
+          name: 'Model',
+          props: [prop('S', 'BoneA\0\x01Model'), prop('S', 'LimbNode')],
+          children: [{
+            name: 'Properties60',
+            children: [{
+              name: 'Property',
+              props: [prop('S', 'Lcl Translation'), prop('S', 'Lcl Translation'), prop('S', 'A+'), prop('D', 0), prop('D', 4), prop('D', 0)]
+            }]
+          }]
+        },
+        {
+          name: 'Deformer',
+          props: [prop('S', 'SkinA\0\x01Deformer'), prop('S', 'Skin')]
+        },
+        {
+          name: 'Deformer',
+          props: [prop('S', 'ClusterA\0\x01SubDeformer'), prop('S', 'Cluster')],
+          children: [
+            {name: 'Indexes', props: [0,1,2].map(v => prop('I', v))},
+            {name: 'Weights', props: [1,1,1].map(v => prop('D', v))},
+            {name: 'Transform', props: idMat},
+            {name: 'TransformLink', props: idMat}
+          ]
+        }
+      ]
+    },
+    {
+      name: 'Connections',
+      children: [
+        {name: 'Connect', props: [prop('S', 'OO'), prop('S', 'MeshA\0\x01Model'), prop('S', 'Scene\0\x01Model')]},
+        {name: 'Connect', props: [prop('S', 'OO'), prop('S', 'BoneA\0\x01Model'), prop('S', 'Scene\0\x01Model')]},
+        {name: 'Connect', props: [prop('S', 'OO'), prop('S', 'SkinA\0\x01Deformer'), prop('S', 'MeshA\0\x01Model')]},
+        {name: 'Connect', props: [prop('S', 'OO'), prop('S', 'ClusterA\0\x01SubDeformer'), prop('S', 'SkinA\0\x01Deformer')]},
+        {name: 'Connect', props: [prop('S', 'OO'), prop('S', 'BoneA\0\x01Model'), prop('S', 'ClusterA\0\x01SubDeformer')]}
+      ]
+    }
+  ];
+  let cursor = header.length;
+  const parts = [header];
+  for (const n of topNodes) {
+    const built = writeNode6(n.name, n.props, n.children, cursor);
+    parts.push(built);
+    cursor += built.length;
+  }
+  parts.push(new Uint8Array(13));
+  const importer = new ImporterThreeFbx();
+  importer.model = new Model();
+  importer.ResetContent();
+  const scene = importer.CreateLoader(new LoadingManager()).parse(concat(parts).buffer, '');
+  importer.OnThreeObjectsLoaded(scene, () => {});
+  const model = importer.GetModel();
+  assert.equal(model.TriangleCount(), 1);
+  assert.deepEqual(firstPosition(model), [0, 4, 0]);
+});

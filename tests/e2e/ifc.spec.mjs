@@ -645,3 +645,68 @@ test('圆柱面的倾斜样条切口只保留实际边界之间的曲面', async
   expect(part.size[1]).toBeCloseTo(3, 3);
   expect(part.area / (2 * Math.PI + 2)).toBeCloseTo(1, 2);
 });
+
+test('IfcSweptDiskSolidPolygonal 无论是否指定倒角半径均能生成圆管网格', async ({page}) => {
+  const polyline = `#10=IFCCARTESIANPOINT((0.,0.,0.));
+#11=IFCCARTESIANPOINT((4.,0.,0.));
+#12=IFCCARTESIANPOINT((4.,3.,0.));
+#19=IFCPOLYLINE((#10,#11,#12));`;
+  const sharp = await inspect(page, modelText(`${polyline}
+#20=IFCSWEPTDISKSOLIDPOLYGONAL(#19,0.2,$,$,$,$);`));
+  expect(sharp.size[0]).toBeCloseTo(4.2, 2);
+  expect(sharp.size[1]).toBeCloseTo(0.4, 2);
+  expect(sharp.size[2]).toBeCloseTo(3.2, 2);
+  expect(sharp.area).toBeGreaterThan(8.5);
+
+  const filleted = await inspect(page, modelText(`${polyline}
+#20=IFCSWEPTDISKSOLIDPOLYGONAL(#19,0.2,$,$,$,0.6);`));
+  expect(filleted.size[0]).toBeCloseTo(4.2, 2);
+  expect(filleted.size[2]).toBeCloseTo(3.2, 2);
+  // 拐角圆弧比直角路径更短，表面积相应略小。
+  expect(filleted.area).toBeGreaterThan(8.0);
+  expect(filleted.area).toBeLessThan(sharp.area);
+});
+
+test('IFC4 的 IfcGridPlacement 省略父定位时继承所属 IfcGrid 的空间偏移', async ({page}) => {
+  const source = modelText(`#19=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,1.);
+#20=IFCEXTRUDEDAREASOLID(#19,#2,#9,4.);`, 'IFC4', `#30=IFCCARTESIANPOINT((10.,20.,5.));
+#31=IFCAXIS2PLACEMENT3D(#30,$,$);
+#32=IFCLOCALPLACEMENT($,#31);
+#33=IFCCARTESIANPOINT((0.,0.));
+#34=IFCCARTESIANPOINT((10.,0.));
+#35=IFCCARTESIANPOINT((0.,10.));
+#36=IFCCARTESIANPOINT((6.,0.));
+#37=IFCCARTESIANPOINT((6.,10.));
+#38=IFCPOLYLINE((#33,#34));
+#39=IFCPOLYLINE((#33,#35));
+#40=IFCPOLYLINE((#36,#37));
+#41=IFCGRIDAXIS('A',#38,.T.);
+#42=IFCGRIDAXIS('1',#39,.T.);
+#43=IFCGRIDAXIS('2',#40,.T.);
+#44=IFCGRID('0000000000000000000003',$,'Grid',$,$,#32,$,(#41),(#42,#43),$,$);
+#45=IFCVIRTUALGRIDINTERSECTION((#41,#42),(0.,0.,0.));
+#46=IFCVIRTUALGRIDINTERSECTION((#41,#43),(0.,0.,0.));
+#47=IFCGRIDPLACEMENT(#45,$);
+#48=IFCGRIDPLACEMENT(#46,$);
+#49=IFCSHAPEREPRESENTATION(#3,'Body','SweptSolid',(#20));
+#50=IFCPRODUCTDEFINITIONSHAPE($,$,(#49));
+#51=IFCCOLUMN('0000000000000000000004',$,'Col1',$,$,#47,#50,$,$);
+#52=IFCCOLUMN('0000000000000000000005',$,'Col2',$,$,#48,#50,$,$);`)
+    .replace('#23=IFCBUILDINGELEMENTPROXY(', '#99=IFCCARTESIANPOINT((10.,20.,5.));\n#100=IFCAXIS2PLACEMENT3D(#99,$,$);\n#101=IFCLOCALPLACEMENT($,#100);\n#23=IFCBUILDINGELEMENTPROXY(')
+    .replace('$,$,#8,#22', '$,$,#101,#22');
+  const part = await inspect(page, source);
+  // 两根立柱在轴网坐标下相距 6 米，且与位于 (10,20,5) 的基准件共享同一偏移原点。
+  expect(part.size[0]).toBeCloseTo(7, 3);
+  expect(part.size[1]).toBeCloseTo(4, 3);
+  expect(part.size[2]).toBeCloseTo(1, 3);
+});
+
+test('半空间裁剪平面原点沿斜平面偏移数亿单位时仍准确裁剪拉伸体', async ({page}) => {
+  const part = await inspect(page, readFileSync(new URL('../fixtures/ifc-far-plane-beam.ifc', import.meta.url), 'utf8'));
+  // 文件自带 IfcOpenShell 工程量：表面积 0.02150296 m²，体积 1.980652e-5 m³。
+  expect(part.area).toBeCloseTo(0.021503, 5);
+  expect(part.volume).toBeCloseTo(0.00001981, 6);
+  expect(part.size[0]).toBeCloseTo(0.1, 3);
+  expect(part.size[1]).toBeCloseTo(0.343, 3);
+  expect(part.size[2]).toBeCloseTo(0.1414, 3);
+});

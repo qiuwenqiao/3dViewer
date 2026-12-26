@@ -11,7 +11,8 @@ const GeometryTypes = new Set ([
     'CARTESIAN_POINT', 'DIRECTION', 'LINE', 'VECTOR', 'SURFACE_CURVE', 'SEAM_CURVE', 'PCURVE',
     'CYLINDRICAL_SURFACE', 'CIRCLE', 'GEOMETRIC_SET', 'GEOMETRIC_CURVE_SET',
     'CARTESIAN_TRANSFORMATION_OPERATOR_2D', 'CARTESIAN_TRANSFORMATION_OPERATOR_3D',
-    'B_SPLINE_CURVE_WITH_KNOTS', 'B_SPLINE_SURFACE_WITH_KNOTS', 'UNCERTAINTY_MEASURE_WITH_UNIT'
+    'B_SPLINE_CURVE_WITH_KNOTS', 'B_SPLINE_SURFACE_WITH_KNOTS', 'UNCERTAINTY_MEASURE_WITH_UNIT',
+    'SURFACE_OF_LINEAR_EXTRUSION', 'DEFINITIONAL_REPRESENTATION', 'VECTOR'
 ]);
 
 //////////////////////////////////////////////////////////////////////////
@@ -79,6 +80,152 @@ function RepairFacet (face, get, add)
     const frame = add (`AXIS2_PLACEMENT_3D('',${loop.refs[0]},${z},${x})`);
     const support = add (`PLANE('',${frame})`);
     return face.value.replace (/#\d+(?=\s*,\s*\.[TF]\.\s*\)$)/i, support);
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  取得二维参数空间的点或方向坐标。
+//Params: [IN] entity 参数点或方向记录
+//Result: 二维坐标数组，缺失或维度不符时返回 null
+function Coordinates2D (entity)
+{
+    const values = entity?.value.match (/\(([^()]+)\)\s*\)$/)?.[1].split (',').map (Number);
+    return values?.length === 2 && values.every (Number.isFinite) ? values : null;
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  按 STEP 实数格式写出新三维点。
+//Params: [IN] vector 三维坐标
+//Result: 不含编号和分号的点记录
+function PointRecord (vector)
+{
+    const values = vector.toArray ().map (v => v.toExponential (16).toUpperCase ());
+    return `CARTESIAN_POINT('',(${values.join (',')}))`;
+}
+
+const NullFirstArg = /^(\w+\s*\(\s*'(?:''|[^'])*'\s*,\s*)\$(?:\s*\/\*[\s\S]*?\*\/)?(?=\s*,)/i;
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  从参数曲线与端点恢复缺失三维母线的曲面曲线。
+//Params: [IN] id 曲面曲线编号
+//        [IN] entry 曲面曲线实体
+//        [IN] edgeByCurve 按几何曲线索引的边记录
+//        [IN] get 按引用读取实体
+//        [IN] add 向内存副本追加几何记录并返回新编号
+//        [IN] tolerance 文件连接公差
+//Result: 补全三维曲线后的记录，无法唯一确定时保持原记录
+function RepairNullSurfaceCurve (id, entry, edgeByCurve, get, add, tolerance)
+{
+    if (!NullFirstArg.test (entry.value)) return entry.value;
+    const edge = edgeByCurve.get (id);
+    if (!edge) return entry.value;
+    const firstPtRef = get (edge.refs[0])?.refs[0], lastPtRef = get (edge.refs[1])?.refs[0];
+    const a = Coordinates (get (firstPtRef)), b = Coordinates (get (lastPtRef));
+    if (!a || !b) return entry.value;
+    const reversed = /\.F\.\s*\)$/i.test (edge.value);
+    let hasLine = false;
+    for (const pcRef of entry.refs) {
+        const pc = get (pcRef);
+        if (pc?.type !== 'PCURVE') continue;
+        const surf = get (pc.refs[0]);
+        const curve2d = get (get (pc.refs[1])?.refs[0]);
+        if (curve2d?.type === 'LINE') {
+            hasLine = true;
+            continue;
+        }
+        if (surf?.type === 'PLANE' && curve2d?.type === 'B_SPLINE_CURVE_WITH_KNOTS') {
+            const frame = get (surf.refs[0]);
+            const origin = Coordinates (get (frame?.refs[0]));
+            const z = Coordinates (get (frame?.refs[1]))?.normalize ();
+            const x = Coordinates (get (frame?.refs[2]))?.normalize ();
+            if (!origin || !z || !x) continue;
+            const y = z.clone ().cross (x).normalize ();
+            const lifted = [];
+            for (const ptRef of curve2d.refs) {
+                const uv = Coordinates2D (get (ptRef));
+                if (!uv) {
+                    lifted.length = 0;
+                    break;
+                }
+                lifted.push (origin.clone ().addScaledVector (x, uv[0]).addScaledVector (y, uv[1]));
+            }
+            if (lifted.length < 2) continue;
+            const start = reversed ? b : a, end = reversed ? a : b;
+            const eps = Math.max (tolerance * 100, 1e-4);
+            if (lifted[0].distanceTo (start) > eps || lifted.at (-1).distanceTo (end) > eps) continue;
+            const refs3d = lifted.map (pt => add (PointRecord (pt)));
+            const curve3d = add (curve2d.value.replace (/\([#\d,\s]+\)/, '(' + refs3d.join (',') + ')'));
+            return entry.value.replace (NullFirstArg, '$1' + curve3d);
+        }
+    }
+    if (!hasLine || a.distanceTo (b) <= tolerance) return entry.value;
+    const dir = (reversed ? a.clone ().sub (b) : b.clone ().sub (a)).normalize ();
+    const line = add ("LINE(''," + (reversed ? lastPtRef : firstPtRef) + ',' +
+        add ("VECTOR(''," + add (DirectionRecord (dir)) + ',1.)') + ')');
+    return entry.value.replace (NullFirstArg, '$1' + line);
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  从面上各边的参数曲线与三维顶点重建缺失母线的线性拉伸曲面。
+//Params: [IN] id 线性拉伸曲面编号
+//        [IN] entry 线性拉伸曲面实体
+//        [IN] pcurvesBySurface 按曲面索引的 (edge, pcurve) 列表
+//        [IN] get 按引用读取实体
+//        [IN] add 向内存副本追加几何记录并返回新编号
+//Result: 补全母线后的记录，非直线母线或样本不足时保持原记录
+function RepairNullExtrusion (id, entry, pcurvesBySurface, get, add)
+{
+    if (!NullFirstArg.test (entry.value)) return entry.value;
+    const vec = get (entry.refs[0]);
+    if (vec?.type !== 'VECTOR') return entry.value;
+    const dir = Coordinates (get (vec.refs[0]))?.normalize ();
+    const mag = Number (vec.value.match (/,\s*([+-]?[\d.]+(?:[Ee][+-]?\d+)?)\s*\)$/)?.[1]);
+    if (!dir || !Number.isFinite (mag) || mag === 0) return entry.value;
+    const extrude = dir.multiplyScalar (mag);
+    const links = pcurvesBySurface.get (id);
+    if (!links?.length) return entry.value;
+    const samples = [];
+    let hasLineAlongU = false;
+    for (const { edge, pcurve } of links) {
+        const a = Coordinates (get (get (edge.refs[0])?.refs[0]));
+        const b = Coordinates (get (get (edge.refs[1])?.refs[0]));
+        const curve2d = get (get (pcurve.refs[1])?.refs[0]);
+        if (!a || !b || !curve2d) continue;
+        if (curve2d.type === 'LINE') {
+            const p2 = Coordinates2D (get (curve2d.refs[0]));
+            const d2 = Coordinates2D (get (get (curve2d.refs[1])?.refs[0]));
+            if (!p2 || !d2) continue;
+            const len = Math.hypot (d2[0], d2[1]);
+            if (len === 0) continue;
+            const ux = d2[0] / len, uy = d2[1] / len;
+            if (Math.abs (uy) < 1e-9 && Math.abs (ux) > 0.9) {
+                hasLineAlongU = true;
+            } else if (Math.abs (ux) < 1e-9 && Math.abs (uy) > 0.9) {
+                const proj = b.clone ().sub (a).dot (extrude);
+                const start3d = proj * uy >= 0 ? a : b;
+                samples.push ({ u: p2[0], point: start3d.clone ().addScaledVector (extrude, -p2[1]) });
+            }
+        } else if (curve2d.type === 'B_SPLINE_CURVE_WITH_KNOTS' && curve2d.refs.length >= 2) {
+            const pts = curve2d.refs.map (ref => Coordinates2D (get (ref)));
+            if (pts.some (pt => !pt)) continue;
+            const u0 = pts[0][0];
+            if (pts.every (pt => Math.abs (pt[0] - u0) <= 1e-6)) {
+                const dv = pts.at (-1)[1] - pts[0][1];
+                const proj = b.clone ().sub (a).dot (extrude);
+                const start3d = proj * dv >= 0 ? a : b;
+                samples.push ({ u: u0, point: start3d.clone ().addScaledVector (extrude, -pts[0][1]) });
+            }
+        }
+    }
+    if (!hasLineAlongU || samples.length < 2) return entry.value;
+    const first = samples[0];
+    const second = samples.find (s => Math.abs (s.u - first.u) > 1e-6);
+    if (!second) return entry.value;
+    const du = second.point.clone ().sub (first.point).divideScalar (second.u - first.u);
+    const speed = du.length ();
+    if (speed <= 1e-12) return entry.value;
+    const origin = first.point.clone ().addScaledVector (du, -first.u);
+    const line = add (`LINE('',${add (PointRecord (origin))},${add (`VECTOR('',${add (DirectionRecord (du.divideScalar (speed)))},${speed.toExponential (16).toUpperCase ()})`)})`);
+    return entry.value.replace (NullFirstArg, '$1' + line);
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -341,6 +488,27 @@ export function PrepareStepGeometry (buffer, params = null)
             params.angularDeflection = 0.5;
         }
     }
+    let edgeByCurve = null, pcurvesBySurface = null;
+    for (const entry of entities.values ()) {
+        if ((entry.type === 'SURFACE_CURVE' || entry.type === 'SURFACE_OF_LINEAR_EXTRUSION') &&
+            NullFirstArg.test (entry.value)) {
+            edgeByCurve = new Map ();
+            pcurvesBySurface = new Map ();
+            for (const edge of entities.values ()) {
+                if (edge.type !== 'EDGE_CURVE' || !edge.refs[2]) continue;
+                edgeByCurve.set (edge.refs[2], edge);
+                const curve = get (edge.refs[2]);
+                if (curve?.type !== 'SURFACE_CURVE') continue;
+                for (const ref of curve.refs) {
+                    const pc = get (ref);
+                    if (pc?.type !== 'PCURVE' || !pc.refs[0]) continue;
+                    if (!pcurvesBySurface.has (pc.refs[0])) pcurvesBySurface.set (pc.refs[0], []);
+                    pcurvesBySurface.get (pc.refs[0]).push ({ edge, pcurve: pc });
+                }
+            }
+            break;
+        }
+    }
     const added = [];
     const definitions = new Map ();
     const add = value => {
@@ -402,6 +570,10 @@ export function PrepareStepGeometry (buffer, params = null)
             replacement = value.replace (/^\w+/, 'SHAPE_REPRESENTATION_RELATIONSHIP');
         } else if (type === 'COMPLEX_TRIANGULATED_FACE') {
             replacement = ExpandStrips (value);
+        } else if (type === 'SURFACE_CURVE' && edgeByCurve) {
+            replacement = RepairNullSurfaceCurve (id, entry, edgeByCurve, get, add, tolerance);
+        } else if (type === 'SURFACE_OF_LINEAR_EXTRUSION' && pcurvesBySurface) {
+            replacement = RepairNullExtrusion (id, entry, pcurvesBySurface, get, add);
         } else if (type === 'EDGE_CURVE' && get (refs[2])?.type === 'LINE') {
             replacement = AlignStraightEdge (entry, get, add, tolerance);
         } else if (type === 'FACE_SURFACE') {

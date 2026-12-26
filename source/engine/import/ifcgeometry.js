@@ -22,15 +22,15 @@ export function IfcIds (api, model, type, inherited = false)
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  把两条直线轴网的无偏移交点换算为相对网格的局部位置。
+//Desc:  把两条直线轴网交点换算为相对网格的局部位置，兼容 IFC2X3/IFC4/IFC4X3。
 //Params: [IN] placement 轴网定位记录
 //        [IN] read 按引用读取实体
+//        [IN] gridPlacements 轴网轴线编号到所属 IfcGrid 定位的映射
 //Result: 位置和局部 X 方向，不属于直线交点时返回 null
-function GridPosition (placement, read)
+function GridPosition (placement, read, gridPlacements)
 {
     const intersection = read (placement.PlacementLocation);
-    if (placement.PlacementRefDirection || !intersection?.IntersectingAxes ||
-        intersection.OffsetDistances.some (offset => offset.value !== 0)) {
+    if (!intersection?.IntersectingAxes || intersection.IntersectingAxes.length < 2) {
         return null;
     }
     const axes = [];
@@ -41,7 +41,7 @@ function GridPosition (placement, read)
             return null;
         }
         const [a, b] = curve.Points.map (point => read (point).Coordinates.map (c => c.value));
-        const sign = axis.SameSense.value === false ? -1 : 1;
+        const sign = axis.SameSense?.value === false ? -1 : 1;
         axes.push ({ x : a[0], y : a[1], dx : sign * (b[0] - a[0]), dy : sign * (b[1] - a[1]) });
     }
     const [u, v] = axes;
@@ -49,11 +49,29 @@ function GridPosition (placement, read)
     if (det === 0) {
         return null;
     }
-    const t = ((v.x - u.x) * v.dy - (v.y - u.y) * v.dx) / det;
+    const offsets = (intersection.OffsetDistances ?? []).map (offset => Number (offset.value ?? 0));
+    const uLen = Math.hypot (u.dx, u.dy), vLen = Math.hypot (v.dx, v.dy);
+    if (!uLen || !vLen) return null;
+    // 轴线偏移沿各轴法向平移直线（左手/右手由叉积符号确定），第三分量沿局部 Z 平移。
+    const ox = offsets[0] ?? 0, oy = offsets[1] ?? 0, oz = offsets[2] ?? 0;
+    const u0x = u.x - (u.dy / uLen) * ox, u0y = u.y + (u.dx / uLen) * ox;
+    const v0x = v.x - (v.dy / vLen) * oy, v0y = v.y + (v.dx / vLen) * oy;
+    const t = ((v0x - u0x) * v.dy - (v0y - u0y) * v.dx) / det;
+    const point = [u0x + t * u.dx, u0y + t * u.dy, oz];
+    let xDir = [u.dx, u.dy, 0];
+    if (placement.PlacementRefDirection) {
+        const refDir = read (placement.PlacementRefDirection);
+        if (refDir?.type === WebIFC.IFCDIRECTION) {
+            const ratios = refDir.DirectionRatios.map (c => c.value ?? c);
+            xDir = [ratios[0] ?? 1, ratios[1] ?? 0, ratios[2] ?? 0];
+        } else {
+            return null;
+        }
+    }
     return {
-        parent : placement.PlacementRelTo,
-        point : [u.x + t * u.dx, u.y + t * u.dy, 0],
-        x : [u.dx, u.dy, 0]
+        parent : placement.PlacementRelTo ?? gridPlacements.get (intersection.IntersectingAxes[0].value) ?? null,
+        point,
+        x : xDir
     };
 }
 
@@ -136,14 +154,24 @@ function ResolvePlacements (api, model, read)
 {
     const positions = new Map ();
     const schema = api.GetModelSchema (model);
-    if (schema.startsWith ('IFC4X3')) {
-        for (const id of IfcIds (api, model, WebIFC.IFCGRIDPLACEMENT)) {
-            const position = GridPosition (api.GetLine (model, id), read);
+    const gridIds = IfcIds (api, model, WebIFC.IFCGRIDPLACEMENT);
+    if (gridIds.length > 0) {
+        const gridPlacements = new Map ();
+        for (const gridId of IfcIds (api, model, WebIFC.IFCGRID)) {
+            const grid = api.GetLine (model, gridId);
+            if (!grid.ObjectPlacement) continue;
+            for (const list of [grid.UAxes, grid.VAxes, grid.WAxes]) {
+                for (const ref of list ?? []) gridPlacements.set (ref.value, grid.ObjectPlacement);
+            }
+        }
+        for (const id of gridIds) {
+            const position = GridPosition (api.GetLine (model, id), read, gridPlacements);
             if (position) {
                 positions.set (id, position);
             }
         }
-    } else if (schema === 'IFC4X1') {
+    }
+    if (schema === 'IFC4X1') {
         for (const id of IfcIds (api, model, WebIFC.IFCLINEARPLACEMENT)) {
             const position = LinearPosition (api, model, id);
             if (position) {
@@ -1194,6 +1222,126 @@ function ContinuousBarPoints (solid, path, read, radians)
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  将 web-ifc 未实现的多边形圆盘扫掠体展开为等价的 IfcSweptDiskSolid。
+//Params: [IN] api web-ifc 接口
+//        [IN/OUT] model 当前模型编号
+//        [IN] read 按引用读取实体
+function ResolvePolygonalSweptDisks (api, model, read)
+{
+    const ids = IfcIds (api, model, WebIFC.IFCSWEPTDISKSOLIDPOLYGONAL);
+    if (!ids.length) return;
+    const replacements = new Map ();
+    for (const id of ids) {
+        const solid = api.GetLine (model, id);
+        if (!solid.Directrix || !solid.Radius) continue;
+        let directrix = solid.Directrix;
+        const fillet = Number (solid.FilletRadius?.value ?? 0);
+        const path = read (solid.Directrix);
+        if (fillet > 0 && path?.type === WebIFC.IFCPOLYLINE && path.Points?.length >= 3) {
+            const raw = path.Points.map (ref => new Vector3 (...read (ref).Coordinates.map (c => Number (c.value))));
+            const rounded = [raw[0]];
+            for (let i = 1; i < raw.length - 1; ++i) {
+                const prev = raw[i - 1], curr = raw[i], next = raw[i + 1];
+                const d1 = prev.clone ().sub (curr), d2 = next.clone ().sub (curr);
+                const l1 = d1.length (), l2 = d2.length ();
+                if (l1 <= 1e-9 || l2 <= 1e-9) continue;
+                d1.divideScalar (l1);
+                d2.divideScalar (l2);
+                const cos = Math.max (-1, Math.min (1, d1.dot (d2)));
+                const halfAngle = Math.acos (cos) / 2;
+                if (halfAngle <= 1e-4 || halfAngle >= Math.PI / 2 - 1e-4) {
+                    rounded.push (curr);
+                    continue;
+                }
+                const tanDist = Math.min (fillet / Math.tan (halfAngle), l1 * 0.49, l2 * 0.49);
+                const r = tanDist * Math.tan (halfAngle);
+                const t1 = curr.clone ().addScaledVector (d1, tanDist);
+                const t2 = curr.clone ().addScaledVector (d2, tanDist);
+                const bisector = d1.clone ().add (d2).normalize ();
+                const center = curr.clone ().addScaledVector (bisector, r / Math.sin (halfAngle));
+                const u = t1.clone ().sub (center), v = t2.clone ().sub (center);
+                const sweep = Math.acos (Math.max (-1, Math.min (1, u.dot (v) / (r * r))));
+                const normal = u.clone ().cross (v).normalize ();
+                const ortho = normal.cross (u).normalize ().multiplyScalar (r);
+                const steps = Math.max (4, Math.ceil (sweep * 16 / Math.PI));
+                for (let s = 0; s <= steps; ++s) {
+                    const a = sweep * s / steps;
+                    rounded.push (center.clone ().addScaledVector (u, Math.cos (a)).addScaledVector (ortho, Math.sin (a)));
+                }
+            }
+            rounded.push (raw.at (-1));
+            directrix = Polyline (api, model, rounded);
+        }
+        const num = (v, Ctor) => v != null ? new Ctor (Number (v.value)) : null;
+        const disk = api.CreateIfcEntity (
+            model,
+            WebIFC.IFCSWEPTDISKSOLID,
+            directrix,
+            num (solid.Radius, WebIFC.IFC4X3.IfcPositiveLengthMeasure),
+            num (solid.InnerRadius, WebIFC.IFC4X3.IfcPositiveLengthMeasure),
+            num (solid.StartParam, WebIFC.IFC4X3.IfcParameterValue),
+            num (solid.EndParam, WebIFC.IFC4X3.IfcParameterValue)
+        );
+        api.WriteLine (model, disk);
+        replacements.set (id, new WebIFC.Handle (disk.expressID));
+    }
+    if (!replacements.size) return;
+    for (const repId of IfcIds (api, model, WebIFC.IFCSHAPEREPRESENTATION)) {
+        const rep = api.GetLine (model, repId);
+        let changed = false;
+        rep.Items = rep.Items.map (ref => {
+            const next = replacements.get (ref.value);
+            if (!next) return ref;
+            changed = true;
+            return next;
+        });
+        if (changed) api.WriteLine (model, rep);
+    }
+    for (const boolId of IfcIds (api, model, WebIFC.IFCBOOLEANRESULT, true)) {
+        const bool = api.GetLine (model, boolId);
+        let changed = false;
+        for (const key of ['FirstOperand', 'SecondOperand']) {
+            const next = replacements.get (bool[key]?.value);
+            if (next) {
+                bool[key] = next;
+                changed = true;
+            }
+        }
+        if (changed) api.WriteLine (model, bool);
+    }
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  将无界半空间裁剪平面原点投影到同一无限平面上距坐标原点最近处。
+//Params: [IN] api web-ifc 接口
+//        [IN/OUT] model 当前模型编号
+//        [IN] read 按引用读取实体
+//Note:  web-ifc 以平面原点为中心构造有限裁剪盒，原点沿平面偏移数亿单位时会漏切或数值失真。
+function NormalizeHalfSpacePlanes (api, model, read)
+{
+    for (const id of IfcIds (api, model, WebIFC.IFCHALFSPACESOLID)) {
+        const halfSpace = api.GetLine (model, id);
+        const surface = halfSpace.BaseSurface && read (halfSpace.BaseSurface);
+        if (surface?.type !== WebIFC.IFCPLANE || !surface.Position) continue;
+        const pos = read (surface.Position);
+        if (pos?.type !== WebIFC.IFCAXIS2PLACEMENT3D || !pos.Location) continue;
+        const p = new Vector3 (...read (pos.Location).Coordinates.map (c => Number (c.value)));
+        const z = pos.Axis ? new Vector3 (...read (pos.Axis).DirectionRatios.map (c => Number (c.value ?? c))).normalize ()
+            : new Vector3 (0, 0, 1);
+        const d = p.dot (z);
+        const projected = z.clone ().multiplyScalar (d);
+        if (p.distanceTo (projected) <= 1e4) continue;
+        const loc = api.CreateIfcEntity (model, WebIFC.IFCCARTESIANPOINT,
+            projected.toArray ().map (v => new WebIFC.IFC4X3.IfcLengthMeasure (v)));
+        const axis = api.CreateIfcEntity (model, WebIFC.IFCAXIS2PLACEMENT3D, loc, pos.Axis ?? null, pos.RefDirection ?? null);
+        const plane = api.CreateIfcEntity (model, WebIFC.IFCPLANE, axis);
+        api.WriteLine (model, plane);
+        halfSpace.BaseSurface = new WebIFC.Handle (plane.expressID);
+        api.WriteLine (model, halfSpace);
+    }
+}
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  展开内核不能正确推导的可选值和定位，供后续布尔及扫掠运算使用。
 //Params: [IN] api web-ifc 接口
 //        [IN/OUT] model 已打开、尚未生成几何的 IFC 模型编号
@@ -1236,6 +1384,8 @@ export function PrepareIfcGeometry (api, model)
         }
     }
     ResolveFillets (api, model, read);
+    ResolvePolygonalSweptDisks (api, model, read);
+    NormalizeHalfSpacePlanes (api, model, read);
     ResolveSweptFaces (api, model, read);
     ResolveConicTrims (api, model, read);
     ResolveEllipseEdges (api, model, read);
