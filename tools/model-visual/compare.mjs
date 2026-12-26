@@ -222,6 +222,9 @@ export function compareModelImages(nativeImg, viewerImg, options = {}) {
     ];
   };
 
+  let shadedInteriorCount = 0;
+  let shadedBlownOutCount = 0;
+
   for (let y = 2; y < h - 2; y++) {
     for (let x = 2; x < w - 2; x++) {
       if (isExcludedUiPixel(x, y, w, h, excludeEdrawingsTriad)) continue;
@@ -233,6 +236,14 @@ export function compareModelImages(nativeImg, viewerImg, options = {}) {
       const [r2, g2, b2] = compositePixel(srcB, i);
 
       if (hasUnlitPair) {
+        // 即使启用了无光照本征色比对，也同步检查着色图是否出现整片死白过曝（例如未归一化的高强度物理灯光）
+        const [sr1, sg1, sb1] = compositePixel(nativeImg.data, i);
+        const [sr2, sg2, sb2] = compositePixel(viewerImg.data, i);
+        shadedInteriorCount++;
+        if (sr2 >= 253 && sg2 >= 253 && sb2 >= 253 && Math.max(sr1, sg1, sb1) < 195) {
+          shadedBlownOutCount++;
+          addTileHit(tiles, 'overexposed', x, y);
+        }
         // 无光照纯色图对称比较 ±radius 邻域内的本征 RGB，跳过两侧同时处于不同材质交界处的 1px 抗锯齿边缘混色
         if (Math.max(Math.abs(r1 - r2), Math.abs(g1 - g2), Math.abs(b1 - b2)) >= 34) {
           if (isSharpInternalSeam3x3(srcA, x, y, w) && isSharpInternalSeam3x3(srcB, x, y, w)) {
@@ -284,10 +295,15 @@ export function compareModelImages(nativeImg, viewerImg, options = {}) {
     }
   }
 
+  const blownOutRatio = shadedInteriorCount > 0 ? shadedBlownOutCount / shadedInteriorCount : 0;
   const flaggedRegions = new Set();
   for (const entry of tiles.values()) {
-    const threshold = entry.kind === 'color' ? Math.max(40, minTilePixels) : minTilePixels;
-    if (entry.count < threshold) continue;
+    if (entry.kind === 'overexposed') {
+      if (blownOutRatio < 0.12 || entry.count < 80) continue;
+    } else {
+      const threshold = entry.kind === 'color' ? Math.max(40, minTilePixels) : minTilePixels;
+      if (entry.count < threshold) continue;
+    }
     flaggedRegions.add(entry.tile);
     const group = (findings[entry.kind] ??= {regions: 0, peak: 0, x: entry.x, y: entry.y});
     group.regions++;

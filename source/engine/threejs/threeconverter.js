@@ -2,23 +2,75 @@ import { RunTasksBatch } from '../core/taskrunner.js';
 import { IsEqual } from '../geometry/geometry.js';
 import { CreateObjectUrl, CreateObjectUrlWithMimeType } from '../io/bufferutils.js';
 import { ConvertSpecGlossFactorsToMetalRough } from '../import/importergltf.js';
-import { LinearToSRGB, SRGBToLinear } from '../model/color.js';
+import { LinearToSRGB, RGBColor, RGBColorIsEqual, SRGBToLinear } from '../model/color.js';
 import { MaterialSource, MaterialType } from '../model/material.js';
 import { MeshInstance, MeshInstanceId } from '../model/meshinstance.js';
 import { IsEmptyMesh } from '../model/meshutils.js';
+import { GltfAnimationPointerDriver } from './gltfpointerdriver.js';
 import { ConvertColorToThreeColor, GetShadingType, ShadingType } from './threeutils.js';
 
 import * as THREE from 'three';
+import { KTX2Loader } from 'three/examples/jsm/loaders/KTX2Loader.js';
 
 const SRGB_BYTE_TO_LINEAR = new Float32Array (256);
 for (let i = 0; i < 256; i++) {
 	SRGB_BYTE_TO_LINEAR[i] = SRGBToLinear (i / 255.0);
 }
 
+const WHITE_RGB = new RGBColor (255, 255, 255);
+
+let sharedKtx2Loader = null;
+function GetKtx2Loader ()
+{
+	if (sharedKtx2Loader !== null) {
+		return sharedKtx2Loader;
+	}
+	if (typeof document === 'undefined' || typeof Worker === 'undefined') {
+		return null;
+	}
+	try {
+		let loader = new KTX2Loader ();
+		loader.setTranscoderPath ('../libs/basis/');
+		let probeCanvas = document.createElement ('canvas');
+		let gl = probeCanvas.getContext ('webgl2') || probeCanvas.getContext ('webgl');
+		if (gl) {
+			let astc = gl.getExtension ('WEBGL_compressed_texture_astc');
+			loader.workerConfig = {
+				astcSupported : Boolean (astc),
+				astcHDRSupported : Boolean (astc && typeof astc.getSupportedProfiles === 'function' && astc.getSupportedProfiles ().includes ('hdr')),
+				etc1Supported : Boolean (gl.getExtension ('WEBGL_compressed_texture_etc1')),
+				etc2Supported : Boolean (gl.getExtension ('WEBGL_compressed_texture_etc')),
+				dxtSupported : Boolean (gl.getExtension ('WEBGL_compressed_texture_s3tc')),
+				bptcSupported : Boolean (gl.getExtension ('EXT_texture_compression_bptc')),
+				pvrtcSupported : Boolean (gl.getExtension ('WEBGL_compressed_texture_pvrtc') || gl.getExtension ('WEBKIT_WEBGL_compressed_texture_pvrtc'))
+			};
+			let loseExt = gl.getExtension ('WEBGL_lose_context');
+			if (loseExt) {
+				loseExt.loseContext ();
+			}
+		} else {
+			loader.workerConfig = {
+				astcSupported : false,
+				astcHDRSupported : false,
+				etc1Supported : false,
+				etc2Supported : false,
+				dxtSupported : false,
+				bptcSupported : false,
+				pvrtcSupported : false
+			};
+		}
+		sharedKtx2Loader = loader;
+		return sharedKtx2Loader;
+	} catch {
+		return null;
+	}
+}
+
 export const MaterialGeometryType =
 {
 	Line : 1,
-	Face : 2
+	Face : 2,
+	Point : 3
 };
 
 export class ModelToThreeConversionParams
@@ -46,6 +98,7 @@ export class ThreeConversionStateHandler
 		this.texturesNeeded = 0;
 		this.texturesLoaded = 0;
 		this.threeObject = null;
+		this.modelLoaded = false;
 	}
 
 	OnTextureNeeded ()
@@ -68,8 +121,124 @@ export class ThreeConversionStateHandler
 
 	Finish ()
 	{
-		if (this.threeObject !== null && this.texturesNeeded === this.texturesLoaded) {
+		if (!this.modelLoaded && this.threeObject !== null && this.texturesNeeded === this.texturesLoaded) {
+			this.modelLoaded = true;
 			this.callbacks.onModelLoaded (this.threeObject);
+		}
+	}
+}
+
+function CreateThreeLightFromDef (lightDef)
+{
+	let color = new THREE.Color (
+		LinearToSRGB (Math.max (0, Math.min (1, lightDef.color[0]))),
+		LinearToSRGB (Math.max (0, Math.min (1, lightDef.color[1]))),
+		LinearToSRGB (Math.max (0, Math.min (1, lightDef.color[2])))
+	);
+	let intensity = lightDef.intensity ?? 1.0;
+	let distance = (Number.isFinite (lightDef.range) && lightDef.range > 0) ? lightDef.range : 0;
+
+	let threeLight = null;
+	if (lightDef.type === 'directional') {
+		threeLight = new THREE.DirectionalLight (color, intensity);
+		let target = new THREE.Object3D ();
+		target.position.set (0, 0, -1);
+		threeLight.add (target);
+		threeLight.target = target;
+	} else if (lightDef.type === 'spot') {
+		let outer = lightDef.spot?.outerConeAngle ?? (Math.PI / 4.0);
+		let inner = lightDef.spot?.innerConeAngle ?? 0.0;
+		let angle = Math.max (1e-4, Math.min (Math.PI / 2.0, outer));
+		let penumbra = Math.max (0.0, Math.min (1.0, 1.0 - inner / Math.max (angle, 1e-6)));
+		threeLight = new THREE.SpotLight (color, intensity, distance, angle, penumbra, 2);
+		threeLight.userData.innerConeAngle = inner;
+		threeLight.userData.outerConeAngle = outer;
+		let target = new THREE.Object3D ();
+		target.position.set (0, 0, -1);
+		threeLight.add (target);
+		threeLight.target = target;
+	} else {
+		threeLight = new THREE.PointLight (color, intensity, distance, 2);
+	}
+	threeLight.name = lightDef.name || '';
+	threeLight.userData.isGltfPunctualLight = true;
+	threeLight.userData.rawIntensity = intensity;
+	threeLight.userData.exposureScale = 1.0;
+	return threeLight;
+}
+
+function NormalizePunctualLightExposure (threeRootNode, lightIndexToThreeLights)
+{
+	if (!lightIndexToThreeLights || lightIndexToThreeLights.size === 0) {
+		return;
+	}
+	threeRootNode.updateMatrixWorld (true);
+	let box = new THREE.Box3 ().setFromObject (threeRootNode);
+	let center = new THREE.Vector3 (0, 0, 0);
+	let radius = 1.0;
+	if (!box.isEmpty ()) {
+		let sphere = new THREE.Sphere ();
+		box.getBoundingSphere (sphere);
+		center.copy (sphere.center);
+		radius = Math.max (sphere.radius, 0.1);
+	}
+
+	let allLights = [];
+	let dirSum = 0.0;
+	let overlapLocalSum = 0.0;
+	let maxSingle = 0.0;
+	let maxRawIntensity = 0.0;
+	let lightPos = new THREE.Vector3 ();
+
+	for (let list of lightIndexToThreeLights.values ()) {
+		for (let light of list) {
+			allLights.push (light);
+			let rawIntensity = Math.max (0.0, light.intensity || 0.0);
+			light.userData.rawIntensity = rawIntensity;
+			light.userData.exposureScale = 1.0;
+			if (rawIntensity > maxRawIntensity) {
+				maxRawIntensity = rawIntensity;
+			}
+			if (rawIntensity <= 0.0) {
+				continue;
+			}
+			if (light.isDirectionalLight) {
+				dirSum += rawIntensity;
+				if (rawIntensity > maxSingle) {
+					maxSingle = rawIntensity;
+				}
+			} else {
+				light.getWorldPosition (lightPos);
+				let distToCenter = lightPos.distanceTo (center);
+				let isInsideBox = !box.isEmpty () && box.containsPoint (lightPos);
+				let effDist = (isInsideBox && rawIntensity > 10.0)
+					? Math.max (Math.min (distToCenter, radius * 0.22), 0.15)
+					: Math.max (distToCenter, radius * 0.35, 0.25);
+				let range = light.distance > 0 ? light.distance : Infinity;
+				let localDist = Number.isFinite (range) ? Math.min (effDist, Math.max (range * 0.5, 0.25)) : effDist;
+				let singleIrr = rawIntensity / (localDist * localDist);
+				if (singleIrr > maxSingle) {
+					maxSingle = singleIrr;
+				}
+				if (distToCenter < range) {
+					let atten = Number.isFinite (range)
+						? Math.pow (Math.max (0.0, 1.0 - Math.pow (distToCenter / range, 4.0)), 2.0)
+						: 1.0;
+					overlapLocalSum += (rawIntensity / (effDist * effDist)) * atten;
+				}
+			}
+		}
+	}
+
+	const PHYSICAL_LIGHT_THRESHOLD = 10.0;
+	const TRIGGER_IRRADIANCE = 8.0;
+	const TARGET_IRRADIANCE = 3.5;
+	let estimatedIrradiance = Math.max (maxSingle, dirSum + overlapLocalSum);
+	if ((maxRawIntensity > PHYSICAL_LIGHT_THRESHOLD || dirSum > PHYSICAL_LIGHT_THRESHOLD) && estimatedIrradiance > TRIGGER_IRRADIANCE) {
+		let scale = TARGET_IRRADIANCE / estimatedIrradiance;
+		for (let light of allLights) {
+			light.userData.exposureScale = scale;
+			light.intensity = light.userData.rawIntensity * scale;
 		}
 	}
 }
@@ -81,12 +250,17 @@ export class ThreeNodeTree
 		this.model = model;
 		this.threeNodeItems = [];
 		this.nodeIdToThreeNode = new Map ();
+		this.lightIndexToThreeLights = new Map ();
+		this.gltfCameras = [];
 		this.AddNode (model.GetRootNode (), threeRootNode);
 	}
 
 	AddNode (node, threeNode)
 	{
 		this.nodeIdToThreeNode.set (node.GetId (), threeNode);
+		threeNode.visible = node.IsVisible ();
+		threeNode.userData.gltfNodeVisible = node.IsVisible ();
+
 		let trs = node.GetTRS ();
 		if (trs !== null) {
 			threeNode.position.set (trs.translation[0], trs.translation[1], trs.translation[2]);
@@ -99,8 +273,35 @@ export class ThreeNodeTree
 			threeNode.applyMatrix4 (threeMatrix);
 		}
 
+		let lightIndex = node.GetLightIndex ();
+		if (lightIndex !== null) {
+			let lightDef = this.model.GetLight (lightIndex);
+			if (lightDef) {
+				let threeLight = CreateThreeLightFromDef (lightDef);
+				threeNode.add (threeLight);
+				if (!this.lightIndexToThreeLights.has (lightIndex)) {
+					this.lightIndexToThreeLights.set (lightIndex, []);
+				}
+				this.lightIndexToThreeLights.get (lightIndex).push (threeLight);
+			}
+		}
+
+		let cameraIndex = node.GetCameraIndex ();
+		if (cameraIndex !== null) {
+			let cameraDef = this.model.GetCamera (cameraIndex);
+			if (cameraDef) {
+				this.gltfCameras.push ({
+					index : cameraIndex,
+					name : cameraDef.name || node.GetName () || ('Camera_' + cameraIndex),
+					cameraDef : cameraDef,
+					threeNode : threeNode
+				});
+			}
+		}
+
 		for (let childNode of node.GetChildNodes ()) {
 			let threeChildNode = childNode.IsJoint () ? new THREE.Bone () : new THREE.Object3D ();
+			threeChildNode.name = childNode.GetName () || '';
 			threeNode.add (threeChildNode);
 			this.AddNode (childNode, threeChildNode);
 		}
@@ -184,16 +385,24 @@ class GltfCubicSplineQuaternionInterpolant extends GltfCubicSplineInterpolant
 	}
 }
 
-function ConvertModelAnimationsToThreeClips (model, nodeTree, nodeIdToMorphMeshes)
+function ConvertModelAnimationsToThreeClips (model, nodeTree, nodeIdToMorphMeshes, materialHandler)
 {
 	let modelAnimations = model.GetAnimations ();
 	if (!Array.isArray (modelAnimations) || modelAnimations.length === 0) {
-		return { clips : [], restTransforms : [], restMorphMeshes : [] };
+		return { clips : [], restTransforms : [], restMorphMeshes : [], pointerDriver : null };
 	}
 
 	let clips = [];
 	let restNodeMap = new Map ();
 	let restMorphMap = new Map ();
+	let pointerDriver = new GltfAnimationPointerDriver ({
+		model,
+		nodeTree,
+		nodeIdToMorphMeshes,
+		materialHandler,
+		lightIndexToThreeLights : nodeTree.lightIndexToThreeLights
+	});
+	let hasAnyPointerTracks = false;
 
 	const attachCubicSplineInterpolant = (threeTrack) => {
 		threeTrack.createInterpolant = function InterpolantFactoryMethodGLTFCubicSpline (result) {
@@ -207,7 +416,18 @@ function ConvertModelAnimationsToThreeClips (model, nodeTree, nodeIdToMorphMeshe
 
 	for (let anim of modelAnimations) {
 		let threeTracks = [];
+		let pointerTracks = [];
+		let maxPointerDuration = 0.0;
+
 		for (let track of anim.tracks) {
+			if (track.path === 'pointer') {
+				pointerTracks.push (track);
+				if (track.times && track.times.length > 0) {
+					maxPointerDuration = Math.max (maxPointerDuration, track.times[track.times.length - 1]);
+				}
+				continue;
+			}
+
 			let interpolationMode = track.interpolation === 'STEP'
 				? THREE.InterpolateDiscrete
 				: THREE.InterpolateLinear;
@@ -287,23 +507,53 @@ function ConvertModelAnimationsToThreeClips (model, nodeTree, nodeIdToMorphMeshe
 			threeTracks.push (threeTrack);
 		}
 
-		if (threeTracks.length > 0) {
-			clips.push (new THREE.AnimationClip (anim.name, -1, threeTracks));
+		if (threeTracks.length > 0 || pointerTracks.length > 0) {
+			let clipIndex = clips.length;
+			let clipDuration = -1;
+			if (threeTracks.length === 0) {
+				clipDuration = maxPointerDuration > 0 ? maxPointerDuration : 1.0;
+			} else if (maxPointerDuration > 0) {
+				let tempClip = new THREE.AnimationClip (anim.name, -1, threeTracks);
+				clipDuration = Math.max (tempClip.duration, maxPointerDuration);
+			}
+			clips.push (new THREE.AnimationClip (anim.name, clipDuration, threeTracks));
+			if (pointerTracks.length > 0) {
+				pointerDriver.RegisterClipTracks (clipIndex, pointerTracks);
+				hasAnyPointerTracks = true;
+			}
 		}
 	}
 
 	return {
 		clips : clips,
 		restTransforms : Array.from (restNodeMap.values ()),
-		restMorphMeshes : Array.from (restMorphMap.values ())
+		restMorphMeshes : Array.from (restMorphMap.values ()),
+		pointerDriver : hasAnyPointerTracks ? pointerDriver : null
 	};
+}
+
+function AddOnBeforeCompileHook (threeMaterial, key, hookFn)
+{
+	if (!Array.isArray (threeMaterial.userData.__swzShaderHooks)) {
+		threeMaterial.userData.__swzShaderHooks = [];
+		threeMaterial.userData.__swzShaderKeys = [];
+		threeMaterial.customProgramCacheKey = () => threeMaterial.userData.__swzShaderKeys.join ('|');
+		threeMaterial.onBeforeCompile = (shader, renderer) => {
+			for (let fn of threeMaterial.userData.__swzShaderHooks) {
+				fn (shader, renderer);
+			}
+		};
+	}
+	if (!threeMaterial.userData.__swzShaderKeys.includes (key)) {
+		threeMaterial.userData.__swzShaderKeys.push (key);
+		threeMaterial.userData.__swzShaderHooks.push (hookFn);
+	}
 }
 
 export function ApplyLinearVertexColorShader (threeMaterial)
 {
 	threeMaterial.userData.linearVertexColors = true;
-	threeMaterial.customProgramCacheKey = () => 'swz-linear-vcol';
-	threeMaterial.onBeforeCompile = (shader) => {
+	AddOnBeforeCompileHook (threeMaterial, 'swz-linear-vcol', (shader) => {
 		shader.vertexShader = shader.vertexShader.replace (
 			'#include <color_vertex>',
 			`#include <color_vertex>
@@ -319,7 +569,293 @@ export function ApplyLinearVertexColorShader (threeMaterial)
 	diffuseColor.rgb *= mix( vColor * 12.92, 1.055 * pow( max( vColor, vec3( 0.0 ) ), vec3( 1.0 / 2.4 ) ) - 0.055, step( vec3( 0.0031308 ), vColor ) );
 #endif`
 		);
-	};
+	});
+}
+
+function ApplyDiffuseTransmissionShader (threeMaterial, factor, color)
+{
+	threeMaterial.userData.diffuseTransmission = factor;
+	threeMaterial.userData.diffuseTransmissionColor = color.clone ();
+	threeMaterial.userData.diffuseTransmissionUniforms = null;
+
+	AddOnBeforeCompileHook (threeMaterial, 'swz-diffuse-transmission', (shader) => {
+		const uniforms = {
+			uSwzDiffTransFactor : { value : factor },
+			uSwzDiffTransColor : { value : color.clone () },
+			uSwzHasDiffTransMap : { value : threeMaterial.userData.diffuseTransmissionMap ? 1.0 : 0.0 },
+			uSwzDiffTransMap : { value : threeMaterial.userData.diffuseTransmissionMap || null },
+			uSwzDiffTransUvTransform : {
+				value : threeMaterial.userData.diffuseTransmissionMap
+					? threeMaterial.userData.diffuseTransmissionMap.matrix
+					: new THREE.Matrix3 ()
+			},
+			uSwzHasDiffTransColorMap : { value : threeMaterial.userData.diffuseTransmissionColorMap ? 1.0 : 0.0 },
+			uSwzDiffTransColorMap : { value : threeMaterial.userData.diffuseTransmissionColorMap || null },
+			uSwzDiffTransColorUvTransform : {
+				value : threeMaterial.userData.diffuseTransmissionColorMap
+					? threeMaterial.userData.diffuseTransmissionColorMap.matrix
+					: new THREE.Matrix3 ()
+			}
+		};
+		Object.assign (shader.uniforms, uniforms);
+		threeMaterial.userData.diffuseTransmissionUniforms = uniforms;
+
+		shader.vertexShader =
+			'varying vec2 vSwzDiffTransUv;\n' +
+			shader.vertexShader;
+		shader.vertexShader = shader.vertexShader.replace (
+			'#include <uv_vertex>',
+			`#include <uv_vertex>
+vSwzDiffTransUv = uv;`
+		);
+
+		shader.fragmentShader =
+			'uniform float uSwzDiffTransFactor;\n' +
+			'uniform vec3 uSwzDiffTransColor;\n' +
+			'uniform float uSwzHasDiffTransMap;\n' +
+			'uniform sampler2D uSwzDiffTransMap;\n' +
+			'uniform mat3 uSwzDiffTransUvTransform;\n' +
+			'uniform float uSwzHasDiffTransColorMap;\n' +
+			'uniform sampler2D uSwzDiffTransColorMap;\n' +
+			'uniform mat3 uSwzDiffTransColorUvTransform;\n' +
+			'varying vec2 vSwzDiffTransUv;\n' +
+			shader.fragmentShader;
+
+		shader.fragmentShader = shader.fragmentShader.replace (
+			'#include <lights_fragment_end>',
+			`#include <lights_fragment_end>
+{
+	float swzDtFactor = uSwzDiffTransFactor;
+	if ( uSwzHasDiffTransMap > 0.5 ) {
+		vec2 dtUv = ( uSwzDiffTransUvTransform * vec3( vSwzDiffTransUv, 1.0 ) ).xy;
+		swzDtFactor *= texture2D( uSwzDiffTransMap, dtUv ).a;
+	}
+	swzDtFactor = clamp( swzDtFactor, 0.0, 1.0 );
+	if ( swzDtFactor > 0.001 ) {
+		vec3 swzDtColor = uSwzDiffTransColor;
+		if ( uSwzHasDiffTransColorMap > 0.5 ) {
+			vec2 dtcUv = ( uSwzDiffTransColorUvTransform * vec3( vSwzDiffTransUv, 1.0 ) ).xy;
+			swzDtColor *= texture2D( uSwzDiffTransColorMap, dtcUv ).rgb;
+		}
+		vec3 swzBackIrradiance = vec3( 0.0 );
+		#if defined( RE_IndirectDiffuse )
+			swzBackIrradiance += ( irradiance + iblIrradiance ) * 0.5;
+		#endif
+		IncidentLight swzBackLight;
+		#if NUM_DIR_LIGHTS > 0
+			for ( int i = 0; i < NUM_DIR_LIGHTS; i ++ ) {
+				getDirectionalLightInfo( directionalLights[ i ], swzBackLight );
+				if ( swzBackLight.visible ) {
+					float backDot = max( dot( -geometryNormal, swzBackLight.direction ), 0.0 );
+					swzBackIrradiance += swzBackLight.color * backDot;
+				}
+			}
+		#endif
+		#if NUM_POINT_LIGHTS > 0
+			for ( int i = 0; i < NUM_POINT_LIGHTS; i ++ ) {
+				getPointLightInfo( pointLights[ i ], geometryPosition, swzBackLight );
+				if ( swzBackLight.visible ) {
+					float backDot = max( dot( -geometryNormal, swzBackLight.direction ), 0.0 );
+					swzBackIrradiance += swzBackLight.color * backDot;
+				}
+			}
+		#endif
+		#if NUM_SPOT_LIGHTS > 0
+			for ( int i = 0; i < NUM_SPOT_LIGHTS; i ++ ) {
+				getSpotLightInfo( spotLights[ i ], geometryPosition, swzBackLight );
+				if ( swzBackLight.visible ) {
+					float backDot = max( dot( -geometryNormal, swzBackLight.direction ), 0.0 );
+					swzBackIrradiance += swzBackLight.color * backDot;
+				}
+			}
+		#endif
+		reflectedLight.directDiffuse *= ( 1.0 - swzDtFactor );
+		reflectedLight.indirectDiffuse *= ( 1.0 - swzDtFactor );
+		reflectedLight.directDiffuse += swzDtFactor * swzDtColor * swzBackIrradiance * ( 1.0 / PI );
+	}
+}`
+		);
+	});
+}
+
+function ApplyScatterShader (threeMaterial, strength, color, anisotropy)
+{
+	threeMaterial.userData.scatterStrength = strength;
+	threeMaterial.userData.scatterColor = color.clone ();
+	threeMaterial.userData.scatterAnisotropy = anisotropy;
+	threeMaterial.userData.scatterUniforms = null;
+
+	AddOnBeforeCompileHook (threeMaterial, 'swz-scatter', (shader) => {
+		const uniforms = {
+			uSwzScatterStrength : { value : strength },
+			uSwzScatterColor : { value : color.clone () },
+			uSwzScatterAnisotropy : { value : anisotropy },
+			uSwzHasScatterStrengthMap : { value : threeMaterial.userData.scatterStrengthMap ? 1.0 : 0.0 },
+			uSwzScatterStrengthMap : { value : threeMaterial.userData.scatterStrengthMap || null },
+			uSwzScatterStrengthUvTransform : {
+				value : threeMaterial.userData.scatterStrengthMap
+					? threeMaterial.userData.scatterStrengthMap.matrix.clone ()
+					: new THREE.Matrix3 ()
+			},
+			uSwzHasScatterColorMap : { value : threeMaterial.userData.scatterColorMap ? 1.0 : 0.0 },
+			uSwzScatterColorMap : { value : threeMaterial.userData.scatterColorMap || null },
+			uSwzScatterColorUvTransform : {
+				value : threeMaterial.userData.scatterColorMap
+					? threeMaterial.userData.scatterColorMap.matrix.clone ()
+					: new THREE.Matrix3 ()
+			}
+		};
+		Object.assign (shader.uniforms, uniforms);
+		threeMaterial.userData.scatterUniforms = uniforms;
+
+		shader.vertexShader =
+			'varying vec2 vSwzScatterUv;\n' +
+			shader.vertexShader;
+		shader.vertexShader = shader.vertexShader.replace (
+			'#include <uv_vertex>',
+			`#include <uv_vertex>
+vSwzScatterUv = uv;`
+		);
+
+		shader.fragmentShader =
+			'uniform float uSwzScatterStrength;\n' +
+			'uniform vec3 uSwzScatterColor;\n' +
+			'uniform float uSwzScatterAnisotropy;\n' +
+			'uniform float uSwzHasScatterStrengthMap;\n' +
+			'uniform sampler2D uSwzScatterStrengthMap;\n' +
+			'uniform mat3 uSwzScatterStrengthUvTransform;\n' +
+			'uniform float uSwzHasScatterColorMap;\n' +
+			'uniform sampler2D uSwzScatterColorMap;\n' +
+			'uniform mat3 uSwzScatterColorUvTransform;\n' +
+			'varying vec2 vSwzScatterUv;\n' +
+			shader.fragmentShader;
+
+		shader.fragmentShader = shader.fragmentShader.replace (
+			'#include <lights_fragment_end>',
+			`#include <lights_fragment_end>
+vec3 swzScatterIrr = vec3( 0.0 );
+#if defined( RE_IndirectDiffuse )
+	swzScatterIrr += ( irradiance + iblIrradiance ) * ( 1.0 / PI );
+#endif
+{
+	IncidentLight swzLight;
+	float swzAnisoScale = 1.0 + 0.30 * clamp( -uSwzScatterAnisotropy, -1.0, 1.0 );
+	#if NUM_DIR_LIGHTS > 0
+		for ( int i = 0; i < NUM_DIR_LIGHTS; i ++ ) {
+			getDirectionalLightInfo( directionalLights[ i ], swzLight );
+			if ( swzLight.visible ) {
+				float ndotl = dot( geometryNormal, swzLight.direction );
+				float wrap = mix( saturate( ndotl ), clamp( ( ndotl + 0.45 ) / 1.45, 0.0, 1.0 ), 0.50 );
+				swzScatterIrr += swzLight.color * ( wrap * swzAnisoScale ) * ( 1.0 / PI );
+			}
+		}
+	#endif
+	#if NUM_POINT_LIGHTS > 0
+		for ( int i = 0; i < NUM_POINT_LIGHTS; i ++ ) {
+			getPointLightInfo( pointLights[ i ], geometryPosition, swzLight );
+			if ( swzLight.visible ) {
+				float ndotl = dot( geometryNormal, swzLight.direction );
+				float wrap = mix( saturate( ndotl ), clamp( ( ndotl + 0.45 ) / 1.45, 0.0, 1.0 ), 0.50 );
+				swzScatterIrr += swzLight.color * ( wrap * swzAnisoScale ) * ( 1.0 / PI );
+			}
+		}
+	#endif
+	#if NUM_SPOT_LIGHTS > 0
+		for ( int i = 0; i < NUM_SPOT_LIGHTS; i ++ ) {
+			getSpotLightInfo( spotLights[ i ], geometryPosition, swzLight );
+			if ( swzLight.visible ) {
+				float ndotl = dot( geometryNormal, swzLight.direction );
+				float wrap = mix( saturate( ndotl ), clamp( ( ndotl + 0.45 ) / 1.45, 0.0, 1.0 ), 0.50 );
+				swzScatterIrr += swzLight.color * ( wrap * swzAnisoScale ) * ( 1.0 / PI );
+			}
+		}
+	#endif
+}`
+		);
+
+		shader.fragmentShader = shader.fragmentShader.replace (
+			'#include <transmission_fragment>',
+			`#include <transmission_fragment>
+{
+	float swzStrength = uSwzScatterStrength;
+	if ( uSwzHasScatterStrengthMap > 0.5 ) {
+		vec2 sUv = ( uSwzScatterStrengthUvTransform * vec3( vSwzScatterUv, 1.0 ) ).xy;
+		swzStrength *= texture2D( uSwzScatterStrengthMap, sUv ).a;
+	}
+	vec3 swzScatterAlbedo = uSwzScatterColor;
+	if ( uSwzHasScatterColorMap > 0.5 ) {
+		vec2 cUv = ( uSwzScatterColorUvTransform * vec3( vSwzScatterUv, 1.0 ) ).xy;
+		swzScatterAlbedo *= texture2D( uSwzScatterColorMap, cUv ).rgb;
+	}
+	float swzTrans = 0.0;
+	float swzMediumScatter = 1.0;
+	#ifdef USE_TRANSMISSION
+		swzTrans = material.transmission;
+		if ( material.thickness > 0.0 && !isinf( material.attenuationDistance ) && material.attenuationDistance < 1e10 ) {
+			vec3 swzModelScale = vec3(
+				length( vec3( modelMatrix[ 0 ].xyz ) ),
+				length( vec3( modelMatrix[ 1 ].xyz ) ),
+				length( vec3( modelMatrix[ 2 ].xyz ) )
+			);
+			float swzWorldThickness = material.thickness * ( swzModelScale.x + swzModelScale.y + swzModelScale.z ) / 3.0;
+			float swzTau = clamp( swzWorldThickness / max( material.attenuationDistance, 1e-6 ), 0.0, 20.0 );
+			swzMediumScatter = 1.0 - exp( -swzTau );
+		}
+	#endif
+	float swzEffScatter = clamp( swzStrength * swzMediumScatter * swzTrans, 0.0, 1.0 );
+	if ( swzEffScatter > 0.001 ) {
+		vec3 swzScatterDiffuse = swzScatterAlbedo * swzScatterIrr;
+		totalDiffuse = mix( totalDiffuse, swzScatterDiffuse, swzEffScatter );
+	}
+}`
+		);
+	});
+}
+
+function ToThreeWrapping (wrapMode)
+{
+	if (wrapMode === 33071) {
+		return THREE.ClampToEdgeWrapping;
+	} else if (wrapMode === 33648) {
+		return THREE.MirroredRepeatWrapping;
+	}
+	return THREE.RepeatWrapping;
+}
+
+function ToThreeFilter (glFilter, isMag)
+{
+	if (glFilter === 9728) return THREE.NearestFilter;
+	if (glFilter === 9729) return THREE.LinearFilter;
+	if (!isMag) {
+		if (glFilter === 9984) return THREE.NearestMipmapNearestFilter;
+		if (glFilter === 9985) return THREE.LinearMipmapNearestFilter;
+		if (glFilter === 9986) return THREE.NearestMipmapLinearFilter;
+		if (glFilter === 9987) return THREE.LinearMipmapLinearFilter;
+	}
+	return null;
+}
+
+function SetTextureParameters (texture, threeTexture)
+{
+	threeTexture.wrapS = ToThreeWrapping (texture.wrapS);
+	threeTexture.wrapT = ToThreeWrapping (texture.wrapT);
+	let magF = ToThreeFilter (texture.magFilter, true);
+	if (magF !== null) {
+		threeTexture.magFilter = magF;
+	}
+	let minF = ToThreeFilter (texture.minFilter, false);
+	if (minF !== null) {
+		threeTexture.minFilter = minF;
+		if (minF === THREE.NearestFilter || minF === THREE.LinearFilter) {
+			threeTexture.generateMipmaps = false;
+		}
+	}
+	threeTexture.channel = texture.texCoord || 0;
+	threeTexture.rotation = texture.rotation;
+	threeTexture.offset.x = texture.offset.x;
+	threeTexture.offset.y = texture.offset.y;
+	threeTexture.repeat.x = texture.scale.x;
+	threeTexture.repeat.y = texture.scale.y;
 }
 
 export class ThreeMaterialHandler
@@ -333,8 +869,49 @@ export class ThreeMaterialHandler
 
 		this.shadingType = GetShadingType (model);
 		this.modelToThreeLineMaterial = new Map ();
+		this.modelToThreePointMaterial = new Map ();
 		this.modelToThreeMaterial = new Map ();
 		this.modelToThreeMaterialNoTangent = new Map ();
+		this.pointerPhysicalMaterials = this.CollectPointerPhysicalMaterialIndices (model);
+	}
+
+	CollectPointerPhysicalMaterialIndices (model)
+	{
+		let set = new Set ();
+		let anims = model.GetAnimations ();
+		if (!Array.isArray (anims)) {
+			return set;
+		}
+		for (let anim of anims) {
+			for (let track of anim.tracks || []) {
+				if (track.path !== 'pointer' || typeof track.pointer !== 'string') {
+					continue;
+				}
+				let m = /^\/materials\/(\d+)\/extensions\/KHR_materials_(clearcoat|transmission|ior|volume|specular|sheen|iridescence|anisotropy|dispersion|diffuse_transmission)\//.exec (track.pointer);
+				if (m) {
+					set.add (parseInt (m[1], 10));
+				}
+			}
+		}
+		return set;
+	}
+
+	GetAllCreatedThreeMaterials (modelMaterialIndex)
+	{
+		let list = [];
+		if (this.modelToThreeMaterial.has (modelMaterialIndex)) {
+			list.push (this.modelToThreeMaterial.get (modelMaterialIndex));
+		}
+		if (this.modelToThreeMaterialNoTangent.has (modelMaterialIndex)) {
+			list.push (this.modelToThreeMaterialNoTangent.get (modelMaterialIndex));
+		}
+		if (this.modelToThreeLineMaterial.has (modelMaterialIndex)) {
+			list.push (this.modelToThreeLineMaterial.get (modelMaterialIndex));
+		}
+		if (this.modelToThreePointMaterial.has (modelMaterialIndex)) {
+			list.push (this.modelToThreePointMaterial.get (modelMaterialIndex));
+		}
+		return list;
 	}
 
 	NeedsDerivativeNormalFlip (materialIndex)
@@ -373,6 +950,12 @@ export class ThreeMaterialHandler
 				this.modelToThreeLineMaterial.set (modelMaterialIndex, threeMaterial);
 			}
 			return this.modelToThreeLineMaterial.get (modelMaterialIndex);
+		} else if (geometryType === MaterialGeometryType.Point) {
+			if (!this.modelToThreePointMaterial.has (modelMaterialIndex)) {
+				let threeMaterial = this.CreateThreePointMaterial (modelMaterialIndex);
+				this.modelToThreePointMaterial.set (modelMaterialIndex, threeMaterial);
+			}
+			return this.modelToThreePointMaterial.get (modelMaterialIndex);
 		} else {
 			return null;
 		}
@@ -424,11 +1007,36 @@ export class ThreeMaterialHandler
 		} else if (this.shadingType === ShadingType.Physical) {
 			let usePhysicalExt = (
 				material.type === MaterialType.Physical && (
+					this.pointerPhysicalMaterials.has (materialIndex) ||
 					material.clearcoat > 0.0 ||
 					material.clearcoatMap !== null ||
 					material.transmission > 0.0 ||
 					material.transmissionMap !== null ||
-					!IsEqual (material.ior, 1.5)
+					!IsEqual (material.ior, 1.5) ||
+					material.thickness > 0.0 ||
+					material.thicknessMap !== null ||
+					Number.isFinite (material.attenuationDistance) ||
+					!RGBColorIsEqual (material.attenuationColor, WHITE_RGB) ||
+					!IsEqual (material.specularIntensity, 1.0) ||
+					material.specularIntensityMap !== null ||
+					!RGBColorIsEqual (material.specularColor, WHITE_RGB) ||
+					material.specularColorFactor !== null ||
+					material.specularColorMap !== null ||
+					material.sheen > 0.0 ||
+					material.sheenColorMap !== null ||
+					material.sheenRoughnessMap !== null ||
+					material.iridescence > 0.0 ||
+					material.iridescenceMap !== null ||
+					material.iridescenceThicknessMap !== null ||
+					material.anisotropy > 0.0 ||
+					material.anisotropyMap !== null ||
+					material.dispersion > 0.0 ||
+					material.diffuseTransmission > 0.0 ||
+					material.diffuseTransmissionMap !== null ||
+					material.scatterStrength > 0.0 ||
+					material.scatterStrengthMap !== null ||
+					material.scatterColor !== null ||
+					material.scatterDistance > 0.0
 				)
 			);
 			threeMaterial = usePhysicalExt
@@ -454,6 +1062,86 @@ export class ThreeMaterialHandler
 					threeMaterial.clearcoatRoughness = material.clearcoatRoughness;
 					threeMaterial.transmission = material.transmission;
 					threeMaterial.ior = material.ior;
+					threeMaterial.thickness = material.thickness;
+					threeMaterial.attenuationDistance = material.attenuationDistance;
+					threeMaterial.attenuationColor = ConvertColorToThreeColor (material.attenuationColor);
+					threeMaterial.specularIntensity = material.specularIntensity;
+					if (Array.isArray (material.specularColorFactor)) {
+						threeMaterial.specularColor = new THREE.Color ().setRGB (
+							material.specularColorFactor[0],
+							material.specularColorFactor[1],
+							material.specularColorFactor[2]
+						);
+					} else {
+						threeMaterial.specularColor = ConvertColorToThreeColor (material.specularColor);
+					}
+					threeMaterial.sheen = material.sheen;
+					threeMaterial.sheenColor = ConvertColorToThreeColor (material.sheenColor);
+					threeMaterial.sheenRoughness = material.sheenRoughness;
+					threeMaterial.iridescence = material.iridescence;
+					threeMaterial.iridescenceIOR = material.iridescenceIOR;
+					threeMaterial.iridescenceThicknessRange = [
+						material.iridescenceThicknessMinimum,
+						material.iridescenceThicknessMaximum
+					];
+					threeMaterial.anisotropy = material.anisotropy;
+					threeMaterial.anisotropyRotation = material.anisotropyRotation;
+					threeMaterial.dispersion = material.dispersion;
+
+					if (material.scatterStrength > 0.0 || material.scatterStrengthMap !== null || material.scatterColor !== null) {
+						let scColor = material.scatterColor !== null
+							? ConvertColorToThreeColor (material.scatterColor)
+							: new THREE.Color (1.0, 1.0, 1.0);
+						threeMaterial.userData.scatterDistance = material.scatterDistance;
+						if (material.scatterStrength > 0.0 || material.scatterStrengthMap !== null) {
+							ApplyScatterShader (threeMaterial, material.scatterStrength, scColor, material.scatterAnisotropy);
+							this.LoadFaceTexture (threeMaterial, material.scatterStrengthMap, (threeTexture) => {
+								threeTexture.updateMatrix ();
+								threeMaterial.userData.scatterStrengthMap = threeTexture;
+								if (threeMaterial.userData.scatterUniforms) {
+									threeMaterial.userData.scatterUniforms.uSwzScatterStrengthMap.value = threeTexture;
+									threeMaterial.userData.scatterUniforms.uSwzHasScatterStrengthMap.value = 1.0;
+									threeMaterial.userData.scatterUniforms.uSwzScatterStrengthUvTransform.value.copy (threeTexture.matrix);
+								}
+							});
+							this.LoadFaceTexture (threeMaterial, material.scatterColorMap, (threeTexture) => {
+								threeTexture.updateMatrix ();
+								threeMaterial.userData.scatterColorMap = threeTexture;
+								if (threeMaterial.userData.scatterUniforms) {
+									threeMaterial.userData.scatterUniforms.uSwzScatterColorMap.value = threeTexture;
+									threeMaterial.userData.scatterUniforms.uSwzHasScatterColorMap.value = 1.0;
+									threeMaterial.userData.scatterUniforms.uSwzScatterColorUvTransform.value.copy (threeTexture.matrix);
+								}
+							});
+						} else {
+							threeMaterial.userData.scatterColor = scColor;
+							threeMaterial.userData.scatterAnisotropy = material.scatterAnisotropy;
+						}
+					}
+
+					if (material.diffuseTransmission > 0.0 || material.diffuseTransmissionMap !== null) {
+						let dtColor = ConvertColorToThreeColor (material.diffuseTransmissionColor);
+						ApplyDiffuseTransmissionShader (threeMaterial, material.diffuseTransmission, dtColor);
+						this.LoadFaceTexture (threeMaterial, material.diffuseTransmissionMap, (threeTexture) => {
+							threeTexture.updateMatrix ();
+							threeMaterial.userData.diffuseTransmissionMap = threeTexture;
+							if (threeMaterial.userData.diffuseTransmissionUniforms) {
+								threeMaterial.userData.diffuseTransmissionUniforms.uSwzDiffTransMap.value = threeTexture;
+								threeMaterial.userData.diffuseTransmissionUniforms.uSwzHasDiffTransMap.value = 1.0;
+								threeMaterial.userData.diffuseTransmissionUniforms.uSwzDiffTransUvTransform.value = threeTexture.matrix;
+							}
+						});
+						this.LoadFaceTexture (threeMaterial, material.diffuseTransmissionColorMap, (threeTexture) => {
+							threeTexture.updateMatrix ();
+							threeMaterial.userData.diffuseTransmissionColorMap = threeTexture;
+							if (threeMaterial.userData.diffuseTransmissionUniforms) {
+								threeMaterial.userData.diffuseTransmissionUniforms.uSwzDiffTransColorMap.value = threeTexture;
+								threeMaterial.userData.diffuseTransmissionUniforms.uSwzHasDiffTransColorMap.value = 1.0;
+								threeMaterial.userData.diffuseTransmissionUniforms.uSwzDiffTransColorUvTransform.value = threeTexture.matrix;
+							}
+						});
+					}
+
 					this.LoadFaceTexture (threeMaterial, material.clearcoatMap, (threeTexture) => {
 						threeMaterial.clearcoatMap = threeTexture;
 					});
@@ -468,6 +1156,30 @@ export class ThreeMaterialHandler
 					});
 					this.LoadFaceTexture (threeMaterial, material.transmissionMap, (threeTexture) => {
 						threeMaterial.transmissionMap = threeTexture;
+					});
+					this.LoadFaceTexture (threeMaterial, material.thicknessMap, (threeTexture) => {
+						threeMaterial.thicknessMap = threeTexture;
+					});
+					this.LoadFaceTexture (threeMaterial, material.specularIntensityMap, (threeTexture) => {
+						threeMaterial.specularIntensityMap = threeTexture;
+					});
+					this.LoadFaceTexture (threeMaterial, material.specularColorMap, (threeTexture) => {
+						threeMaterial.specularColorMap = threeTexture;
+					});
+					this.LoadFaceTexture (threeMaterial, material.sheenColorMap, (threeTexture) => {
+						threeMaterial.sheenColorMap = threeTexture;
+					});
+					this.LoadFaceTexture (threeMaterial, material.sheenRoughnessMap, (threeTexture) => {
+						threeMaterial.sheenRoughnessMap = threeTexture;
+					});
+					this.LoadFaceTexture (threeMaterial, material.iridescenceMap, (threeTexture) => {
+						threeMaterial.iridescenceMap = threeTexture;
+					});
+					this.LoadFaceTexture (threeMaterial, material.iridescenceThicknessMap, (threeTexture) => {
+						threeMaterial.iridescenceThicknessMap = threeTexture;
+					});
+					this.LoadFaceTexture (threeMaterial, material.anisotropyMap, (threeTexture) => {
+						threeMaterial.anisotropyMap = threeTexture;
 					});
 				}
 			}
@@ -491,6 +1203,9 @@ export class ThreeMaterialHandler
 		if (!material.unlit) {
 			let emissiveColor = ConvertColorToThreeColor (material.emissive);
 			threeMaterial.emissive = emissiveColor;
+			if ('emissiveIntensity' in threeMaterial) {
+				threeMaterial.emissiveIntensity = material.emissiveIntensity ?? 1.0;
+			}
 
 			this.LoadFaceTexture (threeMaterial, material.bumpMap, (threeTexture) => {
 				threeMaterial.bumpMap = threeTexture;
@@ -524,7 +1239,9 @@ export class ThreeMaterialHandler
 		let baseColor = ConvertColorToThreeColor (material.color);
 		let materialParams = {
 			color : baseColor,
-			opacity : material.opacity
+			vertexColors : Boolean (material.vertexColors),
+			opacity : material.opacity,
+			transparent : Boolean (material.transparent)
 		};
 
 		if (this.conversionParams.forceMediumpForMaterials) {
@@ -540,35 +1257,67 @@ export class ThreeMaterialHandler
 		return threeMaterial;
 	}
 
+	CreateThreePointMaterial (materialIndex)
+	{
+		let material = this.model.GetMaterial (materialIndex);
+		let baseColor = ConvertColorToThreeColor (material.color);
+		let materialParams = {
+			color : baseColor,
+			vertexColors : Boolean (material.vertexColors),
+			opacity : material.opacity,
+			transparent : Boolean (material.transparent),
+			size : 3.0,
+			sizeAttenuation : false
+		};
+
+		if (this.conversionParams.forceMediumpForMaterials) {
+			materialParams.precision = 'mediump';
+		}
+
+		let threeMaterial = new THREE.PointsMaterial (materialParams);
+		if (material.source !== MaterialSource.Model) {
+			threeMaterial.userData.source = material.source;
+			this.conversionOutput.defaultMaterials.push (threeMaterial);
+		}
+
+		return threeMaterial;
+	}
+
 	LoadFaceTexture (threeMaterial, texture, onTextureLoaded)
 	{
-		function ToThreeWrapping (wrapMode)
-		{
-			if (wrapMode === 33071) {
-				return THREE.ClampToEdgeWrapping;
-			} else if (wrapMode === 33648) {
-				return THREE.MirroredRepeatWrapping;
-			}
-			return THREE.RepeatWrapping;
-		}
-
-		function SetTextureParameters (texture, threeTexture)
-		{
-			threeTexture.wrapS = ToThreeWrapping (texture.wrapS);
-			threeTexture.wrapT = ToThreeWrapping (texture.wrapT);
-			threeTexture.channel = texture.texCoord || 0;
-			threeTexture.rotation = texture.rotation;
-			threeTexture.offset.x = texture.offset.x;
-			threeTexture.offset.y = texture.offset.y;
-			threeTexture.repeat.x = texture.scale.x;
-			threeTexture.repeat.y = texture.scale.y;
-		}
-
 		if (texture === null || !texture.IsValid ()) {
 			return;
 		}
 		this.stateHandler.OnTextureNeeded ();
+
+		if (texture.mimeType === 'image/ktx2') {
+			let ktx2Loader = GetKtx2Loader ();
+			if (ktx2Loader !== null) {
+				ktx2Loader.parse (
+					texture.buffer,
+					(threeTexture) => {
+						threeTexture.flipY = texture.flipY !== false;
+						SetTextureParameters (texture, threeTexture);
+						threeTexture.needsUpdate = true;
+						threeMaterial.needsUpdate = true;
+						onTextureLoaded (threeTexture);
+						this.stateHandler.OnTextureLoaded ();
+					},
+					() => {
+						this.stateHandler.OnTextureLoaded ();
+					}
+				);
+			} else {
+				this.stateHandler.OnTextureLoaded ();
+			}
+			return;
+		}
+
 		const loadWithFallbackLoader = () => {
+			if (typeof document === 'undefined') {
+				this.stateHandler.OnTextureLoaded ();
+				return;
+			}
 			let loader = new THREE.TextureLoader ();
 			let textureObjectUrl = null;
 			if (texture.mimeType !== null) {
@@ -616,21 +1365,9 @@ export class ThreeMaterialHandler
 
 	LoadSpecGlossTextures (threeMaterial, specGlossParams)
 	{
-		const toThreeWrapping = (wrapMode) => {
-			if (wrapMode === 33071) return THREE.ClampToEdgeWrapping;
-			if (wrapMode === 33648) return THREE.MirroredRepeatWrapping;
-			return THREE.RepeatWrapping;
-		};
 		const applyTexParams = (srcTex, dstTex) => {
 			if (!srcTex) return;
-			dstTex.wrapS = toThreeWrapping (srcTex.wrapS);
-			dstTex.wrapT = toThreeWrapping (srcTex.wrapT);
-			dstTex.channel = srcTex.texCoord || 0;
-			dstTex.rotation = srcTex.rotation;
-			dstTex.offset.x = srcTex.offset.x;
-			dstTex.offset.y = srcTex.offset.y;
-			dstTex.repeat.x = srcTex.scale.x;
-			dstTex.repeat.y = srcTex.scale.y;
+			SetTextureParameters (srcTex, dstTex);
 		};
 		const decodeBitmap = async (tex) => {
 			if (!tex || !tex.IsValid ()) return null;
@@ -764,18 +1501,23 @@ export class ThreeMeshMaterialHandler
 			this.itemVertexCount = 3;
 		} else if (geometryType === MaterialGeometryType.Line) {
 			this.itemVertexCount = 2;
+		} else if (geometryType === MaterialGeometryType.Point) {
+			this.itemVertexCount = 1;
 		}
 
 		this.meshThreeMaterials = [];
 		this.meshOriginalMaterials = [];
+		this.meshVariantMaterials = [];
 
 		this.groupStart = null;
-		this.previousMaterialIndex = null;
+		this.previousKey = null;
 	}
 
-	ProcessItem (itemIndex, materialIndex)
+	ProcessItem (itemIndex, materialIndex, variantMaterials = null)
 	{
-		if (this.previousMaterialIndex !== materialIndex) {
+		let variantKey = variantMaterials !== null ? JSON.stringify (variantMaterials) : '';
+		let key = materialIndex + '|' + variantKey;
+		if (this.previousKey !== key) {
 			if (this.groupStart !== null) {
 				this.AddGroup (this.groupStart, itemIndex - 1);
 			}
@@ -784,14 +1526,17 @@ export class ThreeMeshMaterialHandler
 			let threeMaterial = this.materialHandler.GetThreeMaterial (materialIndex, this.geometryType, this.hasTangents);
 			this.meshThreeMaterials.push (threeMaterial);
 			this.meshOriginalMaterials.push (materialIndex);
+			this.meshVariantMaterials.push (variantMaterials);
 
-			this.previousMaterialIndex = materialIndex;
+			this.previousKey = key;
 		}
 	}
 
 	Finalize (itemCount)
 	{
-		this.AddGroup (this.groupStart, itemCount - 1);
+		if (this.groupStart !== null && itemCount > 0) {
+			this.AddGroup (this.groupStart, itemCount - 1);
+		}
 	}
 
 	AddGroup (start, end)
@@ -819,10 +1564,13 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 
 		let vertices = [];
 		let vertexColors = [];
+		let useColorAlpha = mesh.HasVertexColorAlpha ();
 		let normals = [];
 		let tangents = [];
 		let uvs = [];
 		let uvs1 = [];
+		let uvs2 = [];
+		let uvs3 = [];
 
 		let isSkinned = Boolean (meshInstance.node.GetSkin () !== null && mesh.HasSkinData ());
 		let srcSkinIndices = isSkinned ? mesh.GetSkinIndices () : null;
@@ -859,6 +1607,8 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 
 		let meshHasUVs = (mesh.TextureUVCount () > 0);
 		let meshHasUV1s = (mesh.TextureUV1Count () > 0);
+		let meshHasUV2s = (mesh.TextureUV2Count () > 0);
+		let meshHasUV3s = (mesh.TextureUV3Count () > 0);
 		let processedTriangleCount = 0;
 		for (let triangleIndex of subsetIndices) {
 			let triangle = mesh.GetTriangle (triangleIndex);
@@ -872,17 +1622,36 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 				let vc0 = ConvertColorToThreeColor (mesh.GetVertexColor (triangle.c0));
 				let vc1 = ConvertColorToThreeColor (mesh.GetVertexColor (triangle.c1));
 				let vc2 = ConvertColorToThreeColor (mesh.GetVertexColor (triangle.c2));
-				vertexColors.push (
-					vc0.r, vc0.g, vc0.b,
-					vc1.r, vc1.g, vc1.b,
-					vc2.r, vc2.g, vc2.b
-				);
+				if (useColorAlpha) {
+					let a0 = mesh.GetVertexColorAlpha (triangle.c0);
+					let a1 = mesh.GetVertexColorAlpha (triangle.c1);
+					let a2 = mesh.GetVertexColorAlpha (triangle.c2);
+					vertexColors.push (
+						vc0.r, vc0.g, vc0.b, a0,
+						vc1.r, vc1.g, vc1.b, a1,
+						vc2.r, vc2.g, vc2.b, a2
+					);
+				} else {
+					vertexColors.push (
+						vc0.r, vc0.g, vc0.b,
+						vc1.r, vc1.g, vc1.b,
+						vc2.r, vc2.g, vc2.b
+					);
+				}
 			} else if (subsetNeedsVertexColors) {
-				vertexColors.push (
-					1.0, 1.0, 1.0,
-					1.0, 1.0, 1.0,
-					1.0, 1.0, 1.0
-				);
+				if (useColorAlpha) {
+					vertexColors.push (
+						1.0, 1.0, 1.0, 1.0,
+						1.0, 1.0, 1.0, 1.0,
+						1.0, 1.0, 1.0, 1.0
+					);
+				} else {
+					vertexColors.push (
+						1.0, 1.0, 1.0,
+						1.0, 1.0, 1.0,
+						1.0, 1.0, 1.0
+					);
+				}
 			}
 
 			let n0 = mesh.GetNormal (triangle.n0);
@@ -923,6 +1692,24 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 				uvs1.push (u10.x, u10.y, u11.x, u11.y, u12.x, u12.y);
 			} else if (meshHasUV1s) {
 				uvs1.push (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+			}
+
+			if (triangle.HasTextureUV2s ()) {
+				let u20 = mesh.GetTextureUV2 (triangle.u20);
+				let u21 = mesh.GetTextureUV2 (triangle.u21);
+				let u22 = mesh.GetTextureUV2 (triangle.u22);
+				uvs2.push (u20.x, u20.y, u21.x, u21.y, u22.x, u22.y);
+			} else if (meshHasUV2s) {
+				uvs2.push (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+			}
+
+			if (triangle.HasTextureUV3s ()) {
+				let u30 = mesh.GetTextureUV3 (triangle.u30);
+				let u31 = mesh.GetTextureUV3 (triangle.u31);
+				let u32 = mesh.GetTextureUV3 (triangle.u32);
+				uvs3.push (u30.x, u30.y, u31.x, u31.y, u32.x, u32.y);
+			} else if (meshHasUV3s) {
+				uvs3.push (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
 			}
 
 			if (isSkinned) {
@@ -984,14 +1771,14 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 				}
 			}
 
-			meshMaterialHandler.ProcessItem (processedTriangleCount, triangle.mat);
+			meshMaterialHandler.ProcessItem (processedTriangleCount, triangle.mat, triangle.variantMaterials);
 			processedTriangleCount += 1;
 		}
 		meshMaterialHandler.Finalize (processedTriangleCount);
 
 		threeGeometry.setAttribute ('position', new THREE.Float32BufferAttribute (vertices, 3));
 		if (vertexColors.length !== 0) {
-			threeGeometry.setAttribute ('color', new THREE.Float32BufferAttribute (vertexColors, 3));
+			threeGeometry.setAttribute ('color', new THREE.Float32BufferAttribute (vertexColors, useColorAlpha ? 4 : 3));
 		}
 		threeGeometry.setAttribute ('normal', new THREE.Float32BufferAttribute (normals, 3));
 		if (tangents.length !== 0) {
@@ -1002,6 +1789,12 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		}
 		if (uvs1.length !== 0) {
 			threeGeometry.setAttribute ('uv1', new THREE.Float32BufferAttribute (uvs1, 2));
+		}
+		if (uvs2.length !== 0) {
+			threeGeometry.setAttribute ('uv2', new THREE.Float32BufferAttribute (uvs2, 2));
+		}
+		if (uvs3.length !== 0) {
+			threeGeometry.setAttribute ('uv3', new THREE.Float32BufferAttribute (uvs3, 2));
 		}
 		if (isSkinned) {
 			threeGeometry.setAttribute ('skinIndex', new THREE.Uint16BufferAttribute (skinIndices, 4));
@@ -1033,10 +1826,15 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		if (isSkinned) {
 			threeMesh.frustumCulled = false;
 		}
+		let hasVariants = meshMaterialHandler.meshVariantMaterials.some ((v) => v !== null);
 		threeMesh.userData = {
 			originalMeshInstance : meshInstance,
 			originalMaterials : meshMaterialHandler.meshOriginalMaterials,
-			threeMaterials : null
+			threeMaterials : null,
+			defaultThreeMaterials : meshMaterialHandler.meshThreeMaterials.slice (),
+			variantMaterialGroups : hasVariants ? meshMaterialHandler.meshVariantMaterials : null,
+			geometryType : MaterialGeometryType.Face,
+			hasTangents : subsetHasTangents
 		};
 
 		return threeMesh;
@@ -1071,7 +1869,6 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		if (opaqueMesh !== null) {
 			resultMeshes.push (opaqueMesh);
 		}
-		// 将不同半透明材质拆分为独立 THREE.Mesh，交由 Three.js 渲染队列按每帧相机空间包围球中心自动由远及近排序
 		for (let subset of translucentByMat.values ()) {
 			let transMesh = BuildThreeTriangleMeshFromSubset (meshInstance, subset, materialHandler);
 			if (transMesh !== null) {
@@ -1103,35 +1900,112 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		let meshMaterialHandler = new ThreeMeshMaterialHandler (threeGeometry, MaterialGeometryType.Line, materialHandler);
 
 		let vertices = [];
+		let colors = [];
+		let hasAnyVertexColors = false;
+		for (let i of lineIndices) {
+			if (mesh.GetLine (i).HasVertexColors ()) {
+				hasAnyVertexColors = true;
+				break;
+			}
+		}
+
 		let segmentCount = 0;
 		for (let i = 0; i < lineIndices.length; i++) {
 			let line = mesh.GetLine (lineIndices[i]);
 			let lineVertices = line.GetVertices ();
-			for (let i = 0; i < lineVertices.length; i++) {
-				let vertexIndex = lineVertices[i];
-				let vertex = mesh.GetVertex (vertexIndex);
+			let lineColors = line.HasVertexColors () ? line.GetVertexColors () : null;
+			for (let j = 0; j < lineVertices.length; j++) {
+				let vertex = mesh.GetVertex (lineVertices[j]);
+				let pushColor = () => {
+					if (!hasAnyVertexColors) return;
+					if (lineColors !== null) {
+						let vc = ConvertColorToThreeColor (mesh.GetVertexColor (lineColors[j]));
+						colors.push (vc.r, vc.g, vc.b);
+					} else {
+						colors.push (1.0, 1.0, 1.0);
+					}
+				};
 				vertices.push (vertex.x, vertex.y, vertex.z);
-				if (i > 0 && i < lineVertices.length - 1) {
+				pushColor ();
+				if (j > 0 && j < lineVertices.length - 1) {
 					vertices.push (vertex.x, vertex.y, vertex.z);
+					pushColor ();
 				}
 			}
-			meshMaterialHandler.ProcessItem (segmentCount, line.mat);
+			meshMaterialHandler.ProcessItem (segmentCount, line.mat, line.variantMaterials);
 			segmentCount += line.SegmentCount ();
 		}
 		meshMaterialHandler.Finalize (segmentCount);
 
 		threeGeometry.setAttribute ('position', new THREE.Float32BufferAttribute (vertices, 3));
+		if (colors.length > 0) {
+			threeGeometry.setAttribute ('color', new THREE.Float32BufferAttribute (colors, 3));
+		}
 
+		let hasVariants = meshMaterialHandler.meshVariantMaterials.some ((v) => v !== null);
 		let threeLine = new THREE.LineSegments (threeGeometry, meshMaterialHandler.meshThreeMaterials);
 		threeLine.userData = {
 			originalMeshInstance : meshInstance,
 			originalMaterials : meshMaterialHandler.meshOriginalMaterials,
-			threeMaterials : null
+			threeMaterials : null,
+			defaultThreeMaterials : meshMaterialHandler.meshThreeMaterials.slice (),
+			variantMaterialGroups : hasVariants ? meshMaterialHandler.meshVariantMaterials : null,
+			geometryType : MaterialGeometryType.Line,
+			hasTangents : false
 		};
 		return threeLine;
 	}
 
-	function ConvertMesh (threeRootNode, threeObject, meshInstance, materialHandler, pendingSkinnedMeshes, nodeIdToMorphMeshes)
+	function CreateThreePointMeshes (meshInstance, materialHandler)
+	{
+		let mesh = meshInstance.mesh;
+		let psCount = mesh.PointSetCount ();
+		if (psCount === 0) {
+			return [];
+		}
+
+		let results = [];
+		for (let i = 0; i < psCount; i++) {
+			let ps = mesh.GetPointSet (i);
+			if (!ps || ps.vertices.length === 0) {
+				continue;
+			}
+			let threeGeometry = new THREE.BufferGeometry ();
+			let vertices = [];
+			let colors = [];
+			let hasColors = (ps.colors !== null && ps.colors.length === ps.vertices.length);
+			for (let j = 0; j < ps.vertices.length; j++) {
+				let v = mesh.GetVertex (ps.vertices[j]);
+				vertices.push (v.x, v.y, v.z);
+				if (hasColors) {
+					let c = ConvertColorToThreeColor (mesh.GetVertexColor (ps.colors[j]));
+					colors.push (c.r, c.g, c.b);
+				}
+			}
+			threeGeometry.setAttribute ('position', new THREE.Float32BufferAttribute (vertices, 3));
+			if (colors.length > 0) {
+				threeGeometry.setAttribute ('color', new THREE.Float32BufferAttribute (colors, 3));
+			}
+			threeGeometry.computeBoundingSphere ();
+
+			let threeMat = materialHandler.GetThreeMaterial (ps.mat, MaterialGeometryType.Point, false);
+			let threePoints = new THREE.Points (threeGeometry, threeMat);
+			threePoints.name = mesh.GetName ();
+			threePoints.userData = {
+				originalMeshInstance : meshInstance,
+				originalMaterials : [ps.mat],
+				threeMaterials : null,
+				defaultThreeMaterials : [threeMat],
+				variantMaterialGroups : ps.variantMaterials ? [ps.variantMaterials] : null,
+				geometryType : MaterialGeometryType.Point,
+				hasTangents : false
+			};
+			results.push (threePoints);
+		}
+		return results;
+	}
+
+	function ConvertMesh (threeRootNode, threeObject, meshInstance, materialHandler, pendingSkinnedMeshes, nodeIdToMorphMeshes, variantTargets)
 	{
 		if (IsEmptyMesh (meshInstance.mesh)) {
 			return;
@@ -1158,11 +2032,25 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 				}
 				nodeIdToMorphMeshes.get (nodeId).push (triangleMesh);
 			}
+			if (triangleMesh.userData.variantMaterialGroups !== null) {
+				variantTargets.push (triangleMesh);
+			}
 		}
 
 		let lineMesh = CreateThreeLineMesh (meshInstance, materialHandler);
 		if (lineMesh !== null) {
 			threeObject.add (lineMesh);
+			if (lineMesh.userData.variantMaterialGroups !== null) {
+				variantTargets.push (lineMesh);
+			}
+		}
+
+		let pointMeshes = CreateThreePointMeshes (meshInstance, materialHandler);
+		for (let pm of pointMeshes) {
+			threeObject.add (pm);
+			if (pm.userData.variantMaterialGroups !== null) {
+				variantTargets.push (pm);
+			}
 		}
 	}
 
@@ -1201,28 +2089,81 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		}
 	}
 
+	function CreateMaterialVariantController (model, variantTargets, materialHandler)
+	{
+		let variants = model.GetMaterialVariants ();
+		if (!Array.isArray (variants) || variants.length === 0) {
+			return null;
+		}
+		let activeVariant = -1;
+		return {
+			getVariants : () => variants.map ((v) => ({ index : v.index, name : v.name })),
+			getActiveVariant : () => activeVariant,
+			setVariant : (variantIndex) => {
+				activeVariant = (variantIndex === null || variantIndex === undefined || variantIndex < 0 || variantIndex >= variants.length)
+					? -1
+					: variantIndex;
+				for (let obj of variantTargets) {
+					let groups = obj.userData.variantMaterialGroups;
+					let defaults = obj.userData.defaultThreeMaterials;
+					let origMats = obj.userData.originalMaterials;
+					let geomType = obj.userData.geometryType;
+					let hasTan = obj.userData.hasTangents;
+					let nextMats = defaults.map ((defMat, gIdx) => {
+						if (activeVariant === -1) {
+							return defMat;
+						}
+						let vMap = groups[gIdx];
+						if (vMap && vMap[activeVariant] !== undefined) {
+							return materialHandler.GetThreeMaterial (vMap[activeVariant], geomType, hasTan);
+						}
+						return materialHandler.GetThreeMaterial (origMats[gIdx], geomType, hasTan);
+					});
+					obj.material = Array.isArray (obj.material) ? nextMats : nextMats[0];
+				}
+				return activeVariant;
+			}
+		};
+	}
+
 	function ConvertNodeHierarchy (threeRootNode, model, materialHandler, stateHandler)
 	{
 		let nodeTree = new ThreeNodeTree (model, threeRootNode);
 		let threeNodeItems = nodeTree.GetNodeItems ();
 		let pendingSkinnedMeshes = [];
 		let nodeIdToMorphMeshes = new Map ();
+		let variantTargets = [];
 
 		RunTasksBatch (threeNodeItems.length, 100, {
 			runTask : (firstMeshInstanceIndex, lastMeshInstanceIndex, onReady) => {
 				for (let meshInstanceIndex = firstMeshInstanceIndex; meshInstanceIndex <= lastMeshInstanceIndex; meshInstanceIndex++) {
 					let nodeItem = threeNodeItems[meshInstanceIndex];
-					ConvertMesh (threeRootNode, nodeItem.threeNode, nodeItem.meshInstance, materialHandler, pendingSkinnedMeshes, nodeIdToMorphMeshes);
+					ConvertMesh (threeRootNode, nodeItem.threeNode, nodeItem.meshInstance, materialHandler, pendingSkinnedMeshes, nodeIdToMorphMeshes, variantTargets);
 				}
 				onReady ();
 			},
 			onReady : () => {
 				BindSkinnedMeshes (threeRootNode, nodeTree, pendingSkinnedMeshes);
-				let convertedAnimations = ConvertModelAnimationsToThreeClips (model, nodeTree, nodeIdToMorphMeshes);
+				NormalizePunctualLightExposure (threeRootNode, nodeTree.lightIndexToThreeLights);
+				let convertedAnimations = ConvertModelAnimationsToThreeClips (model, nodeTree, nodeIdToMorphMeshes, materialHandler);
 				if (convertedAnimations.clips.length > 0) {
 					threeRootNode.userData.animations = convertedAnimations.clips;
 					threeRootNode.userData.animationRestTransforms = convertedAnimations.restTransforms;
 					threeRootNode.userData.animationRestMorphMeshes = convertedAnimations.restMorphMeshes;
+					if (convertedAnimations.pointerDriver !== null) {
+						threeRootNode.userData.animationPointerDriver = convertedAnimations.pointerDriver;
+					}
+				}
+				if (nodeTree.gltfCameras.length > 0) {
+					threeRootNode.userData.gltfCameras = nodeTree.gltfCameras;
+				}
+				if (nodeTree.lightIndexToThreeLights.size > 0) {
+					threeRootNode.userData.hasPunctualLights = true;
+					threeRootNode.userData.lightIndexToThreeLights = nodeTree.lightIndexToThreeLights;
+				}
+				let variantController = CreateMaterialVariantController (model, variantTargets, materialHandler);
+				if (variantController !== null) {
+					threeRootNode.userData.materialVariantController = variantController;
 				}
 				stateHandler.OnModelLoaded (threeRootNode);
 			}

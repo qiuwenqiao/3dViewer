@@ -25,6 +25,10 @@ export class Node
         this.trs = null;
         this.isJoint = false;
         this.skin = null;
+        this.visible = true;
+        this.lightIndex = null;
+        this.cameraIndex = null;
+        this.keepInHierarchy = false;
 
         this.childNodes = [];
         this.meshIndices = [];
@@ -121,6 +125,46 @@ export class Node
     SetSkin (skin)
     {
         this.skin = skin;
+    }
+
+    IsVisible ()
+    {
+        return this.visible;
+    }
+
+    SetVisible (visible)
+    {
+        this.visible = Boolean (visible);
+    }
+
+    GetLightIndex ()
+    {
+        return this.lightIndex;
+    }
+
+    SetLightIndex (lightIndex)
+    {
+        this.lightIndex = lightIndex;
+    }
+
+    GetCameraIndex ()
+    {
+        return this.cameraIndex;
+    }
+
+    SetCameraIndex (cameraIndex)
+    {
+        this.cameraIndex = cameraIndex;
+    }
+
+    SetKeepInHierarchy (keep)
+    {
+        this.keepInHierarchy = Boolean (keep);
+    }
+
+    IsFunctional ()
+    {
+        return this.isJoint || this.lightIndex !== null || this.cameraIndex !== null || this.keepInHierarchy;
     }
 
     AddChildNode (node)

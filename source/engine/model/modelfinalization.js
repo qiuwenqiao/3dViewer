@@ -45,6 +45,18 @@ class ModelFinalizer
                     materialHasVertexColors.set (triangle.mat, true);
                 }
             }
+            for (let lineIndex = 0; lineIndex < mesh.LineCount (); lineIndex++) {
+                let line = mesh.GetLine (lineIndex);
+                if (line.HasVertexColors () && line.mat !== null) {
+                    materialHasVertexColors.set (line.mat, true);
+                }
+            }
+            for (let psIndex = 0; psIndex < mesh.PointSetCount (); psIndex++) {
+                let ps = mesh.GetPointSet (psIndex);
+                if (ps.colors !== null && ps.colors.length > 0 && ps.mat !== null) {
+                    materialHasVertexColors.set (ps.mat, true);
+                }
+            }
         }
 
         for (let [materialIndex, hasVertexColors] of materialHasVertexColors) {
@@ -146,6 +158,13 @@ class ModelFinalizer
             }
         }
 
+        for (let i = 0; i < mesh.PointSetCount (); i++) {
+            let ps = mesh.GetPointSet (i);
+            if (ps.mat === null) {
+                ps.mat = this.GetDefaultMaterialIndex (model, MaterialSource.DefaultLine);
+            }
+        }
+
         for (let i = 0; i < mesh.TriangleCount (); i++) {
             let triangle = mesh.GetTriangle (i);
             this.FinalizeTriangle (mesh, triangle, meshStatus);
@@ -185,7 +204,7 @@ class ModelFinalizer
 
         let emptyNodes = [];
         rootNode.EnumerateChildren ((node) => {
-            if (node.IsEmpty () && !node.IsJoint ()) {
+            if (node.IsEmpty () && !node.IsFunctional ()) {
                 emptyNodes.push (node);
             }
         });
@@ -197,7 +216,7 @@ class ModelFinalizer
                 continue;
             }
             parentNode.RemoveChildNode (node);
-            if (parentNode.IsEmpty () && !parentNode.IsJoint ()) {
+            if (parentNode.IsEmpty () && !parentNode.IsFunctional ()) {
                 emptyNodes.push (parentNode);
             }
         }

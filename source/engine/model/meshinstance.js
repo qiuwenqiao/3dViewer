@@ -75,6 +75,16 @@ export class MeshInstance extends ModelObject3D
         return this.mesh.LineSegmentCount ();
     }
 
+    PointSetCount ()
+    {
+        return this.mesh.PointSetCount ();
+    }
+
+    PointCount ()
+    {
+        return this.mesh.PointCount ();
+    }
+
     TriangleCount ()
     {
         return this.mesh.TriangleCount ();

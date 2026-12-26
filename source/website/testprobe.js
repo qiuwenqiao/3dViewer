@@ -154,6 +154,36 @@ export function createViewerTestProbe(website) {
       viewer.ResetAnimationToRest();
     },
 
+    setActiveAnimation(index) {
+      const viewer = website.viewer;
+      if (!viewer) return;
+      viewer.SetActiveAnimation(index);
+    },
+
+    getMaterialVariants() {
+      const viewer = website.viewer;
+      if (!viewer) return [];
+      return viewer.GetMaterialVariants();
+    },
+
+    setMaterialVariant(index) {
+      const viewer = website.viewer;
+      if (!viewer) return -1;
+      return viewer.SetActiveMaterialVariant(index);
+    },
+
+    getGltfCameras() {
+      const viewer = website.viewer;
+      if (!viewer) return [];
+      return viewer.GetGltfCameras();
+    },
+
+    applyGltfCamera(index) {
+      const viewer = website.viewer;
+      if (!viewer) return false;
+      return viewer.ApplyGltfCamera(index);
+    },
+
     setOrthographicView(spec) {
       const {
         center,

@@ -24,8 +24,12 @@ import {
 import {ImporterThree3mf} from '../../source/engine/import/importerthree.js';
 import {ImporterFcstd} from '../../source/engine/import/importerfcstd.js';
 import {ImporterGltf, ConvertSpecGlossFactorsToMetalRough} from '../../source/engine/import/importergltf.js';
+import {ExporterGltf} from '../../source/engine/export/exportergltf.js';
+import {ExporterModel, ExporterSettings} from '../../source/engine/export/exportermodel.js';
+import {FileFormat} from '../../source/engine/io/fileutils.js';
+import {Line} from '../../source/engine/model/line.js';
 import {GetShadingTypeOfObject} from '../../source/engine/viewer/viewer.js';
-import {ShadingType} from '../../source/engine/threejs/threeutils.js';
+import {CreateHighlightMaterial, ShadingType} from '../../source/engine/threejs/threeutils.js';
 import {ImportSettings} from '../../source/engine/import/importer.js';
 
 test('Matrix 毫米缩放同时作用于网格顶点与装配平移分量', () => {
@@ -1191,4 +1195,777 @@ test('ImporterGltf 与 ConvertModelToThreeObject 解析并驱动形变目标权�
   const box = new THREE.Box3().setFromObject(threeObj, true);
   assert.ok(Math.abs(box.max.y - 3.0) < 1e-4, `期望 max.y=3.0，实测 ${box.max.y}`);
   assert.ok(Math.abs(box.max.x - 1.5) < 1e-4, `期望 max.x=1.5，实测 ${box.max.x}`);
+});
+
+test('ImporterGltf 完整支持 POINTS/LINES/LINE_LOOP/LINE_STRIP 拓扑、COLOR_0 VEC4、TEXCOORD_2/3、默认 PBR 材质、OPAQUE 忽略 alpha 及未知 GLB chunk', async () => {
+  const pos = new Float32Array([
+    0, 0, 0,
+    1, 0, 0,
+    0, 1, 0,
+  ]);
+  // VEC4 COLOR_0: alpha 分别为 0.25, 0.5, 0.75
+  const col4 = new Float32Array([
+    1, 0, 0, 0.25,
+    0, 1, 0, 0.5,
+    0, 0, 1, 0.75,
+  ]);
+  const uv0 = new Float32Array([0, 0, 1, 0, 0, 1]);
+  const uv2 = new Float32Array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6]);
+  const uv3 = new Float32Array([0.9, 0.8, 0.7, 0.6, 0.5, 0.4]);
+  const sparseIdx = new Uint16Array([1]);
+  const sparseVal = new Uint8Array([255, 0, 0, 255]); // normalized UNSIGNED_BYTE -> [1, 0, 0, 1]
+
+  const arrays = [pos, col4, uv0, uv2, uv3, sparseIdx, sparseVal];
+  const pad4 = n => (n + 3) & ~3;
+  let off = 0;
+  const offsets = [];
+  for (const a of arrays) {
+    offsets.push(off);
+    off += pad4(a.byteLength);
+  }
+  const bin = new Uint8Array(off);
+  arrays.forEach((a, i) => bin.set(new Uint8Array(a.buffer, a.byteOffset, a.byteLength), offsets[i]));
+
+  const gltf = {
+    asset: {version: '2.0', minVersion: '2.0'},
+    scenes: [{nodes: [0, 1, 2, 3, 4]}],
+    nodes: [
+      {name: 'TriDefaultMat', mesh: 0},
+      {name: 'PointsNode', mesh: 1},
+      {name: 'LinesNode', mesh: 2},
+      {name: 'LineLoopNode', mesh: 3},
+      {name: 'LineStripNode', mesh: 4},
+    ],
+    meshes: [
+      // 无 primitive.material 时使用默认 PBR 材质；同时携带 COLOR_0(VEC4), TEXCOORD_0/2/3
+      {primitives: [{mode: 4, attributes: {POSITION: 0, COLOR_0: 1, TEXCOORD_0: 2, TEXCOORD_2: 3, TEXCOORD_3: 4}}]},
+      {primitives: [{mode: 0, attributes: {POSITION: 0, COLOR_0: 5}, material: 0}]},
+      {primitives: [{mode: 1, attributes: {POSITION: 0, COLOR_0: 1}, material: 0}]},
+      {primitives: [{mode: 2, attributes: {POSITION: 0}, material: 0}]},
+      {primitives: [{mode: 3, attributes: {POSITION: 0}, material: 0}]},
+    ],
+    materials: [
+      // alphaMode=OPAQUE 时必须忽略 baseColorFactor[3]=0.2
+      {name: 'OpaqueWithLowAlpha', alphaMode: 'OPAQUE', pbrMetallicRoughness: {baseColorFactor: [1, 0.5, 0, 0.2]}},
+    ],
+    accessors: [
+      {bufferView: 0, componentType: 5126, count: 3, type: 'VEC3'},
+      {bufferView: 1, componentType: 5126, count: 3, type: 'VEC4'},
+      {bufferView: 2, componentType: 5126, count: 3, type: 'VEC2'},
+      {bufferView: 3, componentType: 5126, count: 3, type: 'VEC2'},
+      {bufferView: 4, componentType: 5126, count: 3, type: 'VEC2'},
+      // 稀疏 normalized UNSIGNED_BYTE VEC4，无基础 bufferView
+      {
+        componentType: 5121,
+        count: 3,
+        type: 'VEC4',
+        normalized: true,
+        sparse: {
+          count: 1,
+          indices: {bufferView: 5, componentType: 5123},
+          values: {bufferView: 6},
+        },
+      },
+    ],
+    bufferViews: arrays.map((a, i) => ({buffer: 0, byteOffset: offsets[i], byteLength: a.byteLength})),
+    buffers: [{byteLength: bin.byteLength}],
+  };
+
+  // 手动封装 GLB 并追加一个自定义未知 chunk（规范 §4.4.2 要求安全忽略）
+  const jsonBytes = new TextEncoder().encode(JSON.stringify(gltf));
+  const jsonPad = (4 - (jsonBytes.byteLength % 4)) % 4;
+  const binPad = (4 - (bin.byteLength % 4)) % 4;
+  const unknownChunkLen = 4;
+  const totalLen = 12 + 8 + jsonBytes.byteLength + jsonPad + 8 + bin.byteLength + binPad + 8 + unknownChunkLen;
+  const glb = new ArrayBuffer(totalLen);
+  const dv = new DataView(glb);
+  const u8 = new Uint8Array(glb);
+  let p = 0;
+  dv.setUint32(p, 0x46546C67, true); p += 4;
+  dv.setUint32(p, 2, true); p += 4;
+  dv.setUint32(p, totalLen, true); p += 4;
+  dv.setUint32(p, jsonBytes.byteLength + jsonPad, true); p += 4;
+  dv.setUint32(p, 0x4E4F534A, true); p += 4;
+  u8.set(jsonBytes, p); p += jsonBytes.byteLength;
+  for (let i = 0; i < jsonPad; i++) u8[p++] = 0x20;
+  dv.setUint32(p, bin.byteLength + binPad, true); p += 4;
+  dv.setUint32(p, 0x004E4942, true); p += 4;
+  u8.set(bin, p); p += bin.byteLength + binPad;
+  // 未知 chunk
+  dv.setUint32(p, unknownChunkLen, true); p += 4;
+  dv.setUint32(p, 0x54534554, true); p += 4; // 'TEST'
+  dv.setUint32(p, 0x12345678, true);
+
+  const importer = new ImporterGltf();
+  const model = await new Promise((resolve, reject) => {
+    importer.Import('full_core.glb', 'glb', glb, {
+      getDefaultMaterialColor: () => new RGBColor(200, 200, 200),
+      getDefaultLineMaterialColor: () => new RGBColor(0, 0, 0),
+      getFileBuffer: () => null,
+      getTextureBuffer: () => null,
+      onSuccess: () => resolve(importer.GetModel()),
+      onError: () => reject(new Error(importer.GetErrorMessage())),
+      onComplete: () => {},
+    });
+  });
+
+  // OPAQUE 材质忽略 alpha=0.2 -> opacity=1.0
+  const opaqueMat = model.GetMaterial(0);
+  assert.equal(opaqueMat.opacity, 1.0);
+  assert.equal(opaqueMat.transparent, false);
+
+  // 未指定材质的三角形自动分配默认 PBR 材质（metalness=1, roughness=1, doubleSided=false）
+  const defaultMat = model.GetMaterial(1);
+  assert.equal(defaultMat.type, MaterialType.Physical);
+  assert.equal(defaultMat.metalness, 1.0);
+  assert.equal(defaultMat.roughness, 1.0);
+  assert.equal(defaultMat.doubleSided, false);
+
+  // 验证 4 种图元模式与顶点属性
+  assert.equal(model.PointCount(), 3);
+  assert.equal(model.LineSegmentCount(), 1 + 3 + 2); // LINES(1) + LINE_LOOP(3) + LINE_STRIP(2)
+
+  // 验证稀疏 normalized UNSIGNED_BYTE 顶点色：索引 1 为纯红 (255,0,0)
+  const ptsMesh = model.GetMesh(1);
+  assert.equal(ptsMesh.GetVertexColor(1).r, 255);
+  assert.equal(ptsMesh.GetVertexColor(1).g, 0);
+
+  const threeObj = await new Promise(resolve => {
+    ConvertModelToThreeObject(model, new ModelToThreeConversionParams(), new ModelToThreeConversionOutput(), {
+      onTextureLoaded: () => {},
+      onModelLoaded: obj => resolve(obj),
+    });
+  });
+
+  let triMesh = null, pointsObj = null, lineCount = 0;
+  threeObj.traverse(o => {
+    if (o.isMesh) triMesh = o;
+    if (o.isPoints) pointsObj = o;
+    if (o.isLineSegments) lineCount++;
+  });
+  assert.ok(triMesh !== null);
+  assert.equal(triMesh.geometry.attributes.color.itemSize, 4, 'COLOR_0 VEC4 应生成 4 分量 color attribute');
+  assert.ok(Math.abs(triMesh.geometry.attributes.color.array[3] - 0.25) < 1e-5);
+  assert.ok(triMesh.geometry.attributes.uv2 !== undefined, '应生成 uv2 (TEXCOORD_2)');
+  assert.ok(triMesh.geometry.attributes.uv3 !== undefined, '应生成 uv3 (TEXCOORD_3)');
+  assert.ok(pointsObj !== null, 'POINTS 图元应生成 THREE.Points');
+  assert.equal(pointsObj.geometry.attributes.position.count, 3);
+  assert.equal(lineCount, 3, 'LINES / LINE_LOOP / LINE_STRIP 均应生成 THREE.LineSegments');
+
+  // CreateHighlightMaterial 对 MeshPhysicalMaterial / MeshBasicMaterial / PointsMaterial 均不返回 null
+  assert.ok(CreateHighlightMaterial(new THREE.MeshPhysicalMaterial(), new RGBColor(255, 0, 0), false) !== null);
+  assert.ok(CreateHighlightMaterial(new THREE.MeshBasicMaterial(), new RGBColor(255, 0, 0), false) !== null);
+  assert.ok(CreateHighlightMaterial(new THREE.PointsMaterial(), new RGBColor(255, 0, 0), false) !== null);
+});
+
+test('ImporterGltf 与 ConvertModelToThreeObject 完整解析并映射全部 Khronos 材质扩展、灯光、相机、可见性、变体、XMP 与指针动画', async () => {
+  const pos = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+  const times = new Float32Array([0, 1]);
+  const colorVals = new Float32Array([1, 0, 0, 1, 0, 1, 0, 1]);
+  const visVals = new Float32Array([0, 1]);
+  const intensityVals = new Float32Array([2, 10]);
+
+  const arrays = [pos, times, colorVals, visVals, intensityVals];
+  let off = 0;
+  const offsets = [];
+  for (const a of arrays) {
+    offsets.push(off);
+    off += a.byteLength;
+  }
+  const bin = new Uint8Array(off);
+  arrays.forEach((a, i) => bin.set(new Uint8Array(a.buffer, a.byteOffset, a.byteLength), offsets[i]));
+
+  const gltf = {
+    asset: {version: '2.0', extensions: {KHR_xmp_json_ld: {packet: 0}}},
+    extensionsUsed: [
+      'KHR_materials_volume', 'KHR_materials_specular', 'KHR_materials_sheen',
+      'KHR_materials_iridescence', 'KHR_materials_anisotropy', 'KHR_materials_dispersion',
+      'KHR_materials_emissive_strength', 'KHR_materials_diffuse_transmission', 'KHR_materials_scatter',
+      'KHR_lights_punctual', 'KHR_node_visibility', 'KHR_materials_variants',
+      'KHR_animation_pointer', 'KHR_xmp_json_ld',
+    ],
+    extensionsRequired: [
+      'KHR_materials_volume', 'KHR_materials_specular', 'KHR_materials_iridescence',
+      'KHR_materials_emissive_strength', 'KHR_lights_punctual', 'KHR_node_visibility',
+    ],
+    extensions: {
+      KHR_xmp_json_ld: {
+        packets: [{'dc:title': {'@value': 'SpecTestAsset'}, 'dc:creator': {'@list': ['Khronos']}}],
+      },
+      KHR_lights_punctual: {
+        lights: [
+          {name: 'Sun', type: 'directional', color: [1, 0.9, 0.8], intensity: 3.5},
+          {name: 'Spot', type: 'spot', color: [1, 1, 1], intensity: 50, range: 20, spot: {innerConeAngle: 0.2, outerConeAngle: 0.6}},
+        ],
+      },
+      KHR_materials_variants: {
+        variants: [{name: 'Ruby'}, {name: 'Emerald'}],
+      },
+    },
+    cameras: [
+      {name: 'MainCam', type: 'perspective', perspective: {yfov: Math.PI / 3, znear: 0.1, zfar: 500}},
+    ],
+    scenes: [{nodes: [0, 1, 2, 3]}],
+    nodes: [
+      {name: 'MeshNode', mesh: 0, extensions: {KHR_node_visibility: {visible: false}}},
+      {name: 'SunNode', extensions: {KHR_lights_punctual: {light: 0}}},
+      {name: 'SpotNode', extensions: {KHR_lights_punctual: {light: 1}}, translation: [0, 5, 0]},
+      {name: 'CamNode', camera: 0, translation: [0, 0, 5]},
+    ],
+    meshes: [
+      {
+        primitives: [
+          {
+            attributes: {POSITION: 0},
+            material: 0,
+            extensions: {
+              KHR_materials_variants: {
+                mappings: [
+                  {material: 1, variants: [0]},
+                  {material: 2, variants: [1]},
+                ],
+              },
+            },
+          },
+        ],
+      },
+    ],
+    materials: [
+      {
+        name: 'FullPhysical',
+        pbrMetallicRoughness: {baseColorFactor: [1, 0, 0, 1], metallicFactor: 0.1, roughnessFactor: 0.2},
+        emissiveFactor: [0.5, 0.5, 0.5],
+        extensions: {
+          KHR_materials_emissive_strength: {emissiveStrength: 4.5},
+          KHR_materials_transmission: {transmissionFactor: 0.8},
+          KHR_materials_ior: {ior: 1.45},
+          KHR_materials_volume: {thicknessFactor: 1.2, attenuationDistance: 2.5, attenuationColor: [0.2, 0.8, 0.4]},
+          KHR_materials_specular: {specularFactor: 0.6, specularColorFactor: [0.9, 0.8, 0.7]},
+          KHR_materials_sheen: {sheenColorFactor: [0.5, 0.2, 0.8], sheenRoughnessFactor: 0.35},
+          KHR_materials_iridescence: {iridescenceFactor: 0.9, iridescenceIor: 1.6, iridescenceThicknessMinimum: 120, iridescenceThicknessMaximum: 480},
+          KHR_materials_anisotropy: {anisotropyStrength: 0.7, anisotropyRotation: 0.5},
+          KHR_materials_dispersion: {dispersion: 0.3},
+          KHR_materials_diffuse_transmission: {diffuseTransmissionFactor: 0.4, diffuseTransmissionColorFactor: [0.4, 0.9, 0.3]},
+          KHR_materials_scatter: {multiscatterColor: [0.8, 0.2, 0.2], scatterDistance: 0.5, scatterAnisotropy: 0.25},
+        },
+      },
+      {name: 'RubyMat', pbrMetallicRoughness: {baseColorFactor: [1, 0, 0, 1]}},
+      {name: 'EmeraldMat', pbrMetallicRoughness: {baseColorFactor: [0, 1, 0, 1]}},
+    ],
+    animations: [
+      {
+        name: 'PointerAnim',
+        channels: [
+          {sampler: 0, target: {path: 'pointer', extensions: {KHR_animation_pointer: {pointer: '/materials/0/pbrMetallicRoughness/baseColorFactor'}}}},
+          {sampler: 1, target: {path: 'pointer', extensions: {KHR_animation_pointer: {pointer: '/nodes/0/extensions/KHR_node_visibility/visible'}}}},
+          {sampler: 2, target: {path: 'pointer', extensions: {KHR_animation_pointer: {pointer: '/extensions/KHR_lights_punctual/lights/0/intensity'}}}},
+        ],
+        samplers: [
+          {input: 1, output: 2, interpolation: 'LINEAR'},
+          {input: 1, output: 3, interpolation: 'STEP'},
+          {input: 1, output: 4, interpolation: 'LINEAR'},
+        ],
+      },
+    ],
+    accessors: [
+      {bufferView: 0, componentType: 5126, count: 3, type: 'VEC3'},
+      {bufferView: 1, componentType: 5126, count: 2, type: 'SCALAR', min: [0], max: [1]},
+      {bufferView: 2, componentType: 5126, count: 2, type: 'VEC4'},
+      {bufferView: 3, componentType: 5126, count: 2, type: 'SCALAR'},
+      {bufferView: 4, componentType: 5126, count: 2, type: 'SCALAR'},
+    ],
+    bufferViews: arrays.map((a, i) => ({buffer: 0, byteOffset: offsets[i], byteLength: a.byteLength})),
+    buffers: [{byteLength: bin.byteLength}],
+  };
+
+  const model = await importGlbFromJsonAndBin(gltf, bin);
+  assert.equal(model.LightCount(), 2);
+  assert.equal(model.CameraCount(), 1);
+  assert.equal(model.MaterialVariantCount(), 2);
+
+  // XMP 元数据解析为属性组
+  let foundXmp = false;
+  for (let i = 0; i < model.PropertyGroupCount(); i++) {
+    const pg = model.GetPropertyGroup(i);
+    if (pg.name === 'XMP Metadata') {
+      foundXmp = true;
+      assert.equal(pg.GetProperty(0).value, 'SpecTestAsset');
+    }
+  }
+  assert.equal(foundXmp, true);
+
+  const threeObj = await new Promise(resolve => {
+    ConvertModelToThreeObject(model, new ModelToThreeConversionParams(), new ModelToThreeConversionOutput(), {
+      onTextureLoaded: () => {},
+      onModelLoaded: obj => resolve(obj),
+    });
+  });
+
+  // 验证 MeshPhysicalMaterial 全部扩展属性
+  let meshObj = null, meshParent = null, dirLight = null, spotLight = null;
+  threeObj.traverse(o => {
+    if (o.isMesh) {
+      meshObj = o;
+      meshParent = o.parent;
+    }
+    if (o.isDirectionalLight) dirLight = o;
+    if (o.isSpotLight) spotLight = o;
+  });
+  assert.ok(meshObj !== null);
+  assert.equal(meshParent.visible, false, 'KHR_node_visibility visible=false 应生效');
+  const mat = meshObj.material[0];
+  assert.equal(mat.type, 'MeshPhysicalMaterial');
+  assert.ok(Math.abs(mat.emissiveIntensity - 4.5) < 1e-5);
+  assert.ok(Math.abs(mat.thickness - 1.2) < 1e-5);
+  assert.ok(Math.abs(mat.attenuationDistance - 2.5) < 1e-5);
+  assert.ok(Math.abs(mat.specularIntensity - 0.6) < 1e-5);
+  assert.equal(mat.sheen, 1.0);
+  assert.ok(Math.abs(mat.sheenRoughness - 0.35) < 1e-5);
+  assert.ok(Math.abs(mat.iridescence - 0.9) < 1e-5);
+  assert.ok(Math.abs(mat.iridescenceIOR - 1.6) < 1e-5);
+  assert.deepEqual(mat.iridescenceThicknessRange, [120, 480]);
+  assert.ok(Math.abs(mat.anisotropy - 0.7) < 1e-5);
+  assert.ok(Math.abs(mat.anisotropyRotation - 0.5) < 1e-5);
+  assert.ok(Math.abs(mat.dispersion - 0.3) < 1e-5);
+  assert.equal(mat.userData.diffuseTransmission, 0.4);
+
+  // 验证灯光与相机
+  assert.ok(dirLight !== null && dirLight.target.position.z === -1);
+  assert.ok(spotLight !== null && Math.abs(spotLight.angle - 0.6) < 1e-5 && spotLight.distance === 20);
+  assert.equal(threeObj.userData.gltfCameras.length, 1);
+
+  // 验证 KHR_materials_variants 切换与恢复
+  const vc = threeObj.userData.materialVariantController;
+  assert.ok(vc !== null);
+  vc.setVariant(1); // Emerald (绿)
+  assert.ok(meshObj.material[0].color.g > 0.9 && meshObj.material[0].color.r < 0.1);
+  vc.setVariant(-1); // 恢复默认
+  assert.equal(meshObj.material[0], mat);
+
+  // 验证 KHR_animation_pointer 驱动颜色、可见性与灯光强度，并在 Reset 后恢复
+  const driver = threeObj.userData.animationPointerDriver;
+  assert.ok(driver !== null);
+  driver.Apply(0, 1.0);
+  assert.equal(meshParent.visible, true, 't=1.0 时可见性指针应切换为 true');
+  assert.ok(mat.color.g > 0.9 && mat.color.r < 0.1, 't=1.0 时 baseColorFactor 指针应切换为绿色');
+  assert.ok(Math.abs(dirLight.intensity - 10.0) < 1e-4, 't=1.0 时灯光强度应插值为 10');
+
+  driver.Reset();
+  assert.equal(meshParent.visible, false, 'Reset 后可见性应恢复为 false');
+  assert.ok(mat.color.r > 0.9 && mat.color.g < 0.1, 'Reset 后颜色应恢复为红色');
+  assert.ok(Math.abs(dirLight.intensity - 3.5) < 1e-4, 'Reset 后灯光强度应恢复为 3.5');
+});
+
+test('ExporterGltf 完整导出物理扩展材质、MASK/doubleSided、POINTS/LINES、灯光、相机并无损往返 GLB 导入', async () => {
+  const model = new Model();
+  const mat = new PhysicalMaterial();
+  mat.name = 'AdvancedGlass';
+  mat.color = new RGBColor(200, 100, 50);
+  mat.metalness = 0.25;
+  mat.roughness = 0.15;
+  mat.doubleSided = false;
+  mat.alphaTest = 0.6;
+  mat.emissiveIntensity = 3.0;
+  mat.clearcoat = 0.8;
+  mat.transmission = 0.7;
+  mat.ior = 1.65;
+  mat.thickness = 0.9;
+  mat.attenuationDistance = 4.0;
+  mat.specularIntensity = 0.75;
+  mat.sheen = 1.0;
+  mat.sheenColor = new RGBColor(128, 64, 255);
+  mat.sheenRoughness = 0.4;
+  mat.iridescence = 0.6;
+  mat.anisotropy = 0.5;
+  mat.dispersion = 0.2;
+  const matIdx = model.AddMaterial(mat);
+
+  model.AddLight({name: 'KeyLight', type: 'point', color: [1, 0.8, 0.6], intensity: 25, range: 15, spot: null});
+  model.AddCamera({name: 'ExportCam', type: 'orthographic', perspective: null, orthographic: {xmag: 2, ymag: 2, znear: 0.1, zfar: 100}});
+
+  const mesh = new Mesh();
+  mesh.SetName('RoundTripMesh');
+  mesh.AddVertex(new Coord3D(0, 0, 0));
+  mesh.AddVertex(new Coord3D(1, 0, 0));
+  mesh.AddVertex(new Coord3D(0, 1, 0));
+  const tri = new Triangle(0, 1, 2);
+  tri.SetMaterial(matIdx);
+  mesh.AddTriangle(tri);
+  mesh.AddLine(new Line([0, 1]).SetMaterial(matIdx));
+  mesh.AddPointSet({vertices: [0, 1, 2], colors: null, mat: matIdx, variantMaterials: null});
+
+  const root = model.GetRootNode();
+  const meshIdx = model.AddMesh(mesh);
+  root.AddMeshIndex(meshIdx);
+  const lightNode = new (root.constructor)();
+  lightNode.SetName('LightNode');
+  lightNode.SetLightIndex(0);
+  root.AddChildNode(lightNode);
+  const camNode = new (root.constructor)();
+  camNode.SetName('CamNode');
+  camNode.SetCameraIndex(0);
+  root.AddChildNode(camNode);
+
+  FinalizeModel(model);
+
+  const exporter = new ExporterGltf();
+  const expModel = new ExporterModel(model, new ExporterSettings());
+  const files = [];
+  await new Promise(resolve => {
+    exporter.ExportContent(expModel, FileFormat.Binary, files, resolve);
+  });
+  assert.equal(files.length, 1);
+  const glbBuf = files[0].GetBufferContent();
+
+  const importer = new ImporterGltf();
+  const reimported = await new Promise((resolve, reject) => {
+    importer.Import('roundtrip.glb', 'glb', glbBuf, {
+      getDefaultMaterialColor: () => new RGBColor(200, 200, 200),
+      getDefaultLineMaterialColor: () => new RGBColor(0, 0, 0),
+      getFileBuffer: () => null,
+      getTextureBuffer: () => null,
+      onSuccess: () => resolve(importer.GetModel()),
+      onError: () => reject(new Error(importer.GetErrorMessage())),
+      onComplete: () => {},
+    });
+  });
+
+  const m2 = reimported.GetMaterial(0);
+  assert.equal(m2.doubleSided, false);
+  assert.ok(Math.abs(m2.alphaTest - 0.6) < 1e-5);
+  assert.ok(Math.abs(m2.metalness - 0.25) < 1e-5);
+  assert.ok(Math.abs(m2.roughness - 0.15) < 1e-5);
+  assert.ok(Math.abs(m2.emissiveIntensity - 3.0) < 1e-5);
+  assert.ok(Math.abs(m2.clearcoat - 0.8) < 1e-5);
+  assert.ok(Math.abs(m2.transmission - 0.7) < 1e-5);
+  assert.ok(Math.abs(m2.ior - 1.65) < 1e-5);
+  assert.ok(Math.abs(m2.thickness - 0.9) < 1e-5);
+  assert.ok(Math.abs(m2.specularIntensity - 0.75) < 1e-5);
+  assert.equal(m2.sheen, 1.0);
+  assert.ok(Math.abs(m2.iridescence - 0.6) < 1e-5);
+  assert.ok(Math.abs(m2.anisotropy - 0.5) < 1e-5);
+  assert.ok(Math.abs(m2.dispersion - 0.2) < 1e-5);
+  assert.equal(reimported.TriangleCount(), 1);
+  assert.equal(reimported.LineSegmentCount(), 1);
+  assert.equal(reimported.PointCount(), 3);
+  assert.equal(reimported.LightCount(), 1);
+  assert.equal(reimported.CameraCount(), 1);
+  assert.equal(reimported.GetCamera(0).type, 'orthographic');
+});
+
+test('ImporterGltf 与 ThreeMaterialHandler 解析 KHR_materials_scatter 规范字段并挂载散射着色器钩子', async () => {
+  const pos = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+  const uv = new Float32Array([0, 0, 1, 0, 0, 1]);
+  const idx = new Uint16Array([0, 1, 2]);
+  const png1x1 = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    'base64',
+  );
+  const pad4 = n => (n + 3) & ~3;
+  const chunks = [
+    new Uint8Array(pos.buffer),
+    new Uint8Array(uv.buffer),
+    new Uint8Array(idx.buffer),
+    new Uint8Array(png1x1),
+  ];
+  let off = 0;
+  const views = chunks.map(c => {
+    const bv = {buffer: 0, byteOffset: off, byteLength: c.byteLength};
+    off += pad4(c.byteLength);
+    return bv;
+  });
+  const bin = new Uint8Array(off);
+  chunks.forEach((c, i) => bin.set(c, views[i].byteOffset));
+
+  const gltf = {
+    asset: {version: '2.0'},
+    extensionsUsed: ['KHR_materials_transmission', 'KHR_materials_volume', 'KHR_materials_scatter', 'KHR_texture_transform'],
+    scenes: [{nodes: [0]}],
+    nodes: [{mesh: 0}],
+    meshes: [{primitives: [{attributes: {POSITION: 0, TEXCOORD_0: 1}, indices: 2, material: 0}]}],
+    textures: [{source: 0}],
+    images: [{bufferView: 3, mimeType: 'image/png'}],
+    materials: [
+      {
+        name: 'ScatterMat',
+        pbrMetallicRoughness: {baseColorFactor: [0, 0.25, 0.25, 1], metallicFactor: 0, roughnessFactor: 0.3},
+        extensions: {
+          KHR_materials_transmission: {transmissionFactor: 1.0},
+          KHR_materials_volume: {attenuationDistance: 0.00005, thicknessFactor: 1.0},
+          KHR_materials_scatter: {
+            multiscatterColorFactor: [0.8, 0.8, 0.1],
+            multiscatterColorTexture: {index: 0},
+            scatterStrengthFactor: 0.75,
+            scatterStrengthTexture: {
+              index: 0,
+              extensions: {KHR_texture_transform: {offset: [0.25, 0.5], rotation: 1.5707963, scale: [1, 1]}},
+            },
+            scatterAnisotropy: -0.5,
+          },
+        },
+      },
+    ],
+    accessors: [
+      {bufferView: 0, componentType: 5126, count: 3, type: 'VEC3'},
+      {bufferView: 1, componentType: 5126, count: 3, type: 'VEC2'},
+      {bufferView: 2, componentType: 5123, count: 3, type: 'SCALAR'},
+    ],
+    bufferViews: views,
+    buffers: [{byteLength: bin.byteLength, uri: 'data:application/octet-stream;base64,' + Buffer.from(bin).toString('base64')}],
+  };
+
+  const importer = new ImporterGltf();
+  const model = await new Promise((resolve, reject) => {
+    importer.Import('scatter.gltf', 'gltf', Buffer.from(JSON.stringify(gltf), 'utf8'), {
+      getDefaultMaterialColor: () => new RGBColor(200, 200, 200),
+      getDefaultLineMaterialColor: () => new RGBColor(0, 0, 0),
+      getFileBuffer: () => null,
+      getTextureBuffer: () => null,
+      onSuccess: () => resolve(importer.GetModel()),
+      onError: () => reject(new Error(importer.GetErrorMessage())),
+      onComplete: () => {},
+    });
+  });
+
+  const mat = model.GetMaterial(0);
+  assert.equal(mat.type, MaterialType.Physical);
+  assert.ok(Math.abs(mat.scatterStrength - 0.75) < 1e-6);
+  assert.ok(Math.abs(mat.scatterAnisotropy - -0.5) < 1e-6);
+  assert.ok(mat.scatterColor !== null);
+  assert.ok(mat.scatterColor.r > 220 && mat.scatterColor.g > 220 && mat.scatterColor.b < 110);
+  assert.ok(mat.scatterStrengthMap !== null);
+  assert.ok(Math.abs(mat.scatterStrengthMap.rotation - 1.5707963) < 1e-5);
+  assert.ok(mat.scatterColorMap !== null);
+
+  const output = new ModelToThreeConversionOutput();
+  const threeObj = await new Promise(resolve => {
+    ConvertModelToThreeObject(model, new ModelToThreeConversionParams(), output, {
+      onTextureLoaded: () => {},
+      onModelLoaded: resolve,
+    });
+  });
+  let meshMat = null;
+  threeObj.traverse(obj => {
+    if (obj.isMesh && !meshMat) {
+      meshMat = Array.isArray(obj.material) ? obj.material[0] : obj.material;
+    }
+  });
+  assert.ok(meshMat instanceof THREE.MeshPhysicalMaterial);
+  assert.ok(meshMat.customProgramCacheKey().includes('swz-scatter'));
+  assert.ok(Math.abs(meshMat.userData.scatterStrength - 0.75) < 1e-6);
+  assert.ok(Math.abs(meshMat.userData.scatterAnisotropy - -0.5) < 1e-6);
+});
+
+test('KHR_materials_specular 保留大于 1 的 HDR specularColorFactor 并无损往返 GLB 导出', async () => {
+  const pos = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+  const idx = new Uint16Array([0, 1, 2]);
+  const pad4 = n => (n + 3) & ~3;
+  const bin = new Uint8Array(pad4(pos.byteLength) + pad4(idx.byteLength));
+  bin.set(new Uint8Array(pos.buffer), 0);
+  bin.set(new Uint8Array(idx.buffer), pad4(pos.byteLength));
+
+  const gltf = {
+    asset: {version: '2.0'},
+    extensionsUsed: ['KHR_materials_specular'],
+    scenes: [{nodes: [0]}],
+    nodes: [{mesh: 0}],
+    meshes: [{primitives: [{attributes: {POSITION: 0}, indices: 1, material: 0}]}],
+    materials: [
+      {
+        name: 'HdrSpec',
+        pbrMetallicRoughness: {baseColorFactor: [0.1, 0.1, 0.1, 1], metallicFactor: 0, roughnessFactor: 0.4},
+        extensions: {
+          KHR_materials_specular: {specularFactor: 1.0, specularColorFactor: [1.0, 0.25, 2.0]},
+        },
+      },
+    ],
+    accessors: [
+      {bufferView: 0, componentType: 5126, count: 3, type: 'VEC3'},
+      {bufferView: 1, componentType: 5123, count: 3, type: 'SCALAR'},
+    ],
+    bufferViews: [
+      {buffer: 0, byteOffset: 0, byteLength: pos.byteLength},
+      {buffer: 0, byteOffset: pad4(pos.byteLength), byteLength: idx.byteLength},
+    ],
+    buffers: [{byteLength: bin.byteLength, uri: 'data:application/octet-stream;base64,' + Buffer.from(bin).toString('base64')}],
+  };
+
+  const importBuf = buf =>
+    new Promise((resolve, reject) => {
+      const imp = new ImporterGltf();
+      imp.Import('hdr_spec.gltf', 'gltf', buf, {
+        getDefaultMaterialColor: () => new RGBColor(200, 200, 200),
+        getDefaultLineMaterialColor: () => new RGBColor(0, 0, 0),
+        getFileBuffer: () => null,
+        getTextureBuffer: () => null,
+        onSuccess: () => resolve(imp.GetModel()),
+        onError: () => reject(new Error(imp.GetErrorMessage())),
+        onComplete: () => {},
+      });
+    });
+
+  const model = await importBuf(Buffer.from(JSON.stringify(gltf), 'utf8'));
+  const mat = model.GetMaterial(0);
+  assert.deepEqual(mat.specularColorFactor, [1.0, 0.25, 2.0]);
+
+  const threeObj = await new Promise(resolve => {
+    ConvertModelToThreeObject(model, new ModelToThreeConversionParams(), new ModelToThreeConversionOutput(), {
+      onTextureLoaded: () => {},
+      onModelLoaded: resolve,
+    });
+  });
+  let meshMat = null;
+  threeObj.traverse(obj => {
+    if (obj.isMesh && !meshMat) meshMat = Array.isArray(obj.material) ? obj.material[0] : obj.material;
+  });
+  assert.ok(meshMat instanceof THREE.MeshPhysicalMaterial);
+  assert.ok(Math.abs(meshMat.specularColor.r - 1.0) < 1e-5);
+  assert.ok(Math.abs(meshMat.specularColor.g - 0.25) < 1e-5);
+  assert.ok(Math.abs(meshMat.specularColor.b - 2.0) < 1e-5);
+
+  const exporter = new ExporterGltf();
+  const files = [];
+  await new Promise(resolve => {
+    exporter.ExportContent(new ExporterModel(model, new ExporterSettings()), FileFormat.Binary, files, resolve);
+  });
+  const roundtripped = await new Promise((resolve, reject) => {
+    const imp = new ImporterGltf();
+    imp.Import('hdr_spec.glb', 'glb', files[0].GetBufferContent(), {
+      getDefaultMaterialColor: () => new RGBColor(200, 200, 200),
+      getDefaultLineMaterialColor: () => new RGBColor(0, 0, 0),
+      getFileBuffer: () => null,
+      getTextureBuffer: () => null,
+      onSuccess: () => resolve(imp.GetModel()),
+      onError: () => reject(new Error(imp.GetErrorMessage())),
+      onComplete: () => {},
+    });
+  });
+  const rtFactor = roundtripped.GetMaterial(0).specularColorFactor;
+  assert.ok(Math.abs(rtFactor[0] - 1.0) < 1e-5);
+  assert.ok(Math.abs(rtFactor[1] - 0.25) < 1e-5);
+  assert.ok(Math.abs(rtFactor[2] - 2.0) < 1e-5);
+});
+
+test('KHR_lights_punctual 对物理光度高强灯光执行统一曝光归一化并保持常规强度灯光不变', async () => {
+  const buildGltf = lights => {
+    const pos = new Float32Array([-0.6, 0, -0.6, 0.6, 0, -0.6, 0.6, 0, 0.6, -0.6, 0, 0.6]);
+    const idx = new Uint16Array([0, 1, 2, 0, 2, 3]);
+    const pad4 = n => (n + 3) & ~3;
+    const bin = new Uint8Array(pad4(pos.byteLength) + pad4(idx.byteLength));
+    bin.set(new Uint8Array(pos.buffer), 0);
+    bin.set(new Uint8Array(idx.buffer), pad4(pos.byteLength));
+    return {
+      asset: {version: '2.0'},
+      extensionsUsed: ['KHR_lights_punctual'],
+      extensions: {KHR_lights_punctual: {lights}},
+      scenes: [{nodes: [0, ...lights.map((_, i) => i + 1)]}],
+      nodes: [
+        {mesh: 0},
+        ...lights.map((l, i) => ({
+          translation: l.type === 'point' ? [0.1, 0.12, 0.0] : [0, 1, 0],
+          extensions: {KHR_lights_punctual: {light: i}},
+        })),
+      ],
+      meshes: [{primitives: [{attributes: {POSITION: 0}, indices: 1, material: 0}]}],
+      materials: [{pbrMetallicRoughness: {baseColorFactor: [0.2, 0.5, 0.8, 1], metallicFactor: 0, roughnessFactor: 0.8}}],
+      accessors: [
+        {bufferView: 0, componentType: 5126, count: 4, type: 'VEC3'},
+        {bufferView: 1, componentType: 5123, count: 6, type: 'SCALAR'},
+      ],
+      bufferViews: [
+        {buffer: 0, byteOffset: 0, byteLength: pos.byteLength},
+        {buffer: 0, byteOffset: pad4(pos.byteLength), byteLength: idx.byteLength},
+      ],
+      buffers: [{byteLength: bin.byteLength, uri: 'data:application/octet-stream;base64,' + Buffer.from(bin).toString('base64')}],
+    };
+  };
+
+  const loadLights = async lights => {
+    const imp = new ImporterGltf();
+    const model = await new Promise((resolve, reject) => {
+      imp.Import('lights.gltf', 'gltf', Buffer.from(JSON.stringify(buildGltf(lights)), 'utf8'), {
+        getDefaultMaterialColor: () => new RGBColor(200, 200, 200),
+        getDefaultLineMaterialColor: () => new RGBColor(0, 0, 0),
+        getFileBuffer: () => null,
+        getTextureBuffer: () => null,
+        onSuccess: () => resolve(imp.GetModel()),
+        onError: () => reject(new Error(imp.GetErrorMessage())),
+        onComplete: () => {},
+      });
+    });
+    const threeObj = await new Promise(resolve => {
+      ConvertModelToThreeObject(model, new ModelToThreeConversionParams(), new ModelToThreeConversionOutput(), {
+        onTextureLoaded: () => {},
+        onModelLoaded: resolve,
+      });
+    });
+    const out = [];
+    threeObj.traverse(o => {
+      if (o.isLight) out.push(o);
+    });
+    return out;
+  };
+
+  // 高强物理光度灯光（如 PlaysetLightTest: dir 512.25 + point 1500）必须按统一系数等比缩放，避免死白过曝
+  const hdrLights = await loadLights([
+    {type: 'directional', color: [1, 1, 1], intensity: 512.25},
+    {type: 'point', color: [1, 1, 1], intensity: 1500.0},
+  ]);
+  assert.equal(hdrLights.length, 2);
+  assert.ok(hdrLights[0].userData.exposureScale < 0.01);
+  assert.equal(hdrLights[0].userData.exposureScale, hdrLights[1].userData.exposureScale);
+  assert.ok(Math.abs(hdrLights[1].intensity / hdrLights[0].intensity - 1500.0 / 512.25) < 1e-4);
+
+  // 常规单位强度灯光（dir 2.0 + point 1.0）必须保持原值不受缩放
+  const normalLights = await loadLights([
+    {type: 'directional', color: [1, 1, 1], intensity: 2.0},
+    {type: 'point', color: [1, 1, 1], intensity: 1.0},
+  ]);
+  assert.equal(normalLights[0].userData.exposureScale, 1.0);
+  assert.equal(normalLights[0].intensity, 2.0);
+  assert.equal(normalLights[1].intensity, 1.0);
+});
+
+test('ThreeConversionStateHandler 在材质变体懒加载贴图完成后不得重复触发 onModelLoaded 销毁模型', async () => {
+  const {ThreeConversionStateHandler} = await import('../../source/engine/threejs/threeconverter.js');
+  let modelLoadedCount = 0;
+  let textureLoadedCount = 0;
+  const handler = new ThreeConversionStateHandler({
+    onTextureLoaded: () => {
+      textureLoadedCount += 1;
+    },
+    onModelLoaded: () => {
+      modelLoadedCount += 1;
+    },
+  });
+
+  handler.OnTextureNeeded();
+  handler.OnModelLoaded({isGroup: true});
+  assert.equal(modelLoadedCount, 0);
+
+  handler.OnTextureLoaded();
+  assert.equal(modelLoadedCount, 1);
+  assert.equal(textureLoadedCount, 1);
+
+  // 模拟切换 KHR_materials_variants 后新材质触发懒加载贴图
+  handler.OnTextureNeeded();
+  handler.OnTextureLoaded();
+  assert.equal(textureLoadedCount, 2);
+  assert.equal(modelLoadedCount, 1);
+});
+
+test('ShadingModel.UpdateByCamera 将主方向光偏离相机视线轴避免正视光滑平面镜面过曝', async () => {
+  const {ShadingModel} = await import('../../source/engine/viewer/shadingmodel.js');
+  const {Camera} = await import('../../source/engine/viewer/camera.js');
+  const scene = new THREE.Scene();
+  const shading = new ShadingModel(scene);
+  const camera = new Camera(new Coord3D(0, 0, 10), new Coord3D(0, 0, 0), new Coord3D(0, 1, 0), 45);
+  shading.UpdateByCamera(camera);
+
+  const viewDir = new THREE.Vector3(0, 0, 1);
+  const lightDir = shading.directionalLight.position.clone().normalize();
+  const cosAngle = viewDir.dot(lightDir);
+  // 必须保持正向照明（cos > 0.85），同时严格偏离视线轴（cos < 0.96，夹角约 23°）避免 L=V 触发 GGX 全平面过曝
+  assert.ok(cosAngle > 0.85 && cosAngle < 0.96, `预期主光与视线夹角约 23°，实际 cos=${cosAngle}`);
+  assert.ok(lightDir.x > 0.15 && lightDir.y > 0.25);
 });

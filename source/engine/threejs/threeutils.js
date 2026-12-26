@@ -219,14 +219,25 @@ export function CreateHighlightMaterial (originalMaterial, highlightColor, withP
             color : ConvertColorToThreeColor (highlightColor),
             side : THREE.DoubleSide
         });
-    } else if (originalMaterial.type === 'MeshStandardMaterial') {
+    } else if (originalMaterial.type === 'MeshStandardMaterial' || originalMaterial.type === 'MeshPhysicalMaterial') {
         material = new THREE.MeshStandardMaterial ({
+            color : ConvertColorToThreeColor (highlightColor),
+            side : THREE.DoubleSide
+        });
+    } else if (originalMaterial.type === 'MeshBasicMaterial') {
+        material = new THREE.MeshBasicMaterial ({
             color : ConvertColorToThreeColor (highlightColor),
             side : THREE.DoubleSide
         });
     } else if (originalMaterial.type === 'LineBasicMaterial') {
         material = new THREE.LineBasicMaterial ({
             color : ConvertColorToThreeColor (highlightColor)
+        });
+    } else if (originalMaterial.type === 'PointsMaterial') {
+        material = new THREE.PointsMaterial ({
+            color : ConvertColorToThreeColor (highlightColor),
+            size : originalMaterial.size || 3.0,
+            sizeAttenuation : Boolean (originalMaterial.sizeAttenuation)
         });
     }
     if (material !== null && withPolygonOffset) {
@@ -265,16 +276,18 @@ export function DisposeThreeObjects (mainObject)
             disposedSkeletons.add (obj.skeleton);
             obj.skeleton.dispose ();
         }
-        if (obj.isMesh || obj.isLineSegments) {
+        if (obj.isMesh || obj.isLineSegments || obj.isPoints) {
             if (Array.isArray (obj.material)) {
                 for (let material of obj.material) {
                     material.dispose ();
                 }
-            } else {
+            } else if (obj.material) {
                 obj.material.dispose ();
             }
             obj.userData = null;
-            obj.geometry.dispose ();
+            if (obj.geometry) {
+                obj.geometry.dispose ();
+            }
         }
     });
 }

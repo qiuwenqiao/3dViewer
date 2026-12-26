@@ -3,7 +3,9 @@ export class Line
     constructor (vertices)
     {
         this.vertices = vertices;
+        this.vertexColors = null;
         this.mat = null;
+        this.variantMaterials = null;
     }
 
     HasVertices ()
@@ -14,6 +16,28 @@ export class Line
     GetVertices ()
     {
         return this.vertices;
+    }
+
+    HasVertexColors ()
+    {
+        return this.vertexColors !== null && this.vertexColors.length === this.vertices.length;
+    }
+
+    GetVertexColors ()
+    {
+        return this.vertexColors;
+    }
+
+    SetVertexColors (vertexColors)
+    {
+        this.vertexColors = vertexColors;
+        return this;
+    }
+
+    SetVariantMaterials (variantMaterials)
+    {
+        this.variantMaterials = variantMaterials;
+        return this;
     }
 
     SetMaterial (mat)
@@ -33,7 +57,13 @@ export class Line
     Clone ()
     {
         let cloned = new Line ([...this.vertices]);
+        if (this.vertexColors !== null) {
+            cloned.SetVertexColors ([...this.vertexColors]);
+        }
         cloned.SetMaterial (this.mat);
+        if (this.variantMaterials !== null) {
+            cloned.SetVariantMaterials ({ ...this.variantMaterials });
+        }
         return cloned;
     }
 }

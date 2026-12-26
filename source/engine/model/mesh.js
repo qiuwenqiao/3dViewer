@@ -7,11 +7,16 @@ export class Mesh extends ModelObject3D
         super ();
         this.vertices = [];
         this.vertexColors = [];
+        this.vertexColorAlphas = [];
+        this.hasVertexColorAlpha = false;
         this.normals = [];
         this.tangents = [];
         this.uvs = [];
         this.uvs1 = [];
+        this.uvs2 = [];
+        this.uvs3 = [];
         this.lines = [];
+        this.points = [];
         this.triangles = [];
         this.skinIndices = null;
         this.skinWeights = null;
@@ -91,6 +96,35 @@ export class Mesh extends ModelObject3D
         return this.uvs1.length;
     }
 
+    TextureUV2Count ()
+    {
+        return this.uvs2.length;
+    }
+
+    TextureUV3Count ()
+    {
+        return this.uvs3.length;
+    }
+
+    HasVertexColorAlpha ()
+    {
+        return this.hasVertexColorAlpha;
+    }
+
+    PointSetCount ()
+    {
+        return this.points.length;
+    }
+
+    PointCount ()
+    {
+        let count = 0;
+        for (let ps of this.points) {
+            count += ps.vertices.length;
+        }
+        return count;
+    }
+
     LineCount ()
     {
         return this.lines.length;
@@ -126,20 +160,33 @@ export class Mesh extends ModelObject3D
         return this.vertices[index];
     }
 
-    AddVertexColor (color)
+    AddVertexColor (color, alpha = 1.0)
     {
         this.vertexColors.push (color);
+        this.vertexColorAlphas.push (alpha);
+        if (alpha < 1.0 - 1e-6) {
+            this.hasVertexColorAlpha = true;
+        }
         return this.vertexColors.length - 1;
     }
 
-    SetVertexColor (index, color)
+    SetVertexColor (index, color, alpha = 1.0)
     {
         this.vertexColors[index] = color;
+        this.vertexColorAlphas[index] = alpha;
+        if (alpha < 1.0 - 1e-6) {
+            this.hasVertexColorAlpha = true;
+        }
     }
 
     GetVertexColor (index)
     {
         return this.vertexColors[index];
+    }
+
+    GetVertexColorAlpha (index)
+    {
+        return index < this.vertexColorAlphas.length ? this.vertexColorAlphas[index] : 1.0;
     }
 
     AddNormal (normal)
@@ -206,6 +253,49 @@ SetNormal (index, normal)
         return this.uvs1[index];
     }
 
+    AddTextureUV2 (uv)
+    {
+        this.uvs2.push (uv);
+        return this.uvs2.length - 1;
+    }
+
+    SetTextureUV2 (index, uv)
+    {
+        this.uvs2[index] = uv;
+    }
+
+    GetTextureUV2 (index)
+    {
+        return this.uvs2[index];
+    }
+
+    AddTextureUV3 (uv)
+    {
+        this.uvs3.push (uv);
+        return this.uvs3.length - 1;
+    }
+
+    SetTextureUV3 (index, uv)
+    {
+        this.uvs3[index] = uv;
+    }
+
+    GetTextureUV3 (index)
+    {
+        return this.uvs3[index];
+    }
+
+    AddPointSet (pointSet)
+    {
+        this.points.push (pointSet);
+        return this.points.length - 1;
+    }
+
+    GetPointSet (index)
+    {
+        return this.points[index];
+    }
+
     AddLine (line)
     {
         this.lines.push (line);
@@ -266,7 +356,7 @@ SetNormal (index, normal)
 
         for (let i = 0; i < this.VertexColorCount (); i++) {
             let color = this.GetVertexColor (i);
-            cloned.AddVertexColor (color.Clone ());
+            cloned.AddVertexColor (color.Clone (), this.GetVertexColorAlpha (i));
         }
 
         for (let i = 0; i < this.NormalCount (); i++) {
@@ -289,9 +379,29 @@ SetNormal (index, normal)
             cloned.AddTextureUV1 (uv1.Clone ());
         }
 
+        for (let i = 0; i < this.TextureUV2Count (); i++) {
+            let uv2 = this.GetTextureUV2 (i);
+            cloned.AddTextureUV2 (uv2.Clone ());
+        }
+
+        for (let i = 0; i < this.TextureUV3Count (); i++) {
+            let uv3 = this.GetTextureUV3 (i);
+            cloned.AddTextureUV3 (uv3.Clone ());
+        }
+
         for (let i = 0; i < this.LineCount (); i++) {
             let line = this.GetLine (i);
             cloned.AddLine (line.Clone ());
+        }
+
+        for (let i = 0; i < this.PointSetCount (); i++) {
+            let ps = this.GetPointSet (i);
+            cloned.AddPointSet ({
+                vertices : [...ps.vertices],
+                colors : ps.colors ? [...ps.colors] : null,
+                mat : ps.mat,
+                variantMaterials : ps.variantMaterials ? { ...ps.variantMaterials } : null
+            });
         }
 
         for (let i = 0; i < this.TriangleCount (); i++) {
@@ -306,7 +416,8 @@ SetNormal (index, normal)
         if (this.morphTargets !== null) {
             let clonedTargets = this.morphTargets.map ((t) => ({
                 positions : t.positions ? new Float32Array (t.positions) : null,
-                normals : t.normals ? new Float32Array (t.normals) : null
+                normals : t.normals ? new Float32Array (t.normals) : null,
+                tangents : t.tangents ? new Float32Array (t.tangents) : null
             }));
             let clonedWeights = this.morphWeights ? this.morphWeights.slice () : null;
             cloned.SetMorphTargets (clonedTargets, clonedWeights);

@@ -287,6 +287,8 @@ export class ViewerMainModel
                 enumerator (obj);
             } else if (obj.isLineSegments) {
                 enumerator (obj);
+            } else if (obj.isPoints) {
+                enumerator (obj);
             }
         });
     }

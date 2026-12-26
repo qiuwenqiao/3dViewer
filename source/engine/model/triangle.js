@@ -26,7 +26,16 @@ export class Triangle
         this.u11 = null;
         this.u12 = null;
 
+        this.u20 = null;
+        this.u21 = null;
+        this.u22 = null;
+
+        this.u30 = null;
+        this.u31 = null;
+        this.u32 = null;
+
         this.mat = null;
+        this.variantMaterials = null;
         this.curve = null;
     }
 
@@ -58,6 +67,16 @@ export class Triangle
     HasTextureUV1s ()
     {
         return this.u10 !== null && this.u11 !== null && this.u12 !== null;
+    }
+
+    HasTextureUV2s ()
+    {
+        return this.u20 !== null && this.u21 !== null && this.u22 !== null;
+    }
+
+    HasTextureUV3s ()
+    {
+        return this.u30 !== null && this.u31 !== null && this.u32 !== null;
     }
 
     SetVertices (v0, v1, v2)
@@ -108,6 +127,28 @@ export class Triangle
         return this;
     }
 
+    SetTextureUV2s (u0, u1, u2)
+    {
+        this.u20 = u0;
+        this.u21 = u1;
+        this.u22 = u2;
+        return this;
+    }
+
+    SetTextureUV3s (u0, u1, u2)
+    {
+        this.u30 = u0;
+        this.u31 = u1;
+        this.u32 = u2;
+        return this;
+    }
+
+    SetVariantMaterials (variantMaterials)
+    {
+        this.variantMaterials = variantMaterials;
+        return this;
+    }
+
     SetMaterial (mat)
     {
         this.mat = mat;
@@ -128,7 +169,12 @@ export class Triangle
         cloned.SetTangents (this.t0, this.t1, this.t2);
         cloned.SetTextureUVs (this.u0, this.u1, this.u2);
         cloned.SetTextureUV1s (this.u10, this.u11, this.u12);
+        cloned.SetTextureUV2s (this.u20, this.u21, this.u22);
+        cloned.SetTextureUV3s (this.u30, this.u31, this.u32);
         cloned.SetMaterial (this.mat);
+        if (this.variantMaterials !== null) {
+            cloned.SetVariantMaterials ({ ...this.variantMaterials });
+        }
         cloned.SetCurve (this.curve);
         return cloned;
     }

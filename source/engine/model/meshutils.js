@@ -3,7 +3,7 @@ import { Transformation } from '../geometry/transformation.js';
 
 export function IsEmptyMesh (mesh)
 {
-    return mesh.LineCount () === 0 && mesh.TriangleCount () === 0;
+    return mesh.LineCount () === 0 && mesh.TriangleCount () === 0 && mesh.PointSetCount () === 0;
 }
 
 export function CalculateTriangleNormal (v0, v1, v2)

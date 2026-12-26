@@ -239,7 +239,35 @@ def detect_dae_up(filepath):
         return "Y_UP"
 
 
-def load_model(filepath, ext):
+def prepare_static_glb_without_animations(filepath, out_dir):
+    """若 GLB 含 animations 轨道，在暂存目录写出仅剥离顶层 animations 的副本，使 Blender 按 glTF 2.0 静态初始姿态与静态骨骼蒙皮导入，不受第 1 帧动画覆盖。"""
+    with open(filepath, "rb") as f:
+        raw = f.read()
+    if len(raw) < 20 or raw[:4] != b"glTF":
+        return filepath
+    json_len, json_type = struct.unpack_from("<II", raw, 12)
+    if json_type != 0x4E4F534A or 20 + json_len > len(raw):
+        return filepath
+    gltf = json.loads(raw[20 : 20 + json_len].decode("utf-8"))
+    if not gltf.get("animations"):
+        return filepath
+    del gltf["animations"]
+    new_json = json.dumps(gltf, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    pad = (4 - (len(new_json) % 4)) % 4
+    if pad:
+        new_json += b" " * pad
+    rest = raw[20 + json_len :]
+    total_len = 12 + 8 + len(new_json) + len(rest)
+    static_path = os.path.join(out_dir, "_static_no_anim.glb")
+    with open(static_path, "wb") as out_f:
+        out_f.write(struct.pack("<III", 0x46546C67, 2, total_len))
+        out_f.write(struct.pack("<II", len(new_json), 0x4E4F534A))
+        out_f.write(new_json)
+        out_f.write(rest)
+    return static_path
+
+
+def load_model(filepath, ext, out_dir):
     """返回 bl_to_file 矩阵（将 Blender 世界坐标映射回原文件坐标系）与文件语义上方向 ('Y' 或 'Z')。"""
     bpy.ops.wm.read_factory_settings(use_empty=True)
     # 旋转矩阵: Blender 对 Y-up 格式自动做了 (x_f, y_f, z_f) -> (x_b, -z_b, y_b)
@@ -248,13 +276,8 @@ def load_model(filepath, ext):
     ident = Matrix.Identity(4)
 
     if ext in ("glb", "gltf"):
-        bpy.ops.import_scene.gltf(filepath=filepath, disable_bone_shape=True)
-        # 静态三维模型基准对比以 glTF 初始节点/骨骼静态姿态为准，清除 Blender 自动绑定的第 1 帧动画覆盖
-        for obj in list(bpy.context.scene.objects):
-            if obj.animation_data and obj.animation_data.action:
-                obj.animation_data_clear()
-                if obj.type == "ARMATURE":
-                    obj.data.pose_position = "REST"
+        import_path = prepare_static_glb_without_animations(filepath, out_dir) if ext == "glb" else filepath
+        bpy.ops.import_scene.gltf(filepath=import_path, disable_bone_shape=True)
         return y_up_to_file, "Y"
     if ext == "obj":
         bpy.ops.wm.obj_import(filepath=filepath, forward_axis="Y", up_axis="Z")
@@ -394,7 +417,7 @@ def process_job(job):
     width, height = job["size"]
     os.makedirs(out_dir, exist_ok=True)
 
-    bl_to_file, up_axis = load_model(filepath, ext)
+    bl_to_file, up_axis = load_model(filepath, ext, out_dir)
     file_to_bl = bl_to_file.inverted()
     bpy.context.view_layer.update()
 
@@ -407,29 +430,42 @@ def process_job(job):
 
     ensure_default_material(meshes)
 
+    depsgraph = bpy.context.evaluated_depsgraph_get()
     min_b = Vector((float("inf"), float("inf"), float("inf")))
     max_b = Vector((float("-inf"), float("-inf"), float("-inf")))
     min_f = Vector((float("inf"), float("inf"), float("inf")))
     max_f = Vector((float("-inf"), float("-inf"), float("-inf")))
     vert_count = 0
     poly_count = 0
+    eval_tris_world = []
 
     for obj in meshes:
-        vert_count += len(obj.data.vertices)
-        poly_count += len(obj.data.polygons)
-        mw = obj.matrix_world
-        for v in obj.data.vertices:
-            wb = mw @ v.co
-            wf = bl_to_file @ wb
-            for k in range(3):
-                if wb[k] < min_b[k]:
-                    min_b[k] = wb[k]
-                if wb[k] > max_b[k]:
-                    max_b[k] = wb[k]
-                if wf[k] < min_f[k]:
-                    min_f[k] = wf[k]
-                if wf[k] > max_f[k]:
-                    max_f[k] = wf[k]
+        eval_obj = obj.evaluated_get(depsgraph)
+        eval_mesh = eval_obj.to_mesh()
+        try:
+            vert_count += len(eval_mesh.vertices)
+            poly_count += len(eval_mesh.polygons)
+            mw = eval_obj.matrix_world
+            verts_world = [mw @ v.co for v in eval_mesh.vertices]
+            for wb in verts_world:
+                wf = bl_to_file @ wb
+                for k in range(3):
+                    if wb[k] < min_b[k]:
+                        min_b[k] = wb[k]
+                    if wb[k] > max_b[k]:
+                        max_b[k] = wb[k]
+                    if wf[k] < min_f[k]:
+                        min_f[k] = wf[k]
+                    if wf[k] > max_f[k]:
+                        max_f[k] = wf[k]
+            eval_mesh.calc_loop_triangles()
+            for tri in eval_mesh.loop_triangles:
+                p0 = verts_world[tri.vertices[0]]
+                p1 = verts_world[tri.vertices[1]]
+                p2 = verts_world[tri.vertices[2]]
+                eval_tris_world.append((p1 - p0).cross(p2 - p0))
+        finally:
+            eval_obj.to_mesh_clear()
 
     center_b = (min_b + max_b) * 0.5
     center_f = bl_to_file @ center_b
@@ -441,9 +477,40 @@ def process_job(job):
         for z in (min_b.z, max_b.z)
     ]
 
+    has_transmission = False
+    for obj in meshes:
+        for slot in obj.material_slots:
+            mat = slot.material
+            if not mat or not mat.use_nodes:
+                continue
+            bsdf = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+            if not bsdf:
+                continue
+            trans_in = bsdf.inputs.get("Transmission Weight") or bsdf.inputs.get("Transmission")
+            if trans_in is not None and (trans_in.is_linked or float(trans_in.default_value) > 1e-4):
+                has_transmission = True
+                break
+        if has_transmission:
+            break
+
     scene = bpy.context.scene
-    scene.render.engine = "BLENDER_EEVEE_NEXT"
-    scene.eevee.taa_render_samples = 16
+    if has_transmission:
+        scene.render.engine = "CYCLES"
+        scene.cycles.device = "CPU"
+        scene.cycles.samples = 24
+        scene.cycles.use_adaptive_sampling = True
+        scene.cycles.use_denoising = True
+        scene.cycles.max_bounces = 8
+        scene.cycles.diffuse_bounces = 2
+        scene.cycles.glossy_bounces = 4
+        scene.cycles.transmission_bounces = 8
+        scene.cycles.transparent_max_bounces = 8
+        scene.cycles.caustics_reflective = False
+        scene.cycles.caustics_refractive = False
+        scene.cycles.film_transparent_glass = True
+    else:
+        scene.render.engine = "BLENDER_EEVEE_NEXT"
+        scene.eevee.taa_render_samples = 16
     scene.render.resolution_x = width
     scene.render.resolution_y = height
     scene.render.resolution_percentage = 100
@@ -469,6 +536,8 @@ def process_job(job):
     key_light = bpy.data.lights.new("KeyLight", type="SUN")
     key_light.energy = 2.6
     key_light.use_shadow = False
+    if hasattr(key_light, "cycles"):
+        key_light.cycles.cast_shadow = False
     light_obj = bpy.data.objects.new("KeyLight", key_light)
     scene.collection.objects.link(light_obj)
 
@@ -496,18 +565,10 @@ def process_job(job):
         )
         diag_b = max(size_b.length, 1e-6)
         unit = max(span_x / width, span_y / height, (diag_b * 0.25) / height) * 1.12
-        # 计算全部网格三角形沿当前视线方向的投影像素总面积，准确识别多张平行零厚度测试面板的纯侧视退化视角
+        # 计算全部求值后网格三角形沿当前视线方向的投影像素总面积，准确识别多张平行零厚度测试面板的纯侧视退化视角
         proj_area_world = 0.0
-        for m_obj in meshes:
-            mw = m_obj.matrix_world
-            verts = m_obj.data.vertices
-            m_obj.data.calc_loop_triangles()
-            for tri in m_obj.data.loop_triangles:
-                p0 = mw @ verts[tri.vertices[0]].co
-                p1 = mw @ verts[tri.vertices[1]].co
-                p2 = mw @ verts[tri.vertices[2]].co
-                area_vec = (p1 - p0).cross(p2 - p0)
-                proj_area_world += 0.5 * abs(area_vec.dot(normal_b))
+        for area_vec in eval_tris_world:
+            proj_area_world += 0.5 * abs(area_vec.dot(normal_b))
         proj_area_px2 = proj_area_world / max(unit * unit, 1e-18)
         planar_edge_on = bool(
             span_x < max(diag_b * 1e-3, unit * 0.75)
@@ -556,6 +617,8 @@ def process_job(job):
 
     # 第二遍导出纯无光照本征色通道 (<view>.unlit.png)
     if not has_specular_tint_map:
+        scene.render.engine = "BLENDER_EEVEE_NEXT"
+        scene.eevee.taa_render_samples = 16
         wbg.inputs[1].default_value = 0.0
         key_light.energy = 0.0
         switch_materials_unlit(meshes)

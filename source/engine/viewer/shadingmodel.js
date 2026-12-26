@@ -96,7 +96,29 @@ export class ShadingModel
 
     UpdateByCamera (camera)
     {
-        const lightDir = SubCoord3D (camera.eye, camera.center);
-        this.directionalLight.position.set (lightDir.x, lightDir.y, lightDir.z);
+        const view = new THREE.Vector3 (
+            camera.eye.x - camera.center.x,
+            camera.eye.y - camera.center.y,
+            camera.eye.z - camera.center.z
+        );
+        const len = view.length ();
+        if (len <= 1e-8) {
+            return;
+        }
+        view.divideScalar (len);
+        const up = new THREE.Vector3 (camera.up.x, camera.up.y, camera.up.z);
+        if (up.lengthSq () <= 1e-8) {
+            up.set (0, 1, 0);
+        } else {
+            up.normalize ();
+        }
+        const right = new THREE.Vector3 ().crossVectors (up, view);
+        if (right.lengthSq () > 1e-8) {
+            right.normalize ();
+            const orthoUp = new THREE.Vector3 ().crossVectors (view, right).normalize ();
+            // 将主方向光偏离相机视线轴（右上约 23°），防止正视光滑/清漆/玻璃平面时 L=V 产生整面镜面过曝死白
+            view.addScaledVector (right, 0.25).addScaledVector (orthoUp, 0.35).normalize ();
+        }
+        this.directionalLight.position.set (view.x * len, view.y * len, view.z * len);
     }
 }

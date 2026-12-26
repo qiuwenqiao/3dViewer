@@ -199,7 +199,10 @@ export class Website
         this.layouter = new WebsiteLayouter (this.parameters, this.navigator, this.sidebar, this.viewer, this.measureTool);
         this.model = null;
         this.animationButton = null;
+        this.animationListButton = null;
         this.animationSeparator = null;
+        this.variantButton = null;
+        this.cameraListButton = null;
     }
 
     Load ()
@@ -291,6 +294,7 @@ export class Website
         this.sidebar.Clear ();
 
         this.measureTool.SetActive (false);
+        this.UpdateModelFeatureButtons ();
     }
 
     OnModelLoaded (importResult, threeObject)
@@ -301,6 +305,7 @@ export class Website
         this.viewer.SetUpVector (Direction.Y, false);
         this.navigator.FillTree (importResult);
         this.sidebar.UpdateControlsVisibility ();
+        this.UpdateModelFeatureButtons ();
         this.FitModelToWindow (true);
         if (this.viewer.HasAnimation ()) {
             this.viewer.PlayAnimation ();
@@ -612,15 +617,57 @@ export class Website
         }
         let hasAnimation = Boolean (state && state.hasAnimation);
         let isPlaying = Boolean (state && state.isPlaying);
+        let names = Array.isArray (state?.names) ? state.names : [];
         this.animationButton.SetVisible (hasAnimation);
-        if (this.animationSeparator !== null) {
-            this.animationSeparator.classList.toggle ('ov_toolbar_hidden', !hasAnimation);
+        if (this.animationListButton !== null) {
+            this.animationListButton.SetVisible (hasAnimation && names.length > 1);
         }
         if (hasAnimation) {
             this.animationButton.SetImage (isPlaying ? 'pause' : 'play');
             this.animationButton.SetTitle (isPlaying ? Loc ('Pause animation') : Loc ('Play animation'));
             this.animationButton.SetSelected (isPlaying);
         }
+        this.UpdateFeatureSeparator ();
+    }
+
+    UpdateModelFeatureButtons ()
+    {
+        let variants = this.viewer.GetMaterialVariants ();
+        if (this.variantButton !== null) {
+            this.variantButton.SetVisible (variants.length > 0);
+        }
+        let cameras = this.viewer.GetGltfCameras ();
+        if (this.cameraListButton !== null) {
+            this.cameraListButton.SetVisible (cameras.length > 0);
+        }
+        this.UpdateFeatureSeparator ();
+    }
+
+    UpdateFeatureSeparator ()
+    {
+        if (this.animationSeparator === null) {
+            return;
+        }
+        let anyVisible = (
+            this.viewer.HasAnimation () ||
+            this.viewer.GetMaterialVariants ().length > 0 ||
+            this.viewer.GetGltfCameras ().length > 0
+        );
+        this.animationSeparator.classList.toggle ('ov_toolbar_hidden', !anyVisible);
+    }
+
+    ShowPopupNearButton (button, items)
+    {
+        let rect = button.button.getBoundingClientRect ();
+        let anchor = { x : rect.left, y : rect.bottom + 4 };
+        ShowListPopup (items, {
+            calculatePosition : (contentDiv) => {
+                return CalculatePopupPositionToScreen (anchor, contentDiv);
+            },
+            onClick : (index) => {
+                items[index].onClick ();
+            }
+        });
     }
 
     InitToolbar ()
@@ -728,6 +775,53 @@ export class Website
             this.viewer.ToggleAnimation ();
         });
         this.animationButton.SetVisible (false);
+        this.animationListButton = AddButton (this.toolbar, 'flat_list', Loc ('Select animation'), ['only_on_model'], () => {
+            let names = this.viewer.GetAnimationNames ();
+            let active = this.viewer.GetActiveAnimationIndex ();
+            let items = names.map ((name, idx) => ({
+                name : (idx === active ? '✓ ' : '') + (name || ('Animation_' + idx)),
+                onClick : () => {
+                    this.viewer.SetActiveAnimation (idx);
+                }
+            }));
+            if (items.length > 0) {
+                this.ShowPopupNearButton (this.animationListButton, items);
+            }
+        });
+        this.animationListButton.SetVisible (false);
+        this.variantButton = AddButton (this.toolbar, 'materials', Loc ('Material variants'), ['only_on_model'], () => {
+            let variants = this.viewer.GetMaterialVariants ();
+            let active = this.viewer.GetActiveMaterialVariant ();
+            let items = [
+                {
+                    name : (active === -1 ? '✓ ' : '') + Loc ('Default'),
+                    onClick : () => {
+                        this.viewer.SetActiveMaterialVariant (-1);
+                    }
+                },
+                ...variants.map ((v) => ({
+                    name : (v.index === active ? '✓ ' : '') + v.name,
+                    onClick : () => {
+                        this.viewer.SetActiveMaterialVariant (v.index);
+                    }
+                }))
+            ];
+            this.ShowPopupNearButton (this.variantButton, items);
+        });
+        this.variantButton.SetVisible (false);
+        this.cameraListButton = AddButton (this.toolbar, 'snapshot', Loc ('Model cameras'), ['only_on_model'], () => {
+            let cameras = this.viewer.GetGltfCameras ();
+            let items = cameras.map ((c) => ({
+                name : c.name,
+                onClick : () => {
+                    this.viewer.ApplyGltfCamera (c.index);
+                }
+            }));
+            if (items.length > 0) {
+                this.ShowPopupNearButton (this.cameraListButton, items);
+            }
+        });
+        this.cameraListButton.SetVisible (false);
         AddSeparator (this.toolbar, ['only_full_width', 'only_on_model']);
         EnumeratePlugins (PluginType.Toolbar, (plugin) => {
             plugin.registerButtons ({

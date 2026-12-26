@@ -13,6 +13,99 @@ export class Model extends ModelObject3D
         this.materials = [];
         this.meshes = [];
         this.animations = [];
+        this.lights = [];
+        this.cameras = [];
+        this.materialVariants = [];
+        this.scenes = [];
+        this.defaultSceneIndex = 0;
+    }
+
+    AddLight (light)
+    {
+        this.lights.push (light);
+        return this.lights.length - 1;
+    }
+
+    LightCount ()
+    {
+        return this.lights.length;
+    }
+
+    GetLight (index)
+    {
+        return this.lights[index];
+    }
+
+    GetLights ()
+    {
+        return this.lights;
+    }
+
+    AddCamera (camera)
+    {
+        this.cameras.push (camera);
+        return this.cameras.length - 1;
+    }
+
+    CameraCount ()
+    {
+        return this.cameras.length;
+    }
+
+    GetCamera (index)
+    {
+        return this.cameras[index];
+    }
+
+    GetCameras ()
+    {
+        return this.cameras;
+    }
+
+    AddMaterialVariant (variant)
+    {
+        this.materialVariants.push (variant);
+        return this.materialVariants.length - 1;
+    }
+
+    MaterialVariantCount ()
+    {
+        return this.materialVariants.length;
+    }
+
+    GetMaterialVariant (index)
+    {
+        return this.materialVariants[index];
+    }
+
+    GetMaterialVariants ()
+    {
+        return this.materialVariants;
+    }
+
+    SetScenes (scenes, defaultSceneIndex = 0)
+    {
+        this.scenes = scenes;
+        this.defaultSceneIndex = defaultSceneIndex;
+    }
+
+    GetScenes ()
+    {
+        return this.scenes;
+    }
+
+    GetDefaultSceneIndex ()
+    {
+        return this.defaultSceneIndex;
+    }
+
+    PointCount ()
+    {
+        let count = 0;
+        this.EnumerateMeshInstances ((meshInstance) => {
+            count += meshInstance.mesh.PointCount ();
+        });
+        return count;
     }
 
     AddAnimation (animation)

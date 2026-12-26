@@ -66,6 +66,7 @@ import { Triangle } from './model/triangle.js';
 import { Unit } from './model/unit.js';
 import { ParameterListBuilder, ParameterListParser, CreateUrlBuilder, CreateUrlParser, CreateModelUrlParameters, ParameterConverter } from './parameters/parameterlist.js';
 import { ModelToThreeConversionParams, ModelToThreeConversionOutput, ThreeConversionStateHandler, ThreeNodeTree, ThreeMaterialHandler, ThreeMeshMaterialHandler, ConvertModelToThreeObject, MaterialGeometryType } from './threejs/threeconverter.js';
+import { GltfAnimationPointerDriver, EvaluateGltfTrackSample } from './threejs/gltfpointerdriver.js';
 import { ThreeModelLoader } from './threejs/threemodelloader.js';
 import { ThreeColorConverter, ThreeLinearToSRGBColorConverter, ThreeSRGBToLinearColorConverter, HasHighpDriverIssue, GetShadingType, ConvertThreeColorToColor, ConvertColorToThreeColor, ConvertThreeGeometryToMesh, CreateHighlightMaterial, CreateHighlightMaterials, DisposeThreeObjects, GetLineSegmentsProjectedDistance, ShadingType } from './threejs/threeutils.js';
 import { Camera, CameraIsEqual3D, NavigationMode, ProjectionMode } from './viewer/camera.js';
@@ -299,6 +300,8 @@ export {
     ThreeMeshMaterialHandler,
     ConvertModelToThreeObject,
     MaterialGeometryType,
+    GltfAnimationPointerDriver,
+    EvaluateGltfTrackSample,
     ThreeModelLoader,
     ThreeColorConverter,
     ThreeLinearToSRGBColorConverter,

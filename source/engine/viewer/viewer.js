@@ -187,12 +187,15 @@ export class Viewer
         this.animationClips = [];
         this.animationRestTransforms = [];
         this.animationRestMorphMeshes = [];
+        this.animationPointerDriver = null;
         this.activeAnimationIndex = 0;
         this.activeAnimationAction = null;
         this.isAnimationPlaying = false;
         this.animationFrameId = null;
         this.animationLastTimestamp = null;
         this.onAnimationStateChange = null;
+        this.materialVariantController = null;
+        this.gltfCameras = [];
     }
 
     Init (canvas)
@@ -448,13 +451,111 @@ export class Viewer
             this.animationClips = object.userData.animations;
             this.animationRestTransforms = object.userData.animationRestTransforms || [];
             this.animationRestMorphMeshes = object.userData.animationRestMorphMeshes || [];
+            this.animationPointerDriver = object.userData.animationPointerDriver || null;
             this.animationMixer = new THREE.AnimationMixer (object);
             this.activeAnimationIndex = 0;
             this.activeAnimationAction = null;
         }
+        this.materialVariantController = object?.userData?.materialVariantController || null;
+        this.gltfCameras = Array.isArray (object?.userData?.gltfCameras) ? object.userData.gltfCameras : [];
         this.NotifyAnimationStateChange ();
 
         this.Render ();
+    }
+
+    GetMaterialVariants ()
+    {
+        return this.materialVariantController ? this.materialVariantController.getVariants () : [];
+    }
+
+    GetActiveMaterialVariant ()
+    {
+        return this.materialVariantController ? this.materialVariantController.getActiveVariant () : -1;
+    }
+
+    SetActiveMaterialVariant (variantIndex)
+    {
+        if (!this.materialVariantController) {
+            return -1;
+        }
+        let active = this.materialVariantController.setVariant (variantIndex);
+        this.Render ();
+        return active;
+    }
+
+    GetGltfCameras ()
+    {
+        return this.gltfCameras.map ((c, idx) => ({
+            index : idx,
+            name : c.name,
+            type : c.cameraDef.type
+        }));
+    }
+
+    ApplyGltfCamera (index)
+    {
+        if (index < 0 || index >= this.gltfCameras.length) {
+            return false;
+        }
+        let entry = this.gltfCameras[index];
+        let def = entry.cameraDef;
+        entry.threeNode.updateWorldMatrix (true, false);
+
+        let eye = new THREE.Vector3 ();
+        let quat = new THREE.Quaternion ();
+        let scale = new THREE.Vector3 ();
+        entry.threeNode.matrixWorld.decompose (eye, quat, scale);
+
+        // glTF 2.0 §3.7.2.4: cameras look along local -Z with +Y up
+        let forward = new THREE.Vector3 (0, 0, -1).applyQuaternion (quat).normalize ();
+        let up = new THREE.Vector3 (0, 1, 0).applyQuaternion (quat).normalize ();
+
+        let sphere = this.GetBoundingSphere (() => true);
+        let focusDist = 1.0;
+        if (sphere !== null) {
+            let toCenter = new THREE.Vector3 (sphere.center.x - eye.x, sphere.center.y - eye.y, sphere.center.z - eye.z);
+            let proj = toCenter.dot (forward);
+            focusDist = proj > 1e-4 ? proj : Math.max (sphere.radius * 2.0, 1.0);
+        }
+        let center = eye.clone ().addScaledVector (forward, focusDist);
+
+        let fovDeg = 45.0;
+        if (def.type === 'orthographic' && def.orthographic) {
+            this.SetProjectionMode (ProjectionMode.Orthographic);
+            let ymag = Math.max (def.orthographic.ymag || 1.0, 1e-5);
+            fovDeg = (2.0 * Math.atan (ymag / focusDist) * 180.0) / Math.PI;
+            this.camera.near = def.orthographic.znear ?? 0.01;
+            this.camera.far = def.orthographic.zfar ?? 1000.0;
+        } else {
+            this.SetProjectionMode (ProjectionMode.Perspective);
+            let yfov = def.perspective?.yfov ?? (Math.PI / 4.0);
+            fovDeg = (yfov * 180.0) / Math.PI;
+            this.camera.near = def.perspective?.znear ?? 0.01;
+            let zfar = def.perspective?.zfar;
+            this.camera.far = (Number.isFinite (zfar) && zfar > this.camera.near) ? zfar : 10000.0;
+        }
+
+        let cam = new Camera (
+            new Coord3D (eye.x, eye.y, eye.z),
+            new Coord3D (center.x, center.y, center.z),
+            new Coord3D (up.x, up.y, up.z),
+            fovDeg
+        );
+        this.SetCamera (cam);
+        return true;
+    }
+
+    ApplyAnimationPointerAtCurrentTime ()
+    {
+        if (this.animationPointerDriver === null || this.activeAnimationAction === null) {
+            return;
+        }
+        let clip = this.animationClips[this.activeAnimationIndex];
+        let t = this.activeAnimationAction.time;
+        if (clip && clip.duration > 0 && t > clip.duration) {
+            t = t % clip.duration;
+        }
+        this.animationPointerDriver.Apply (this.activeAnimationIndex, t);
     }
 
     SetAnimationStateChangeHandler (onAnimationStateChange)
@@ -527,6 +628,7 @@ export class Viewer
         if (action !== null) {
             action.paused = false;
             this.animationMixer.setTime (0.0);
+            this.ApplyAnimationPointerAtCurrentTime ();
             action.paused = !wasPlaying;
         }
         this.mainModel.SyncEdgeTransforms ();
@@ -546,6 +648,7 @@ export class Viewer
         action.paused = false;
         this.isAnimationPlaying = true;
         this.animationMixer.update (0.0);
+        this.ApplyAnimationPointerAtCurrentTime ();
         this.mainModel.SyncEdgeTransforms ();
         this.Render ();
         this.StartAnimationLoop ();
@@ -589,6 +692,7 @@ export class Viewer
         let wasPaused = action.paused;
         action.paused = false;
         this.animationMixer.setTime (time);
+        this.ApplyAnimationPointerAtCurrentTime ();
         action.paused = wasPaused;
         this.mainModel.SyncEdgeTransforms ();
         this.Render ();
@@ -616,6 +720,9 @@ export class Viewer
                 }
             }
         }
+        if (this.animationPointerDriver !== null) {
+            this.animationPointerDriver.Reset ();
+        }
         this.mainModel.UpdateWorldMatrix ();
         this.mainModel.SyncEdgeTransforms ();
         this.Render ();
@@ -639,6 +746,7 @@ export class Viewer
                 let delta = (timestamp - this.animationLastTimestamp) / 1000.0;
                 if (delta > 0.0) {
                     this.animationMixer.update (Math.min (delta, 0.1));
+                    this.ApplyAnimationPointerAtCurrentTime ();
                     this.mainModel.SyncEdgeTransforms ();
                     this.Render ();
                 }
@@ -670,6 +778,7 @@ export class Viewer
         this.animationClips = [];
         this.animationRestTransforms = [];
         this.animationRestMorphMeshes = [];
+        this.animationPointerDriver = null;
         this.activeAnimationIndex = 0;
         this.activeAnimationAction = null;
         this.isAnimationPlaying = false;
@@ -685,6 +794,8 @@ export class Viewer
     Clear ()
     {
         this.ClearAnimation ();
+        this.materialVariantController = null;
+        this.gltfCameras = [];
         this.mainModel.Clear ();
         this.extraModel.Clear ();
         this.Render ();
