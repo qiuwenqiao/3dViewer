@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {resolve} from 'node:path';
-import {standalone, linked, mapped, strips} from '../../tests/fixtures/step-samples.mjs';
+import {standalone, linked, mapped, strips, occurrence} from '../../tests/fixtures/step-samples.mjs';
 import {ImporterGltf} from '../../source/engine/import/importergltf.js';
 import {RGBColor} from '../../source/engine/model/color.js';
 import {CalculateSurfaceArea} from '../../source/engine/model/quantities.js';
@@ -86,4 +86,52 @@ test('AP242 离散面的颜色覆盖实体底色', async () => {
   const triangle = model.GetMesh(0).GetTriangle(0);
   const {r, g, b} = model.GetMaterial(triangle.mat).color;
   assert.deepEqual([r, g, b], [5, 204, 255]);
+});
+
+test('无产品定义的混合单位装配分别保留子件和父件的实际尺寸与位置', async () => {
+  const model = await convert(readFileSync('tests/fixtures/step-mixed-units.step'), true);
+  const xs = new Set();
+  model.EnumerateTriangleVertices((...vertices) => {
+    for (const p of vertices) xs.add(+(p.x * 1000).toFixed(3));
+  });
+  assert.deepEqual([...xs].sort((a, b) => a - b), [0, 25.4, 50.8, 60.8]);
+});
+
+test('装配实例的表面覆盖色传入 GLB', async () => {
+  const model = await convert(occurrence);
+  const mesh = model.GetMesh(0);
+  for (let i = 0; i < mesh.TriangleCount(); ++i) {
+    const {r, g, b} = model.GetMaterial(mesh.GetTriangle(i).mat).color;
+    assert.deepEqual([r, g, b], [5, 204, 255]);
+  }
+});
+
+test('重合双边合并为公共边，相邻曲面与非零宽的裁剪带均能导出', async () => {
+  const model = await convert(readFileSync('tests/fixtures/step-slivers.step'));
+  // 导出器会合并同色面，按三处独立的空间范围累加实际三角面积（平方毫米）。
+  const areas = [0, 0, 0];
+  model.EnumerateTriangleVertices((a, b, c) => {
+    const group = a.x < 0 ? 0 : a.y < -0.025 ? 1 : 2;
+    const ab = [b.x - a.x, b.y - a.y, b.z - a.z];
+    const ac = [c.x - a.x, c.y - a.y, c.z - a.z];
+    areas[group] += 5e5 * Math.hypot(ab[1] * ac[2] - ab[2] * ac[1],
+      ab[2] * ac[0] - ab[0] * ac[2], ab[0] * ac[1] - ab[1] * ac[0]);
+  });
+  assert.ok(areas[0] > 0 && areas[0] < 0.001, '未保留窄曲面');
+  assert.ok(areas[1] > 0.01 && areas[1] < 0.025, '未保留窄平面');
+  assert.ok(areas[2] > 3.2 && areas[2] < 3.3, '重合边两侧的面应保留');
+});
+
+test('反向共线的圆柱面双边合并后保留相邻矩形', async () => {
+  const model = await convert(readFileSync('tests/fixtures/step-coincident-lines.step'));
+  assert.ok(Math.abs(CalculateSurfaceArea(model) * 1e6 - 0.3 * 0.21857) < 0.00001);
+});
+
+test('分离的小裁剪面按局部尺度网格化并保留两侧面积', async () => {
+  const model = await convert(readFileSync('tests/fixtures/step-small-trims.step'));
+  const areas = [0, 0];
+  model.EnumerateTriangleVertices((a, b, c) => {
+    areas[a.x < 0.03 ? 0 : 1] += 5e5 * Math.abs((b.y - a.y) * (c.z - a.z) - (b.z - a.z) * (c.y - a.y));
+  });
+  for (const area of areas) assert.ok(Math.abs(area - 0.02315) < 0.001, '裁剪面积异常 ' + area);
 });

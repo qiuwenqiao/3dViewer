@@ -98,7 +98,7 @@ export class ImporterOcct extends ImporterBase
             let fileBuffer = new Uint8Array (fileContent);
             let iges = null, strips = null;
             if (format === 'step') {
-                fileBuffer = PrepareStepGeometry (RefineStepSurfaces (fileBuffer));
+                fileBuffer = PrepareStepGeometry (RefineStepSurfaces (fileBuffer), params);
             } else if (format === 'iges') {
                 iges = ReadIges (fileBuffer);
                 strips = SplitIgesStrips (iges);

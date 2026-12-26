@@ -11,9 +11,11 @@
 #include <TDocStd_Document.hxx>
 #include <TopExp_Explorer.hxx>
 #include <TopoDS.hxx>
+#include <TopoDS_Face.hxx>
 #include <XCAFDoc_DocumentTool.hxx>
 #include <XCAFDoc_ShapeTool.hxx>
 #include "StepGeometry.hxx"
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -81,7 +83,18 @@ static bool meshShape(const TopoDS_Shape& shape, bool& hasTriangulatedFace) {
     if (!mesh.IsDone()) return false;
     for (TopExp_Explorer face(shape, TopAbs_FACE); face.More(); face.Next()) {
         TopLoc_Location location;
-        if (BRep_Tool::Triangulation(TopoDS::Face(face.Current()), location).IsNull()) return false;
+        const auto& current = TopoDS::Face(face.Current());
+        if (BRep_Tool::Triangulation(current, location).IsNull()) {
+            // 整体弦高可能超过修剪带宽度。按局部面细分，仍未生成三角形时保留失败状态。
+            Bnd_Box bounds;
+            BRepBndLib::AddOptimal(current, bounds, false, false);
+            if (bounds.IsVoid() || bounds.IsOpen()) return false;
+            bounds.Get(x, y, z, xmax, ymax, zmax);
+            const double localDeflection = ((xmax - x) + (ymax - y) + (zmax - z)) / 3.0 * 0.001;
+            BRepMesh_IncrementalMesh local(current, std::max(Precision::Confusion(),
+                std::min({deflection, localDeflection, 0.005})), false, 0.2, false);
+            if (!local.IsDone() || BRep_Tool::Triangulation(current, location).IsNull()) return false;
+        }
         hasTriangulatedFace = true;
     }
     return true;
@@ -145,9 +158,11 @@ int main(int argc, char* argv[]) try {
         }
     }
     std::vector<Handle(StepVisual_TessellatedSolid)> solids;
-    if (!prepareGeometry(reader.ChangeReader(), sandboxMode ? rootRel : "input", solids)) return 2;
+    std::unordered_map<int, int> contexts;
+    if (!prepareGeometry(reader.ChangeReader(), sandboxMode ? rootRel : "input", solids, contexts)) return 2;
     if (!reader.Transfer(doc)) return 3;
     applyTessellatedColors(reader.ChangeReader(), doc, solids);
+    applyOccurrenceColors(reader, doc, contexts);
     styleOpenSurfaces(doc);
 
     auto shapes = XCAFDoc_DocumentTool::ShapeTool(doc->Main());

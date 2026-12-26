@@ -3,7 +3,7 @@
 import {readFileSync} from 'node:fs';
 import {test, expect} from '@playwright/test';
 
-import {tetrahedron, standalone, linked, mapped, strips} from '../fixtures/step-samples.mjs';
+import {tetrahedron, standalone, linked, mapped, strips, assembly, occurrence} from '../fixtures/step-samples.mjs';
 
 test('STEP 实体及覆盖面的中间色和暗色保持原文件的 sRGB 值', async ({page}) => {
   await page.goto('/3d/website/index.html');
@@ -91,22 +91,6 @@ END-ISO`);
   expect(faces[0][0][3]).toBe(1);
   for (const face of faces[0].slice(1)) expect(face[3]).toBeCloseTo(0.7, 2);
 });
-
-const assembly = tetrahedron.replace("('',(#10),#11)", "('',(#54,#10),#11)")
-    .replace('ENDSEC;\nEND-ISO', `#70=PRODUCT('Assembly','Assembly','',(#2));
-#71=PRODUCT_DEFINITION_FORMATION('','',#70);
-#72=PRODUCT_DEFINITION('design','',#71,#5);
-#73=PRODUCT_DEFINITION_SHAPE('','',#72);
-#74=SHAPE_DEFINITION_REPRESENTATION(#73,#75);
-#75=SHAPE_REPRESENTATION('',(#54,#76),#11);
-#76=AXIS2_PLACEMENT_3D('',#17,#58,#62);
-#77=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#78,#80);
-#78=(REPRESENTATION_RELATIONSHIP('','',#9,#75)REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#79)SHAPE_REPRESENTATION_RELATIONSHIP());
-#79=ITEM_DEFINED_TRANSFORMATION('','',#54,#76);
-#80=PRODUCT_DEFINITION_SHAPE('','',#81);
-#81=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','T','',#72,#6,$);
-ENDSEC;
-END-ISO`);
 
 test('装配中有位移的零件保留面覆盖色', async ({page}) => {
   const {faces} = await inspectStep(page, assembly);
@@ -210,4 +194,22 @@ END-ISO`);
   expect(bounds).toHaveLength(2);
   expect(bounds[0].max).toEqual(bounds[1].max);
   expect(bounds[0].order).toBeLessThan(bounds[1].order);
+});
+
+test('未声明产品的装配按父件英寸单位平移毫米子件', async ({page}) => {
+  const {bounds, area} = await inspectStep(page, readFileSync(new URL('../fixtures/step-mixed-units.step', import.meta.url), 'utf8'));
+  expect(bounds.map(b => b.max.map(x => +x.toFixed(3)))).toEqual([[60.8, 10, 0], [25.4, 25.4, 0]]);
+  expect(area).toBeCloseTo(745.16, 3);
+});
+
+test('装配关系指定的覆盖色优先于零件底色', async ({page}) => {
+  const {faces} = await inspectStep(page, occurrence);
+  expect(faces[0][1]).toEqual([5, 204, 255, 1]);
+});
+
+test('装配尺度大于窄带宽度时仍可见小曲面和窄平面', async ({page}) => {
+  const {faces} = await inspectStep(page, readFileSync(new URL('../fixtures/step-slivers.step', import.meta.url), 'utf8'));
+  expect(faces).toHaveLength(3);
+  expect(faces[1].length).toBeGreaterThan(0);
+  expect(faces[2].length).toBeGreaterThan(0);
 });

@@ -192,3 +192,14 @@ test('STEP 回放按几何上下文的长度单位取景，不受密度单位和
   assert.equal(detectCadUnitScaleToMm(inch, formatRule('gear.stp'), primary), 25.4);
   assert.equal(detectCadUnitScaleToMm(inch, formatRule('gear.stp'), {engine: ENGINES.FREECAD}), 1);
 });
+
+test('无产品定义的 STEP 回放使用首个几何表示实际引用的长度单位', () => {
+  const units = Buffer.from(`
+    #1=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));
+    #2=(CONVERSION_BASED_UNIT('INCH',#7) LENGTH_UNIT() NAMED_UNIT(*));
+    #3=(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#2,#4)));
+    #5=(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#4)));
+    #6=MANIFOLD_SURFACE_SHAPE_REPRESENTATION('part',(#8),#5);
+    #9=MANIFOLD_SURFACE_SHAPE_REPRESENTATION('root',(#10),#3);`);
+  assert.equal(detectCadUnitScaleToMm(units, formatRule('part.step'), {engine: ENGINES.EDRAWINGS}), 1);
+});

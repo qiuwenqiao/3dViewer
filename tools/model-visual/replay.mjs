@@ -99,7 +99,16 @@ export function detectCadUnitScaleToMm(mainBytes, rule, ref) {
     // 同一文件的密度、换算基准和几何可以使用不同长度单位。只查几何上下文
     // 引用的单位，定义可能排在全部拓扑之后，不能只读文件头。
     const text = mainBytes.toString('latin1');
-    const context = /GLOBAL_UNIT_ASSIGNED_CONTEXT\s*\(\s*\(([^)]+)\)/i.exec(text);
+    // 无产品定义时 eDrawings 以首个几何表示取景。它引用的上下文可能晚于其他单位声明。
+    let contextText = text;
+    if (!/\bSHAPE_DEFINITION_REPRESENTATION\s*\(/i.test(text)) {
+      const shape = /\b(?:MANIFOLD_SURFACE|ADVANCED_BREP|FACETED_BREP)_SHAPE_REPRESENTATION\s*\([^;]*,\s*(#\d+)\s*\)\s*;/i.exec(text);
+      if (shape) {
+        const record = new RegExp(shape[1] + '\\s*=\\s*\\([^;]+;').exec(text);
+        if (record) contextText = record[0];
+      }
+    }
+    const context = /GLOBAL_UNIT_ASSIGNED_CONTEXT\s*\(\s*\(([^)]+)\)/i.exec(contextText);
     if (context) {
       const assigned = new Set(context[1].match(/#\d+/g));
       for (const [, id, definition] of text.matchAll(/(#\d+)\s*=\s*\(([^;]+)\)\s*;/g)) {

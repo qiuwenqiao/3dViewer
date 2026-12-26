@@ -9,6 +9,7 @@ const StyleEntityTypes = new Set ([
     'FACETED_BREP_SHAPE_REPRESENTATION', 'MANIFOLD_SOLID_BREP', 'FACETED_BREP', 'CLOSED_SHELL',
     'TESSELLATED_SHAPE_REPRESENTATION', 'TESSELLATED_SOLID',
     'NEXT_ASSEMBLY_USAGE_OCCURRENCE', 'BREP_WITH_VOIDS', 'ORIENTED_CLOSED_SHELL',
+    'CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM', 'CONTEXT_DEPENDENT_SHAPE_REPRESENTATION',
     'STYLED_ITEM', 'OVER_RIDING_STYLED_ITEM', 'PRESENTATION_STYLE_ASSIGNMENT', 'SURFACE_STYLE_USAGE', 'SURFACE_SIDE_STYLE',
     'SURFACE_STYLE_FILL_AREA', 'FILL_AREA_STYLE', 'FILL_AREA_STYLE_COLOUR', 'COLOUR_RGB',
     'DRAUGHTING_PRE_DEFINED_COLOUR', 'SURFACE_STYLE_RENDERING_WITH_PROPERTIES', 'SURFACE_STYLE_TRANSPARENT'
@@ -109,13 +110,13 @@ function CollectShells (id, children, productShells, limit)
         if (parts && current.next < parts.length) {
             active.add (current.id);
             const child = parts[current.next++];
-            if (active.has (child)) return [];
-            stack.push ({ id: child, next: 0 });
+            if (active.has (child.id)) return [];
+            stack.push ({ id: child.id, next: 0, style: child.style || current.style });
         } else {
             // 混合产品可同时拥有子件和自己的体，后者在所有子件之后。
             for (const shell of productShells.get (current.id) || []) {
                 if (group.length === limit) return [];
-                group.push (shell);
+                group.push (current.style ? { ...shell, occurrence: current.style } : shell);
             }
             active.delete (current.id);
             stack.pop ();
@@ -140,7 +141,9 @@ export async function RestoreStepStyles (buffer, result, readParts)
     const products = new Map ();
     const byName = new Map ();
     const children = new Map ();
-    for (const entity of entities.values ()) {
+    const overrides = new Map ();
+    const occurrences = new Map ();
+    for (const [key, entity] of entities) {
         const [first, second] = entity.refs;
         if (entity.type === 'STYLED_ITEM' || entity.type === 'OVER_RIDING_STYLED_ITEM') {
             const style = ReadSurfaceStyle (entities, entity);
@@ -148,16 +151,24 @@ export async function RestoreStepStyles (buffer, result, readParts)
             const override = entity.type === 'OVER_RIDING_STYLED_ITEM';
             const target = entity.refs.at (override ? -2 : -1);
             if (style && (override || !styles.has (target))) styles.set (target, style);
+        } else if (entity.type === 'CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM') {
+            // 上下文引用的是装配变换关系。不能把实例涂装写回所有实例共用的产品定义。
+            const style = ReadSurfaceStyle (entities, entity);
+            if (style && entity.refs.length === 4) overrides.set (entity.refs[3], { target: second, style });
+        } else if (entity.type === 'CONTEXT_DEPENDENT_SHAPE_REPRESENTATION') {
+            occurrences.set (first, entities.get (second)?.refs[0]);
         } else if (entity.type === 'SHAPE_REPRESENTATION_RELATIONSHIP') {
             // AP242 的离散表示可以在关系的第一端，另一端才是产品的形状入口。
             if (entities.get (first)?.type === 'TESSELLATED_SHAPE_REPRESENTATION') {
                 representations.set (second, first);
-            } else {
+            } else if (['ADVANCED_BREP_SHAPE_REPRESENTATION', 'FACETED_BREP_SHAPE_REPRESENTATION',
+                'TESSELLATED_SHAPE_REPRESENTATION'].includes (entities.get (second)?.type)) {
+                // 同一个产品可同时关联实体和辅助曲面。后者没有可匹配的实体壳。
                 representations.set (first, second);
             }
         } else if (entity.type === 'NEXT_ASSEMBLY_USAGE_OCCURRENCE') {
             if (!children.has (first)) children.set (first, []);
-            children.get (first).push (second);
+            children.get (first).push ({ id: second, usage: key });
         } else if (entity.type === 'SHAPE_DEFINITION_REPRESENTATION') {
             // 产品定义形状 → 产品定义 → 产品形成 → 产品。
             const definitionId = entities.get (first)?.refs[0];
@@ -172,6 +183,13 @@ export async function RestoreStepStyles (buffer, result, readParts)
             if (!byName.has (label)) byName.set (label, []);
             byName.get (label).push (definitionId);
         }
+    }
+
+    for (const [relation, { target, style }] of overrides) {
+        const usage = occurrences.get (relation);
+        const parent = entities.get (usage)?.refs[0];
+        const part = children.get (parent)?.find (child => child.usage === usage);
+        if (part && products.get (part.id) === target) part.style = style;
     }
 
     const productShells = new Map ();
@@ -206,7 +224,7 @@ export async function RestoreStepStyles (buffer, result, readParts)
     // 多实体产品按形状表示中的引用顺序展开，逐个核实面数后再使用对应样式。
     const nodes = [{ node: result.root }];
     while (nodes.length > 0) {
-        const { node, parentRef, tessellated } = nodes.pop ();
+        const { node, parentRef, tessellated, occurrence } = nodes.pop ();
         const ids = byName.get (node.name);
         const id = ids?.length === 1 ? ids[0] : parentRef;
         const parts = children.get (id) || [];
@@ -214,10 +232,17 @@ export async function RestoreStepStyles (buffer, result, readParts)
         const solidCount = node.children.filter (child => child.name === 'SOLID').length;
         let nextSolid = 0;
         for (const [i, child] of node.children.entries ()) {
+            let part = parts.length === node.children.length ? parts[i] : null;
+            const named = byName.get (child.name);
+            if (overrides.size && named && !named.includes (part?.id)) {
+                const matching = parts.filter (candidate => named.includes (candidate.id));
+                part = matching.length === 1 ? matching[0] : null;
+            }
             // 同一产品附带辅助壳时，OCCT 会把离散实体另列为 SOLID 子节点。
             nodes.push ({
                 node: child,
-                parentRef: parts.length === node.children.length ? parts[i] : undefined,
+                parentRef: part?.id,
+                occurrence: part?.style || occurrence,
                 tessellated: child.name === 'SOLID' && solids.length === solidCount ? solids[nextSolid++] : undefined
             });
         }
@@ -230,6 +255,16 @@ export async function RestoreStepStyles (buffer, result, readParts)
             list.every ((mesh, i) => mesh.brep_faces.length === result.meshes[node.meshes[i]].brep_faces.length));
         for (const [i, index] of node.meshes.entries ()) {
             const mesh = result.meshes[index];
+            const override = (matches && group[i].occurrence) || occurrence;
+            if (override) {
+                mesh.color = override.color;
+                mesh.alpha = override.alpha;
+                for (const face of mesh.brep_faces) {
+                    face.color = override.color;
+                    face.alpha = override.alpha;
+                }
+                continue;
+            }
             // OCCT 会按连通性拆分壳并调整面序。零件中未单独着色的面也必须沿用
             // 实体底色，不能再把文件中相同序号的其他面色套到这里。
             const original = local?.length === 1 ? local[0][i] : null;

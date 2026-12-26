@@ -8,7 +8,8 @@ const GeometryTypes = new Set ([
     'MECHANICAL_DESIGN_AND_DRAUGHTING_RELATIONSHIP', 'COMPLEX_TRIANGULATED_FACE',
     'FACE_SURFACE', 'POLY_LOOP', 'PLANE', 'ADVANCED_FACE', 'FACE_OUTER_BOUND', 'FACE_BOUND',
     'EDGE_LOOP', 'ORIENTED_EDGE', 'EDGE_CURVE', 'VERTEX_POINT', 'CONICAL_SURFACE', 'AXIS2_PLACEMENT_3D',
-    'CARTESIAN_POINT', 'DIRECTION', 'LINE', 'SURFACE_CURVE', 'SEAM_CURVE', 'PCURVE'
+    'CARTESIAN_POINT', 'DIRECTION', 'LINE', 'SURFACE_CURVE', 'SEAM_CURVE', 'PCURVE',
+    'B_SPLINE_CURVE_WITH_KNOTS', 'B_SPLINE_SURFACE_WITH_KNOTS', 'UNCERTAINTY_MEASURE_WITH_UNIT'
 ]);
 
 //////////////////////////////////////////////////////////////////////////
@@ -128,17 +129,54 @@ function AlignCone (face, get, add)
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  计算两条共端点样条围成的曲面修剪带相对公共弦线的偏离上界。
+//Params: [IN] face 待检查的曲面记录
+//        [IN] get 按引用读取实体
+//Result: 控制点到弦线的最大距离，单位同原件；不适用时返回 Infinity
+function SplineStripDeviation (face, get)
+{
+    if (face.refs.length !== 2 || get (face.refs[1])?.type !== 'B_SPLINE_SURFACE_WITH_KNOTS') return Infinity;
+    const loop = get (get (face.refs[0])?.refs[0]);
+    if (loop?.type !== 'EDGE_LOOP' || loop.refs.length !== 2) return Infinity;
+    const [first, second] = loop.refs.map (get);
+    if (first?.type !== 'ORIENTED_EDGE' || second?.type !== 'ORIENTED_EDGE' ||
+        /\.T\.\s*\)$/i.test (first.value) === /\.T\.\s*\)$/i.test (second.value)) return Infinity;
+    const a = get (first.refs[0]), b = get (second.refs[0]);
+    if (a?.type !== 'EDGE_CURVE' || b?.type !== 'EDGE_CURVE' || a === b ||
+        a.refs[0] !== b.refs[0] || a.refs[1] !== b.refs[1]) return Infinity;
+    const origin = Coordinates (get (get (a.refs[0])?.refs[0]));
+    const end = Coordinates (get (get (a.refs[1])?.refs[0]));
+    if (!origin || !end || origin.equals (end)) return Infinity;
+    const direction = end.sub (origin).normalize ();
+    let deviation = 0;
+    for (const edge of [a, b]) {
+        const curve = get (edge.refs[2]);
+        if (curve?.type !== 'B_SPLINE_CURVE_WITH_KNOTS' || !curve.refs.length) return Infinity;
+        for (const ref of curve.refs) {
+            const point = Coordinates (get (ref));
+            if (!point) return Infinity;
+            deviation = Math.max (deviation, point.sub (origin).cross (direction).length ());
+        }
+    }
+    return deviation;
+}
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  为独立形状补充产品入口，并在交给 OCCT 前规范化几何引用。
 //Params: [IN] buffer 原始 STEP 文件字节
+//        [IN/OUT] params OCCT 网格参数，遇到同端点样条修剪带时降低相对弦高
 //Result: 仅替换有问题的记录，未改动时直接返回原字节
-export function PrepareStepGeometry (buffer)
+export function PrepareStepGeometry (buffer, params = null)
 {
     // 按单字节定位记录，只改写 ASCII 几何字段，保留产品名称等原始字节。
     const text = new TextDecoder ('latin1').decode (buffer);
-    if (/\bSHAPE_DEFINITION_REPRESENTATION\s*\(/i.test (text) &&
+    const checkStrips = params && /\bB_SPLINE_SURFACE_WITH_KNOTS\s*\(/i.test (text) &&
+        /\bEDGE_LOOP\s*\(\s*'(?:''|[^'])*'\s*,\s*\(\s*#\d+\s*,\s*#\d+\s*\)/i.test (text);
+    if (!checkStrips && /\bSHAPE_DEFINITION_REPRESENTATION\s*\(/i.test (text) &&
         !/\b(?:MECHANICAL_DESIGN_AND_DRAUGHTING_RELATIONSHIP|COMPLEX_TRIANGULATED_FACE|POLY_LOOP|CONICAL_SURFACE)\s*\(/i.test (text)) return buffer;
     const records = /'(?:''|[^'])*'|\/\*[\s\S]*?\*\/|#(\d+)\s*=\s*((?:'(?:''|[^'])*'|[^';])*)\s*;/gi;
     const entities = new Map ();
+    const placements = [];
     let lastId = 0;
     let hasProduct = false;
     for (const match of text.matchAll (records)) {
@@ -146,6 +184,11 @@ export function PrepareStepGeometry (buffer)
         lastId = Math.max (lastId, Number (match[1]));
         const value = match[2].trim ();
         const type = /^\w+/.exec (value)?.[0].toUpperCase ();
+        if (!type && /\bREPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION\s*\(/i.test (value) &&
+            /\bSHAPE_REPRESENTATION_RELATIONSHIP\s*\(/i.test (value)) {
+            const refs = value.replace (/'(?:''|[^'])*'/g, '').match (/#\d+/g);
+            if (refs?.length === 3) placements.push ({ relation: '#' + match[1], child: refs[0], parent: refs[1] });
+        }
         if (type === 'SHAPE_DEFINITION_REPRESENTATION') hasProduct = true;
         if (!GeometryTypes.has (type)) continue;
         const refs = value.includes ('#') ? value.replace (/'(?:''|[^'])*'/g, '').match (/#\d+/g) || [] : [];
@@ -153,7 +196,14 @@ export function PrepareStepGeometry (buffer)
     }
 
     const get = ref => entities.get (ref);
+    let deviation = Infinity;
+    if (checkStrips) {
+        for (const entry of entities.values ()) {
+            if (entry.type === 'ADVANCED_FACE') deviation = Math.min (deviation, SplineStripDeviation (entry, get));
+        }
+    }
     const added = [];
+    const definitions = new Map ();
     const add = value => {
         const id = '#' + (++lastId);
         added.push (id + '=' + value + ';');
@@ -173,8 +223,17 @@ export function PrepareStepGeometry (buffer)
             const formation = add (`PRODUCT_DEFINITION_FORMATION('','',${product})`);
             const design = add (`PRODUCT_DEFINITION_CONTEXT('',${app},'design')`);
             const definition = add (`PRODUCT_DEFINITION('design','',${formation},${design})`);
+            definitions.set (id, definition);
             const shape = add (`PRODUCT_DEFINITION_SHAPE('','',${definition})`);
             add (`SHAPE_DEFINITION_REPRESENTATION(${shape},${id})`);
+        } else if (type === 'UNCERTAINTY_MEASURE_WITH_UNIT' && Number.isFinite (deviation)) {
+            // 两条边均落在连接公差内时，投影可能重合。网页接口仅支持全局网格参数，
+            // 不能给普通双边曲面都增加细分。
+            const measure = /\bLENGTH_MEASURE\s*\(\s*([+\d.E-]+)/i.exec (value);
+            if (measure && Number (measure[1]) > Math.max (deviation, 1e-7)) {
+                replacement = value.replace (measure[0], 'LENGTH_MEASURE(1.E-7');
+                params.linearDeflection = Math.min (params.linearDeflection, 0.00005);
+            }
         } else if (type === 'MECHANICAL_DESIGN_AND_DRAUGHTING_RELATIONSHIP' &&
             get (refs[0])?.type === 'SHAPE_REPRESENTATION' && SolidRepresentations.has (get (refs[1])?.type)) {
             replacement = value.replace (/^\w+/, 'SHAPE_REPRESENTATION_RELATIONSHIP');
@@ -199,6 +258,14 @@ export function PrepareStepGeometry (buffer)
             chunks.push (encoder.encode (record));
         }
         offset = entry.end;
+    }
+    // 只有形状表示的文件也可能包含装配。补齐实例关系后，OCCT 才会按各自的单位
+    // 读取两端坐标系并应用原有变换，不能把子件和父件都作为原点处的独立根。
+    for (const { relation, child, parent } of placements) {
+        if (child === parent || !definitions.has (child) || !definitions.has (parent)) continue;
+        const usage = add (`NEXT_ASSEMBLY_USAGE_OCCURRENCE('${relation.slice (1)}','','',${definitions.get (parent)},${definitions.get (child)},$)`);
+        const shape = add (`PRODUCT_DEFINITION_SHAPE('','',${usage})`);
+        add (`CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(${relation},${shape})`);
     }
     if (added.length) {
         const end = text.lastIndexOf ('ENDSEC;');

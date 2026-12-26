@@ -69,3 +69,18 @@ test('混合装配先展开下级零件再匹配自身实体，匿名网格也�
   assert.deepEqual(meshes[0].brep_faces[5].color, [1, 0, 0]);
   assert.deepEqual(meshes[1].color, [1, 0, 0]);
 });
+
+test('辅助曲面关系不覆盖同一产品的实体关系和装配面色', async () => {
+  const data = new TextDecoder().decode(source).replace('#14,#16', '#14,#50') + `
+#50=SHAPE_REPRESENTATION('',(),#99);
+#51=SHAPE_REPRESENTATION_RELATIONSHIP('','',#50,#16);
+#52=SHAPE_REPRESENTATION_RELATIONSHIP('','',#50,#53);
+#53=GEOMETRICALLY_BOUNDED_SURFACE_SHAPE_REPRESENTATION('',(),#99);`;
+  const meshes = [4, 8].map(length => ({
+    name: '', brep_faces: Array.from({length}, () => ({color: null})),
+  }));
+  await RestoreStepStyles(new TextEncoder().encode(data),
+    {root: {name: 'A', meshes: [0, 1], children: []}, meshes},
+    async () => ({success: true, root: {name: '', children: [], meshes: []}}));
+  assert.deepEqual(meshes[0].brep_faces[0].color, [1, 0, 0]);
+});
