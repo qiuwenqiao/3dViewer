@@ -107,7 +107,7 @@ export class ImporterIfc extends ImporterBase
             const count = IfcIds (this.ifc, modelID, WebIFC.IFCSWEPTDISKSOLID).length;
             const budget = Math.sqrt (2000000 / (2 * Math.max (1, count)));
             const segments = Math.max (16, 4 * Math.floor (budget / 4));
-            const millimeter = IfcMillimeterUnit (this.ifc, modelID);
+            let millimeter = IfcMillimeterUnit (this.ifc, modelID);
             // 只对两个拉伸体相减的模型调整平面公差，避免改变多面体和连续布尔运算的三角化。
             const hasCut = millimeter && IfcIds (this.ifc, modelID, WebIFC.IFCBOOLEANRESULT).some (id => {
                 const cut = this.ifc.GetLine (modelID, id);
@@ -128,6 +128,8 @@ export class ImporterIfc extends ImporterBase
                     this.SetError (Loc ('Failed to open IFC model.'));
                     return;
                 }
+                // 重新打开后单位记录也恢复为源文件内容，需要在新模型中重新解析。
+                millimeter = IfcMillimeterUnit (this.ifc, modelID);
             }
             PrepareIfcGeometry (this.ifc, modelID);
             let scale = 1;

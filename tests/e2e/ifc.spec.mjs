@@ -522,3 +522,14 @@ test('连续钢筋相邻弧段端点有微小间隙时不生成折返面', async
   expect(part.volume * 1e9 / (Math.PI * 25 * length)).toBeCloseTo(1, 1);
   expect(part.area * 1e6 / (Math.PI * 10 * (length + 5))).toBeCloseTo(1, 1);
 });
+
+test('型钢单位的派生量纲写成空值时仍按项目毫米单位加载', async ({page}) => {
+  const source = modelText(`#19=IFCISHAPEPROFILEDEF(.AREA.,$,$,110.,220.,5.9,9.2,12.,$,$);
+#20=IFCEXTRUDEDAREASOLID(#19,#2,#9,2000.);`, 'IFC4X3_ADD2')
+    .replace('IFCSIUNIT(*,.LENGTHUNIT.,$', 'IFCSIUNIT($,.LENGTHUNIT.,.MILLI.')
+    .replace('IFCSIUNIT(*,.PLANEANGLEUNIT.', 'IFCSIUNIT($,.PLANEANGLEUNIT.');
+  const part = await inspect(page, source);
+  expect(part.size[0]).toBeCloseTo(0.11, 5);
+  expect(part.size[1]).toBeCloseTo(2, 5);
+  expect(part.size[2]).toBeCloseTo(0.22, 5);
+});

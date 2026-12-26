@@ -657,16 +657,25 @@ function ResolveEllipseEdges (api, model, read)
 //////////////////////////////////////////////////////////////////////////
 //Desc:  仅取项目实际使用的毫米单位，排除文件中其他换算关系附带的单位记录。
 //Params: [IN] api web-ifc 接口
-//        [IN] model 当前模型编号
+//        [IN/OUT] model 当前模型编号，校正项目单位中误用空值的派生量纲
 //Result: 项目的毫米单位，采用其他单位时返回 null
 export function IfcMillimeterUnit (api, model)
 {
+    let millimeter = null;
     for (const ref of ProjectUnits (api, model)) {
         if (api.GetLineType (model, ref.value) !== WebIFC.IFCSIUNIT) continue;
         const unit = api.GetLine (model, ref.value);
-        if (unit.UnitType.value === 'LENGTHUNIT' && unit.Prefix?.value === 'MILLI') return unit;
+        if (unit.UnitType === null) {
+            // 内核会略过派生量纲的 *，却保留 $，导致后面三列错位。按原字段恢复后
+            // 用实体接口写回，让网格内核和查看器读取相同的单位及前缀。
+            const fields = api.GetRawLineData (model, ref.value).arguments;
+            if (fields.length !== 4 || fields[0] !== null) continue;
+            [, unit.UnitType, unit.Prefix, unit.Name] = fields;
+            api.WriteLine (model, unit);
+        }
+        if (unit.UnitType?.value === 'LENGTHUNIT' && unit.Prefix?.value === 'MILLI') millimeter ??= unit;
     }
-    return null;
+    return millimeter;
 }
 
 //////////////////////////////////////////////////////////////////////////
