@@ -1,7 +1,9 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  读取 Rhino 模型、装配变换和外部材质。
+
 import { Direction } from '../geometry/geometry.js';
 import { Matrix } from '../geometry/matrix.js';
 import { Transformation } from '../geometry/transformation.js';
-import { GetFileName } from '../io/fileutils.js';
 import { PhongMaterial, PhysicalMaterial } from '../model/material.js';
 import { TransformMesh } from '../model/meshutils.js';
 import { IsModelEmpty } from '../model/modelutils.js';
@@ -297,6 +299,11 @@ export class Importer3dm extends ImporterBase
             return null;
         }
 
+        //////////////////////////////////////////////////////////////////////////
+        //Desc:  转换 Rhino 材质并按原始路径查找位图。
+        //Params: [IN] rhinoMaterial 源材质
+        //        [IN] callbacks 伴随文件读取回调
+        //Result: 查看器材质对象
         function ConvertRhinoMaterial (rhinoMaterial, callbacks)
         {
             function SetColor (color, rhinoColor)
@@ -342,7 +349,7 @@ export class Importer3dm extends ImporterBase
             let rhinoTexture = rhinoMaterial.getBitmapTexture ();
             if (rhinoTexture) {
                 let texture = new TextureMap ();
-                let textureName = GetFileName (rhinoTexture.fileName);
+                let textureName = rhinoTexture.fileName;
                 let textureBuffer = callbacks.getFileBuffer (textureName);
                 texture.name = textureName;
                 texture.buffer = textureBuffer;

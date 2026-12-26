@@ -1,7 +1,10 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  调度主文件导入、压缩包展开及外部依赖读取。
+
 import { RunTaskAsync } from '../core/taskrunner.js';
-import { FileSource, GetFileName } from '../io/fileutils.js';
+import { FileSource } from '../io/fileutils.js';
 import { RGBColor } from '../model/color.js';
-import { ImporterFile, ImporterFileList } from './importerfiles.js';
+import { DecodeFileUri, ImporterFile, ImporterFileList, ResolveFilePath } from './importerfiles.js';
 import { Importer3dm } from './importer3dm.js';
 import { Importer3ds } from './importer3ds.js';
 import { ImporterGltf } from './importergltf.js';
@@ -64,15 +67,16 @@ export class ImporterFileAccessor
         this.fileBuffers = new Map ();
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  按完整路径缓存伴随文件，区分不同目录下的同名资源。
+    //Params: [IN] filePath 依赖路径
+    //Result: 文件缓冲区，未找到时返回 null
     GetFileBuffer (filePath)
     {
-        let fileName = GetFileName (filePath);
-        if (this.fileBuffers.has (fileName)) {
-            return this.fileBuffers.get (fileName);
+        if (!this.fileBuffers.has (filePath)) {
+            this.fileBuffers.set (filePath, this.getBufferCallback (filePath));
         }
-        let buffer = this.getBufferCallback (fileName);
-        this.fileBuffers.set (fileName, buffer);
-        return buffer;
+        return this.fileBuffers.get (filePath);
     }
 }
 
@@ -109,6 +113,11 @@ export class Importer
 		this.importers.push (importer);
 	}
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  读取输入文件并将解压或解析失败通知加载器。
+    //Params: [IN] inputFiles 参与导入的文件列表
+    //        [IN] settings 导入选项
+    //        [IN] callbacks 进度、选择主文件及完成回调
     ImportFiles (inputFiles, settings, callbacks)
     {
         callbacks.onLoadStart ();
@@ -116,9 +125,12 @@ export class Importer
             onReady : () => {
                 callbacks.onImportStart ();
                 RunTaskAsync (() => {
-                    this.DecompressArchives (this.fileList, () => {
-                        this.ImportLoadedFiles (settings, callbacks);
-                    });
+                    const error = this.DecompressArchives (this.fileList);
+                    if (error !== null) {
+                        callbacks.onImportError (error);
+                        return;
+                    }
+                    this.ImportLoadedFiles (settings, callbacks);
                 });
             },
             onFileListProgress : callbacks.onFileListProgress,
@@ -159,6 +171,10 @@ export class Importer
         });
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  选择待解析的主文件，同名条目显示相对路径。
+    //Params: [IN] settings 导入选项
+    //        [IN] callbacks 文件选择和导入结果回调
     ImportLoadedFiles (settings, callbacks)
     {
         let importableFiles = this.GetImportableFiles (this.fileList);
@@ -171,7 +187,7 @@ export class Importer
             let mainFile = importableFiles[0];
             this.ImportLoadedMainFile (mainFile, settings, callbacks);
         } else {
-            let fileNames = importableFiles.map (importableFile => importableFile.file.name);
+            let fileNames = importableFiles.map (({ file }) => file.source === FileSource.Decompressed ? file.path : file.name);
             callbacks.onSelectMainFile (fileNames, (mainFileIndex) => {
                 if (mainFileIndex === null) {
                     callbacks.onImportError (new ImportError (ImportErrorCode.NoImportableFile));
@@ -185,6 +201,11 @@ export class Importer
         }
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  基于主文件的目录解析伴随资源。
+    //Params: [IN] mainFile 主文件与匹配的导入器
+    //        [IN] settings 材质等导入选项
+    //        [IN] callbacks 成功和失败回调
     ImportLoadedMainFile (mainFile, settings, callbacks)
     {
         if (mainFile === null || mainFile.file === null || mainFile.file.content === null) {
@@ -223,7 +244,8 @@ export class Importer
                 return settings.defaultColor;
             },
             getFileBuffer : (filePath) => {
-                return fileAccessor.GetFileBuffer (filePath);
+                const path = importer instanceof ImporterGltf ? DecodeFileUri (filePath) : filePath;
+                return fileAccessor.GetFileBuffer (ResolveFilePath (path, mainFile.file.path));
             },
             onSuccess : () => {
                 this.model = importer.GetModel ();
@@ -247,23 +269,29 @@ export class Importer
         });
     }
 
-    DecompressArchives (fileList, onReady)
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  将 ZIP 内容加入待导入列表，让解压失败走正常的错误回调。
+    //Params: [IN/OUT] fileList 待展开的文件列表
+    //Result: 成功返回 null，失败返回含压缩包名称的导入错误
+    DecompressArchives (fileList)
     {
-        let files = fileList.GetFiles ();
-        let archives = [];
-        for (let file of files) {
-            if (file.extension === 'zip') {
-                archives.push (file);
+        // 补选缺失的伴随文件时会复用原文件列表，重复展开会产生同路径的重复主文件和依赖。
+        const archives = fileList.GetFiles ().filter (file => file.extension === 'zip' && !file.archiveExpanded);
+        for (const archiveFile of archives) {
+            if (archiveFile.content === null) {
+                const error = new ImportError (ImportErrorCode.FailedToLoadFile);
+                error.mainFile = archiveFile.name;
+                return error;
             }
-        }
-        if (archives.length === 0) {
-            onReady ();
-            return;
-        }
-        for (let i = 0; i < archives.length; i++) {
-            const archiveFile = archives[i];
-            const archiveBuffer = new Uint8Array (archiveFile.content);
-            const decompressed = fflate.unzipSync (archiveBuffer);
+            let decompressed;
+            try {
+                decompressed = fflate.unzipSync (new Uint8Array (archiveFile.content));
+            } catch (cause) {
+                const error = new ImportError (ImportErrorCode.ImportFailed);
+                error.mainFile = archiveFile.name;
+                error.message = '无法解压 ZIP 文件。' + cause.message;
+                return error;
+            }
             for (const fileName in decompressed) {
                 if (Object.prototype.hasOwnProperty.call (decompressed, fileName)) {
                     let file = new ImporterFile (fileName, FileSource.Decompressed, null);
@@ -271,8 +299,9 @@ export class Importer
                     fileList.AddFile (file);
                 }
             }
+            archiveFile.archiveExpanded = true;
         }
-        onReady ();
+        return null;
     }
 
     GetFileList ()

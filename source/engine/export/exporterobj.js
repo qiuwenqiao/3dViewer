@@ -1,7 +1,10 @@
-import { FileFormat, GetFileName } from '../io/fileutils.js';
+//////////////////////////////////////////////////////////////////////////
+//Desc:  导出 Wavefront 网格、材质和伴随贴图。
+
+import { FileFormat } from '../io/fileutils.js';
 import { TextWriter } from '../io/textwriter.js';
 import { MaterialType } from '../model/material.js';
-import { ExportedFile, ExporterBase } from './exporterbase.js';
+import { AddTextureFile, ExportedFile, ExporterBase } from './exporterbase.js';
 
 export class ExporterObj extends ExporterBase
 {
@@ -17,22 +20,18 @@ export class ExporterObj extends ExporterBase
 
     ExportContent (exporterModel, format, files, onFinish)
     {
+        //////////////////////////////////////////////////////////////////////////
+        //Desc:  将纹理写入导出列表并使用实际文件名生成 MTL 引用。
+        //Params: [IN/OUT] mtlWriter 材质文本写入器
+        //        [IN] keyword 纹理槽位关键字
+        //        [IN] texture 纹理，空或无效时忽略
+        //        [IN/OUT] files 已导出的文件列表
         function WriteTexture (mtlWriter, keyword, texture, files)
         {
             if (texture === null || !texture.IsValid ()) {
                 return;
             }
-            let fileName = GetFileName (texture.name);
-            mtlWriter.WriteArrayLine ([keyword, fileName]);
-
-            let fileIndex = files.findIndex ((file) => {
-                return file.GetName () === fileName;
-            });
-            if (fileIndex === -1) {
-                let textureFile = new ExportedFile (fileName);
-                textureFile.SetBufferContent (texture.buffer);
-                files.push (textureFile);
-            }
+            mtlWriter.WriteArrayLine ([keyword, AddTextureFile (texture, files)]);
         }
 
         let mtlFile = new ExportedFile ('model.mtl');

@@ -1,9 +1,26 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  管理场景中的模型、边线、取景范围和拾取结果。
+
 import { RGBColor } from '../model/color.js';
 import { ConvertColorToThreeColor, DisposeThreeObjects, GetLineSegmentsProjectedDistance } from '../threejs/threeutils.js';
 
 import * as THREE from 'three';
 
 const LineThresholdInPixels = 10.0;
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  判断物体是否在整条场景层级中可见。
+//Params: [IN] object 网格、线段或点集
+//Result: 物体及其所有祖先均可见时返回 true
+function IsObjectVisible (object)
+{
+    for (let current = object; current !== null; current = current.parent) {
+        if (!current.visible) {
+            return false;
+        }
+    }
+    return true;
+}
 
 export const IntersectionMode =
 {
@@ -153,6 +170,8 @@ export class ViewerMainModel
         this.edgeModel.UpdateWorldMatrix ();
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  同步独立边线树中的世界变换和实际可见性。
     SyncEdgeTransforms ()
     {
         if (this.edgeModel.IsEmpty ()) {
@@ -162,6 +181,7 @@ export class ViewerMainModel
         this.EnumerateEdges ((edge) => {
             let sourceMesh = edge.__swzEdgeSourceMesh;
             if (sourceMesh) {
+                edge.visible = IsObjectVisible (sourceMesh);
                 edge.matrixAutoUpdate = false;
                 edge.matrix.copy (sourceMesh.matrixWorld);
                 edge.matrixWorldNeedsUpdate = true;
@@ -197,6 +217,8 @@ export class ViewerMainModel
         }
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  为网格创建独立边线，并继承源节点的有效可见性。
     GenerateEdgeModel ()
     {
         let edgeColor = ConvertColorToThreeColor (this.edgeSettings.edgeColor);
@@ -210,20 +232,24 @@ export class ViewerMainModel
             line.applyMatrix4 (mesh.matrixWorld);
             line.userData = mesh.userData;
             line.__swzEdgeSourceMesh = mesh;
-            line.visible = mesh.visible;
+            line.visible = IsObjectVisible (mesh);
             this.edgeModel.AddObject (line);
         });
 
         this.UpdatePolygonOffset ();
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  计算符合筛选条件的可见对象的世界包围盒。
+    //Params: [IN] needToProcess 按网格用户数据筛选的回调
+    //Result: 包围盒，没有可见对象时返回 null
     GetBoundingBox (needToProcess)
     {
         this.mainModel.UpdateWorldMatrix ();
         let hasMesh = false;
         let boundingBox = new THREE.Box3 ();
         this.EnumerateMeshesAndLines ((mesh) => {
-            if (needToProcess (mesh.userData)) {
+            if (IsObjectVisible (mesh) && needToProcess (mesh.userData)) {
                 boundingBox.union (new THREE.Box3 ().setFromObject (mesh, true));
                 hasMesh = true;
             }
@@ -318,6 +344,14 @@ export class ViewerMainModel
         }
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  在可见模型中查找鼠标指向的最近交点。
+    //Params: [IN] intersectionMode 是否允许拾取线段
+    //        [IN] mouseCoords 画布内的鼠标像素坐标
+    //        [IN] camera 当前相机
+    //        [IN] width 画布宽度，单位为像素
+    //        [IN] height 画布高度，单位为像素
+    //Result: 命中的交点，未命中时返回 null
     GetMeshIntersectionUnderMouse (intersectionMode, mouseCoords, camera, width, height)
     {
         if (this.mainModel.IsEmpty ()) {
@@ -339,7 +373,7 @@ export class ViewerMainModel
         let iSectObjects = raycaster.intersectObject (this.mainModel.GetRootObject (), true);
         for (let i = 0; i < iSectObjects.length; i++) {
             let iSectObject = iSectObjects[i];
-            if (!iSectObject.object.visible) {
+            if (!IsObjectVisible (iSectObject.object)) {
                 continue;
             }
             if (iSectObject.object.isMesh) {

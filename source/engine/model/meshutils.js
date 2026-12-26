@@ -1,3 +1,6 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  计算网格法线并处理顶点变换和三角形朝向。
+
 import { CrossVector3D, SubCoord3D } from '../geometry/coord3d.js';
 import { Transformation } from '../geometry/transformation.js';
 
@@ -15,6 +18,10 @@ export function CalculateTriangleNormal (v0, v1, v2)
     return normal;
 }
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  将空间变换应用到网格，镜像时保持面朝向。
+//Params: [IN/OUT] mesh 要原地变换的网格
+//        [IN] transformation 顶点的仿射变换
 export function TransformMesh (mesh, transformation)
 {
     if (transformation.IsIdentity ()) {
@@ -27,6 +34,11 @@ export function TransformMesh (mesh, transformation)
         vertex.x = transformed.x;
         vertex.y = transformed.y;
         vertex.z = transformed.z;
+    }
+
+    // 镜像改变坐标系手性，顶点绕序也要随之反转，才能与逆转置后的外法线一致。
+    if (transformation.GetMatrix ().Determinant () < 0) {
+        FlipMeshTrianglesOrientation (mesh);
     }
 
     if (mesh.NormalCount () > 0) {
@@ -44,12 +56,20 @@ export function TransformMesh (mesh, transformation)
     }
 }
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  反转网格的三角形绕序，保持每个角点的属性对应关系。
+//Params: [IN/OUT] mesh 要翻转的网格
 export function FlipMeshTrianglesOrientation (mesh)
 {
     for (let i = 0; i < mesh.TriangleCount (); i++) {
         let triangle = mesh.GetTriangle (i);
-        let tmp = triangle.v1;
-        triangle.v1 = triangle.v2;
-        triangle.v2 = tmp;
+        triangle.SetVertices (triangle.v0, triangle.v2, triangle.v1);
+        triangle.SetVertexColors (triangle.c0, triangle.c2, triangle.c1);
+        triangle.SetNormals (triangle.n0, triangle.n2, triangle.n1);
+        triangle.SetTangents (triangle.t0, triangle.t2, triangle.t1);
+        triangle.SetTextureUVs (triangle.u0, triangle.u2, triangle.u1);
+        triangle.SetTextureUV1s (triangle.u10, triangle.u12, triangle.u11);
+        triangle.SetTextureUV2s (triangle.u20, triangle.u22, triangle.u21);
+        triangle.SetTextureUV3s (triangle.u30, triangle.u32, triangle.u31);
     }
 }

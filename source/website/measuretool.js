@@ -1,3 +1,6 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  处理模型上的选点、测量标记和测量结果。
+
 import { BigEps, IsEqualEps, RadDeg } from '../engine/geometry/geometry.js';
 import { AddDiv, ClearDomElement } from '../engine/viewer/domutils.js';
 import { AddSvgIconElement, IsDarkTextNeededForColor } from './utils.js';
@@ -7,14 +10,16 @@ import * as THREE from 'three';
 import { ColorComponentToFloat, RGBColor } from '../engine/model/color.js';
 import { IntersectionMode } from '../engine/viewer/viewermodel.js';
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  计算拾取面的世界空间单位法线，供角度和面间距测量使用。
+//Params: [IN] intersection 三角形拾取结果
+//Result: 经过逆转置并归一化的面法线
 function GetFaceWorldNormal (intersection)
 {
-    let normalMatrix = new THREE.Matrix4 ();
     intersection.object.updateWorldMatrix (true, false);
-    normalMatrix.extractRotation (intersection.object.matrixWorld);
-    let faceNormal = intersection.face.normal.clone ();
-    faceNormal.applyMatrix4 (normalMatrix);
-    return faceNormal;
+    // 单独提取旋转会丢掉非等比缩放对斜面方向的影响。
+    const normalMatrix = new THREE.Matrix3 ().getNormalMatrix (intersection.object.matrixWorld);
+    return intersection.face.normal.clone ().applyNormalMatrix (normalMatrix);
 }
 
 function CreateMaterial ()

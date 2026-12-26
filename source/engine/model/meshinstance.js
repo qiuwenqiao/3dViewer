@@ -1,3 +1,6 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  按装配节点的世界变换访问共享网格实例。
+
 import { TransformMesh } from './meshutils.js';
 import { ModelObject3D } from './object.js';
 
@@ -103,22 +106,38 @@ export class MeshInstance extends ModelObject3D
         }
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  按世界坐标中的面朝向枚举顶点索引。
+    //Params: [IN] onTriangleVertexIndices 接收每个三角形的三个索引
     EnumerateTriangleVertexIndices (onTriangleVertexIndices)
     {
-        this.mesh.EnumerateTriangleVertexIndices (onTriangleVertexIndices);
+        if (this.GetTransformation ().GetMatrix ().Determinant () < 0) {
+            this.mesh.EnumerateTriangleVertexIndices ((a, b, c) => onTriangleVertexIndices (a, c, b));
+        } else {
+            this.mesh.EnumerateTriangleVertexIndices (onTriangleVertexIndices);
+        }
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  按原网格的内外朝向枚举世界坐标顶点。
+    //Params: [IN] onTriangleVertices 接收每个面的三个顶点
+    //Note:  镜像实例只在枚举时调换绕序，不修改其他实例共享的网格。
     EnumerateTriangleVertices (onTriangleVertices)
     {
         let transformation = this.node.GetWorldTransformation ();
         if (transformation.IsIdentity ()) {
             this.mesh.EnumerateTriangleVertices (onTriangleVertices);
         } else {
+            const mirrored = transformation.GetMatrix ().Determinant () < 0;
             this.mesh.EnumerateTriangleVertices ((v0, v1, v2) => {
                 const v0Transformed = transformation.TransformCoord3D (v0);
                 const v1Transformed = transformation.TransformCoord3D (v1);
                 const v2Transformed = transformation.TransformCoord3D (v2);
-                onTriangleVertices (v0Transformed, v1Transformed, v2Transformed);
+                if (mirrored) {
+                    onTriangleVertices (v0Transformed, v2Transformed, v1Transformed);
+                } else {
+                    onTriangleVertices (v0Transformed, v1Transformed, v2Transformed);
+                }
             });
         }
     }

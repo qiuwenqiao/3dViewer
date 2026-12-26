@@ -1,3 +1,6 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  处理文件名、扩展名和本地或远程文件读取。
+
 /**
  * File source identifier for import.
  * @enum
@@ -18,6 +21,10 @@ export const FileFormat =
     Binary : 2
 };
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  提取路径末尾的文件名，保留本地文件名中的百分号。
+//Params: [IN] filePath 文件路径或已解码的地址
+//Result: 去掉目录和查询串后的名称
 export function GetFileName (filePath)
 {
 	let fileName = filePath;
@@ -27,15 +34,12 @@ export function GetFileName (filePath)
 		fileName = fileName.substring (0, firstParamIndex);
 	}
 
-	let firstSeparator = fileName.lastIndexOf ('/');
-	if (firstSeparator === -1) {
-		firstSeparator = fileName.lastIndexOf ('\\');
-	}
+	let firstSeparator = Math.max (fileName.lastIndexOf ('/'), fileName.lastIndexOf ('\\'));
 	if (firstSeparator !== -1) {
 		fileName = fileName.substring (firstSeparator + 1);
 	}
 
-	return decodeURI (fileName);
+	return fileName;
 }
 
 export function GetFileExtension (filePath)

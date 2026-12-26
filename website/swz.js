@@ -107,41 +107,70 @@ function attachViewer(website) {
         item instanceof OV.Engine.ImporterGltf ? new CadGltfImporter() : item);
     importer.AddImporter(new window.PartImporter());
     let currentIncomplete = false;
+    let pendingLoad = Promise.resolve();
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  新模型不继承上一零件的精度告警和缩略图限制。
+    //Params: [IN] incomplete 宿主是否已确认模型不完整
+    function resetWarning(incomplete) {
+        currentIncomplete = incomplete;
+        const warning = document.getElementById('part_warning');
+        warning.hidden = true;
+        warning.textContent = '';
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  文件选择、拖放或网址打开模型时，同步清理宿主状态。
+    //Params: [IN] event 查看器事件名
+    function onWebsiteEvent(event) {
+        if (event === 'model_load_started' && !website.modelLoaderUI.GetModelLoader().InProgress()) {
+            resetWarning(false);
+        }
+    }
+    OV.SetWebsiteEventHandler(onWebsiteEvent);
+
     window.modelViewer = {
         setTheme: applyTheme.bind(null, website),
 
         //////////////////////////////////////////////////////////////////////////
-        //Desc:  打开宿主已经读取的模型（支持单文件与多文件材质/纹理/bin 伴随挂载），等待查看器完成网格加载
+        //Desc:  按宿主调用顺序加载模型，避免并发请求覆盖同一个查看器的完成回调。
         //Params: [IN] file 主模型文件，扩展名用于选择导入器
         //        [IN] sourceName 守望者中的原文件名，省略时使用主文件名
         //        [IN] options 可选参数：{ extraFiles?: File[], incomplete?: boolean }
-        //Result: 加载成功后完成，读取或解析失败时拒绝
+        //Result: 当前文件加载成功后完成，失败时拒绝且不影响后续请求
         openFile(file, sourceName = file.name, options = {}) {
-            currentIncomplete = Boolean(options?.incomplete);
-            const name = document.getElementById('swz-name');
-            name.textContent = sourceName;
-            name.title = sourceName;
-            const extra = Array.isArray(options?.extraFiles) ? options.extraFiles.filter(Boolean) : [];
-            const fileList = [file, ...extra];
-            return new Promise((resolve, reject) => {
-                OV.SetWebsiteEventHandler(event => {
-                    if (event === 'model_loaded') {
-                        // 缓存文件只供解析，文件面板和标题栏都显示用户打开的原件。
-                        if (sourceName !== file.name) {
-                            const tree = website.navigator.filesPanel.treeDiv;
-                            for (const item of tree.querySelectorAll('.ov_tree_item')) {
-                                if (item.title !== file.name) continue;
-                                item.title = sourceName;
-                                item.querySelector('.ov_tree_item_name').textContent = sourceName;
+            const load = () => {
+                if (website.modelLoaderUI.GetModelLoader().InProgress()) {
+                    throw new Error('查看器正在加载其他文件');
+                }
+                resetWarning(Boolean(options?.incomplete));
+                const name = document.getElementById('swz-name');
+                name.textContent = sourceName;
+                name.title = sourceName;
+                const extra = Array.isArray(options?.extraFiles) ? options.extraFiles.filter(Boolean) : [];
+                const fileList = [file, ...extra];
+                return new Promise((resolve, reject) => {
+                    OV.SetWebsiteEventHandler(event => {
+                        if (event === 'model_loaded') {
+                            // 缓存文件只供解析，文件面板和标题栏都显示用户打开的原件。
+                            if (sourceName !== file.name) {
+                                const tree = website.navigator.filesPanel.treeDiv;
+                                for (const item of tree.querySelectorAll('.ov_tree_item')) {
+                                    if (item.title !== file.name) continue;
+                                    item.title = sourceName;
+                                    item.querySelector('.ov_tree_item_name').textContent = sourceName;
+                                }
                             }
+                            resolve();
+                        } else if (['no_importable_file', 'failed_to_load_file', 'import_failed'].includes(event)) {
+                            reject(new Error('三维模型加载失败'));
                         }
-                        resolve();
-                    } else if (['no_importable_file', 'failed_to_load_file', 'import_failed'].includes(event)) {
-                        reject(new Error('三维模型加载失败'));
-                    }
-                });
-                website.LoadModelFromFileList(fileList);
-            });
+                    });
+                    website.LoadModelFromFileList(fileList);
+                }).finally(() => OV.SetWebsiteEventHandler(onWebsiteEvent));
+            };
+            pendingLoad = pendingLoad.then(load, load);
+            return pendingLoad;
         },
 
         //////////////////////////////////////////////////////////////////////////

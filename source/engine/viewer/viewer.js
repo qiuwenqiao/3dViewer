@@ -1,3 +1,6 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  管理三维场景、相机、动画和模型交互。
+
 import { Coord3D, CoordDistance3D, SubCoord3D } from '../geometry/coord3d.js';
 import { DegRad, Direction, IsEqual } from '../geometry/geometry.js';
 import { ColorComponentToFloat } from '../model/color.js';
@@ -615,6 +618,9 @@ export class Viewer
         return this.activeAnimationAction;
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  切换动画片段并保留播放或暂停状态。
+    //Params: [IN] index 从零开始的动画索引，超出范围时不切换
     SetActiveAnimation (index)
     {
         if (!this.HasAnimation () || index < 0 || index >= this.animationClips.length) {
@@ -622,6 +628,10 @@ export class Viewer
         }
         let wasPlaying = this.isAnimationPlaying;
         this.animationMixer.stopAllAction ();
+        // 指针轨道独立于 AnimationMixer，必须先恢复旧值，再应用新片段首帧。
+        if (this.animationPointerDriver !== null) {
+            this.animationPointerDriver.Reset ();
+        }
         this.activeAnimationIndex = index;
         this.activeAnimationAction = null;
         let action = this.EnsureActiveAnimationAction ();
@@ -807,6 +817,9 @@ export class Viewer
         this.Render ();
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  更新用户指定的网格可见性并同步其边线。
+    //Params: [IN] isVisible 根据网格用户数据返回是否显示的回调
     SetMeshesVisibility (isVisible)
     {
         this.mainModel.EnumerateMeshesAndLines ((mesh) => {
@@ -815,12 +828,7 @@ export class Viewer
                 mesh.visible = visible;
             }
         });
-        this.mainModel.EnumerateEdges ((edge) => {
-            let visible = isVisible (edge.userData);
-            if (edge.visible !== visible) {
-                edge.visible = visible;
-            }
-        });
+        this.mainModel.SyncEdgeTransforms ();
         this.Render ();
     }
 

@@ -1,12 +1,15 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  将模型和材质输出为 glTF 或 GLB，保持属性缓冲区与访问器对应。
+
 import { IsEqual } from '../geometry/geometry.js';
 import { BinaryWriter } from '../io/binarywriter.js';
 import { Utf8StringToArrayBuffer } from '../io/bufferutils.js';
-import { FileFormat, GetFileExtension, GetFileName } from '../io/fileutils.js';
+import { FileFormat, GetFileExtension } from '../io/fileutils.js';
 import { MeshInstanceId } from '../model/meshinstance.js';
 import { RGBColor, RGBColorIsEqual, SRGBToLinear } from '../model/color.js';
-import { MaterialType } from '../model/material.js';
+import { MaterialType, TextureMap } from '../model/material.js';
 import { ConvertMeshToMeshBuffer } from '../model/meshbuffer.js';
-import { ExportedFile, ExporterBase } from './exporterbase.js';
+import { AddTextureFile, ExportedFile, ExporterBase } from './exporterbase.js';
 
 const GltfComponentType =
 {
@@ -48,6 +51,20 @@ function AddExtensionUsed (mainJson, extensionName)
     }
 }
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  将点和线的顶点色写入 glTF 数组，透明度不参与颜色空间转换。
+//Params: [IN] mesh 原始网格
+//        [IN] index 颜色索引，null 表示使用白色
+//        [IN/OUT] colors 目标颜色数组
+function AppendVertexColor (mesh, index, colors)
+{
+    const color = index === null ? WHITE_RGB : mesh.GetVertexColor (index);
+    colors.push (SRGBToLinear (color.r / 255.0), SRGBToLinear (color.g / 255.0), SRGBToLinear (color.b / 255.0));
+    if (mesh.HasVertexColorAlpha ()) {
+        colors.push (index === null ? 1.0 : mesh.GetVertexColorAlpha (index));
+    }
+}
+
 export class ExporterGltf extends ExporterBase
 {
     constructor ()
@@ -80,6 +97,10 @@ export class ExporterGltf extends ExporterBase
         onFinish ();
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  导出 glTF 主文档及互不覆盖的伴随资源。
+    //Params: [IN] exporterModel 待导出模型
+    //        [IN/OUT] files 输出文件列表
     ExportAsciiContent (exporterModel, files)
     {
         let gltfFile = new ExportedFile ('model.gltf');
@@ -100,19 +121,15 @@ export class ExporterGltf extends ExporterBase
         let fileNameToImageIndex = new Map ();
         let samplerKeyToIndex = new Map ();
         this.ExportMaterials (exporterModel, mainJson, (texture) => {
-            let fileName = GetFileName (texture.name);
+            const fileName = AddTextureFile (texture, files);
             let imageIndex;
             if (fileNameToImageIndex.has (fileName)) {
                 imageIndex = fileNameToImageIndex.get (fileName);
             } else {
-                let textureFile = new ExportedFile (fileName);
-                textureFile.SetBufferContent (texture.buffer);
-                files.push (textureFile);
-
                 imageIndex = mainJson.images.length;
                 fileNameToImageIndex.set (fileName, imageIndex);
                 mainJson.images.push ({
-                    uri : fileName
+                    uri : encodeURIComponent (fileName)
                 });
             }
             return this.CreateTextureEntry (mainJson, texture, imageIndex, samplerKeyToIndex);
@@ -122,6 +139,10 @@ export class ExporterGltf extends ExporterBase
         binFile.SetBufferContent (mainBuffer);
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  将场景及贴图写入 GLB，按图片缓冲区识别共享资源。
+    //Params: [IN] exporterModel 待导出模型
+    //        [IN/OUT] files 输出文件列表
     ExportBinaryContent (exporterModel, files)
     {
         function AlignToBoundary (size)
@@ -151,18 +172,17 @@ export class ExporterGltf extends ExporterBase
         let textureOffset = AlignToBoundary (mainBuffer.byteLength);
         let initialPadding = textureOffset - mainBuffer.byteLength;
 
-        let fileNameToImageIndex = new Map ();
+        let bufferToImageIndex = new Map ();
         let samplerKeyToIndex = new Map ();
         this.ExportMaterials (exporterModel, mainJson, (texture) => {
-            let fileName = GetFileName (texture.name);
             let extension = GetFileExtension (texture.name);
             let imageIndex;
-            if (fileNameToImageIndex.has (fileName)) {
-                imageIndex = fileNameToImageIndex.get (fileName);
+            if (bufferToImageIndex.has (texture.buffer)) {
+                imageIndex = bufferToImageIndex.get (texture.buffer);
             } else {
                 let bufferViewIndex = mainJson.bufferViews.length;
                 imageIndex = mainJson.images.length;
-                fileNameToImageIndex.set (fileName, imageIndex);
+                bufferToImageIndex.set (texture.buffer, imageIndex);
                 let textureBuffer = texture.buffer;
                 let alignedLen = AlignToBoundary (textureBuffer.byteLength);
                 textureBuffers.push ({
@@ -270,12 +290,33 @@ export class ExporterGltf extends ExporterBase
         return textureIndex;
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  整理三角形、线和点的属性，按材质确定纹理坐标方向。
+    //Params: [IN] exporterModel 待导出模型
+    //Result: 各网格的图元和缓冲区布局数据
     GetMeshData (exporterModel)
     {
         let meshDataArr = [];
 
         exporterModel.EnumerateMeshes ((mesh) => {
             let buffer = ConvertMeshToMeshBuffer (mesh);
+            const colorSize = mesh.HasVertexColorAlpha () ? 4 : 3;
+            for (const primitive of buffer?.primitives ?? []) {
+                // glTF 导入的坐标已采用左上原点，只有需要翻转图片的通道才转换 V。
+                const material = exporterModel.GetMaterial (primitive.material);
+                const flipChannels = new Set ();
+                for (const texture of Object.values (material)) {
+                    if (texture instanceof TextureMap && texture.flipY && texture.IsValid ()) {
+                        flipChannels.add (texture.texCoord);
+                    }
+                }
+                for (const channel of flipChannels) {
+                    const uvs = primitive.uvSets[channel] ?? [];
+                    for (let i = 1; i < uvs.length; i += 2) {
+                        uvs[i] = -uvs[i];
+                    }
+                }
+            }
 
             let linePrimitives = [];
             if (mesh.LineCount () > 0) {
@@ -284,7 +325,7 @@ export class ExporterGltf extends ExporterBase
                     let line = mesh.GetLine (i);
                     let mat = line.mat;
                     if (!byMat.has (mat)) {
-                        byMat.set (mat, { vertices : [], colors : [], hasColors : false, material : mat });
+                        byMat.set (mat, { vertices : [], colors : [], hasColors : false, colorSize, material : mat });
                     }
                     let bucket = byMat.get (mat);
                     let lv = line.GetVertices ();
@@ -294,19 +335,15 @@ export class ExporterGltf extends ExporterBase
                         let a = mesh.GetVertex (lv[j]);
                         let b = mesh.GetVertex (lv[j + 1]);
                         bucket.vertices.push (a.x, a.y, a.z, b.x, b.y, b.z);
-                        if (lc !== null) {
-                            let ca = mesh.GetVertexColor (lc[j]);
-                            let cb = mesh.GetVertexColor (lc[j + 1]);
-                            bucket.colors.push (
-                                SRGBToLinear (ca.r / 255.0), SRGBToLinear (ca.g / 255.0), SRGBToLinear (ca.b / 255.0),
-                                SRGBToLinear (cb.r / 255.0), SRGBToLinear (cb.g / 255.0), SRGBToLinear (cb.b / 255.0)
-                            );
+                        if (mesh.VertexColorCount () > 0) {
+                            AppendVertexColor (mesh, lc === null ? null : lc[j], bucket.colors);
+                            AppendVertexColor (mesh, lc === null ? null : lc[j + 1], bucket.colors);
                         }
                     }
                 }
                 for (let b of byMat.values ()) {
                     if (b.vertices.length > 0) {
-                        if (!b.hasColors || b.colors.length !== b.vertices.length) {
+                        if (!b.hasColors) {
                             b.colors = [];
                         }
                         linePrimitives.push (b);
@@ -326,13 +363,10 @@ export class ExporterGltf extends ExporterBase
                         let v = mesh.GetVertex (ps.vertices[j]);
                         vertices.push (v.x, v.y, v.z);
                         if (hasColors) {
-                            let c = mesh.GetVertexColor (ps.colors[j]);
-                            colors.push (
-                                SRGBToLinear (c.r / 255.0), SRGBToLinear (c.g / 255.0), SRGBToLinear (c.b / 255.0)
-                            );
+                            AppendVertexColor (mesh, ps.colors[j], colors);
                         }
                     }
-                    pointPrimitives.push ({ vertices, colors, material : ps.mat });
+                    pointPrimitives.push ({ vertices, colors, colorSize, material : ps.mat });
                 }
             }
 
@@ -351,6 +385,10 @@ export class ExporterGltf extends ExporterBase
         return meshDataArr;
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  按访问器顺序写入图元属性，颜色只在线性 RGB 与 sRGB 之间转换。
+    //Params: [IN/OUT] meshDataArr 网格数据，写入各图元的字节偏移
+    //Result: 合并后的二进制缓冲区
     GetMainBuffer (meshDataArr)
     {
         let mainBufferSize = 0;
@@ -379,17 +417,16 @@ export class ExporterGltf extends ExporterBase
                         writer.WriteFloat32 (primitive.vertices[i]);
                     }
                     for (let i = 0; i < primitive.colors.length; i++) {
-                        writer.WriteFloat32 (SRGBToLinear (primitive.colors[i]));
+                        const value = primitive.colors[i];
+                        writer.WriteFloat32 (i % primitive.colorSize === 3 ? value : SRGBToLinear (value));
                     }
                     for (let i = 0; i < primitive.normals.length; i++) {
                         writer.WriteFloat32 (primitive.normals[i]);
                     }
-                    for (let i = 0; i < primitive.uvs.length; i++) {
-                        let texCoord = primitive.uvs[i];
-                        if (i % 2 === 1) {
-                            texCoord *= -1.0;
+                    for (const uvs of primitive.uvSets) {
+                        for (const value of uvs) {
+                            writer.WriteFloat32 (value);
                         }
-                        writer.WriteFloat32 (texCoord);
                     }
                     meshData.offsets.push (offset);
                     meshData.sizes.push (writer.GetPosition () - offset);
@@ -420,6 +457,11 @@ export class ExporterGltf extends ExporterBase
         return writer.GetBuffer ();
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  生成场景和与二进制属性一致的 glTF 访问器。
+    //Params: [IN] exporterModel 待导出模型
+    //        [IN] meshDataArr 已确定偏移的网格数据
+    //Result: glTF 主文档对象
     GetMainJson (exporterModel, meshDataArr)
     {
         class BufferViewCreator
@@ -653,10 +695,6 @@ export class ExporterGltf extends ExporterBase
                         colorsBufferView = bufferViewCreator.AddBufferView (primitive.colors.length * this.components.number.size, GltfBufferType.ARRAY_BUFFER);
                     }
                     let normalsBufferView = bufferViewCreator.AddBufferView (primitive.normals.length * this.components.number.size, GltfBufferType.ARRAY_BUFFER);
-                    let uvsBufferView = null;
-                    if (primitive.uvs.length > 0) {
-                        uvsBufferView = bufferViewCreator.AddBufferView (primitive.uvs.length * this.components.number.size, GltfBufferType.ARRAY_BUFFER);
-                    }
 
                     let jsonPrimitive = {
                         attributes : {},
@@ -691,8 +729,8 @@ export class ExporterGltf extends ExporterBase
                             bufferView : colorsBufferView,
                             byteOffset : 0,
                             componentType : this.components.number.type,
-                            count : primitive.colors.length / 3,
-                            type : 'VEC3'
+                            count : primitive.colors.length / primitive.colorSize,
+                            type : primitive.colorSize === 4 ? 'VEC4' : 'VEC3'
                         });
                         jsonPrimitive.attributes.COLOR_0 = mainJson.accessors.length - 1;
                     }
@@ -706,15 +744,18 @@ export class ExporterGltf extends ExporterBase
                     });
                     jsonPrimitive.attributes.NORMAL = mainJson.accessors.length - 1;
 
-                    if (uvsBufferView !== null) {
+                    for (const [channel, uvs] of primitive.uvSets.entries ()) {
+                        if (uvs.length === 0) {
+                            continue;
+                        }
                         mainJson.accessors.push ({
-                            bufferView : uvsBufferView,
+                            bufferView : bufferViewCreator.AddBufferView (uvs.length * this.components.number.size, GltfBufferType.ARRAY_BUFFER),
                             byteOffset : 0,
                             componentType : this.components.number.type,
-                            count : primitive.uvs.length / 2,
+                            count : uvs.length / 2,
                             type : 'VEC2'
                         });
-                        jsonPrimitive.attributes.TEXCOORD_0 = mainJson.accessors.length - 1;
+                        jsonPrimitive.attributes[`TEXCOORD_${channel}`] = mainJson.accessors.length - 1;
                     }
 
                     jsonMesh.primitives.push (jsonPrimitive);
@@ -747,8 +788,8 @@ export class ExporterGltf extends ExporterBase
                         bufferView : colBv,
                         byteOffset : 0,
                         componentType : this.components.number.type,
-                        count : lp.colors.length / 3,
-                        type : 'VEC3'
+                        count : lp.colors.length / lp.colorSize,
+                        type : lp.colorSize === 4 ? 'VEC4' : 'VEC3'
                     });
                     jsonPrim.attributes.COLOR_0 = mainJson.accessors.length - 1;
                 }
@@ -781,8 +822,8 @@ export class ExporterGltf extends ExporterBase
                         bufferView : colBv,
                         byteOffset : 0,
                         componentType : this.components.number.type,
-                        count : pp.colors.length / 3,
-                        type : 'VEC3'
+                        count : pp.colors.length / pp.colorSize,
+                        type : pp.colorSize === 4 ? 'VEC4' : 'VEC3'
                     });
                     jsonPrim.attributes.COLOR_0 = mainJson.accessors.length - 1;
                 }

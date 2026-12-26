@@ -1,3 +1,6 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  读取 OBJ 网格及其引用的 MTL 材质和纹理。
+
 import { Coord2D } from '../geometry/coord2d.js';
 import { Coord3D } from '../geometry/coord3d.js';
 import { Direction } from '../geometry/geometry.js';
@@ -143,7 +146,11 @@ export class ImporterObj extends ImporterBase
         onFinish ();
     }
 
-    ProcessLine (line)
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  解析 OBJ 或外部材质文件中的一行。
+    //Params: [IN] line 原始文本行
+    //        [IN] materialFile 当前 MTL 的引用路径，空字符串表示主文件
+    ProcessLine (line, materialFile = '')
     {
         if (line[0] === '#') {
             return;
@@ -161,7 +168,7 @@ export class ImporterObj extends ImporterBase
             return;
         }
 
-        if (this.ProcessMaterialParameter (keyword, parameters, line)) {
+        if (this.ProcessMaterialParameter (keyword, parameters, line, materialFile)) {
             return;
         }
     }
@@ -236,7 +243,14 @@ export class ImporterObj extends ImporterBase
         return false;
     }
 
-    ProcessMaterialParameter (keyword, parameters, line)
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  解析材质定义，并按 MTL 所在目录查找纹理。
+    //Params: [IN] keyword 关键字
+    //        [IN] parameters 参数列表
+    //        [IN] line 原始文本行
+    //        [IN] materialFile 当前 MTL 相对主文件的路径
+    //Result: 已识别材质命令时返回 true
+    ProcessMaterialParameter (keyword, parameters, line, materialFile)
     {
         function ExtractTextureParameters (parameters)
         {
@@ -256,10 +270,19 @@ export class ImporterObj extends ImporterBase
             return textureParameters;
         }
 
+        //////////////////////////////////////////////////////////////////////////
+        //Desc:  按引用方目录读取纹理并保留其相对路径。
+        //Params: [IN] parameters 纹理参数及路径
+        //        [IN] callbacks 伴随文件读取回调
+        //Result: 包含贴图数据及变换的纹理对象
         function CreateTexture (parameters, callbacks)
         {
             let texture = new TextureMap ();
             let textureName = parameters[parameters.length - 1];
+            const separator = Math.max (materialFile.lastIndexOf ('/'), materialFile.lastIndexOf ('\\'));
+            if (separator >= 0 && !/^(?:[a-z]:|[/\\])/i.test (textureName)) {
+                textureName = materialFile.slice (0, separator + 1) + textureName;
+            }
             let textureBuffer = callbacks.getFileBuffer (textureName);
             texture.name = textureName;
             texture.buffer = textureBuffer;
@@ -320,7 +343,7 @@ export class ImporterObj extends ImporterBase
                 let textContent = ArrayBufferToUtf8String (fileBuffer);
                 ReadLines (textContent, (line) => {
                     if (!this.WasError ()) {
-                        this.ProcessLine (line);
+                        this.ProcessLine (line, fileName);
                     }
                 });
             }
