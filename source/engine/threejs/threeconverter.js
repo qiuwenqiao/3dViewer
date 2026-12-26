@@ -22,6 +22,7 @@ for (let i = 0; i < 256; i++) {
 const WHITE_RGB = new RGBColor (255, 255, 255);
 
 let sharedKtx2Loader = null;
+let sharedKtx2RgbaLoader = null;
 function GetKtx2Loader ()
 {
 	if (sharedKtx2Loader !== null) {
@@ -63,6 +64,33 @@ function GetKtx2Loader ()
 		}
 		sharedKtx2Loader = loader;
 		return sharedKtx2Loader;
+	} catch {
+		return null;
+	}
+}
+
+function GetKtx2RgbaLoader ()
+{
+	if (sharedKtx2RgbaLoader !== null) {
+		return sharedKtx2RgbaLoader;
+	}
+	if (typeof document === 'undefined' || typeof Worker === 'undefined') {
+		return null;
+	}
+	try {
+		let loader = new KTX2Loader ();
+		loader.setTranscoderPath ('../libs/basis/');
+		loader.workerConfig = {
+			astcSupported : false,
+			astcHDRSupported : false,
+			etc1Supported : false,
+			etc2Supported : false,
+			dxtSupported : false,
+			bptcSupported : false,
+			pvrtcSupported : false
+		};
+		sharedKtx2RgbaLoader = loader;
+		return sharedKtx2RgbaLoader;
 	} catch {
 		return null;
 	}
@@ -185,6 +213,21 @@ function NormalizePunctualLightExposure (threeRootNode, lightIndexToThreeLights)
 		radius = Math.max (sphere.radius, 0.1);
 	}
 
+	let meshBoxes = [];
+	threeRootNode.traverse ((obj) => {
+		if (obj.isMesh && obj.geometry) {
+			if (!obj.geometry.boundingBox) {
+				obj.geometry.computeBoundingBox ();
+			}
+			if (obj.geometry.boundingBox && !obj.geometry.boundingBox.isEmpty ()) {
+				let worldBox = obj.geometry.boundingBox.clone ().applyMatrix4 (obj.matrixWorld);
+				let meshSphere = new THREE.Sphere ();
+				worldBox.getBoundingSphere (meshSphere);
+				meshBoxes.push ({ box : worldBox, radius : Math.max (meshSphere.radius, 0.1) });
+			}
+		}
+	});
+
 	let allLights = [];
 	let dirSum = 0.0;
 	let overlapLocalSum = 0.0;
@@ -216,6 +259,20 @@ function NormalizePunctualLightExposure (threeRootNode, lightIndexToThreeLights)
 				let effDist = (isInsideBox && rawIntensity > 10.0)
 					? Math.max (Math.min (distToCenter, radius * 0.22), 0.15)
 					: Math.max (distToCenter, radius * 0.35, 0.25);
+				if (rawIntensity > 10.0 && meshBoxes.length > 0) {
+					let nearestDist = Infinity;
+					for (let entry of meshBoxes) {
+						let d = entry.box.containsPoint (lightPos)
+							? Math.max (entry.radius * 0.35, 0.25)
+							: entry.box.distanceToPoint (lightPos);
+						if (d < nearestDist) {
+							nearestDist = d;
+						}
+					}
+					if (Number.isFinite (nearestDist)) {
+						effDist = Math.min (effDist, Math.max (nearestDist, 0.5));
+					}
+				}
 				let range = light.distance > 0 ? light.distance : Infinity;
 				let localDist = Number.isFinite (range) ? Math.min (effDist, Math.max (range * 0.5, 0.25)) : effDist;
 				let singleIrr = rawIntensity / (localDist * localDist);
@@ -852,6 +909,10 @@ function SetTextureParameters (texture, threeTexture)
 			threeTexture.generateMipmaps = false;
 		}
 	}
+	if (threeTexture.minFilter !== THREE.NearestFilter && threeTexture.minFilter !== THREE.LinearFilter) {
+		// Three.js clamps texture.anisotropy to capabilities.getMaxAnisotropy() during upload.
+		threeTexture.anisotropy = 16;
+	}
 	threeTexture.channel = texture.texCoord || 0;
 	threeTexture.rotation = texture.rotation;
 	threeTexture.offset.x = texture.offset.x;
@@ -1295,10 +1356,16 @@ export class ThreeMaterialHandler
 		if (texture.mimeType === 'image/ktx2') {
 			let ktx2Loader = GetKtx2Loader ();
 			if (ktx2Loader !== null) {
+				let ktxBuffer = texture.buffer instanceof ArrayBuffer
+					? texture.buffer.slice (0)
+					: texture.buffer.buffer.slice (texture.buffer.byteOffset, texture.buffer.byteOffset + texture.buffer.byteLength);
 				ktx2Loader.parse (
-					texture.buffer,
+					ktxBuffer,
 					(threeTexture) => {
 						threeTexture.flipY = texture.flipY !== false;
+						// Match the viewer's LinearSRGBColorSpace output pipeline (same as PNG/JPG/WebP textures)
+						// so WebGL2 does not hardware-linearize KTX2 sRGB textures without sRGB output encoding.
+						threeTexture.colorSpace = THREE.NoColorSpace;
 						SetTextureParameters (texture, threeTexture);
 						threeTexture.needsUpdate = true;
 						threeMaterial.needsUpdate = true;
@@ -1371,16 +1438,90 @@ export class ThreeMaterialHandler
 			if (!srcTex) return;
 			SetTextureParameters (srcTex, dstTex);
 		};
-		const decodeBitmap = async (tex) => {
+		const flipRgbaVertically = (src, width, height) => {
+			let rowBytes = width * 4;
+			let flipped = new Uint8Array (src.length);
+			for (let y = 0; y < height; y++) {
+				let srcOff = y * rowBytes;
+				let dstOff = (height - 1 - y) * rowBytes;
+				flipped.set (src.subarray (srcOff, srcOff + rowBytes), dstOff);
+			}
+			return flipped;
+		};
+		const decodeKtx2Rgba = (tex) => {
+			let loader = GetKtx2RgbaLoader ();
+			if (loader === null) {
+				return Promise.resolve (null);
+			}
+			let ktxBuffer = tex.buffer instanceof ArrayBuffer
+				? tex.buffer.slice (0)
+				: tex.buffer.buffer.slice (tex.buffer.byteOffset, tex.buffer.byteOffset + tex.buffer.byteLength);
+			return new Promise ((resolve, reject) => {
+				loader.parse (
+					ktxBuffer,
+					(threeTex) => {
+						let mip = (Array.isArray (threeTex.mipmaps) && threeTex.mipmaps.length > 0)
+							? threeTex.mipmaps[0]
+							: threeTex.image;
+						let width = mip?.width || threeTex.image?.width || 0;
+						let height = mip?.height || threeTex.image?.height || 0;
+						let raw = mip?.data || null;
+						if (!raw || width <= 0 || height <= 0 || raw.length < width * height * 4) {
+							threeTex.dispose ();
+							resolve (null);
+							return;
+						}
+						let rgba = new Uint8Array (raw.buffer, raw.byteOffset, width * height * 4).slice ();
+						threeTex.dispose ();
+						if (tex.flipY !== false) {
+							rgba = flipRgbaVertically (rgba, width, height);
+						}
+						resolve ({ width, height, rgba, bitmap : null });
+					},
+					(err) => reject (err)
+				);
+			});
+		};
+		const decodeSource = async (tex) => {
 			if (!tex || !tex.IsValid ()) return null;
+			if (tex.mimeType === 'image/ktx2') {
+				return decodeKtx2Rgba (tex);
+			}
 			let blob = new Blob ([tex.buffer], { type : tex.mimeType || 'application/octet-stream' });
-			return createImageBitmap (blob, {
+			let bitmap = await createImageBitmap (blob, {
 				premultiplyAlpha : 'none',
 				colorSpaceConversion : 'none',
 				imageOrientation : tex.flipY === false ? 'none' : 'flipY'
 			});
+			return { width : bitmap.width, height : bitmap.height, rgba : null, bitmap };
 		};
-		const extractRgba = (bitmap, width, height) => {
+		const extractRgba = (decoded, width, height) => {
+			if (decoded.rgba !== null) {
+				if (decoded.width === width && decoded.height === height) {
+					return decoded.rgba;
+				}
+				let srcCanvas = (typeof OffscreenCanvas === 'function')
+					? new OffscreenCanvas (decoded.width, decoded.height)
+					: document.createElement ('canvas');
+				srcCanvas.width = decoded.width;
+				srcCanvas.height = decoded.height;
+				let srcCtx = srcCanvas.getContext ('2d', { willReadFrequently : true });
+				let imgData = new ImageData (
+					new Uint8ClampedArray (decoded.rgba.buffer, decoded.rgba.byteOffset, decoded.rgba.byteLength),
+					decoded.width,
+					decoded.height
+				);
+				srcCtx.putImageData (imgData, 0, 0);
+				let dstCanvas = (typeof OffscreenCanvas === 'function')
+					? new OffscreenCanvas (width, height)
+					: document.createElement ('canvas');
+				dstCanvas.width = width;
+				dstCanvas.height = height;
+				let dstCtx = dstCanvas.getContext ('2d', { willReadFrequently : true });
+				dstCtx.clearRect (0, 0, width, height);
+				dstCtx.drawImage (srcCanvas, 0, 0, width, height);
+				return dstCtx.getImageData (0, 0, width, height).data;
+			}
 			let canvas = (typeof OffscreenCanvas === 'function')
 				? new OffscreenCanvas (width, height)
 				: document.createElement ('canvas');
@@ -1388,7 +1529,7 @@ export class ThreeMaterialHandler
 			canvas.height = height;
 			let ctx = canvas.getContext ('2d', { willReadFrequently : true });
 			ctx.clearRect (0, 0, width, height);
-			ctx.drawImage (bitmap, 0, 0, width, height);
+			ctx.drawImage (decoded.bitmap, 0, 0, width, height);
 			return ctx.getImageData (0, 0, width, height).data;
 		};
 
@@ -1398,19 +1539,19 @@ export class ThreeMaterialHandler
 
 		this.stateHandler.OnTextureNeeded ();
 		Promise.all ([
-			decodeBitmap (specGlossParams.diffuseMap),
-			decodeBitmap (specGlossParams.specularGlossinessMap)
-		]).then (([diffBmp, sgBmp]) => {
-			if (!diffBmp && !sgBmp) {
+			decodeSource (specGlossParams.diffuseMap),
+			decodeSource (specGlossParams.specularGlossinessMap)
+		]).then (([diffSrc, sgSrc]) => {
+			if (!diffSrc && !sgSrc) {
 				this.stateHandler.OnTextureLoaded ();
 				return;
 			}
-			let width = Math.max (diffBmp ? diffBmp.width : 1, sgBmp ? sgBmp.width : 1);
-			let height = Math.max (diffBmp ? diffBmp.height : 1, sgBmp ? sgBmp.height : 1);
-			let diffData = diffBmp ? extractRgba (diffBmp, width, height) : null;
-			let sgData = sgBmp ? extractRgba (sgBmp, width, height) : null;
-			if (diffBmp && typeof diffBmp.close === 'function') diffBmp.close ();
-			if (sgBmp && typeof sgBmp.close === 'function') sgBmp.close ();
+			let width = Math.max (diffSrc ? diffSrc.width : 1, sgSrc ? sgSrc.width : 1);
+			let height = Math.max (diffSrc ? diffSrc.height : 1, sgSrc ? sgSrc.height : 1);
+			let diffData = diffSrc ? extractRgba (diffSrc, width, height) : null;
+			let sgData = sgSrc ? extractRgba (sgSrc, width, height) : null;
+			if (diffSrc?.bitmap && typeof diffSrc.bitmap.close === 'function') diffSrc.bitmap.close ();
+			if (sgSrc?.bitmap && typeof sgSrc.bitmap.close === 'function') sgSrc.bitmap.close ();
 
 			let pixelCount = width * height;
 			let baseOut = new Uint8Array (pixelCount * 4);

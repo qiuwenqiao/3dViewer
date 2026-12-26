@@ -1472,3 +1472,207 @@ test('KHR_materials_variants 连续切换带懒加载贴图的材质变体不会
   expect(rg).toBeLessThan(40);
   expect(pageErrors).toEqual([]);
 });
+
+test('KHR_texture_basisu(KTX2) 在线性管线不二次变暗、叠加 SpecGloss 不变镜面，且高纵横比贴图启用各向异性过滤', async ({page}) => {
+  const pageErrors = [];
+  page.on('pageerror', err => pageErrors.push(err.message));
+
+  await page.setViewportSize({width: 256, height: 256});
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => Boolean(window.modelViewer && window.modelViewerTest));
+  const {PNG} = await import('pngjs');
+
+  // 构造极简合法 2x2 未压缩 VK_FORMAT_R8G8B8A8_SRGB KTX2 纹理（transfer=SRGB）
+  const makeSolidKtx2B64 = (r, g, b, a) => {
+    const dfdBytes = 44; // totalSize(4) + basic header(24) + 1*sample? 4 channels = 16*4=64 -> 24+64=88, total=92
+    const dfdTotal = 92;
+    const headerSize = 80;
+    const levelIndexSize = 24;
+    const dfdOffset = headerSize + levelIndexSize; // 104
+    const dataOffset = (dfdOffset + dfdTotal + 15) & ~15; // 208 (16-byte aligned)
+    const pixelBytes = 2 * 2 * 4;
+    const buf = new Uint8Array(dataOffset + pixelBytes);
+    const dv = new DataView(buf.buffer);
+    // KTX2 magic
+    buf.set([0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+    dv.setUint32(12, 43, true); // VK_FORMAT_R8G8B8A8_SRGB
+    dv.setUint32(16, 1, true); // typeSize
+    dv.setUint32(20, 2, true); // pixelWidth
+    dv.setUint32(24, 2, true); // pixelHeight
+    dv.setUint32(28, 0, true); // pixelDepth
+    dv.setUint32(32, 0, true); // layerCount
+    dv.setUint32(36, 1, true); // faceCount
+    dv.setUint32(40, 1, true); // levelCount
+    dv.setUint32(44, 0, true); // supercompressionScheme = NONE
+    dv.setUint32(48, dfdOffset, true);
+    dv.setUint32(52, dfdTotal, true);
+    dv.setUint32(56, 0, true); // kvdByteOffset
+    dv.setUint32(60, 0, true); // kvdByteLength
+    // Level 0 index (64-bit little endian: byteOffset, byteLength, uncompressedByteLength)
+    dv.setUint32(80, dataOffset, true);
+    dv.setUint32(88, pixelBytes, true);
+    dv.setUint32(96, pixelBytes, true);
+    // DFD block
+    dv.setUint32(dfdOffset + 0, dfdTotal, true);
+    dv.setUint16(dfdOffset + 4, 0, true); // vendorId
+    dv.setUint16(dfdOffset + 6, 0, true); // descriptorType = BASICFORMAT
+    dv.setUint16(dfdOffset + 8, 2, true); // versionNumber
+    dv.setUint16(dfdOffset + 10, dfdTotal - 4, true); // descriptorBlockSize
+    buf[dfdOffset + 12] = 1; // colorModel = RGBSDA
+    buf[dfdOffset + 13] = 1; // colorPrimaries = BT709
+    buf[dfdOffset + 14] = 2; // transferFunction = SRGB
+    buf[dfdOffset + 15] = 0; // flags
+    buf[dfdOffset + 20] = 4; // bytesPlane[0] = 4
+    // 4 channel sample descriptors (R=0, G=1, B=2, A=15)
+    const chIds = [0, 1, 2, 15];
+    for (let c = 0; c < 4; c++) {
+      const s = dfdOffset + 28 + c * 16;
+      dv.setUint16(s + 0, c * 8, true); // bitOffset
+      buf[s + 2] = 7; // bitLength - 1
+      buf[s + 3] = chIds[c]; // channelType
+      dv.setUint32(s + 8, 0, true); // lower
+      dv.setUint32(s + 12, 255, true); // upper
+    }
+    for (let i = 0; i < 4; i++) {
+      buf[dataOffset + i * 4 + 0] = r;
+      buf[dataOffset + i * 4 + 1] = g;
+      buf[dataOffset + i * 4 + 2] = b;
+      buf[dataOffset + i * 4 + 3] = a;
+    }
+    return Buffer.from(buf).toString('base64');
+  };
+
+  // 16x256 高纵横比条纹图：每 8 行交替红/绿，用于检验各向异性过滤避免窄长 UV 贴图模糊成灰
+  const stripePng = new PNG({width: 16, height: 256});
+  for (let y = 0; y < 256; y++) {
+    const isRed = Math.floor(y / 8) % 2 === 0;
+    for (let x = 0; x < 16; x++) {
+      const i = (y * 16 + x) * 4;
+      stripePng.data[i] = isRed ? 240 : 20;
+      stripePng.data[i + 1] = isRed ? 20 : 240;
+      stripePng.data[i + 2] = 20;
+      stripePng.data[i + 3] = 255;
+    }
+  }
+  const stripeB64 = PNG.sync.write(stripePng).toString('base64');
+
+  const grayKtx2B64 = makeSolidKtx2B64(180, 180, 180, 255);
+  const redKtx2B64 = makeSolidKtx2B64(230, 30, 30, 255);
+  const dielectricSgKtx2B64 = makeSolidKtx2B64(56, 56, 56, 180);
+
+  await page.evaluate(
+    async ([grayB64, redB64, sgB64, stripB64]) => {
+      const quadPos = new Float32Array([-0.35, -0.35, 0, 0.35, -0.35, 0, 0.35, 0.35, 0, -0.35, 0.35, 0]);
+      const quadNorm = new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1]);
+      const quadUv = new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]);
+      // 模拟 road gap 窄长 UV 条带（U 跨度 1.0 对应 16px，V 跨度 0.25 对应 64px，高纵横比压缩）
+      const anisoUv = new Float32Array([0, 0, 1, 0, 1, 0.125, 0, 0.125]);
+      const quadIdx = new Uint16Array([0, 1, 2, 0, 2, 3]);
+      const arrays = [quadPos, quadNorm, quadUv, anisoUv, quadIdx];
+      const pad4 = n => (n + 3) & ~3;
+      let off = 0;
+      const offsets = [];
+      for (const a of arrays) {
+        offsets.push(off);
+        off += pad4(a.byteLength);
+      }
+      const bin = new Uint8Array(off);
+      arrays.forEach((a, i) => bin.set(new Uint8Array(a.buffer, a.byteOffset, a.byteLength), offsets[i]));
+      const binB64 = btoa(String.fromCharCode(...bin));
+
+      const gltf = {
+        asset: {version: '2.0'},
+        extensionsUsed: ['KHR_texture_basisu', 'KHR_materials_pbrSpecularGlossiness', 'KHR_materials_unlit'],
+        scenes: [{nodes: [0, 1, 2]}],
+        nodes: [
+          // 左上：KTX2 sRGB 纹理（180,180,180），若误保持 SRGBColorSpace 会二次变暗至 ~116
+          {mesh: 0, translation: [-0.55, 0.5, 0]},
+          // 右上：KTX2 + KHR_materials_pbrSpecularGlossiness 红色绝缘体，若解码失败会渲染成银白镜面
+          {mesh: 1, translation: [0.55, 0.5, 0]},
+          // 下方：窄长高纵横比条纹图，验证各向异性过滤保留清晰红绿条纹
+          {mesh: 2, translation: [0, -0.5, 0], scale: [1.5, 1.0, 1.0]},
+        ],
+        meshes: [
+          {primitives: [{attributes: {POSITION: 0, NORMAL: 1, TEXCOORD_0: 2}, indices: 4, material: 0}]},
+          {primitives: [{attributes: {POSITION: 0, NORMAL: 1, TEXCOORD_0: 2}, indices: 4, material: 1}]},
+          {primitives: [{attributes: {POSITION: 0, NORMAL: 1, TEXCOORD_0: 3}, indices: 4, material: 2}]},
+        ],
+        samplers: [{magFilter: 9729, minFilter: 9987}],
+        images: [
+          {uri: 'data:image/ktx2;base64,' + grayB64, mimeType: 'image/ktx2'},
+          {uri: 'data:image/ktx2;base64,' + redB64, mimeType: 'image/ktx2'},
+          {uri: 'data:image/ktx2;base64,' + sgB64, mimeType: 'image/ktx2'},
+          {uri: 'data:image/png;base64,' + stripB64, mimeType: 'image/png'},
+        ],
+        textures: [
+          {extensions: {KHR_texture_basisu: {source: 0}}},
+          {extensions: {KHR_texture_basisu: {source: 1}}},
+          {extensions: {KHR_texture_basisu: {source: 2}}},
+          {sampler: 0, source: 3},
+        ],
+        materials: [
+          {
+            pbrMetallicRoughness: {baseColorTexture: {index: 0}},
+            extensions: {KHR_materials_unlit: {}},
+          },
+          {
+            extensions: {
+              KHR_materials_pbrSpecularGlossiness: {
+                diffuseTexture: {index: 1},
+                specularGlossinessTexture: {index: 2},
+              },
+            },
+          },
+          {
+            pbrMetallicRoughness: {baseColorTexture: {index: 3}},
+            extensions: {KHR_materials_unlit: {}},
+          },
+        ],
+        accessors: [
+          {bufferView: 0, componentType: 5126, count: 4, type: 'VEC3'},
+          {bufferView: 1, componentType: 5126, count: 4, type: 'VEC3'},
+          {bufferView: 2, componentType: 5126, count: 4, type: 'VEC2'},
+          {bufferView: 3, componentType: 5126, count: 4, type: 'VEC2'},
+          {bufferView: 4, componentType: 5123, count: 6, type: 'SCALAR'},
+        ],
+        bufferViews: arrays.map((a, i) => ({buffer: 0, byteOffset: offsets[i], byteLength: a.byteLength})),
+        buffers: [{byteLength: bin.byteLength, uri: 'data:application/octet-stream;base64,' + binB64}],
+      };
+      await window.modelViewer.openFile(new File([JSON.stringify(gltf)], 'ktx2_specgloss_aniso.gltf'));
+      window.modelViewerTest.setOrthographicView({
+        center: [0, 0, 0],
+        up: [0, 1, 0],
+        right: [1, 0, 0],
+        unit: 2.4 / 256,
+        size: [256, 256],
+        unlit: false,
+      });
+    },
+    [grayKtx2B64, redKtx2B64, dielectricSgKtx2B64, stripeB64],
+  );
+
+  const shot = PNG.sync.read(await page.screenshot({type: 'png', clip: {x: 0, y: 0, width: 256, height: 256}}));
+  // 左上 KTX2 sRGB(180,180,180) 中心 (x=69, y=74)：必须保持 ~180，不得因 SRGBColorSpace 二次线性化变暗至 ~116
+  const ktxIdx = (74 * 256 + 69) * 4;
+  expect(shot.data[ktxIdx]).toBeGreaterThanOrEqual(168);
+  expect(shot.data[ktxIdx]).toBeLessThanOrEqual(192);
+  expect(Math.abs(shot.data[ktxIdx] - shot.data[ktxIdx + 1])).toBeLessThan(8);
+
+  // 右上 KTX2 + SpecGloss 红色方块中心 (x=186, y=74)：必须呈鲜明红色，不得因解码失败回退成灰白镜面
+  const sgIdx = (74 * 256 + 186) * 4;
+  expect(shot.data[sgIdx]).toBeGreaterThan(150);
+  expect(shot.data[sgIdx + 1]).toBeLessThan(70);
+  expect(shot.data[sgIdx + 2]).toBeLessThan(70);
+
+  // 下方高纵横比条纹带 (x=128, y=160..205)：各向异性过滤开启时必须同时存在高饱和红行与高饱和绿行
+  let maxRedMinusGreen = 0;
+  let maxGreenMinusRed = 0;
+  for (let y = 160; y <= 205; y++) {
+    const i = (y * 256 + 128) * 4;
+    maxRedMinusGreen = Math.max(maxRedMinusGreen, shot.data[i] - shot.data[i + 1]);
+    maxGreenMinusRed = Math.max(maxGreenMinusRed, shot.data[i + 1] - shot.data[i]);
+  }
+  expect(maxRedMinusGreen).toBeGreaterThan(150);
+  expect(maxGreenMinusRed).toBeGreaterThan(150);
+  expect(pageErrors).toEqual([]);
+});

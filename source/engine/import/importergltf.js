@@ -881,8 +881,11 @@ class GltfExtensions
             let isNormalizedInt = colorAttribute.normalized ();
             let dracoDataType = colorAttribute.data_type ();
             let numComponents = colorAttribute.num_components ();
+            // Draco's GetAttributeDataArrayForAllPoints(..., DT_FLOAT32) already normalizes
+            // integer attributes flagged as normalized() into [0, 1]; only scale raw integer
+            // channels that Draco returned unnormalized.
             let scale = 1.0;
-            if (isNormalizedInt) {
+            if (!isNormalizedInt) {
                 if (dracoDataType === this.draco.DT_UINT8) {
                     scale = 1.0 / 255.0;
                 } else if (dracoDataType === this.draco.DT_UINT16) {

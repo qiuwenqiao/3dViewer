@@ -1924,6 +1924,75 @@ test('KHR_lights_punctual 对物理光度高强灯光执行统一曝光归一化
   assert.equal(normalLights[0].userData.exposureScale, 1.0);
   assert.equal(normalLights[0].intensity, 2.0);
   assert.equal(normalLights[1].intensity, 1.0);
+
+  // 大场景偏心高亮局部点光（如 pirateFort: 场景因远端几何体半径很大，但 50 cd 提灯紧贴小屋墙面）必须按最近网格表面距离触发归一化
+  const farPos = new Float32Array([-30, -30, -30, -29, -30, -30, -30, -29, -30]);
+  const cabinPos = new Float32Array([0, 0, 0, 2, 0, 0, 0, 2, 0]);
+  const triIdx = new Uint16Array([0, 1, 2]);
+  const pad4 = n => (n + 3) & ~3;
+  const offBin = new Uint8Array(pad4(farPos.byteLength) + pad4(cabinPos.byteLength) + pad4(triIdx.byteLength));
+  offBin.set(new Uint8Array(farPos.buffer), 0);
+  offBin.set(new Uint8Array(cabinPos.buffer), pad4(farPos.byteLength));
+  offBin.set(new Uint8Array(triIdx.buffer), pad4(farPos.byteLength) + pad4(cabinPos.byteLength));
+  const offGltf = {
+    asset: {version: '2.0'},
+    extensionsUsed: ['KHR_lights_punctual'],
+    extensions: {
+      KHR_lights_punctual: {
+        lights: [
+          {type: 'directional', color: [1, 1, 1], intensity: 2.0},
+          {type: 'point', color: [1, 1, 1], intensity: 50.0},
+        ],
+      },
+    },
+    scenes: [{nodes: [0, 1, 2, 3]}],
+    nodes: [
+      {mesh: 0},
+      {mesh: 1},
+      {extensions: {KHR_lights_punctual: {light: 0}}},
+      {translation: [0.5, 0.5, 0.3], extensions: {KHR_lights_punctual: {light: 1}}},
+    ],
+    meshes: [
+      {primitives: [{attributes: {POSITION: 0}, indices: 2, material: 0}]},
+      {primitives: [{attributes: {POSITION: 1}, indices: 2, material: 0}]},
+    ],
+    materials: [{pbrMetallicRoughness: {baseColorFactor: [0.6, 0.4, 0.2, 1], metallicFactor: 0, roughnessFactor: 0.8}}],
+    accessors: [
+      {bufferView: 0, componentType: 5126, count: 3, type: 'VEC3'},
+      {bufferView: 1, componentType: 5126, count: 3, type: 'VEC3'},
+      {bufferView: 2, componentType: 5123, count: 3, type: 'SCALAR'},
+    ],
+    bufferViews: [
+      {buffer: 0, byteOffset: 0, byteLength: farPos.byteLength},
+      {buffer: 0, byteOffset: pad4(farPos.byteLength), byteLength: cabinPos.byteLength},
+      {buffer: 0, byteOffset: pad4(farPos.byteLength) + pad4(cabinPos.byteLength), byteLength: triIdx.byteLength},
+    ],
+    buffers: [{byteLength: offBin.byteLength, uri: 'data:application/octet-stream;base64,' + Buffer.from(offBin).toString('base64')}],
+  };
+  const offImp = new ImporterGltf();
+  const offModel = await new Promise((resolve, reject) => {
+    offImp.Import('offcenter_lantern.gltf', 'gltf', Buffer.from(JSON.stringify(offGltf), 'utf8'), {
+      getDefaultMaterialColor: () => new RGBColor(200, 200, 200),
+      getDefaultLineMaterialColor: () => new RGBColor(0, 0, 0),
+      getFileBuffer: () => null,
+      getTextureBuffer: () => null,
+      onSuccess: () => resolve(offImp.GetModel()),
+      onError: () => reject(new Error(offImp.GetErrorMessage())),
+      onComplete: () => {},
+    });
+  });
+  const offThree = await new Promise(resolve => {
+    ConvertModelToThreeObject(offModel, new ModelToThreeConversionParams(), new ModelToThreeConversionOutput(), {
+      onTextureLoaded: () => {},
+      onModelLoaded: resolve,
+    });
+  });
+  const offLights = [];
+  offThree.traverse(o => {
+    if (o.isLight) offLights.push(o);
+  });
+  assert.equal(offLights.length, 2);
+  assert.ok(offLights[1].userData.exposureScale < 0.25, `偏心紧贴小屋的 50 cd 提灯应被归一化，实际 scale=${offLights[1].userData.exposureScale}`);
 });
 
 test('ThreeConversionStateHandler 在材质变体懒加载贴图完成后不得重复触发 onModelLoaded 销毁模型', async () => {
@@ -1968,4 +2037,135 @@ test('ShadingModel.UpdateByCamera 将主方向光偏离相机视线轴避免正�
   // 必须保持正向照明（cos > 0.85），同时严格偏离视线轴（cos < 0.96，夹角约 23°）避免 L=V 触发 GGX 全平面过曝
   assert.ok(cosAngle > 0.85 && cosAngle < 0.96, `预期主光与视线夹角约 23°，实际 cos=${cosAngle}`);
   assert.ok(lightDir.x > 0.15 && lightDir.y > 0.25);
+});
+
+test('Draco COLOR_0 已归一化整数字段不得重复除以 255，未归一化整数字段需正确归一化', async () => {
+  const heap = new ArrayBuffer(4096);
+  const heapF32 = new Float32Array(heap);
+  const heapU32 = new Uint32Array(heap);
+  let allocPtr = 0;
+
+  // mesh 0: normalized=true，Draco DT_FLOAT32 已输出 [1, 1, 1, 1]（模拟 Deep Space Network 70-meter 底座）
+  // mesh 1: normalized=false，Draco DT_FLOAT32 输出原始 uint8 [255, 128, 0, 255]
+  const mockMeshes = [
+    {
+      normalized: true,
+      color: [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+    },
+    {
+      normalized: false,
+      color: [255, 128, 0, 255, 255, 128, 0, 255, 255, 128, 0, 255],
+    },
+  ];
+  let decodeIdx = 0;
+
+  const mockDraco = {
+    TRIANGULAR_MESH: 1,
+    DT_UINT8: 2,
+    DT_UINT16: 4,
+    DT_FLOAT32: 9,
+    HEAPF32: heapF32,
+    HEAPU32: heapU32,
+    _malloc(bytes) {
+      const p = allocPtr;
+      allocPtr += (bytes + 15) & ~15;
+      return p;
+    },
+    _free() {},
+    destroy() {},
+    DecoderBuffer: class {
+      Init() {}
+    },
+    Mesh: class {
+      constructor() {
+        this.cfg = null;
+      }
+      num_points() {
+        return 3;
+      }
+      num_faces() {
+        return 1;
+      }
+    },
+    Decoder: class {
+      GetEncodedGeometryType() {
+        return 1;
+      }
+      DecodeBufferToMesh(_buf, mesh) {
+        mesh.cfg = mockMeshes[decodeIdx++];
+        return {ok: () => true};
+      }
+      GetAttributeByUniqueId(mesh, id) {
+        if (id === 0) {
+          return {num_components: () => 3, data_type: () => 9, normalized: () => false};
+        }
+        return {num_components: () => 4, data_type: () => 2, normalized: () => mesh.cfg.normalized};
+      }
+      GetAttributeDataArrayForAllPoints(mesh, attr, _dt, _size, ptr) {
+        const vals = attr.num_components() === 3 ? [0, 0, 0, 1, 0, 0, 0, 1, 0] : mesh.cfg.color;
+        heapF32.set(vals, ptr / 4);
+      }
+      GetTrianglesUInt32Array(_mesh, _size, ptr) {
+        heapU32.set([0, 1, 2], ptr / 4);
+      }
+    },
+  };
+
+  const dummyBin = Buffer.from([1, 2, 3, 4]).toString('base64');
+  const gltf = {
+    asset: {version: '2.0'},
+    extensionsUsed: ['KHR_draco_mesh_compression'],
+    extensionsRequired: ['KHR_draco_mesh_compression'],
+    scenes: [{nodes: [0, 1]}],
+    nodes: [{mesh: 0}, {mesh: 1}],
+    meshes: [
+      {
+        name: 'NormalizedWhite',
+        primitives: [
+          {
+            attributes: {POSITION: 0, COLOR_0: 1},
+            extensions: {KHR_draco_mesh_compression: {bufferView: 0, attributes: {POSITION: 0, COLOR_0: 1}}},
+          },
+        ],
+      },
+      {
+        name: 'UnnormalizedOrange',
+        primitives: [
+          {
+            attributes: {POSITION: 0, COLOR_0: 1},
+            extensions: {KHR_draco_mesh_compression: {bufferView: 0, attributes: {POSITION: 0, COLOR_0: 1}}},
+          },
+        ],
+      },
+    ],
+    accessors: [
+      {componentType: 5126, count: 3, type: 'VEC3'},
+      {componentType: 5121, count: 3, type: 'VEC4', normalized: true},
+    ],
+    bufferViews: [{buffer: 0, byteOffset: 0, byteLength: 4}],
+    buffers: [{byteLength: 4, uri: 'data:application/octet-stream;base64,' + dummyBin}],
+  };
+
+  const imp = new ImporterGltf();
+  imp.gltfExtensions.draco = mockDraco;
+  imp.gltfExtensions.LoadLibraries = (_g, cb) => cb.onSuccess();
+  const model = await new Promise((resolve, reject) => {
+    imp.Import('draco_vcol.gltf', 'gltf', Buffer.from(JSON.stringify(gltf), 'utf8'), {
+      getDefaultMaterialColor: () => new RGBColor(200, 200, 200),
+      getDefaultLineMaterialColor: () => new RGBColor(0, 0, 0),
+      getFileBuffer: () => null,
+      getTextureBuffer: () => null,
+      onSuccess: () => resolve(imp.GetModel()),
+      onError: () => reject(new Error(imp.GetErrorMessage())),
+      onComplete: () => {},
+    });
+  });
+
+  const cNorm = model.GetMesh(0).GetVertexColor(0);
+  assert.deepEqual([cNorm.r, cNorm.g, cNorm.b], [255, 255, 255], '已归一化的 Draco UINT8 白色顶点色不得二次除以 255 变黑');
+
+  const cRaw = model.GetMesh(1).GetVertexColor(0);
+  assert.equal(cRaw.r, 255);
+  assert.ok(cRaw.g >= 180 && cRaw.g <= 195, `未归一化 Draco UINT8 128 经线性转 sRGB 应约 188，实际 ${cRaw.g}`);
+  assert.equal(cRaw.b, 0);
 });
