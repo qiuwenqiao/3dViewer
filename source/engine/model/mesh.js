@@ -18,6 +18,7 @@ export class Mesh extends ModelObject3D
         this.lines = [];
         this.points = [];
         this.triangles = [];
+        this.renderOrder = 0;
         this.skinIndices = null;
         this.skinWeights = null;
         this.morphTargets = null;
@@ -345,6 +346,7 @@ SetNormal (index, normal)
     Clone ()
     {
         let cloned = new Mesh ();
+        cloned.renderOrder = this.renderOrder;
 
         cloned.SetName (this.GetName ());
         this.CloneProperties (cloned);

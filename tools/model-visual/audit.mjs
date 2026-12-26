@@ -187,8 +187,8 @@ export function auditModels(manifestItems, options = {}) {
 
     const summary = row.primary.summary;
     const modelLevelErrors = [];
-    if (!summary || summary.triangleCount <= 0 || summary.vertexCount <= 0) {
-      modelLevelErrors.push('导入后三角面或顶点为空');
+    if (!summary || summary.vertexCount <= 0 || !(summary.triangleCount || summary.lineCount || summary.pointCount)) {
+      modelLevelErrors.push('导入后缺少顶点或可显示的面、线、点');
     }
     if (summary?.warning) {
       modelLevelErrors.push(`解析告警: ${summary.warning}`);

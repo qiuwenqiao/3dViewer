@@ -169,6 +169,15 @@ test('policy 状态机强制要求 fixed 关联仓库中真实存在的回归测
   assert.equal(summary.verdict, 'blocked');
 });
 
+test('IGES 回放按全局段长度单位换算 eDrawings 取景，保留名称内的逗号', () => {
+  const header = Buffer.from('1H,,1H;,3HA,B,5Ha.igs,4Htest,4Htest,32,38,6,308,15,4Htest,1.,'.padEnd(72) + 'G      1\n' +
+    '1,4HINCH;'.padEnd(72) + 'G      2\n');
+  for (const file of ['a.igs', 'b.iges']) {
+    assert.equal(detectCadUnitScaleToMm(header, formatRule(file), {engine: ENGINES.EDRAWINGS}), 25.4);
+    assert.equal(detectCadUnitScaleToMm(header, formatRule(file), {engine: ENGINES.FREECAD}), 1);
+  }
+});
+
 test('STEP 回放按几何上下文的长度单位取景，不受密度单位和声明位置影响', () => {
   const units = Buffer.from(`
     #1=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.CENTI.,.METRE.));

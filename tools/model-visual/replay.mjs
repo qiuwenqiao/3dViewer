@@ -3,6 +3,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { chromium } from 'playwright';
+import { IgesUnitScale } from '../../source/engine/import/iges.js';
 import { startStaticServer } from '../dev-server.mjs';
 import { BACKGROUND_RGB, formatRule } from './formats.mjs';
 import { defaultLibraryDir, loadAlternateReference, loadReference, sha256Bytes } from './library.mjs';
@@ -90,6 +91,9 @@ export function companionAssets(mainFilePath) {
 export function detectCadUnitScaleToMm(mainBytes, rule, ref) {
   if (ref.engine !== 'eDrawings 2025') {
     return rule.viewerUnitScale || 1;
+  }
+  if (rule.extension === 'igs' || rule.extension === 'iges') {
+    return IgesUnitScale(mainBytes);
   }
   if (rule.extension === 'stp' || rule.extension === 'step') {
     // 同一文件的密度、换算基准和几何可以使用不同长度单位。只查几何上下文

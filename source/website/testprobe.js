@@ -110,6 +110,8 @@ export function createViewerTestProbe(website) {
         meshInstanceCount: model.MeshInstanceCount(),
         vertexCount: model.VertexCount(),
         triangleCount: model.TriangleCount(),
+        lineCount: model.LineCount(),
+        pointCount: model.PointCount(),
         materialCount: model.MaterialCount(),
         materials,
         upVector: root

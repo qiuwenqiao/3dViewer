@@ -5,6 +5,8 @@ import { Node } from '../model/node.js';
 import { LinearToSRGB, RGBColorFromFloatComponents } from '../model/color.js';
 import { ConvertThreeGeometryToMesh } from '../threejs/threeutils.js';
 import { ImporterBase } from './importerbase.js';
+import { ApplyIgesLevels, ReadIges } from './iges.js';
+import { ImportIgesCurves } from './igescurves.js';
 import { RefineStepSurfaces } from './stepmesh.js';
 import { RestoreStepStyles } from './stepstyles.js';
 import { ColorToMaterialConverter, CreateOcctWorker } from './importerutils.js';
@@ -43,7 +45,7 @@ export class ImporterOcct extends ImporterBase
     }
 
     //////////////////////////////////////////////////////////////////////////
-    //Desc:  调用 OCCT 工作线程生成网格，在导入材质前补齐 STEP 样式。
+    //Desc:  调用 OCCT 工作线程生成网格，补齐 STEP 样式及 IGES 独立线点。
     //Params: [IN] fileContent 模型文件缓冲区
     //        [IN] onFinish 解析结束回调
     ImportContent (fileContent, onFinish)
@@ -57,7 +59,7 @@ export class ImporterOcct extends ImporterBase
                         worker.postMessage ({ format, buffer, params });
                     }));
                 }
-                this.ImportResultJson (ev.data, onFinish);
+                this.ImportResultJson (ev.data, onFinish, iges);
             }, { once: true });
             this.worker.addEventListener ('error', (ev) => {
                 this.SetError (Loc ('Failed to load occt-import-js.'));
@@ -88,8 +90,14 @@ export class ImporterOcct extends ImporterBase
                 angularDeflection: format === 'step' ? 0.2 : 0.5
             };
             let fileBuffer = new Uint8Array (fileContent);
+            let iges = null;
             if (format === 'step') {
                 fileBuffer = RefineStepSurfaces (fileBuffer);
+            } else if (format === 'iges') {
+                iges = ReadIges (fileBuffer);
+                fileBuffer = iges.input;
+                // 反复绕行的裁剪面在过密边界采样下会触发 OCCT 网格器长时间细分。
+                if (iges.wound) params.linearDeflection = 0.004;
             }
             this.worker.postMessage ({
                 format : format,
@@ -102,17 +110,29 @@ export class ImporterOcct extends ImporterBase
         });
     }
 
-	ImportResultJson (resultContent, onFinish)
-	{
-        if (!resultContent.success) {
-            onFinish ();
-            return;
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  合并工作线程的面网格和独立线点，将解析异常传回加载队列。
+    //Params: [IN] resultContent OCCT 工作线程结果
+    //        [IN] onFinish 完成回调
+    //        [IN] iges IGES 目录，其他格式及零件导入器可省略
+    ImportResultJson (resultContent, onFinish, iges = null)
+    {
+        try {
+            if (resultContent.error) {
+                this.SetError (resultContent.error);
+            } else {
+                const materials = new ColorToMaterialConverter (this.model);
+                if (resultContent.success) {
+                    if (iges) ApplyIgesLevels (iges, resultContent.meshes);
+                    this.ImportNode (resultContent, resultContent.root, this.model.GetRootNode (), materials);
+                }
+                if (iges) ImportIgesCurves (iges, this.model, materials);
+            }
+        } catch (error) {
+            this.SetError (error.message);
         }
-        let colorToMaterial = new ColorToMaterialConverter (this.model);
-        let rootNode = this.model.GetRootNode ();
-        this.ImportNode (resultContent, resultContent.root, rootNode, colorToMaterial);
         onFinish ();
-	}
+    }
 
     ImportNode (resultContent, occtNode, parentNode, colorToMaterial)
     {
@@ -154,6 +174,7 @@ export class ImporterOcct extends ImporterBase
             materialIndex = this.GetMaterialIndex (occtMesh, colorToMaterial);
         }
         let mesh = ConvertThreeGeometryToMesh (occtMesh, materialIndex, null);
+        if (occtMesh.renderOrder !== undefined) mesh.renderOrder = occtMesh.renderOrder;
         if (occtMesh.name) {
             mesh.SetName (occtMesh.name);
         }

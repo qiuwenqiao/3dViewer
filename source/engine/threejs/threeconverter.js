@@ -2045,6 +2045,8 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		let skin = meshInstance.node.GetSkin ();
 		let triangleMeshes = CreateThreeTriangleMeshes (meshInstance, materialHandler);
 		for (let triangleMesh of triangleMeshes) {
+			// 等深曲面需要遵循源文件的图层顺序，不能交由材质创建顺序决定。
+			triangleMesh.renderOrder = meshInstance.mesh.renderOrder;
 			if (triangleMesh.isSkinnedMesh && skin !== null) {
 				// Per glTF 2.0 section 3.7.3.1, 蒙皮网格忽略自身节点变换，挂至模型根节点避免节点零缩放导致 bindMatrixInverse 奇异
 				// 独立的父组只继承可见性，不继承变换，也不覆盖用户对网格的显隐选择。
