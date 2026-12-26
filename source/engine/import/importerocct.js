@@ -5,7 +5,7 @@ import { Node } from '../model/node.js';
 import { LinearToSRGB, RGBColorFromFloatComponents } from '../model/color.js';
 import { ConvertThreeGeometryToMesh } from '../threejs/threeutils.js';
 import { ImporterBase } from './importerbase.js';
-import { ApplyIgesLevels, ReadIges } from './iges.js';
+import { ApplyIgesLevels, ReadIges, RestoreIgesInstances, SplitIgesStrips } from './iges.js';
 import { ImportIgesCurves } from './igescurves.js';
 import { PrepareStepGeometry } from './stepgeometry.js';
 import { RefineStepSurfaces } from './stepmesh.js';
@@ -96,11 +96,13 @@ export class ImporterOcct extends ImporterBase
                 angularDeflection: format === 'step' ? 0.2 : 0.5
             };
             let fileBuffer = new Uint8Array (fileContent);
-            let iges = null;
+            let iges = null, strips = null;
             if (format === 'step') {
                 fileBuffer = PrepareStepGeometry (RefineStepSurfaces (fileBuffer));
             } else if (format === 'iges') {
                 iges = ReadIges (fileBuffer);
+                strips = SplitIgesStrips (iges);
+                if (strips && !strips.buffer) Object.assign (params, strips.params);
                 fileBuffer = iges.input;
                 // 反复绕行的裁剪面在过密边界采样下会触发 OCCT 网格器长时间细分。
                 if (iges.wound) params.linearDeflection = 0.004;
@@ -108,7 +110,8 @@ export class ImporterOcct extends ImporterBase
             this.worker.postMessage ({
                 format : format,
                 buffer : fileBuffer,
-                params : params
+                params : params,
+                strips
             });
         }).catch (() => {
             this.SetError (Loc ('Failed to load occt-import-js.'));
@@ -129,7 +132,10 @@ export class ImporterOcct extends ImporterBase
             } else {
                 const materials = new ColorToMaterialConverter (this.model);
                 if (resultContent.success) {
-                    if (iges) ApplyIgesLevels (iges, resultContent.meshes);
+                    if (iges) {
+                        if (iges.instances.length) RestoreIgesInstances (iges, resultContent);
+                        ApplyIgesLevels (iges, resultContent.meshes);
+                    }
                     this.ImportNode (resultContent, resultContent.root, this.model.GetRootNode (), materials);
                 }
                 if (iges) ImportIgesCurves (iges, this.model, materials);

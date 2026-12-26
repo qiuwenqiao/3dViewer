@@ -1,5 +1,21 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  读取 IGES 固定列目录与参数，按可见性和拓扑关系准备 OCCT 的输入副本。
+import { SRGBToLinear } from '../model/color.js';
+
+const Colors = [null, [0,0,0], [255,0,0], [0,255,0], [0,0,255], [255,255,0], [255,0,255], [0,255,255], [255,255,255]];
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  统一解析目录标准色及指向 314 自定义色的负指针。
+//Params: [IN] file IGES 目录
+//        [IN] color 带符号的颜色编号
+//Result: sRGB 字节数组，未指定或无有效定义时为空
+export function IgesColor (file, color)
+{
+    if (color >= 0) return Colors[color];
+    const custom = file.entries.get (-color);
+    if (custom?.type !== 314) return null;
+    return file.values (custom).slice (1, 4).map (v => Math.round (v * 255 / 100));
+}
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  按字节长度跳过 Hollerith 字符串，防止名称中的分隔符改变字段编号。
@@ -83,6 +99,18 @@ function IsWoundSurface (a)
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  将输入副本的两行目录类型改为空实体，保留其他实体的目录指针。
+//Params: [IN/OUT] input 仅供 OCCT 使用的字节副本
+//        [IN] entry 需要从当前网格批次中排除的实体
+function OmitEntity (input, entry)
+{
+    for (const offset of entry.offsets) {
+        input.fill (32, offset, offset + 7);
+        input[offset + 7] = 48;
+    }
+}
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  保持目录编号、固定列宽及原文件不变，单独处理 OCCT 会误转的实体。
 //Params: [IN] buffer 原始 IGES 字节
 //Result: 供网格和独立线点共用的目录、参数读取器、毫米比例和 OCCT 输入
@@ -140,6 +168,7 @@ export function ReadIges (buffer)
     }
 
     let input = buffer, wound = false;
+    const instances = [];
     for (const entry of entries.values ()) {
         // OCCT 会把隐藏的根面一起送入网格器。重合面会覆盖原色，无界平面还会放大弦高。
         // 保留作为裁剪、装配依据的物理从属实体。类型 0 是 IGES 的空实体。
@@ -153,10 +182,7 @@ export function ReadIges (buffer)
         }
         if (omit) {
             if (input === buffer) input = new Uint8Array (buffer);
-            for (const offset of entry.offsets) {
-                input.fill (32, offset, offset + 7);
-                input[offset + 7] = 48;
-            }
+            OmitEntity (input, entry);
         } else if (entry.type === 308) {
             // 空名称 0H 会使 OCCT 抛出异常。仅将子图名称字段置空，保留所有后续参数的位置。
             const raw = Raw (entry);
@@ -166,12 +192,66 @@ export function ReadIges (buffer)
                 if (input === buffer) input = new Uint8Array (buffer);
                 for (const i of [pos, pos + 1]) input[params[entry.start + Math.floor (i / 64)] + i % 64] = 32;
             }
+        } else if (entry.type === 408 && !entry.hidden && !(entry.dependency & 1)) {
+            const a = Values (entry), definition = entries.get (a[1]);
+            if (definition?.type !== 308) continue;
+            const group = Values (definition);
+            const members = group.slice (4, 4 + group[3]).map (id => entries.get (id));
+            const factor = a[5] || 1;
+            const origin = a.slice (2, 5);
+            const transform = entries.get (entry.transform);
+            if (transform?.type === 124) {
+                const m = Values (transform);
+                for (let i = 0; i < 3; ++i) origin[i] += m[4 + 4*i];
+            }
+            instances.push ({name: group[2], members, factor, origin: origin.map (v => v * scale)});
+            if (factor !== 1 && group[2]) {
+                // OCCT 的装配位置只能表示刚体变换，缩放会使整个实例丢失。
+                // 只改写网格输入副本的比例字段，线框仍读取原始参数。
+                const raw = Raw (entry);
+                const start = raw.split (separator, 5).join (separator).length + 1;
+                if (input === buffer) input = new Uint8Array (buffer);
+                for (let i = start; i < raw.length && raw[i] !== separator && raw[i] !== end; ++i) {
+                    input[params[entry.start + Math.floor (i / 64)] + i % 64] = i === start ? 49 : 32;
+                }
+            }
         } else if (entry.type === 510 && !wound) {
             const surface = entries.get (Values (entry)[1]);
             if (surface?.type === 128) wound = IsWoundSurface (Values (surface));
         }
     }
-    return {entries, values: Values, scale, input, wound};
+    return {entries, values: Values, scale, input, wound, instances};
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  按同名子图的实例顺序恢复局部缩放和合并时丢失的逐面颜色。
+//Params: [IN] file 保留原始实例参数的 IGES 目录
+//        [IN/OUT] result OCCT 的装配树和三角网格
+export function RestoreIgesInstances (file, result)
+{
+    const groups = new Map ();
+    for (const node of result.root.children) {
+        if (!node.name || node.meshes.length !== 1) continue;
+        if (!groups.has (node.name)) groups.set (node.name, []);
+        groups.get (node.name).push (result.meshes[node.meshes[0]]);
+    }
+    for (const {name, members, factor, origin} of file.instances) {
+        const mesh = groups.get (name)?.shift ();
+        if (!mesh) continue;
+        if (factor !== 1) {
+            const xyz = mesh.attributes.position.array;
+            for (let i = 0; i < xyz.length; ++i) {
+                const center = origin[i % 3];
+                xyz[i] = center + (xyz[i] - center) * factor;
+            }
+        }
+        // 只有每个成员各生成一个面时，才能按定义顺序对应三角形区间。
+        if (members.length !== mesh.brep_faces.length || !members.every (e => e?.type === 144 || e?.type === 128)) continue;
+        for (const [i, face] of mesh.brep_faces.entries ()) {
+            const rgb = IgesColor (file, members[i].color);
+            if (rgb && !face.color) face.color = rgb.map (v => SRGBToLinear (v / 255));
+        }
+    }
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -189,4 +269,68 @@ export function ApplyIgesLevels (file, meshes)
     }
     if (levels.length !== meshes.length || levels.some (level => level < 0) || new Set (levels).size < 2) return;
     for (let i = 0; i < levels.length; ++i) meshes[i].renderOrder = -levels[i];
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  识别两条样条由短直线封口的窄带，避免离散后两侧边界交叉。
+//Params: [IN] file IGES 目录
+//        [IN] face 独立修剪面
+//Result: 窄带所需的毫米弦高，普通面返回零
+function StripDeflection (file, face)
+{
+    const {entries, values, scale} = file;
+    const a = values (face);
+    if (!a[2] || a[3] !== 0) return 0;
+    const boundary = entries.get (a[4]);
+    if (boundary?.type !== 142) return 0;
+    const loop = entries.get (values (boundary)[4]);
+    if (loop?.type !== 102) return 0;
+    const edges = values (loop);
+    if (edges[1] !== 4) return 0;
+    const sides = edges.slice (2, 6).map (id => entries.get (id));
+    if (sides[0]?.type === 126) sides.push (sides.shift ());
+    if (sides.length !== 4 || !sides.every ((e, i) => e?.type === (i % 2 ? 126 : 110) && !e.transform)) return 0;
+    const ends = [values (sides[0]), values (sides[2])];
+    const widths = ends.map (p => Math.hypot (p[4]-p[1], p[5]-p[2], p[6]-p[3]));
+    const length = Math.hypot (...[1, 2, 3].map (i => ends[0][i] - ends[1][i]));
+    // 两端都窄于默认弦高时，给两条边各留四分之一带宽的离散误差。
+    return Math.max (...widths) < length * 0.001 ? Math.min (...widths) * scale / 4 : 0;
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  将独立窄带与普通修剪面分批，避免整模按最窄面的精度剖分。
+//Params: [IN/OUT] file IGES 目录及普通批次的输入副本
+//Result: 需单独细分的输入、面序号和弦高，无窄带时为空
+export function SplitIgesStrips (file)
+{
+    const faces = [], indices = [];
+    let deflection = Infinity;
+    for (const entry of file.entries.values ()) {
+        if (entry.hidden || entry.dependency !== 0) continue;
+        if ([108, 114, 118, 120, 122, 128, 140, 143, 184, 186, 402, 408, 510].includes (entry.type)) return null;
+        if (entry.type !== 144) continue;
+        const tolerance = StripDeflection (file, entry);
+        if (tolerance > 0) {
+            indices.push (faces.length);
+            deflection = Math.min (deflection, tolerance);
+        }
+        faces.push (entry);
+    }
+    if (!indices.length) return null;
+    const params = {linearDeflectionType: 'absolute_value', linearDeflection: deflection};
+    if (indices.length === faces.length) return {params};
+    const buffer = new Uint8Array (file.input);
+    file.input = new Uint8Array (file.input);
+    const strips = new Set (indices);
+    const fineSupports = new Set (indices.map (i => file.values (faces[i])[1]));
+    for (const [i, face] of faces.entries ()) {
+        const target = strips.has (i) ? file.input : buffer;
+        OmitEntity (target, face);
+        // 无显式外环的自然边界面被移除后，OCCT 会将孤立的支承面重新当作根面导入。
+        // 细分批中仍被窄带引用的支承面必须保留。
+        const a = file.values (face);
+        const support = file.entries.get (a[1]);
+        if (!a[2] && !a[3] && support && !fineSupports.has (a[1])) OmitEntity (target, support);
+    }
+    return {buffer, params, indices};
 }
