@@ -1,3 +1,5 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  将 IFC 构件网格、表面材质和属性集转换为查看器的米制模型。
 import { Coord3D } from '../geometry/coord3d.js';
 import { Direction } from '../geometry/geometry.js';
 import { Matrix } from '../geometry/matrix.js';
@@ -5,7 +7,9 @@ import { Transformation } from '../geometry/transformation.js';
 import { RGBColorFromFloatComponents } from '../model/color.js';
 import { Mesh } from '../model/mesh.js';
 import { Property, PropertyGroup, PropertyType } from '../model/property.js';
+import { Unit } from '../model/unit.js';
 import { Triangle } from '../model/triangle.js';
+import { IfcIds, PrepareIfcGeometry } from './ifcgeometry.js';
 import { ImporterBase } from './importerbase.js';
 import { ColorToMaterialConverter, LoadExternalLibrary } from './importerutils.js';
 import { Loc, FLoc } from '../core/localization.js';
@@ -40,42 +44,79 @@ export class ImporterIfc extends ImporterBase
         this.colorToMaterial = new ColorToMaterialConverter (this.model);
     }
 
-    ImportContent (fileContent, onFinish)
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  初始化浏览器内核并将初始化或解析错误传回导入队列。
+    //Params: [IN] fileContent IFC 文件字节
+    //        [IN] onFinish 本次导入的完成通知
+    async ImportContent (fileContent, onFinish)
     {
-        if (this.ifc === null) {
-            LoadExternalLibrary ('webifc').then (() => {
-                this.ifc = new WebIFC.IfcAPI ();
-                this.ifc.Init ().then (() => {
-                    this.ImportIfcContent (fileContent);
-                    onFinish ();
-                });
-            }).catch (() => {
-                this.SetError (Loc ('Failed to load web-ifc.'));
-                onFinish ();
-            });
-        } else {
+        try {
+            if (this.ifc === null) {
+                await LoadExternalLibrary ('webifc');
+                const api = new WebIFC.IfcAPI ();
+                // 网站随包发布单线程 WASM，跨域隔离页面也使用同一份内核。
+                await api.Init (undefined, true);
+                this.ifc = api;
+            }
             this.ImportIfcContent (fileContent);
-            onFinish ();
+        } catch (error) {
+            this.SetError (error?.message || Loc ('Failed to load web-ifc.'));
         }
+        onFinish ();
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  按构件读取已经扣除洞口的实体，导入完成后释放原始模型。
+    //Params: [IN] fileContent IFC 文件字节
     ImportIfcContent (fileContent)
     {
-        const fileBuffer = new Uint8Array (fileContent);
-        const modelID = this.ifc.OpenModel (fileBuffer, {
-            COORDINATE_TO_ORIGIN : true
+        const bytes = new Uint8Array (fileContent);
+        let modelID = this.ifc.OpenModel (bytes, {
+            COORDINATE_TO_ORIGIN : true,
+            // 内核按含首尾重合点的采样数生成圆周，保留 64 个等分区间。
+            CIRCLE_SEGMENTS : 65
         });
-        const ifcMeshes = this.ifc.LoadAllGeometry (modelID);
-        for (let meshIndex = 0; meshIndex < ifcMeshes.size (); meshIndex++) {
-            const ifcMesh = ifcMeshes.get (meshIndex);
-            if (ifcMesh.geometries.size () > 0) {
-                this.ImportIfcMesh (modelID, ifcMesh);
+        if (modelID < 0) {
+            this.SetError (Loc ('Failed to open IFC model.'));
+            return;
+        }
+        try {
+            // 圆弧扫掠同时细分路径和截面。以每个扫掠含一个圆弧估算，
+            // 将密集配筋的这部分开销限制在约两百万个三角形，避免耗尽浏览器堆。
+            const count = IfcIds (this.ifc, modelID, WebIFC.IFCSWEPTDISKSOLID).length;
+            const budget = Math.sqrt (2000000 / (2 * Math.max (1, count)));
+            const segments = Math.max (16, 4 * Math.floor (budget / 4));
+            if (segments < 64) {
+                this.ifc.CloseModel (modelID);
+                modelID = -1;
+                modelID = this.ifc.OpenModel (bytes, {
+                    COORDINATE_TO_ORIGIN : true,
+                    CIRCLE_SEGMENTS : segments + 1
+                });
+                if (modelID < 0) {
+                    this.SetError (Loc ('Failed to open IFC model.'));
+                    return;
+                }
+            }
+            PrepareIfcGeometry (this.ifc, modelID);
+            this.model.SetUnit (Unit.Meter);
+            this.ifc.StreamAllMeshes (modelID, (ifcMesh) => {
+                if (ifcMesh.geometries.size () > 0) {
+                    this.ImportIfcMesh (modelID, ifcMesh);
+                }
+            });
+            this.ImportProperties (modelID);
+        } finally {
+            if (modelID >= 0) {
+                this.ifc.CloseModel (modelID);
             }
         }
-        this.ImportProperties (modelID);
-        this.ifc.CloseModel (modelID);
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  将构件各部分的局部顶点变换到场景坐标并合并索引。
+    //Params: [IN] modelID 当前打开的 IFC 模型编号
+    //        [IN] ifcMesh 内核回调提供的构件几何
     ImportIfcMesh (modelID, ifcMesh)
     {
         let mesh = new Mesh ();
@@ -88,6 +129,8 @@ export class ImporterIfc extends ImporterBase
             const ifcGeometryData = this.ifc.GetGeometry (modelID, ifcGeometry.geometryExpressID);
             const ifcVertices = this.ifc.GetVertexArray (ifcGeometryData.GetVertexData (), ifcGeometryData.GetVertexDataSize ());
             const ifcIndices = this.ifc.GetIndexArray (ifcGeometryData.GetIndexData (), ifcGeometryData.GetIndexDataSize ());
+            // 两组数据均已复制到 JS 数组，无需在 WASM 堆中继续持有几何。
+            ifcGeometryData.delete ();
             const materialIndex = this.GetMaterialIndexByColor (ifcGeometry.color);
             const matrix = new Matrix (ifcGeometry.flatTransformation);
             const transformation = new Transformation (matrix);
@@ -120,94 +163,97 @@ export class ImporterIfc extends ImporterBase
         this.model.AddMeshToRootNode (mesh);
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  关联建筑和可见构件的单值属性。
+    //Params: [IN] modelID 当前打开的 IFC 模型编号
     ImportProperties (modelID)
     {
-        const lines = this.ifc.GetLineIDsWithType (modelID, WebIFC.IFCRELDEFINESBYPROPERTIES);
-        for (let i = 0; i < lines.size (); i++) {
-            const relID = lines.get (i);
+        const relationIds = IfcIds (this.ifc, modelID, WebIFC.IFCRELDEFINESBYPROPERTIES);
+        for (const relID of relationIds) {
             const rel = this.ifc.GetLine (modelID, relID);
-            if (Array.isArray (rel.RelatingPropertyDefinition)) {
-                continue;
-            }
+            // IFC4 允许一条关联携带多个属性集，内核将整组编号放在同一个引用中。
+            const definition = rel.RelatingPropertyDefinition.value;
+            const ids = Array.isArray (definition) ? definition : [definition];
             rel.RelatedObjects.forEach ((objectRelID) => {
                 let element = null;
                 if (this.expressIDToMesh.has (objectRelID.value)) {
                     element = this.expressIDToMesh.get (objectRelID.value);
-                } else {
-                    let propSetOwner = this.ifc.GetLine (modelID, objectRelID.value, true);
-                    if (propSetOwner.type === WebIFC.IFCBUILDING) {
-                        element = this.model;
-                    }
+                } else if (this.ifc.GetLineType (modelID, objectRelID.value) === WebIFC.IFCBUILDING) {
+                    // 洞口等非显示对象没有网格，只需判断类型，不能递归展开其几何引用。
+                    element = this.model;
                 }
                 if (element === null) {
                     return;
                 }
-                let propSetDef = rel.RelatingPropertyDefinition;
-                let propSet = this.ifc.GetLine (modelID, propSetDef.value, true);
-                if (!propSet || !propSet.HasProperties) {
-                    return;
-                }
-                let propertyGroup = new PropertyGroup (propSet.Name.value);
-                propSet.HasProperties.forEach ((property) => {
-                    if (!property || !property.Name) {
-                        return;
+                for (const id of ids) {
+                    const propSet = this.ifc.GetLine (modelID, id, true);
+                    if (propSet?.HasProperties) {
+                        this.ImportPropertySet (element, propSet);
                     }
-                    if (!property.NominalValue || !property.NominalValue.constructor) {
-                        return;
-                    }
-                    if (property.type !== WebIFC.IFCPROPERTYSINGLEVALUE) {
-                        return;
-                    }
-                    let propertyName = this.GetIFCString (property.Name.value);
-                    let elemProperty = null;
-                    let strValue = null;
-                    switch (property.NominalValue.constructor.name) {
-                        case 'IfcText':
-                        case 'IfcLabel':
-                        case 'IfcIdentifier':
-                        case WebIFC.IFCLABEL:
-                            elemProperty = new Property (PropertyType.Text, propertyName, this.GetIFCString (property.NominalValue.value));
-                            break;
-                        case 'IfcBoolean':
-                        case 'IfcLogical':
-                            strValue = Loc ('Unknown');
-                            if (property.NominalValue.value === 'T') {
-                                strValue = Loc ('True');
-                            } else if (property.NominalValue.value === 'F') {
-                                strValue = Loc ('False');
-                            }
-                            elemProperty = new Property (PropertyType.Text, propertyName, strValue);
-                            break;
-                        case 'IfcInteger':
-                        case 'IfcCountMeasure':
-                            elemProperty = new Property (PropertyType.Integer, propertyName, property.NominalValue.value);
-                            break;
-                        case 'IfcReal':
-                        case 'IfcLengthMeasure':
-                        case 'IfcPositiveLengthMeasure':
-                        case 'IfcAreaMeasure':
-                        case 'IfcVolumeMeasure':
-                        case 'IfcRatioMeasure':
-                        case 'IfcPositiveRatioMeasure':
-                        case 'IfcMassMeasure':
-                        case 'IfcMassPerLengthMeasure':
-                        case 'IfcPlaneAngleMeasure':
-                        case 'IfcThermalTransmittanceMeasure':
-                            elemProperty = new Property (PropertyType.Number, propertyName, property.NominalValue.value);
-                            break;
-                        default:
-                            // TODO
-                            console.log (property);
-                            break;
-                    }
-                    if (elemProperty !== null) {
-                        propertyGroup.AddProperty (elemProperty);
-                    }
-                });
-                if (propertyGroup.PropertyCount () > 0) {
-                    element.AddPropertyGroup (propertyGroup);
                 }
             });
+        }
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  将单值属性按 IFC 声明类型转换为查看器属性，保留布尔假值。
+    //Params: [IN/OUT] element 属性所属的模型或构件
+    //        [IN] propSet 已展开的属性集
+    ImportPropertySet (element, propSet)
+    {
+        let propertyGroup = new PropertyGroup (propSet.Name.value);
+        propSet.HasProperties.forEach ((property) => {
+            if (!property || !property.Name) {
+                return;
+            }
+            if (!property.NominalValue || !property.NominalValue.constructor) {
+                return;
+            }
+            if (property.type !== WebIFC.IFCPROPERTYSINGLEVALUE) {
+                return;
+            }
+            let propertyName = this.GetIFCString (property.Name.value);
+            let elemProperty = null;
+            switch (property.NominalValue.constructor.name) {
+                case 'IfcText':
+                case 'IfcLabel':
+                case 'IfcIdentifier':
+                    elemProperty = new Property (PropertyType.Text, propertyName, this.GetIFCString (property.NominalValue.value));
+                    break;
+                case 'IfcBoolean':
+                case 'IfcLogical':
+                    if (typeof property.NominalValue.value === 'boolean') {
+                        elemProperty = new Property (PropertyType.Boolean, propertyName, property.NominalValue.value);
+                    } else {
+                        elemProperty = new Property (PropertyType.Text, propertyName, Loc ('Unknown'));
+                    }
+                    break;
+                case 'IfcInteger':
+                case 'IfcCountMeasure':
+                    elemProperty = new Property (PropertyType.Integer, propertyName, property.NominalValue.value);
+                    break;
+                case 'IfcReal':
+                case 'IfcLengthMeasure':
+                case 'IfcPositiveLengthMeasure':
+                case 'IfcAreaMeasure':
+                case 'IfcVolumeMeasure':
+                case 'IfcRatioMeasure':
+                case 'IfcPositiveRatioMeasure':
+                case 'IfcMassMeasure':
+                case 'IfcMassPerLengthMeasure':
+                case 'IfcPlaneAngleMeasure':
+                case 'IfcThermalTransmittanceMeasure':
+                    elemProperty = new Property (PropertyType.Number, propertyName, property.NominalValue.value);
+                    break;
+                default:
+                    break;
+            }
+            if (elemProperty !== null) {
+                propertyGroup.AddProperty (elemProperty);
+            }
+        });
+        if (propertyGroup.PropertyCount () > 0) {
+            element.AddPropertyGroup (propertyGroup);
         }
     }
 
@@ -218,9 +264,13 @@ export class ImporterIfc extends ImporterBase
         return this.colorToMaterial.GetMaterialIndex (color.r, color.g, color.b, alpha);
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  统一处理空字符串和带类型但未赋值的 IFCTEXT($)、IFCLABEL($)。
+    //Params: [IN] ifcString 内核返回的文本，未赋值时为 null
+    //Result: 解码后的显示文本，空值显示为短横线
     GetIFCString (ifcString)
     {
-        let decoded = this.DecodeIFCString (ifcString);
+        let decoded = this.DecodeIFCString (ifcString ?? '');
         if (decoded.length === 0) {
             decoded = '-';
         }
