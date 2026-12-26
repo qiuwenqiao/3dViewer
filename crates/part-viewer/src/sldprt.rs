@@ -1,7 +1,10 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  读取 SolidWorks 显示列表及外观引用，并补齐回退三角化所需的曲线边界。
 
+mod helix;
+
 use cadmpeg_ir::CadIr;
+use cadmpeg_ir::eval::{admission::EvaluationAdmission, model_curve_point_by_id};
 use cadmpeg_ir::geometry::{
     CurveGeometry, SolvedCurveGeometry, SolvedSurfaceGeometry, SurfaceGeometry,
     analytic::{SphereSurface, TorusSurface},
@@ -9,11 +12,13 @@ use cadmpeg_ir::geometry::{
     procedural_curves::ProceduralCurveDefinition,
     procedural_surfaces::ProceduralSurfaceDefinition,
 };
+use cadmpeg_ir::index::{ModelIndex, StandardIndex};
 use cadmpeg_ir::math::Vector3;
 use cadmpeg_ir::tessellation::{Tessellation, TessellationId};
 use cadmpeg_ir::topology::{Color, EdgeCarrier, LoopBoundary, Sense};
+use cadmpeg_tessellate::{FaceMesh, Options, Tessellator};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
@@ -32,7 +37,7 @@ const ZLB: &[u8] = &[
 //Desc:  在逐面三角化前补齐曲面参数边界，消除圆柱接缝处的假绕圈。
 //Params: [IN/OUT] ir 没有原生显示网格的 SolidWorks 零件
 pub(super) fn restore_boundaries(ir: &mut CadIr) {
-    let geometry = &mut ir.geometry;
+    let geometry = &ir.geometry;
     // Parasolid 的参数曲线把有效区间记在支撑曲面上。网格器只能从显式边区间
     // 或解析曲线推断采样范围，因而需要将支撑记录中的区间传给对应的边。
     let ranges: HashMap<_, _> = geometry
@@ -56,20 +61,73 @@ pub(super) fn restore_boundaries(ir: &mut CadIr) {
             else {
                 return None;
             };
-            Some((&curve.id, *ranges.get(construction)?))
+            Some((curve.id.clone(), *ranges.get(construction)?))
         })
         .collect();
-    for edge in &mut geometry.edges {
-        if let EdgeCarrier::Curve(id) = &edge.carrier
-            && let Some(&range) = by_curve.get(id)
-        {
-            edge.carrier = EdgeCarrier::Bounded(id.clone(), range);
+    // 支撑曲线的区间必须递增，但拓扑边可能从大参数端出发。只有两端反向
+    // 重合时才交换顶点，并反转所有共边的使用方向，保持每个面的环路走向。
+    if !by_curve.is_empty() {
+        let index = ModelIndex::new_model_only(ir);
+        let position = |id: &cadmpeg_ir::ids::VertexId| {
+            let vertex = index.vertices(id.as_str(), StandardIndex)?;
+            Some(
+                index
+                    .points(vertex.point.as_str(), StandardIndex)?
+                    .position()
+                    .get(),
+            )
+        };
+        let reversed: HashSet<_> = ir
+            .geometry
+            .edges
+            .iter()
+            .filter_map(|edge| {
+                let EdgeCarrier::Curve(id) = &edge.carrier else {
+                    return None;
+                };
+                let [low, high]: [f64; 2] = (*by_curve.get(id)?).into();
+                let ends = edge.ends.as_ref()?;
+                let start = position(&ends.start)?;
+                let end = position(&ends.end)?;
+                let point = |t| {
+                    model_curve_point_by_id(EvaluationAdmission::Standard, &index, id, t)
+                        .ok()
+                        .map(|p| p.get())
+                };
+                // 单位为毫米。公差同时受边长限制，避免极短边的两端都被判为重合。
+                let tolerance = 1e-7_f64.min(start.distance(end) * 0.25);
+                (tolerance > 0.0
+                    && point(low)?.distance(end) <= tolerance
+                    && point(high)?.distance(start) <= tolerance)
+                    .then(|| edge.id.clone())
+            })
+            .collect();
+        drop(index);
+        for coedge in &mut ir.geometry.coedges {
+            if reversed.contains(&coedge.edge) {
+                coedge.sense = match coedge.sense {
+                    Sense::Forward => Sense::Reversed,
+                    Sense::Reversed => Sense::Forward,
+                };
+            }
+        }
+        for edge in &mut ir.geometry.edges {
+            if let EdgeCarrier::Curve(id) = &edge.carrier
+                && let Some(&range) = by_curve.get(id)
+            {
+                if reversed.contains(&edge.id)
+                    && let Some(ends) = &mut edge.ends
+                {
+                    std::mem::swap(&mut ends.start, &mut ends.end);
+                }
+                edge.carrier = EdgeCarrier::Bounded(id.clone(), range);
+            }
         }
     }
-
+    let geometry = &mut ir.geometry;
     // 极角曲线在 ±π 处跳变，网格器对已有参数曲线只做整体平移，无法展开曲线内部的跳变。
     // 对解码器从空间边推导的圆柱极角曲线，改由网格器沿原边逐点反求并连续展开。
-    let polar: std::collections::HashSet<_> = geometry
+    let polar: HashSet<_> = geometry
         .pcurves
         .iter()
         .filter(|p| {
@@ -843,4 +901,301 @@ pub(super) fn face_colors<'a>(
         next += 1;
     }
     colors
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  在相邻面使用共享边前，为球面圆角缓存更密的空间边界采样。
+//Params: [IN] ir 仅含边界表示的零件
+//        [IN/OUT] builder 当前零件的网格器，结束时恢复原精度设置
+//Note:  靠近球极时短圆弧也可能跨越很大的经度。固定边界过长会使内部细分
+//       收缩成零面积参数三角形。边界弦高取面公差的十分之一，避免沿边反复细分。
+pub(super) fn sample_sphere_edges(ir: &CadIr, builder: &mut Tessellator<'_>) {
+    let spheres: HashSet<_> = ir
+        .geometry
+        .surfaces
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.geometry,
+                SurfaceGeometry::Solved(SolvedSurfaceGeometry::Sphere(_))
+            )
+        })
+        .map(|s| &s.id)
+        .collect();
+    if spheres.is_empty() {
+        return;
+    }
+    let options = builder.options();
+    // cadmpeg 在面内细分前缓存共享边。首遍不给面内细分分配顶点，
+    // 最终网格和失败状态统一由正常预算下的逐面三角化产生。
+    builder.set_options(Options {
+        chord: options.chord / 10.0,
+        max_vertices: 0,
+        ..options
+    });
+    for face in &ir.geometry.faces {
+        if spheres.contains(&face.surface) {
+            let _ = builder.face(&face.id);
+        }
+    }
+    builder.set_options(options);
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  用两端圆弧的对应分段重建细分未收敛的圆柱或圆锥侧壁。
+//Params: [IN] ir 需要生成预览的零件
+//        [IN] index 当前零件的几何与拓扑索引
+//        [IN] face 侧壁所在的面及其法向
+//        [IN/OUT] mesh 保留邻面共用的边界采样，全部分段校验通过才替换内部网格
+//        [IN] options 三角化精度和顶点上限
+//Result: 生成完整且符合公差的侧壁时返回 Some，其他边界保留原网格及告警。
+pub(super) fn mesh_band(
+    ir: &CadIr,
+    index: &ModelIndex,
+    face: &cadmpeg_ir::topology::Face,
+    mesh: &mut FaceMesh,
+    options: Options,
+) -> Option<()> {
+    let surface = index.surfaces(face.surface.as_str(), StandardIndex)?;
+    if let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(c)) = &surface.geometry
+        && face.sense == Sense::Forward
+        && mesh.coedges.len() > 4
+        && helix::mesh_slot(ir, index, face, c, mesh, options).is_some()
+    {
+        return Some(());
+    }
+    let (origin, axis, radius, slope) = match &surface.geometry {
+        SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(c)) => (
+            c.origin().get(),
+            *c.frame().axis().as_raw(),
+            c.radius().get(),
+            0.0,
+        ),
+        SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cone(c)) if c.ratio().get() == 1.0 => (
+            c.origin().get(),
+            *c.frame().axis().as_raw(),
+            c.radius().get(),
+            c.half_angle().get().tan(),
+        ),
+        _ => return None,
+    };
+    // 将同一母线在 ±π 两侧或不同周次的经度配对。只接受两个纬度，
+    // 每条圆弧都必须在另一端找到方向相反、跨度相同的分段。
+    const EPS: f64 = 1e-8;
+    let meridian = |u: f64| {
+        (
+            (u.sin() / EPS).round() as i64,
+            (u.cos() / EPS).round() as i64,
+        )
+    };
+    let mut levels = Vec::<f64>::new();
+    let mut vertices = HashMap::new();
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut triangles = Vec::new();
+    let mut pending = HashMap::new();
+    for edge in &mesh.coedges {
+        let [u, v] = *edge.uv.first()?;
+        // 含斜切、孔或样条修剪的边界不能按整段母线连接。
+        let coedge = index.coedges(edge.coedge.as_str(), StandardIndex)?;
+        let rim = index.edges(coedge.edge.as_str(), StandardIndex)?;
+        let curve = index.curves(rim.curve()?.as_str(), StandardIndex)?;
+        match &curve.geometry {
+            CurveGeometry::Solved(SolvedCurveGeometry::Line(_))
+                if edge.uv.len() == 2 && (edge.uv[1][0] - u).abs() < EPS =>
+            {
+                continue;
+            }
+            CurveGeometry::Solved(SolvedCurveGeometry::Circle(c))
+                if axis.cross(*c.frame().axis().as_raw()).norm() < EPS
+                    && axis.cross(c.center().get().vector_from(origin)).norm() < EPS => {}
+            _ => return None,
+        }
+        let level = match levels.iter().position(|h| (*h - v).abs() < EPS) {
+            Some(i) => i,
+            None if levels.len() < 2 => {
+                levels.push(v);
+                levels.len() - 1
+            }
+            _ => return None,
+        };
+        let mut previous = None;
+        for (&[angle, height], &p) in edge.uv.iter().zip(&edge.points) {
+            let axial = p.vector_from(origin).dot(axis);
+            let radial = p.vector_from(origin.translated(axis, axial));
+            let r = radial.norm();
+            if (height - v).abs() > EPS || (r - radius - axial * slope).abs() > EPS {
+                return None;
+            }
+            let key = meridian(angle);
+            let i = *vertices.entry((level, key)).or_insert(positions.len());
+            if i == positions.len() {
+                let normal = (radial.unit()? - axis.scale(slope)).unit()?;
+                normals.push(if face.sense == Sense::Forward {
+                    normal
+                } else {
+                    normal.scale(-1.0)
+                });
+                positions.push(p);
+            } else if positions[i].distance(p) > EPS {
+                return None;
+            }
+            if let Some((prev, a)) = previous {
+                // 母线是直线，梯形片与曲面的最大误差在较大圆弧的弦中点。
+                let turn: f64 = angle - prev;
+                if a == i
+                    || turn.abs() > options.angle
+                    || r * (1.0 - (turn * 0.5).cos()) + EPS > options.chord
+                {
+                    return None;
+                }
+                let start = meridian(prev);
+                if let Some((other, c, d)) = pending.remove(&(key, start)) {
+                    if other == level {
+                        return None;
+                    }
+                    let mut pair = [[a, i, c], [a, c, d]];
+                    for tri in &mut pair {
+                        let [x, y, z] = *tri;
+                        let n = positions[y]
+                            .vector_from(positions[x])
+                            .cross(positions[z].vector_from(positions[x]));
+                        if n.dot(normals[x]) < 0.0 {
+                            tri.swap(1, 2);
+                        }
+                    }
+                    triangles.extend(pair);
+                } else if pending.insert((start, key), (level, a, i)).is_some() {
+                    return None;
+                }
+            }
+            previous = Some((angle, i));
+        }
+    }
+    if triangles.is_empty() || !pending.is_empty() || positions.len() > options.max_vertices {
+        return None;
+    }
+    mesh.positions = positions;
+    mesh.normals = normals;
+    mesh.triangles = triangles;
+    mesh.refinement_exhausted = false;
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::decode;
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  验证反向参数边与邻面共用同一条空间边，不会在端点回折出缝隙。
+    #[test]
+    fn reversed_surface_edges_close_the_connector() {
+        let mesh = decode(
+            "sldprt",
+            include_bytes!("../../../tests/fixtures/connector-rim.sldprt"),
+        )
+        .unwrap();
+        check_closed_mesh(&mesh);
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  验证闭合实体每条边恰好被两个三角形使用，且无退化边和精度告警。
+    //Params: [IN] mesh 解码后的毫米制网格，按纳米精度合并同一空间点
+    fn check_closed_mesh(mesh: &crate::PartMesh) {
+        let mut uses = std::collections::HashMap::new();
+        for triangle in mesh.indices.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|i| {
+                let j = triangle[i] as usize * 3;
+                [0, 1, 2].map(|k| (mesh.positions[j + k] * 1e6).round() as i32)
+            });
+            for (a, b) in [(a, b), (b, c), (c, a)] {
+                assert_ne!(a, b);
+                *uses.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+            }
+        }
+        assert!(!uses.is_empty() && uses.values().all(|&count| count == 2));
+        assert_eq!(mesh.warning, "");
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  验证靠近球极的加强筋圆角仍能按预览公差完成细分。
+    #[test]
+    fn spherical_fillets_reach_preview_accuracy() {
+        let mesh = decode(
+            "sldprt",
+            include_bytes!("../../../tests/fixtures/rib-round.sldprt"),
+        )
+        .unwrap();
+        check_closed_mesh(&mesh);
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  验证带整圆和分段圆边界的同轴筒壁均能按预览公差生成网格。
+    #[test]
+    fn cylindrical_rims_reach_preview_accuracy() {
+        let mesh = decode(
+            "sldprt",
+            include_bytes!("../../../tests/fixtures/cap-rims.sldprt"),
+        )
+        .unwrap();
+        check_closed_mesh(&mesh);
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  单独验证弯头跨越球极的圆弧，避免其他非球面边界偏差干扰判断。
+    #[test]
+    fn meridian_crossing_pole_does_not_fold() {
+        let raw = include_bytes!("../../../tests/fixtures/elbow-pole.sldprt");
+        let (mut ir, _, _) = crate::read_part(&crate::SldprtCodec, raw)
+            .unwrap()
+            .into_parts();
+        super::restore_boundaries(&mut ir);
+        crate::normalize_spheres(&mut ir);
+        let g = &mut ir.geometry;
+        g.faces.retain(|f| {
+            g.surfaces.iter().any(|s| {
+                s.id == f.surface
+                    && matches!(
+                        s.geometry,
+                        super::SurfaceGeometry::Solved(super::SolvedSurfaceGeometry::Sphere(_))
+                    )
+            })
+        });
+        let mesh = crate::mesh_faces(&ir, true);
+        assert!(!mesh.indices.is_empty());
+        assert_eq!(mesh.warning, "");
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  验证贯穿五圈螺旋槽的外壁只覆盖剩余材料，保留两端的四个横孔。
+    #[test]
+    fn helical_slot_leaves_one_outer_wall() {
+        let raw = include_bytes!("../../../tests/fixtures/helical-slot.sldprt");
+        let (mut ir, _, _) = crate::read_part(&crate::SldprtCodec, raw)
+            .unwrap()
+            .into_parts();
+        super::restore_boundaries(&mut ir);
+        let g = &mut ir.geometry;
+        g.faces.retain(|f| g.surfaces.iter().any(|s| s.id==f.surface &&
+            matches!(&s.geometry,super::SurfaceGeometry::Solved(super::SolvedSurfaceGeometry::Cylinder(c))
+                if (c.radius().get()-9.5).abs()<1e-6)));
+        assert_eq!(g.faces.len(), 1);
+        let mesh = crate::mesh_faces(&ir, true);
+        let point = |i: u32| {
+            let j = 3 * i as usize;
+            let p = &mesh.positions[j..j + 3];
+            cadmpeg_ir::math::Point3::new(p[0] as f64, p[1] as f64, p[2] as f64)
+        };
+        let mut area = 0.0;
+        for t in mesh.indices.chunks_exact(3) {
+            let [a, b, c] = [t[0], t[1], t[2]].map(point);
+            let n = b.vector_from(a).cross(c.vector_from(a));
+            assert!(n.x * a.x + n.y * a.y > 0.0, "外壁三角形翻向内侧");
+            area += n.norm() * 0.5;
+        }
+        // 圆柱高 24.4 mm，五圈槽各占 0.5 mm，四个横孔在展开面上共约 74 mm²。
+        let expected = std::f64::consts::TAU * 9.5 * (24.4 - 5.0 * 0.5) - 74.0;
+        assert!((area - expected).abs() < 2.0, "外壁面积 {area}");
+        assert_eq!(mesh.warning, "");
+    }
 }

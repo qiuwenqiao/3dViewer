@@ -367,13 +367,27 @@ fn display_mesh(ir: &CadIr, display: &sldprt::Display) -> PartMesh {
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  统一需要从空间边界反求参数的球面半径符号，同时保持原来的面法向。
+//Desc:  校正空间边界反求参数时的球面极轴与半径符号，保持原来的面法向。
 //Params: [IN/OUT] ir 仅用于生成预览的模型
 //Note:  cadmpeg 0.7.10 的球面求值使用带符号半径，反求经纬度却按正半径计算，
 //       导致凹圆角的采样点落在球面另一侧，误差恰好为直径。
 fn normalize_spheres(ir: &mut CadIr) {
     let geometry = &mut ir.geometry;
-    // 有原生二维参数曲线的面依赖原球面参数系，不能只改半径。
+    // 球极处经度不唯一。SolidWorks 解码器从圆弧推导的经纬线改由网格器
+    // 沿共享空间点统一反求。跨极点的子午线被拆为两段，经度相差半周。
+    let mut crossing = HashSet::new();
+    for edge in &mut geometry.coedges {
+        let count = edge.pcurves.len();
+        edge.pcurves.retain(|p| !p.pcurve.as_str().starts_with("sldprt:brep:pcurve#sphere:"));
+        if count > 1 && edge.pcurves.is_empty() {
+            crossing.insert(&edge.owner_loop);
+        }
+    }
+    let crossing_faces: HashSet<_> = geometry.loops.iter()
+        .filter(|ring| crossing.contains(&ring.id)).map(|ring| &ring.face).collect();
+    let rotate: HashSet<_> = geometry.faces.iter()
+        .filter(|f| crossing_faces.contains(&f.id)).map(|f| &f.surface).collect();
+    // 有原生二维参数曲线的面依赖原球面参数系，不能只改半径或换轴。
     let parametrized_loops: HashSet<_> = geometry
         .coedges
         .iter()
@@ -398,9 +412,22 @@ fn normalize_spheres(ir: &mut CadIr) {
     for surface in &mut geometry.surfaces {
         if let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Sphere(sphere)) =
             &mut surface.geometry
-            && sphere.radius().get() < 0.0
             && !preserved.contains(&surface.id)
         {
+            // 交换极轴与零经线方向，让跨极圆弧内部的经度保持连续。
+            if rotate.contains(&surface.id)
+                && let Ok(rotated) = SphereSurface::try_with_radius(
+                    sphere.center().get(),
+                    *sphere.frame().reference().as_raw(),
+                    *sphere.frame().axis().as_raw(),
+                    sphere.radius(),
+                )
+            {
+                *sphere = rotated;
+            }
+            if sphere.radius().get() > 0.0 {
+                continue;
+            }
             *sphere = SphereSurface::new(
                 sphere.center(),
                 *sphere.frame(),
@@ -422,19 +449,28 @@ fn normalize_spheres(ir: &mut CadIr) {
 //////////////////////////////////////////////////////////////////////////
 //Desc:  对没有显示网格的零件逐面三角化，记录无法还原的面并保留面/体颜色。
 //Params: [IN] ir 含实体边界和曲面的零件模型
+//        [IN] solidworks 是否校正 SolidWorks 解析曲面的边界和细分
 //Result: 返回预览网格和缺面提示，所有面均失败时返回空网格。
-fn mesh_faces(ir: &CadIr) -> PartMesh {
+fn mesh_faces(ir: &CadIr, solidworks: bool) -> PartMesh {
     let mut result = PartMesh::default();
     let palette = ColorPalette::from_ir(ir);
     let options = Options::default();
     let mut builder = Tessellator::new(ir, options);
+    if solidworks {
+        sldprt::sample_sphere_edges(ir, &mut builder);
+    }
+    let index = std::cell::OnceCell::new();
     let mut uncertain = 0;
     let mut missing = 0;
     for face in &ir.geometry.faces {
-        let Ok(mesh) = builder.face(&face.id) else {
+        let Ok(mut mesh) = builder.face(&face.id) else {
             missing += 1;
             continue;
         };
+        if solidworks && mesh.refinement_exhausted && mesh.deviation <= options.chord {
+            let model = index.get_or_init(|| cadmpeg_ir::index::ModelIndex::new_model_only(ir));
+            sldprt::mesh_band(ir,model, face, &mut mesh, options);
+        }
         if mesh.refinement_exhausted || mesh.deviation > options.chord {
             uncertain += 1;
         }
@@ -741,7 +777,7 @@ pub fn decode(extension: &str, bytes: &[u8]) -> Result<PartMesh, String> {
             sldprt::restore_boundaries(&mut ir);
         }
         normalize_spheres(&mut ir);
-        result = mesh_faces(&ir);
+        result = mesh_faces(&ir, extension == "sldprt");
     }
     if result.indices.is_empty() {
         return Err("文件中没有可显示的三维零件。".into());
