@@ -96,3 +96,14 @@ test('合并装配中单个壳被拆面不影响同组可匹配零件的颜色',
   assert.deepEqual(meshes[1].color, [1, 0, 0]);
   assert.ok(meshes[1].brep_faces.every(face => face.color === null));
 });
+
+test('附文档产品名称为空时按产品标识匹配覆盖面', async () => {
+  const data = new TextDecoder().decode(source)
+    .replace("PRODUCT('X','Part 1'", "PRODUCT('X',''")
+    .replace("#13=PRODUCT_DEFINITION('','',#12,#99)", "#13=PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS('','',#12,#99,(#50))")
+    .replace("#31=STYLED_ITEM('',(#34),#100)", "#31=OVER_RIDING_STYLED_ITEM('',(#34),#100,#90)");
+  const meshes = [{name: 'X', brep_faces: Array.from({length: 4}, () => ({color: null}))}];
+  await RestoreStepStyles(new TextEncoder().encode(data), {root: {name: 'X', meshes: [0], children: []}, meshes},
+    async () => ({success: false}));
+  assert.deepEqual(meshes[0].brep_faces.map(face => face.color), [[1, 0, 0], null, null, null]);
+});

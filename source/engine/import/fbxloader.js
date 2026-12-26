@@ -191,7 +191,22 @@ class FBXLoader extends Loader {
 
 		}
 
-		// console.log( fbxTree );
+		// 节点可继承 FbxNode 模板中的旋转开关。关闭时只按默认顺序解释局部旋转，
+		// 静态变换和动画轨道须使用相同的旋转空间，几何自身的旋转仍然有效。
+		const types = fbxTree.Definitions?.ObjectType;
+		const defaultActive = ( types?.Model || types )?.PropertyTemplate?.RotationActive?.value;
+		for ( const model of Object.values( fbxTree.Objects?.Model || {} ) ) {
+
+			const active = model.RotationActive?.value ?? defaultActive;
+			if ( active === 0 || active === false ) {
+
+				delete model.PreRotation;
+				delete model.PostRotation;
+				delete model.RotationOrder;
+
+			}
+
+		}
 
 		const textureLoader = new TextureLoader( this.manager ).setPath( this.resourcePath || path ).setCrossOrigin( this.crossOrigin );
 
@@ -2142,22 +2157,35 @@ class GeometryParser {
 
 			}
 
-			const { tangent, bitangent } = this.getNormalTangentAndBitangent( vertices );
-			const triangulationInput = [];
+			if ( faceLength === 4 ) {
 
-			for ( const vertex of vertices ) {
+				// 非共面四边形在平均法平面上的投影可能自交。直接在三维检查首条
+				// 对角线两侧的法向，若发生翻折则沿另一条对角线拆分。
+				const [ a, b, c, d ] = vertices;
+				const diagonal = c.sub( a );
+				const flipped = b.sub( a ).cross( diagonal ).dot( diagonal.cross( d.sub( a ) ) ) < 0;
+				triangles = flipped ? [ [ 0, 1, 3 ], [ 1, 2, 3 ] ] : [ [ 0, 1, 2 ], [ 0, 2, 3 ] ];
 
-				triangulationInput.push( this.flattenVertex( vertex, tangent, bitangent ) );
+			} else {
+
+				const { tangent, bitangent } = this.getNormalTangentAndBitangent( vertices );
+				const triangulationInput = [];
+
+				for ( const vertex of vertices ) {
+
+					triangulationInput.push( this.flattenVertex( vertex, tangent, bitangent ) );
+
+				}
+
+				// When vertices is an array of [0,0,0] elements (which is the case for vertices not participating in morph)
+				// the triangulationInput will be an array of [0,0] elements
+				// resulting in an array of 0 triangles being returned from ShapeUtils.triangulateShape
+				// leading to not pushing into buffers.vertex the redundant vertices (the vertices that are not morphed).
+				// That's why, in order to support morphing scenario, "positions" is looking first for baseVertexPositions,
+				// so that we don't end up with an array of 0 triangles for the faces not participating in morph.
+				triangles = ShapeUtils.triangulateShape( triangulationInput, [] );
 
 			}
-
-			// When vertices is an array of [0,0,0] elements (which is the case for vertices not participating in morph)
-			// the triangulationInput will be an array of [0,0] elements
-			// resulting in an array of 0 triangles being returned from ShapeUtils.triangulateShape
-			// leading to not pushing into buffers.vertex the redundant vertices (the vertices that are not morphed).
-			// That's why, in order to support morphing scenario, "positions" is looking first for baseVertexPositions,
-			// so that we don't end up with an array of 0 triangles for the faces not participating in morph.
-			triangles = ShapeUtils.triangulateShape( triangulationInput, [] );
 
 		} else {
 
@@ -3265,7 +3293,8 @@ class TextParser {
 
 			if ( matchComment || matchEmpty ) continue;
 
-			const matchBeginning = line.match( '^\\t{' + this.currentIndent + '}(\\w+):(.*){', '' );
+			// MotionBuilder 的字符串属性内可包含序列化的花括号，只有行尾的左括号才开启子节点。
+			const matchBeginning = line.match( '^\\t{' + this.currentIndent + '}(\\w+):(.*){\\s*$' );
 			const matchProperty = line.match( '^\\t{' + ( this.currentIndent ) + '}(\\w+):[\\s\\t\\r\\n](.*)' );
 			const matchEnd = line.match( '^\\t{' + ( this.currentIndent - 1 ) + '}}' );
 
@@ -3691,6 +3720,12 @@ class BinaryParser {
 			}
 
 			node.connections.push( array );
+
+		} else if ( name === 'Definitions' && subNode.name === 'ObjectType' ) {
+
+			// 二进制模板以类型名而非数值 ID 区分，按 ASCII 解析器的结构保存。
+			node.ObjectType ??= Object.create( null );
+			node.ObjectType[ subNode.propertyList[ 0 ] ] = subNode;
 
 		} else if ( subNode.name === 'Properties70' ) {
 

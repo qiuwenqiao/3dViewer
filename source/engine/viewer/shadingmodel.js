@@ -1,6 +1,8 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  管理查看器的相机随动光源、环境贴图和着色模式。
 import { SubCoord3D } from '../geometry/coord3d.js';
 import { ProjectionMode } from '../viewer/camera.js';
-import { ShadingType } from '../threejs/threeutils.js';
+import { PhongLight, ShadingType } from '../threejs/threeutils.js';
 
 import * as THREE from 'three';
 
@@ -45,8 +47,9 @@ export class ShadingModel
 
         this.type = ShadingType.Phong;
         this.projectionMode = ProjectionMode.Perspective;
-        this.ambientLight = new THREE.AmbientLight (0x888888, 1.0 * Math.PI);
-        this.directionalLight = new THREE.DirectionalLight (0x888888, 1.0 * Math.PI);
+        // 查看器关闭颜色管理，白色面的环境光和直射光相加须小于 1，给高光保留余量。
+        this.ambientLight = new THREE.AmbientLight (PhongLight.ambient * 0x010101, Math.PI);
+        this.directionalLight = new THREE.DirectionalLight (PhongLight.directional * 0x010101, Math.PI);
         this.environmentSettings = new EnvironmentSettings (null, false);
         this.environment = null;
 
@@ -69,8 +72,8 @@ export class ShadingModel
     UpdateShading ()
     {
         if (this.type === ShadingType.Phong) {
-            this.ambientLight.color.set (0x888888);
-            this.directionalLight.color.set (0x888888);
+            this.ambientLight.color.set (PhongLight.ambient * 0x010101);
+            this.directionalLight.color.set (PhongLight.directional * 0x010101);
             this.scene.environment = null;
         } else if (this.type === ShadingType.Physical) {
             this.ambientLight.color.set (0x000000);

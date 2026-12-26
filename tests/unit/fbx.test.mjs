@@ -2,15 +2,16 @@
 //Desc:  用最小 ASCII FBX 验证场景连接、空间变换、蒙皮与材质导入。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {LoadingManager} from 'three';
+import {Group, AnimationClip, VectorKeyframeTrack, LoadingManager} from 'three';
 import {ImporterThreeFbx} from '../../source/engine/import/importerthree.js';
 import {Model} from '../../source/engine/model/model.js';
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  拼装一个带附加节点的三角网格，经过查看器实际加载器和模型转换。
 //Params: [IN] options 可选的 FBX 对象、连接、全局属性、模型属性和几何图层
+//        [IN] rewrite 对测试文本施加的格式变化
 //Result: 转换后的查看器模型
-function readFbx({objects = '', links = '', settings = '', layers = '', parent = 0, modelProperties = ''} = {}) {
+function readFbx({objects = '', links = '', settings = '', layers = '', parent = 0, modelProperties = ''} = {}, rewrite = text => text) {
   const source = `; FBX 7.4.0 project file
 FBXHeaderExtension: {
 	FBXVersion: 7400
@@ -44,7 +45,7 @@ ${links}
   const importer = new ImporterThreeFbx();
   importer.model = new Model();
   importer.ResetContent();
-  const scene = importer.CreateLoader(new LoadingManager()).parse(new TextEncoder().encode(source).buffer, '');
+  const scene = importer.CreateLoader(new LoadingManager()).parse(new TextEncoder().encode(rewrite(source)).buffer, '');
   importer.OnThreeObjectsLoaded(scene, () => {});
   return importer.GetModel();
 }
@@ -415,4 +416,47 @@ test('Z-up 蒙皮按几何偏移、簇变换和关节姿态计算包围盒，节
     assert.ok(Math.abs(Math.min(...values) - min) < 1e-6);
     assert.ok(Math.abs(Math.max(...values) - max) < 1e-6);
   }
+});
+
+test('MotionBuilder 属性字符串中的花括号不改变连接表层级', () => {
+  const model = readFbx({modelProperties: `		Properties70: {
+			P: "MoBuAttrBlindData", "KString", "", "", "TimeMarks: {&lf; }"
+		}`});
+  assert.equal(model.TriangleCount(), 1);
+});
+
+test('未启用旋转空间的节点忽略模板禁用的前置旋转，保留局部旋转', () => {
+  const model = readFbx({modelProperties: `		Properties70: {
+			P: "PreRotation", "Vector3D", "", "",90,0,0
+			P: "Lcl Rotation", "Lcl Rotation", "", "A",0,0,90
+		}`}, text => text.replace('Objects: {', `Definitions: {
+	ObjectType: "Model" {
+		PropertyTemplate: "FbxNode" {
+			Properties70: {
+				P: "RotationActive", "bool", "", "",0
+			}
+		}
+	}
+}
+Objects: {`));
+  assert.deepEqual(firstPosition(model), [-2, 1, 3]);
+});
+
+test('空间四边形投影交叉时仍保留两个三角形与尖端', () => {
+  const model = readFbx({}, text => text.replace('*9', '*12').replace('1,2,3,2,2,3,1,3,3',
+    '-0.5,-2.45,-0.5,-0.5,1.52,0.5,0.5,0,-0.5,0.5,-3.16,0.5').replace('*3', '*4').replace('0,1,-3', '0,1,3,-3'));
+  assert.equal(model.TriangleCount(), 2);
+  const ys = [];
+  model.EnumerateVertices(p => ys.push(p.y));
+  assert.ok(Math.min(...ys) < -3.15 && Math.max(...ys) > 1.51);
+});
+
+test('骨骼动作晚于零时刻开始时预览保留保存的关节位置', () => {
+  const scene = new Group(), joint = new Group();
+  joint.name = 'joint';
+  joint.isSkinnedMesh = true;
+  scene.add(joint);
+  scene.animations = [new AnimationClip('pose', 2, [new VectorKeyframeTrack('joint.position', [1, 2], [5, 0, 0, 6, 0, 0])])];
+  new ImporterThreeFbx().GetMainObject(scene);
+  assert.equal(joint.position.x, 0);
 });

@@ -9,7 +9,7 @@ import { Mesh } from '../model/mesh.js';
 import { Property, PropertyGroup, PropertyType } from '../model/property.js';
 import { Unit } from '../model/unit.js';
 import { Triangle } from '../model/triangle.js';
-import { IfcIds, PrepareIfcGeometry } from './ifcgeometry.js';
+import { HasClippedArcs, IfcIds, IfcMillimeterUnit, PrepareIfcGeometry } from './ifcgeometry.js';
 import { ImporterBase } from './importerbase.js';
 import { ColorToMaterialConverter, LoadExternalLibrary } from './importerutils.js';
 import { Loc, FLoc } from '../core/localization.js';
@@ -86,12 +86,22 @@ export class ImporterIfc extends ImporterBase
             const count = IfcIds (this.ifc, modelID, WebIFC.IFCSWEPTDISKSOLID).length;
             const budget = Math.sqrt (2000000 / (2 * Math.max (1, count)));
             const segments = Math.max (16, 4 * Math.floor (budget / 4));
-            if (segments < 64) {
+            const millimeter = IfcMillimeterUnit (this.ifc, modelID);
+            // 只对两个拉伸体相减的模型调整平面公差，避免改变多面体和连续布尔运算的三角化。
+            const hasCut = millimeter && IfcIds (this.ifc, modelID, WebIFC.IFCBOOLEANRESULT).some (id => {
+                const cut = this.ifc.GetLine (modelID, id);
+                return cut.Operator.value === 'DIFFERENCE' &&
+                    this.ifc.GetLineType (modelID, cut.FirstOperand.value) === WebIFC.IFCEXTRUDEDAREASOLID &&
+                    this.ifc.GetLineType (modelID, cut.SecondOperand.value) === WebIFC.IFCEXTRUDEDAREASOLID;
+            });
+            if (segments < 64 || hasCut) {
                 this.ifc.CloseModel (modelID);
                 modelID = -1;
                 modelID = this.ifc.OpenModel (bytes, {
                     COORDINATE_TO_ORIGIN : true,
-                    CIRCLE_SEGMENTS : segments + 1
+                    CIRCLE_SEGMENTS : Math.min (64, segments) + 1,
+                    // 平面偏差按源文件单位计量。毫米模型中近共面的等厚切体会留下微米级薄片。
+                    TOLERANCE_PLANE_DEVIATION : hasCut ? 0.01 : 0.0001
                 });
                 if (modelID < 0) {
                     this.SetError (Loc ('Failed to open IFC model.'));
@@ -99,10 +109,18 @@ export class ImporterIfc extends ImporterBase
                 }
             }
             PrepareIfcGeometry (this.ifc, modelID);
+            let scale = 1;
+            if (millimeter && (count || HasClippedArcs (this.ifc, modelID))) {
+                // 内核按米制距离合并短弧段，毫米级扫掠和半空间裁剪会丢失连续边界。
+                // 保持原坐标量级完成几何运算，应用所有实例变换后再统一转米。
+                millimeter.Prefix = null;
+                this.ifc.WriteLine (modelID, millimeter);
+                scale = 0.001;
+            }
             this.model.SetUnit (Unit.Meter);
             this.ifc.StreamAllMeshes (modelID, (ifcMesh) => {
                 if (ifcMesh.geometries.size () > 0) {
-                    this.ImportIfcMesh (modelID, ifcMesh);
+                    this.ImportIfcMesh (modelID, ifcMesh, scale);
                 }
             });
             this.ImportProperties (modelID);
@@ -117,7 +135,8 @@ export class ImporterIfc extends ImporterBase
     //Desc:  将构件各部分的局部顶点变换到场景坐标并合并索引。
     //Params: [IN] modelID 当前打开的 IFC 模型编号
     //        [IN] ifcMesh 内核回调提供的构件几何
-    ImportIfcMesh (modelID, ifcMesh)
+    //        [IN] scale 场景坐标到米的换算系数
+    ImportIfcMesh (modelID, ifcMesh, scale)
     {
         let mesh = new Mesh ();
         mesh.SetName (FLoc ('Mesh {0}', ifcMesh.expressID.toString ()));
@@ -141,6 +160,7 @@ export class ImporterIfc extends ImporterBase
                 const z = ifcVertices[i + 2];
                 const coord = new Coord3D (x, y, z);
                 const transformed = transformation.TransformCoord3D (coord);
+                transformed.MultiplyScalar (scale);
                 mesh.AddVertex (transformed);
             }
             // TODO: normals

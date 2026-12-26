@@ -173,13 +173,14 @@ test('SLDPRT 封闭实体的透明材质只混合正面，独立显示面保留�
 });
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  将显示列表在第二张面表中间切开，写入普通扇区链上的两段 ZLB。
+//Desc:  将显示列表写入普通扇区链，验证单段及跨段的面外观。
+//Params: [IN] splitStream 是否在第二张面表中间分段
 //Result: 仅包含 Contents/DisplayLists__ZLB 的 OLE 零件
-function compoundPart() {
+function compoundPart(splitStream = true) {
   const data = inflateRawSync(displayPart(Buffer.alloc(0), false, false, true).subarray(8 + 26 + 'Contents/DisplayLists'.length));
   const split = data.indexOf(Buffer.from([5, 128, 1, 0, 0, 0])) + 32;
   const stream = [Buffer.from('231dd571da8148a2a85898b21b89ef99', 'hex')];
-  for (const part of [data.subarray(0, split), data.subarray(split)]) {
+  for (const part of splitStream ? [data.subarray(0, split), data.subarray(split)] : [data]) {
     const compressed = zlib(part);
     stream.push(words(part.length, compressed.length), compressed);
   }
@@ -242,3 +243,7 @@ for (const [name, minimum] of [['rib-round', 11012], ['smd-button', 559]]) {
     await expect(page.locator('#part_warning')).not.toContainText('无法显示');
   });
 }
+
+test('SLDPRT 单段 OLE 显示列表中复用的面色不继承相邻透明外观', async ({page}) => {
+  expect(await readFaces(page, compoundPart(false))).toEqual([[192, 0, 0, 255], [192, 0, 0, 255], [48, 80, 128, 102]]);
+});

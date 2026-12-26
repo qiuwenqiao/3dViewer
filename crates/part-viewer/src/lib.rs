@@ -570,13 +570,15 @@ fn scan_visual_payload_alphas(
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  收集零件透明度，并在读取 OLE 流时保留分段显示列表。
+//Desc:  收集零件透明度，并保留 OLE 显示列表供面外观解析。
 //Params: [IN] bytes 原文件
-//        [OUT] segmented 跨多个 ZLB 段的完整显示列表
+//        [IN/OUT] display_data OLE 显示列表，原生块格式沿用已读取的数据
+//        [OUT] segmented 是否需要重新解码跨段网格
 //Result: 返回按名称及颜色索引的透明度表，分段损坏时返回错误。
 fn extract_sldprt_alphas(
     bytes: &[u8],
-    segmented: &mut Vec<u8>,
+    display_data: &mut Vec<u8>,
+    segmented: &mut bool,
 ) -> Result<(HashMap<(String, [u8; 3]), u8>, HashMap<[u8; 3], u8>), String> {
     const NATIVE_MARKER: [u8; 6] = [0x14, 0x00, 0x06, 0x00, 0x08, 0x00];
     const OLE_MAGIC: [u8; 8] = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
@@ -608,9 +610,9 @@ fn extract_sldprt_alphas(
                     let (display, count) = sldprt::unpack_display(raw)
                         .ok_or("零件显示列表压缩段不完整。")?;
                     scan_visual_payload_alphas(&display, &mut by_name_rgb, &mut by_rgb);
-                    if count > 1 {
-                        *segmented = display;
-                    }
+                    // 单段网格也需要原始外观表才能还原面之间的对象引用。
+                    *segmented = count > 1;
+                    *display_data = display;
                     continue;
                 }
                 if raw.len() > 24
@@ -654,10 +656,11 @@ fn extract_sldprt_alphas(
 //Desc:  为没有独立显示面外观的网格补充透明度。
 //Params: [IN/OUT] ir 已解析的零件
 //        [IN] bytes 原始零件内容
-//Result: 返回需要重新解析的跨段显示列表，分段损坏时返回错误。
-fn apply_sldprt_visual_transparency(ir: &mut CadIr, bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let mut segmented = Vec::new();
-    let (by_name_rgb, by_rgb) = extract_sldprt_alphas(bytes, &mut segmented)?;
+//        [IN/OUT] display_data 供面外观解析的完整显示列表
+//Result: 是否需要重新解码跨段网格，分段损坏时返回错误。
+fn apply_sldprt_visual_transparency(ir: &mut CadIr, bytes: &[u8], display_data: &mut Vec<u8>) -> Result<bool, String> {
+    let mut segmented = false;
+    let (by_name_rgb, by_rgb) = extract_sldprt_alphas(bytes, display_data, &mut segmented)?;
     if by_rgb.values().all(|&a| a == 255) {
         return Ok(segmented);
     }
@@ -725,15 +728,11 @@ pub fn decode(extension: &str, bytes: &[u8]) -> Result<PartMesh, String> {
     };
     let part = read_part(codec, &input).map_err(|e| format!("零件解析失败，{e}"))?;
     let (mut ir, report, _) = part.into_parts();
-    if extension == "sldprt" {
-        let segmented = apply_sldprt_visual_transparency(&mut ir, bytes)?;
-        if !segmented.is_empty() {
-            // OLE 读取器只交付首段中的完整面，必须以整条流重新建表，不能追加分段网格。
-            let (full, _, _) = read_part(codec, &sldprt::display_block(&segmented))
-                .map_err(|e| format!("零件显示列表解析失败，{e}"))?.into_parts();
-            ir.model.tessellations = full.model.tessellations;
-            display.data = segmented;
-        }
+    if extension == "sldprt" && apply_sldprt_visual_transparency(&mut ir, bytes, &mut display.data)? {
+        // OLE 读取器只交付首段中的完整面，必须以整条流重新建表，不能追加分段网格。
+        let (full, _, _) = read_part(codec, &sldprt::display_block(&display.data))
+            .map_err(|e| format!("零件显示列表解析失败，{e}"))?.into_parts();
+        ir.model.tessellations = full.model.tessellations;
     }
     let mut result = display_mesh(&ir, &display);
     let has_display = !display.data.is_empty() && !result.indices.is_empty();

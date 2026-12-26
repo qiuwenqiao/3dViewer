@@ -245,3 +245,10 @@ test('相反方向定义的窄带边界在两侧都有实际面积', async ({pag
   const {area} = await inspectStep(page, readFileSync(new URL('../fixtures/step-reversed-strip.step', import.meta.url), 'utf8'));
   expect(Math.abs(area - 9.8e-7)).toBeLessThan(2.5e-7);
 });
+
+test('STEP 直线偏离拓扑端点时保留插针两端全部倒角', async ({page}) => {
+  const {faces, area} = await inspectStep(page, readFileSync(new URL('../fixtures/step-pin.stp', import.meta.url), 'utf8'));
+  expect(faces[0]).toHaveLength(28);
+  const end = 0.2936;
+  expect(area).toBeCloseTo(4 * 0.64 * 8.08 + 2 * end ** 2 + 4 * (end + 0.64) * Math.hypot(0.3, 0.1732), 4);
+});

@@ -11,6 +11,7 @@ import { Mesh } from '../model/mesh.js';
 import { Node } from '../model/node.js';
 import { Triangle } from '../model/triangle.js';
 import { Unit } from '../model/unit.js';
+import { LoadExternalLibrary } from './importerutils.js';
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  取得指定类型的直接子元素，兼容未绑定命名空间的显示属性前缀。
@@ -197,7 +198,7 @@ function ApplyProperties (part, mesh, triangle, pid, indices, model)
 //        [IN] object 对象资源
 //        [IN] geometry 网格 XML
 //        [IN/OUT] model 接收网格和材质的模型
-//Result: 模型网格索引，无三角面时返回 null
+//Result: 尚未加入场景的网格，无三角面时返回 null
 function ReadMesh (part, object, geometry, model)
 {
     const mesh = new Mesh ();
@@ -219,14 +220,57 @@ function ReadMesh (part, object, geometry, model)
         }
         mesh.AddTriangle (triangle);
     }
-    return mesh.TriangleCount () ? model.AddMesh (mesh) : null;
+    return mesh.TriangleCount () ? mesh : null;
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  在布尔对象自身坐标中合并操作数，避免把被裁掉的面也挂入显示树。
+//Params: [IN] part 当前模型部件
+//        [IN] shape 布尔表达式，首项与后续项可以分别带变换
+//        [IN/OUT] model 接收操作数的显示属性
+//Result: 只含运算结果的网格，空交集返回 null
+async function BooleanMesh (part, shape, model)
+{
+    // 复用随 web-ifc 发布的网格布尔内核，普通 3MF 无需加载该脚本。
+    await LoadExternalLibrary ('webifc');
+    const operation = shape.getAttribute ('operation');
+    let result = null;
+    for (const ref of [shape, ...Children (shape, 'boolean')]) {
+        const object = part.resources.get (ref.getAttribute ('objectid'));
+        const geometry = object && Children (object, 'mesh')[0];
+        const mesh = geometry && ReadMesh (part, object, geometry, model);
+        if (!mesh) throw new Error ('3MF 布尔操作数缺少网格');
+        const transform = ref.hasAttribute ('transform') ? ReadTransform (ref.getAttribute ('transform')) : new Transformation ();
+        const reversed = transform.GetMatrix ().Determinant () < 0;
+        const positions = [], indices = [];
+        mesh.EnumerateVertices (vertex => {
+            const p = transform.TransformCoord3D (vertex);
+            positions.push (p.x, p.y, p.z);
+        });
+        for (let i = 0; i < mesh.TriangleCount (); ++i) {
+            const {v0, v1, v2} = mesh.GetTriangle (i);
+            indices.push (v0, reversed ? v2 : v1, reversed ? v1 : v2);
+        }
+        const operand = {positions, indices};
+        result = result ? globalThis.geokernel.webifcBool (operation, result, operand) : operand;
+    }
+    if (!result.indices.length) return null;
+    const mesh = new Mesh ();
+    const {positions, indices} = result;
+    for (let i = 0; i < positions.length; i += 3) {
+        mesh.AddVertex (new Coord3D (positions[i], positions[i + 1], positions[i + 2]));
+    }
+    for (let i = 0; i < indices.length; i += 3) {
+        mesh.AddTriangle (new Triangle (indices[i], indices[i + 1], indices[i + 2]));
+    }
+    return mesh;
 }
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  从主模型构建项递归实例化包内对象，跨部件时同步切换资源表。
 //Params: [IN] content 3MF 文件缓冲区
 //        [IN/OUT] model 接收装配、网格、材质与单位的模型
-export function Load3mf (content, model)
+export async function Load3mf (content, model)
 {
     const zip = unzipSync (new Uint8Array (content));
     const names = new Map (Object.keys (zip).map (name => [name.toLowerCase (), name]));
@@ -323,7 +367,8 @@ export function Load3mf (content, model)
         }
 
         const properties = ReadProperties (resources, ReadTexture);
-        const part = {path, root, resources, properties, reference : Reference, meshes : new Map (), materials : new Map ()};
+        const encrypted = new Set (relations.filter (rel => rel.type === 'encryptedfile' && rel.target).map (rel => rel.target));
+        const part = {path, root, resources, properties, encrypted, reference : Reference, meshes : new Map (), materials : new Map ()};
         parts.set (path, part);
         return part;
     }
@@ -333,11 +378,19 @@ export function Load3mf (content, model)
     //Params: [IN/OUT] part 引用所在的部件
     //        [IN] ref 构建项或组件
     //        [IN/OUT] parent 父节点
-    function AddInstance (part, ref, parent)
+    async function AddInstance (part, ref, parent)
     {
         const path = ref.getAttributeNS ('http://schemas.microsoft.com/3dmanufacturing/production/2015/06', 'path') ??
             ref.getAttribute ('p:path');
-        if (path) part = ReadPart (part.reference (path, '3dmodel'));
+        if (path) {
+            const target = part.reference (path, '3dmodel');
+            // 只排除包关系明确标记的加密部件。明文损坏或引用丢失仍须报告解析失败。
+            if (part.encrypted.has (target)) {
+                model.hasEncryptedParts = true;
+                return;
+            }
+            part = ReadPart (target);
+        }
         const id = ref.getAttribute ('objectid');
         const object = part.resources.get (id);
         if (!object || active.has (object)) throw new Error ('3MF 对象引用无效：' + part.path + '#' + id);
@@ -346,15 +399,27 @@ export function Load3mf (content, model)
         if (ref.hasAttribute ('transform')) node.SetTransformation (ReadTransform (ref.getAttribute ('transform')));
         parent.AddChildNode (node);
         const geometry = Children (object, 'mesh')[0];
-        if (geometry) {
-            if (!part.meshes.has (id)) part.meshes.set (id, ReadMesh (part, object, geometry, model));
+        const shape = Children (object, 'booleanshape')[0];
+        if (geometry || shape) {
+            if (!part.meshes.has (id)) {
+                let mesh = geometry ? ReadMesh (part, object, geometry, model) : await BooleanMesh (part, shape, model);
+                // 梁格可由作者另附三角网格用于预览，引用的是同部件的对象编号。
+                const display = geometry && Children (geometry, 'beamlattice')[0]?.getAttribute ('representationmesh');
+                if (!mesh && display) {
+                    const resource = part.resources.get (display);
+                    const surface = resource && Children (resource, 'mesh')[0];
+                    if (!surface) throw new Error ('3MF 梁格显示网格无效：' + display);
+                    mesh = ReadMesh (part, resource, surface, model);
+                }
+                part.meshes.set (id, mesh ? model.AddMesh (mesh) : null);
+            }
             const index = part.meshes.get (id);
             if (index !== null) node.AddMeshIndex (index);
         }
         const components = Children (object, 'components')[0];
         if (components) {
             active.add (object);
-            for (const child of Children (components, 'component')) AddInstance (part, child, node);
+            for (const child of Children (components, 'component')) await AddInstance (part, child, node);
             active.delete (object);
         }
     }
@@ -367,7 +432,7 @@ export function Load3mf (content, model)
     model.SetUnit (units[main.root.getAttribute ('unit') ?? 'millimeter'] ?? Unit.Unknown);
     const build = Children (main.root, 'build')[0];
     if (!build) throw new Error ('3MF 缺少构建清单');
-    for (const item of Children (build, 'item')) AddInstance (main, item, model.GetRootNode ());
+    for (const item of Children (build, 'item')) await AddInstance (main, item, model.GetRootNode ());
 
     // 部分旧导出器把所有显示色的保留字节写成零。仅整模都不可见时恢复不透明度。
     const materials = Array.from ({length : model.MaterialCount ()}, (_, i) => model.GetMaterial (i));

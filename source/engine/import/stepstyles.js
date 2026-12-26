@@ -3,7 +3,8 @@
 import { SRGBToLinear } from '../model/color.js';
 
 const StyleEntityTypes = new Set ([
-    'PRODUCT', 'PRODUCT_DEFINITION', 'PRODUCT_DEFINITION_SHAPE', 'PRODUCT_DEFINITION_FORMATION',
+    'PRODUCT', 'PRODUCT_DEFINITION', 'PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS',
+    'PRODUCT_DEFINITION_SHAPE', 'PRODUCT_DEFINITION_FORMATION',
     'PRODUCT_DEFINITION_FORMATION_WITH_SPECIFIED_SOURCE', 'SHAPE_DEFINITION_REPRESENTATION',
     'SHAPE_REPRESENTATION', 'SHAPE_REPRESENTATION_RELATIONSHIP', 'ADVANCED_BREP_SHAPE_REPRESENTATION',
     'FACETED_BREP_SHAPE_REPRESENTATION', 'MANIFOLD_SOLID_BREP', 'FACETED_BREP', 'CLOSED_SHELL',
@@ -176,7 +177,9 @@ export async function RestoreStepStyles (buffer, result, readParts)
             const formation = entities.get (definition?.refs[0]);
             const product = entities.get (formation?.refs[0]);
             if (product?.type !== 'PRODUCT') continue;
-            const name = product.args.match (/^\s*'(?:''|[^'])*'\s*,\s*'((?:''|[^'])*)'/)?.[1];
+            // 产品未填写名称时，OCCT 使用第一个字段的产品标识命名节点。
+            const fields = product.args.match (/^\s*'((?:''|[^'])*)'\s*,\s*'((?:''|[^'])*)'/);
+            const name = fields?.[2] || fields?.[1];
             if (!name) continue;
             const label = name.replaceAll ("''", "'");
             products.set (definitionId, second);

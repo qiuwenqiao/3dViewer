@@ -125,6 +125,11 @@ function attachViewer(website) {
     //Desc:  文件选择、拖放或网址打开模型时，同步清理宿主状态。
     //Params: [IN] event 查看器事件名
     function onWebsiteEvent(event) {
+        if (event === 'model_loaded' && website.model.hasEncryptedParts) {
+            const warning = document.getElementById('part_warning');
+            warning.textContent = '部分部件已加密，仅显示未加密的内容。';
+            warning.hidden = false;
+        }
         if (event === 'model_load_started' && !website.modelLoaderUI.GetModelLoader().InProgress()) {
             resetWarning(false);
         }
@@ -154,6 +159,7 @@ function attachViewer(website) {
                 return new Promise((resolve, reject) => {
                     OV.SetWebsiteEventHandler(event => {
                         if (event === 'model_loaded') {
+                            onWebsiteEvent(event);
                             if (website.model.isOcctModel) {
                                 // 共面的塑料盖板与嵌件按装配顺序覆盖，不能让材质排序改变遮挡关系。
                                 let order = 0;

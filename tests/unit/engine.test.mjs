@@ -2169,3 +2169,43 @@ test('Draco COLOR_0 已归一化整数字段不得重复除以 255，未归一�
   assert.ok(cRaw.g >= 180 && cRaw.g <= 195, `未归一化 Draco UINT8 128 经线性转 sRGB 应约 188，实际 ${cRaw.g}`);
   assert.equal(cRaw.b, 0);
 });
+
+test('Phong 白色漫反射面在正对光源时仍有高光余量', async () => {
+  const {ShadingModel} = await import('../../source/engine/viewer/shadingmodel.js');
+  const previous = THREE.ColorManagement.enabled;
+  try {
+    THREE.ColorManagement.enabled = false;
+    const lights = new ShadingModel(new THREE.Scene());
+    lights.UpdateShading();
+    const peak = [lights.ambientLight, lights.directionalLight]
+      .reduce((sum, light) => sum + light.color.r * light.intensity / Math.PI, 0);
+    // Three.js 默认 Phong 镜面色为 0x111111，光泽度 30，半程向量与法向平行时取得峰值。
+    const specular = lights.directionalLight.color.r * (17 / 255) * (30 / 2 + 1) / 4;
+    assert.ok(peak + specular < 1 && peak > 0.8);
+  } finally {
+    THREE.ColorManagement.enabled = previous;
+  }
+});
+
+test('高反光白色 Phong 材质的镜面峰值保留表面层次且不改写本征色', async () => {
+  const model = new Model(), mesh = new Mesh();
+  const material = new PhongMaterial();
+  material.color = new RGBColor(255, 255, 255);
+  material.specular = new RGBColor(161, 161, 161);
+  material.shininess = 0.197;
+  for (const p of [[0,0,0], [1,0,0], [0,1,0]]) mesh.AddVertex(new Coord3D(...p));
+  const face = new Triangle(0, 1, 2);
+  face.SetMaterial(model.AddMaterial(material));
+  mesh.AddTriangle(face);
+  model.AddMeshToRootNode(mesh);
+  FinalizeModel(model);
+  const root = await new Promise(resolve => ConvertModelToThreeObject(model,
+    new ModelToThreeConversionParams(), new ModelToThreeConversionOutput(),
+    {onTextureLoaded: () => {}, onModelLoaded: resolve}));
+  const rendered = root.children[0].material[0];
+  const {PhongLight} = await import('../../source/engine/threejs/threeutils.js');
+  const specular = rendered.specular.r * (rendered.shininess / 2 + 1) / 4;
+  assert.ok(specular > 0 && (PhongLight.ambient + PhongLight.directional * (1 + specular)) / 255 < 1);
+  assert.equal(material.specular.r, 161);
+  assert.equal(rendered.color.r, 1);
+});

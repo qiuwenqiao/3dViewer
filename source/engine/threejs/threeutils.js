@@ -68,6 +68,9 @@ export function HasHighpDriverIssue ()
     return false;
 }
 
+// Phong 白光的单通道强度，供默认光源和材质高光计算共同使用。
+export const PhongLight = {ambient: 126, directional: 100};
+
 export const ShadingType =
 {
     Phong : 1,

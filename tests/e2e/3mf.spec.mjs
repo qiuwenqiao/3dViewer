@@ -84,7 +84,7 @@ async function inspect(page, xml, files = {}, root = '3D/main.model') {
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       textures = window.modelViewerTest.getViewMetrics().textures;
     }
-    return {faces, min: box.min, max: box.max, unit: model.GetUnit(), textures};
+    return {faces, encrypted: model.hasEncryptedParts, min: box.min, max: box.max, unit: model.GetUnit(), textures};
   }, Array.from(data));
 }
 
@@ -194,3 +194,38 @@ test('整个模型仅使用零 Alpha 颜色时仍可见', async ({page}) => {
     object(undefined, 2, 'pid="2" pindex="0"')));
   expect(r.faces[0]).toMatchObject({opacity:1, transparent:false, color:{r:202,g:209,b:238}});
 });
+
+test('梁格显示资源按 representationmesh 引用并继承构建变换', async ({page}) => {
+  const xml = part(object() + '<object id="2"><mesh><vertices/><triangles/><beamlattice representationmesh="1"/></mesh></object>',
+    '<item objectid="2" transform="1 0 0 0 1 0 0 0 1 4 0 0"/>');
+  const r = await inspect(page, xml);
+  expect(r.faces).toHaveLength(1);
+  expect(r.min.x).toBe(4);
+  expect(r.max.x).toBe(6);
+});
+
+test('混合加密包只显示清单中可读的明文部件', async ({page}) => {
+  const xml = part(object(), '<item p:path="/secret.model" objectid="1"/>' + build);
+  const r = await inspect(page, xml, {
+    'secret.model': new Uint8Array([37, 51, 77, 99, 70]),
+    '3D/_rels/main.model.rels': '<Relationships><Relationship Type="http://schemas.openxmlformats.org/package/2006/relationships/encryptedfile" Target="/secret.model"/></Relationships>'
+  });
+  expect(r.faces).toHaveLength(1);
+  expect(r.max.x).toBe(2);
+  expect(r.encrypted).toBe(true);
+});
+
+for (const [operation, min, max] of [['intersection', 1, 2], ['union', 0, 3]]) {
+  test('3MF 布尔运算保留操作数变换与结果边界 ' + operation, async ({page}) => {
+    const tetra = '<object id="1"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="2" y="0" z="0"/>' +
+      '<vertex x="0" y="2" z="0"/><vertex x="0" y="0" z="2"/></vertices><triangles>' +
+      [[0,2,1],[0,1,3],[0,3,2],[1,2,3]].map(([a,b,c]) => '<triangle v1="'+a+'" v2="'+b+'" v3="'+c+'"/>').join('') +
+      '</triangles></mesh></object>';
+    const xml = part(tetra + '<object id="2"><booleanshape objectid="1" operation="' + operation + '">' +
+      '<boolean objectid="1" transform="1 0 0 0 1 0 0 0 1 1 0 0"/></booleanshape></object>', '<item objectid="2"/>');
+    const r = await inspect(page, xml);
+    expect(r.min.x).toBeCloseTo(min);
+    expect(r.max.x).toBeCloseTo(max);
+    expect(r.max.y).toBeCloseTo(operation === 'union' ? 2 : 1);
+  });
+}

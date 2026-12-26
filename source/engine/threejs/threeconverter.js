@@ -9,7 +9,7 @@ import { MaterialSource, MaterialType } from '../model/material.js';
 import { MeshInstance, MeshInstanceId } from '../model/meshinstance.js';
 import { IsEmptyMesh } from '../model/meshutils.js';
 import { GltfAnimationPointerDriver } from './gltfpointerdriver.js';
-import { ConvertColorToThreeColor, GetShadingType, IsObjectVisible, ShadingType } from './threeutils.js';
+import { ConvertColorToThreeColor, GetShadingType, IsObjectVisible, PhongLight, ShadingType } from './threeutils.js';
 
 import * as THREE from 'three';
 import { KTX2Loader } from 'three/examples/jsm/loaders/KTX2Loader.js';
@@ -1169,6 +1169,14 @@ export class ThreeMaterialHandler
 					});
 				}
 				threeMaterial.shininess = material.shininess * 100.0;
+				// Three.js 的 Blinn-Phong 高光峰值为镜面色乘 (光泽度 / 2 + 1) / 4。
+				// 在默认环境光和方向光下为白面留出高光空间，按同一比例压低各通道，
+				// 不改写模型材质和导出值。深色表面可使用更大的镜面反射范围。
+				const diffuse = Math.max (threeMaterial.color.r, threeMaterial.color.g, threeMaterial.color.b);
+				const peak = Math.max (specularColor.r, specularColor.g, specularColor.b) * (threeMaterial.shininess / 2 + 1) / 4;
+				// 留出一个亮度级，避免浮点舍入后达到通道上限。
+				const available = Math.max (0, 254 - (PhongLight.ambient + PhongLight.directional) * diffuse) / PhongLight.directional;
+				if (peak > available) specularColor.multiplyScalar (available / peak);
 				this.LoadFaceTexture (threeMaterial, material.specularMap, (threeTexture) => {
 					threeMaterial.specularMap = threeTexture;
 				});

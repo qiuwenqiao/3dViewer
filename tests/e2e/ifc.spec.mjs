@@ -1,5 +1,6 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  用浏览器实际加载随站点发布的 IFC 内核，验证实体、截面、扫掠及属性。
+import {readFileSync} from 'node:fs';
 import {test, expect} from '@playwright/test';
 
 //////////////////////////////////////////////////////////////////////////
@@ -287,4 +288,130 @@ test('周期 B 样条围成的平面保留四个轴向极值及封口面积', as
   expect(part.size[0]).toBeCloseTo(4, 3);
   expect(part.size[2]).toBeCloseTo(4, 3);
   expect(part.area).toBeCloseTo(12.2, 1);
+});
+
+test('椭圆边由端点和 SameSense 确定弧段，不按圆的极角裁剪', async ({page}) => {
+  const part = await inspect(page, modelText(`#10=IFCELLIPSE(#2,4.,1.);
+#11=IFCCARTESIANPOINT((3.464101615137755,0.5,0.));
+#12=IFCCARTESIANPOINT((-3.464101615137755,0.5,0.));
+#13=IFCVERTEXPOINT(#11);
+#14=IFCVERTEXPOINT(#12);
+#15=IFCEDGECURVE(#13,#14,#10,.T.);
+#16=IFCORIENTEDEDGE(*,*,#15,.T.);
+#17=IFCPOLYLINE((#12,#11));
+#18=IFCEDGECURVE(#14,#13,#17,.T.);
+#19=IFCORIENTEDEDGE(*,*,#18,.T.);
+#24=IFCEDGELOOP((#16,#19));
+#25=IFCFACEOUTERBOUND(#24,.T.);
+#26=IFCPLANE(#2);
+#27=IFCADVANCEDFACE((#25),#26,.T.);
+#28=IFCCLOSEDSHELL((#27));
+#20=IFCADVANCEDBREP(#28);`));
+  expect(part.size[0]).toBeCloseTo(4 * Math.sqrt(3));
+  expect(part.size[2]).toBeCloseTo(0.5);
+});
+
+test('圆形路径的空心管按起止参数生成四分之一弯管', async ({page}) => {
+  const part = await inspect(page, modelText(`#10=IFCCIRCLE(#2,4.);
+#20=IFCSWEPTDISKSOLID(#10,0.5,0.25,0.,1.5707963267948966);`, 'IFC2X3').replace(".LENGTHUNIT.,$", ".LENGTHUNIT.,.MILLI."));
+  expect(part.size[0] * 1000).toBeCloseTo(4.5, 1);
+  expect(part.size[2] * 1000).toBeCloseTo(4.5, 1);
+  expect(part.size[1] * 1000).toBeCloseTo(1);
+});
+
+test('钢筋全长复合路径按直线与圆弧各自的参数求值', async ({page}) => {
+  const part = await inspect(page, modelText(`#10=IFCDIRECTION((1.,0.,0.));
+#11=IFCVECTOR(#10,1.);
+#12=IFCLINE(#1,#11);
+#13=IFCTRIMMEDCURVE(#12,(IFCPARAMETERVALUE(0.)),(IFCPARAMETERVALUE(4.)),.T.,.PARAMETER.);
+#14=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#13);
+#15=IFCCARTESIANPOINT((4.,2.,0.));
+#16=IFCAXIS2PLACEMENT3D(#15,#9,#10);
+#17=IFCCIRCLE(#16,2.);
+#18=IFCTRIMMEDCURVE(#17,(IFCPARAMETERVALUE(4.71238898038469)),(IFCPARAMETERVALUE(6.283185307179586)),.T.,.PARAMETER.);
+#19=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#18);
+#24=IFCCOMPOSITECURVE((#14,#19),.F.);
+#20=IFCSWEPTDISKSOLID(#24,0.1,$,0.,5.5707963267948966);`, 'IFC2X3').replace(".LENGTHUNIT.,$", ".LENGTHUNIT.,.MILLI."));
+  expect(part.size[0] * 1000).toBeCloseTo(6.1, 1);
+  expect(part.size[2] * 1000).toBeCloseTo(2.1, 1);
+});
+
+test('旧版钢筋折线的零到一参数保留弯钩后的直段', async ({page}) => {
+  const part = await inspect(page, modelText(`#10=IFCCARTESIANPOINT((1.,0.,0.));
+#11=IFCCARTESIANPOINT((1.,0.,4.));
+#12=IFCPOLYLINE((#1,#10,#11));
+#20=IFCSWEPTDISKSOLID(#12,0.05,$,0.,1.);`, 'IFC2X3').replace('IFCBUILDINGELEMENTPROXY', 'IFCREINFORCINGBAR')
+    .replace('#8,#22,$,$);', '#8,#22,$,$,0.1,$,$,.NOTDEFINED.,$);'));
+  expect(part.size[1]).toBeCloseTo(4.05);
+});
+
+test('毫米墙体扣除等宽窗洞后不残留共面薄片', async ({page}) => {
+  const part = await inspect(page, readFileSync(new URL('../fixtures/ifc-window.ifc', import.meta.url), 'utf8'));
+  const area = 2 * (4.99 * 3.64 - 2.8 ** 2) + 0.2 * (2 * (4.99 + 3.64) + 4 * 2.8);
+  expect(part.area).toBeCloseTo(area, 2);
+});
+
+test('毫米圆弧墙经过两次半空间裁剪后保留内外侧面', async ({page}) => {
+  const part = await inspect(page, readFileSync(new URL('../fixtures/ifc-arc.ifc', import.meta.url), 'utf8'));
+  expect(part.size[1]).toBeCloseTo(1.72533, 4);
+  expect(part.area).toBeGreaterThan(16);
+  expect(part.area).toBeLessThan(18);
+});
+
+test('项目的可选字段以星号省略时仍按末尾单位读取毫米尺寸', async ({page}) => {
+  const text = modelText('#20=IFCBLOCK(#2,1000.,2000.,3000.);', 'IFC2X3')
+    .replace(".LENGTHUNIT.,$", ".LENGTHUNIT.,.MILLI.").replace("'Project',$,$,", "'Project',*,*,");
+  expect((await inspect(page, text)).size).toEqual([1, 3, 2]);
+});
+
+test('纵坡扫掠按水平里程截取区间，抛物线高程只叠加一次', async ({page}) => {
+  const route = `#10=IFCCARTESIANPOINT((0.,0.));
+#11=IFCDIRECTION((1.,0.));
+#12=IFCVECTOR(#11,1.);
+#13=IFCLINE(#10,#12);
+#14=IFCAXIS2PLACEMENT2D(#10,#11);
+#15=IFCCURVESEGMENT(.CONTINUOUS.,#14,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(400.),#13);
+#16=IFCCOMPOSITECURVE((#15),.F.);
+#17=IFCCARTESIANPOINT((0.,119.));
+#18=IFCDIRECTION((1.,0.01));
+#19=IFCAXIS2PLACEMENT2D(#17,#18);
+#24=IFCPOLYNOMIALCURVE(#14,(0.,1.),(119.,0.01,-2.5E-05),$);
+#25=IFCCURVESEGMENT(.CONTINUOUS.,#19,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(400.00666656665),#24);
+#26=IFCGRADIENTCURVE((#25),.F.,#16,$);
+#27=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,3.);
+#20=IFCFIXEDREFERENCESWEPTAREASOLID(#27,$,#26,IFCLENGTHMEASURE(100.),IFCLENGTHMEASURE(300.),#9);`;
+  const part = await inspect(page, modelText(route, 'IFC4X3_ADD2'));
+  expect(part.size[0]).toBeCloseTo(200, 1);
+  expect(part.size[1]).toBeCloseTo(1.25, 2);
+  expect(part.size[2]).toBeCloseTo(3, 2);
+});
+
+test('分段参考曲线扫掠保留封闭截面并随横坡转动', async ({page}) => {
+  const part = await inspect(page, modelText(`#10=IFCCARTESIANPOINT((0.,0.));
+#11=IFCDIRECTION((1.,0.));
+#12=IFCVECTOR(#11,1.);
+#13=IFCLINE(#10,#12);
+#14=IFCAXIS2PLACEMENT2D(#10,#11);
+#15=IFCCURVESEGMENT(.CONTINUOUS.,#14,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(20.),#13);
+#16=IFCCOMPOSITECURVE((#15),.F.);
+#17=IFCGRADIENTCURVE((#15),.F.,#16,$);
+#18=IFCDIRECTION((1.,0.,0.));
+#19=IFCAXIS2PLACEMENT3D(#1,#9,#18);
+#24=IFCCURVESEGMENT(.CONTINUOUS.,#19,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(20.),#13);
+#25=IFCCARTESIANPOINT((20.,0.,0.));
+#26=IFCDIRECTION((0.,0.6,0.8));
+#27=IFCAXIS2PLACEMENT3D(#25,#26,#18);
+#28=IFCCURVESEGMENT(.DISCONTINUOUS.,#27,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(0.),#13);
+#29=IFCSEGMENTEDREFERENCECURVE((#24,#28),.F.,#17,$);
+#30=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,3.,0.5);
+#20=IFCDIRECTRIXDERIVEDREFERENCESWEPTAREASOLID(#30,$,#29,$,$,#9);`, 'IFC4X3_ADD2'));
+  expect(part.size[0]).toBeCloseTo(20);
+  // 末端截面宽度为竖向边、横向边在水平方向的投影之和。
+  expect(part.size[2]).toBeCloseTo(3 * 0.6 + 0.5 * 0.8);
+  expect(part.area).toBeGreaterThan(142);
+});
+
+test('直边楼板多次半空间裁剪后表面积与文件工程量一致', async ({page}) => {
+  const part = await inspect(page, readFileSync(new URL('../fixtures/ifc-slab.ifc', import.meta.url), 'utf8'));
+  expect(part.area).toBeCloseTo(20.7006927436242, 4);
 });

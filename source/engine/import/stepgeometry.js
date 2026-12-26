@@ -8,7 +8,7 @@ const GeometryTypes = new Set ([
     'MECHANICAL_DESIGN_AND_DRAUGHTING_RELATIONSHIP', 'COMPLEX_TRIANGULATED_FACE',
     'FACE_SURFACE', 'POLY_LOOP', 'PLANE', 'ADVANCED_FACE', 'FACE_OUTER_BOUND', 'FACE_BOUND',
     'EDGE_LOOP', 'ORIENTED_EDGE', 'EDGE_CURVE', 'VERTEX_POINT', 'CONICAL_SURFACE', 'AXIS2_PLACEMENT_3D',
-    'CARTESIAN_POINT', 'DIRECTION', 'LINE', 'SURFACE_CURVE', 'SEAM_CURVE', 'PCURVE',
+    'CARTESIAN_POINT', 'DIRECTION', 'LINE', 'VECTOR', 'SURFACE_CURVE', 'SEAM_CURVE', 'PCURVE',
     'CYLINDRICAL_SURFACE', 'CIRCLE', 'GEOMETRIC_SET', 'GEOMETRIC_CURVE_SET',
     'CARTESIAN_TRANSFORMATION_OPERATOR_2D', 'CARTESIAN_TRANSFORMATION_OPERATOR_3D',
     'B_SPLINE_CURVE_WITH_KNOTS', 'B_SPLINE_SURFACE_WITH_KNOTS', 'UNCERTAINTY_MEASURE_WITH_UNIT'
@@ -89,6 +89,32 @@ function DirectionRecord (vector)
 {
     const values = vector.toArray ().map (v => v.toExponential (16).toUpperCase ());
     return `DIRECTION('',(${values.join (',')}))`;
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  用拓扑端点重建偏离边界的直线，避免内核投影端点后破坏相邻平面的闭环。
+//Params: [IN] edge 引用直线的边
+//        [IN] get 按引用读取实体
+//        [IN] add 向内存副本追加几何记录并返回新编号
+//        [IN] tolerance 文件长度单位下的连接公差
+//Result: 修正后的边记录，端点不完整或直线在公差内时保持原值
+function AlignStraightEdge (edge, get, add, tolerance)
+{
+    const [start, end, ref] = edge.refs;
+    const [origin, vector] = get (ref).refs;
+    const axis = Coordinates (get (get (vector)?.refs[0]));
+    const point = Coordinates (get (origin));
+    const first = get (start)?.refs[0], last = get (end)?.refs[0];
+    const a = Coordinates (get (first)), b = Coordinates (get (last));
+    if (!axis?.lengthSq () || !point || !a || !b || a.distanceTo (b) <= tolerance) return edge.value;
+    axis.normalize ();
+    if (point.clone ().sub (a).cross (axis).length () <= tolerance &&
+        point.sub (b).cross (axis).length () <= tolerance) return edge.value;
+    // 同一条支承直线可以被多条边共用，仅替换当前边的引用，并保留曲线方向标志。
+    const reversed = /\.F\.\s*\)$/i.test (edge.value);
+    const direction = add (DirectionRecord ((reversed ? a.sub (b) : b.sub (a)).normalize ()));
+    const line = add ("LINE(''," + (reversed ? last : first) + ',' + add ("VECTOR(''," + direction + ',1.)') + ')');
+    return edge.value.replace (/#\d+(?=\s*,\s*\.[TF]\.\s*\)$)/i, line);
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -257,7 +283,7 @@ export function PrepareStepGeometry (buffer, params = null)
     const text = new TextDecoder ('latin1').decode (buffer);
     const checkStrips = params && /\bB_SPLINE_SURFACE_WITH_KNOTS\s*\(/i.test (text);
     if (!checkStrips && /\bSHAPE_DEFINITION_REPRESENTATION\s*\(/i.test (text) &&
-        !/\b(?:MECHANICAL_DESIGN_AND_DRAUGHTING_RELATIONSHIP|COMPLEX_TRIANGULATED_FACE|POLY_LOOP|CONICAL_SURFACE|OPEN_SHELL|GEOMETRIC_(?:CURVE_)?SET|CARTESIAN_TRANSFORMATION_OPERATOR_[23]D)\s*\(/i.test (text)) return buffer;
+        !/\b(?:MECHANICAL_DESIGN_AND_DRAUGHTING_RELATIONSHIP|COMPLEX_TRIANGULATED_FACE|POLY_LOOP|CONICAL_SURFACE|OPEN_SHELL|GEOMETRIC_(?:CURVE_)?SET|CARTESIAN_TRANSFORMATION_OPERATOR_[23]D|EDGE_CURVE)\s*\(/i.test (text)) return buffer;
     const records = /'(?:''|[^'])*'|\/\*[\s\S]*?\*\/|#(\d+)\s*=\s*((?:'(?:''|[^'])*'|[^';])*)\s*;/gi;
     const entities = new Map ();
     const placements = [];
@@ -281,9 +307,10 @@ export function PrepareStepGeometry (buffer, params = null)
 
     const get = ref => entities.get (ref);
     const limits = { strip: Infinity, chord: Infinity };
+    let tolerance = 1e-7;
     if (params) {
         const vertices = new Box3 (), poles = new Box3 ();
-        let faceCount = 0, cylinder = null, tolerance = 0;
+        let faceCount = 0, cylinder = null;
         for (const entry of entities.values ()) {
             if (entry.type === 'ADVANCED_FACE') {
                 ++faceCount;
@@ -375,6 +402,8 @@ export function PrepareStepGeometry (buffer, params = null)
             replacement = value.replace (/^\w+/, 'SHAPE_REPRESENTATION_RELATIONSHIP');
         } else if (type === 'COMPLEX_TRIANGULATED_FACE') {
             replacement = ExpandStrips (value);
+        } else if (type === 'EDGE_CURVE' && get (refs[2])?.type === 'LINE') {
+            replacement = AlignStraightEdge (entry, get, add, tolerance);
         } else if (type === 'FACE_SURFACE') {
             replacement = RepairFacet (entry, get, add);
         } else if (type === 'ADVANCED_FACE') {

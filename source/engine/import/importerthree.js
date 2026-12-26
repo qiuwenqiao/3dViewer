@@ -389,7 +389,9 @@ export class ImporterThreeFbx extends ImporterThreeBase
             if (object.isSkinnedMesh) hasSkin = true;
         });
         // 单个骨骼动画的起始姿态可能与文件保存的关节值不同。多动作文件保留默认姿态。
-        if (hasSkin && loadedObject.animations.length === 1) {
+        // 播放器会把首个关键帧向前延伸到零时刻，导致尚未开始的动作扭曲静态关节。
+        if (hasSkin && loadedObject.animations.length === 1 &&
+            loadedObject.animations[0].tracks.some (track => track.times[0] <= 0)) {
             const mixer = new THREE.AnimationMixer (loadedObject);
             mixer.clipAction (loadedObject.animations[0]).play ();
             mixer.update (0);
@@ -587,9 +589,13 @@ export class ImporterThree3mf extends ImporterThreeBase
     //Desc:  直接导入包内部件，避免中间场景拆解错切矩阵或丢弃多层材质。
     //Params: [IN] fileContent 3MF 压缩包
     //        [IN] onFinish 模型填充完成后的回调
-    ImportContent (fileContent, onFinish)
+    async ImportContent (fileContent, onFinish)
     {
-        Load3mf (fileContent, this.model);
+        try {
+            await Load3mf (fileContent, this.model);
+        } catch (error) {
+            this.SetError (error.message);
+        }
         onFinish ();
     }
 }
