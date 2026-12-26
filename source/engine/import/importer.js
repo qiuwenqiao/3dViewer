@@ -183,7 +183,10 @@ export class Importer
             return;
         }
 
-        if (importableFiles.length === 1 || !callbacks.onSelectMainFile) {
+        // 首项装配体与随附零件一起打开时，零件供外部引用解析。
+        const assembly = importableFiles[0].file.extension === 'sldasm' &&
+            importableFiles.slice(1).every(({ file }) => file.extension === 'sldprt');
+        if (assembly || importableFiles.length === 1 || !callbacks.onSelectMainFile) {
             let mainFile = importableFiles[0];
             this.ImportLoadedMainFile (mainFile, settings, callbacks);
         } else {

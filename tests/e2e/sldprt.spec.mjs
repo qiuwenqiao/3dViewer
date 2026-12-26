@@ -296,3 +296,116 @@ for (const [name, lower, upper] of [
     await expect(page.locator('#part_warning')).toHaveText('');
   });
 }
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  构造同配置的两个实例，一个嵌套在子装配中，另一个旋转平移并复用首件。
+//Params: [IN] storage 面网格位于显示列表、独立缓存或外部零件
+//Result: 包含两条绝对位姿记录的装配文件
+function assemblyFile(storage) {
+  const text = value => Buffer.concat([words(0xfffeff + value.length * 0x1000000), Buffer.from(value, 'utf16le')]);
+  const paths = ['sub-1@root/pin-1@sub', 'pin-2@root'];
+  if (storage === 'inline') paths.push('pin-3@root');
+  const entries = paths.map((name, i) => Buffer.concat([
+    text(name), Buffer.from([i ? 1 : 0]),
+    Buffer.from(new Float64Array(i ? [0, 1, 0, -1, 0, 0, 0, 0, 1, 2, 0, 0, 1] : [0, 0, 0.01, 1]).buffer),
+    Buffer.alloc(83), text('Default'), Buffer.alloc(12), text('pin'), text(storage === 'inline' && !i ? 'D:\\old\\pin.SLDPRT' : 'C:\\cad\\pin.SLDPRT'),
+  ]));
+  const data = inflateRawSync(displayPart(Buffer.alloc(0)).subarray(8 + 26 + 'Contents/DisplayLists'.length));
+  const chunks = [];
+  if (storage === 'inline') {
+    // 另存后子装配的显示记录仍使用旧路径，装配树中两个实例指向同一个配置。
+    const tree = `<?xml version="1.0" encoding="UTF-8"?>
+    <swSolidWorks swVersion="17000" xmlns="http://www.solidworks.com/sw2003/schema">
+      <swHeader>
+        <swFile id="3" swDocType="ASSEMBLY" swPath="root.SLDASM"/>
+        <swFile id="6" swDocType="ASSEMBLY" swPath="sub.SLDASM"/>
+        <swFile id="9" swDocType="PART" swPath="pin.SLDPRT"/>
+      </swHeader>
+      <swModelList>
+        <swModel id="8" swName="pin" swConfigurationName="Default" swFileRef="9"/>
+        <swModel id="5" swName="sub" swConfigurationName="Default" swFileRef="6">
+          <swReference id="14" swName="pin" swReferenceNumber="1" swModelRef="8" swTransform="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0.01 1"/>
+        </swModel>
+        <swModel id="2" swName="root" swConfigurationName="Default" swFileRef="3">
+          <swReference id="4" swName="sub" swReferenceNumber="1" swModelRef="5" swTransform="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"/>
+          <swReference id="7" swName="pin" swReferenceNumber="2" swModelRef="8" swTransform="0 1 0 0 -1 0 0 0 0 0 1 0 2 0 0 1"/>
+          <swReference id="10" swName="pin" swReferenceNumber="3" swModelRef="8" swHidden="YES" swTransform="0 1 0 0 -1 0 0 0 0 0 1 0 2 0 0 1"/>
+        </swModel>
+      </swModelList>
+      <swConfigurationList>
+        <swConfiguration id="1" swName="Default" swMostRecentConfiguration="YES" swModelRef="2"/>
+      </swConfigurationList>
+    </swSolidWorks>`;
+    chunks.push(block('swXmlContents/COMPINSTANCETREE', Buffer.from(tree)));
+    // 显示记录夹有空表和只有三个通道的辅助数据，都不占用三角面序号。
+    const next = data.indexOf(Buffer.from([5, 128]), data.indexOf('uoTempFaceTessData_c') + 20);
+    const empty = words(4, 8, 2, 0, 12, 100, 2, 0, 12, 100, 2, 0, 4, 8, 2, 0, 4, 8, 2, 0, 1, 8, 2, 0);
+    entries.splice(1, 0, data.subarray(0, next), empty, words(4, 8, 2, 1, 3, 12, 100, 2, 0, 12, 100, 2, 0), data.subarray(next));
+  } else if (storage === 'separate') {
+    entries.splice(1, 0, Buffer.concat([
+      words(1, 0xffffffff), Buffer.from([52, 128]), words(0xb78c6b, 0, 0, 0xfffeff, 0xfffeff), Buffer.alloc(48),
+    ]));
+    const id = words(12, 34);
+    const directory = Buffer.concat([
+      words(2, 1, 2, 1), text(paths[0]), Buffer.alloc(20), id, text('000-000-001'), words(0, 0),
+      words(2), text(paths[1]), Buffer.alloc(12), id, words(56, 78), text(''), words(0, 0),
+    ]);
+    chunks.push(block('FaceTessellations/Directory', directory),
+      block('FaceTessellations/000-000-001', Buffer.concat([
+        words(0), id, words(3), data.subarray(data.indexOf('uoTempFaceTessData_c') + 20),
+      ])));
+  }
+  return Buffer.concat([words(1, 0x4000000), block('Contents/DisplayLists', Buffer.concat(entries)), ...chunks]);
+}
+
+for (const storage of ['inline', 'separate', 'external']) {
+  test('SLDASM 复用同配置网格并按绝对位姿放置嵌套实例 ' + storage, async ({page}) => {
+    await page.goto('/3d/website/index.html');
+    await page.waitForFunction(() => Boolean(window.modelViewer));
+    const result = await page.evaluate(async ({bytes, part}) => {
+      const importer = new window.PartImporter();
+      if (!importer.CanImportExtension('sldasm')) return 'unsupported';
+      const loaded = await new Promise(resolve => importer.Import('root.sldasm', 'sldasm', new Uint8Array(bytes).buffer, {
+        getDefaultLineMaterialColor: () => new window.OV.Engine.RGBColor(0, 0, 0),
+        getDefaultMaterialColor: () => new window.OV.Engine.RGBColor(200, 200, 200),
+        getFileBuffer: path => part && path === 'pin.SLDPRT' ? new Uint8Array(part).buffer : null,
+        onSuccess: () => resolve(true),
+        onError: () => resolve(false),
+        onComplete: () => {},
+      }));
+      if (!loaded) return importer.GetErrorMessage();
+      const model = importer.GetModel();
+      const vertices = new Set();
+      model.EnumerateVertices(({x, y, z}) => vertices.add([x, y, z].map(Math.round).join(',')));
+      const color = model.GetMaterial(model.GetMesh(0).GetTriangle(2).mat).color;
+      const warning = document.getElementById('part_warning').textContent;
+      return [model.MeshCount(), model.TriangleCount(), [...vertices].sort(), [color.r, color.g, color.b], warning];
+    }, {bytes: [...assemblyFile(storage)], part: storage === 'external' ? [...displayPart(Buffer.alloc(0))] : null});
+    expect(result).toEqual([
+      1, 6, ['0,0,10', '0,1000,10', '1000,0,0', '1000,0,10', '2000,0,0', '2000,1000,0'],
+      storage === 'separate' ? [107, 140, 183] : [48, 80, 128],
+      // 外部样本只有显示列表，保留独立零件解码器对缺失分区的告警。
+      storage === 'external' ? '部分数据无法解析，请核对原图。' : '',
+    ]);
+  });
+}
+
+test('SLDASM 外部零件随主文件打开，缺失时明确拒绝空装配', async ({page}) => {
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => Boolean(window.modelViewer && window.modelViewerTest));
+  const result = await page.evaluate(async ({bytes, part}) => {
+    const file = new File([new Uint8Array(bytes)], 'root.SLDASM');
+    const pin = new File([new Uint8Array(part)], 'pin.SLDPRT');
+    let message = '';
+    try {
+      await window.modelViewer.openFile(file);
+    } catch (error) {
+      message = error.message;
+    }
+    await window.modelViewer.openFile(file, file.name, {extraFiles: [pin]});
+    const {meshCount, meshInstanceCount, triangleCount} = window.modelViewerTest.getModelSummary();
+    return {message, meshCount, meshInstanceCount, triangleCount};
+  }, {bytes: [...assemblyFile('external')], part: [...displayPart(Buffer.alloc(0))]});
+  expect(result.message).toContain('没有可显示的三维网格');
+  expect(result).toMatchObject({meshCount: 1, meshInstanceCount: 2, triangleCount: 6});
+});

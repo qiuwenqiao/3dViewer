@@ -22,6 +22,10 @@
     "tests::merges_adjacent_same_color_ranges"
   ],
   "playwright": [
+    "SLDASM 外部零件随主文件打开，缺失时明确拒绝空装配",
+    "SLDASM 复用同配置网格并按绝对位姿放置嵌套实例 inline",
+    "SLDASM 复用同配置网格并按绝对位姿放置嵌套实例 separate",
+    "SLDASM 复用同配置网格并按绝对位姿放置嵌套实例 external",
     "SLDPRT 不透明面保留原始 sRGB，复用外观与带纹理名称的透明材质分开绑定",
     "SLDPRT 螺纹只作用于带纹理坐标的面，按当前配置的 40 牙每英寸重复",
     "SLDPRT 接受压缩流后的零填充并继续检查 CRC 和尾部数据",

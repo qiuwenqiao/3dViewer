@@ -24,6 +24,14 @@ const FORMAT_RULES = {
     viewerUnitScale: 1000,
     space: 'file',
   },
+  sldasm: {
+    primary: ENGINES.EDRAWINGS,
+    alternate: null,
+    expectedUp: 'Y',
+    // eDrawings 对 SolidWorks 原件按 Parasolid 内部米制返回相机坐标，查看器解码输出毫米
+    viewerUnitScale: 1000,
+    space: 'file',
+  },
   stp: {
     primary: ENGINES.EDRAWINGS,
     alternate: ENGINES.FREECAD,

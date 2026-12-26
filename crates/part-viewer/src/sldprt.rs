@@ -29,7 +29,7 @@ const BLOCK: &[u8] = &[0x14, 0, 6, 0, 8, 0];
 const DISPLAY: &[u8] = b"Contents/DisplayLists";
 const STATES: &[u8] = b"ThirdPtyStore/VisualStates";
 const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
-const FACE: &[u8] = b"uoTempFaceTessData_c";
+pub(super) const FACE: &[u8] = b"uoTempFaceTessData_c";
 const VISUAL: &[u8] = b"moVisualProperties_c";
 const ZLB: &[u8] = &[
     0x23, 0x1d, 0xd5, 0x71, 0xda, 0x81, 0x48, 0xa2, 0xa8, 0x58, 0x98, 0xb2, 0x1b, 0x89, 0xef, 0x99,
@@ -384,11 +384,10 @@ pub(super) fn unpack_display(raw: &[u8]) -> Option<(Vec<u8>, usize)> {
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  将跨段的 OLE 显示列表封装成单个原生块，复用同一套三角带和通道校验。
-//Params: [IN] data 已通过各段 zlib 校验的完整显示列表
-//Result: 仅包含原始显示列表的内存文件，用于提取显示网格。
-pub(super) fn display_block(data: &[u8]) -> Vec<u8> {
-    let compressed = miniz_oxide::deflate::compress_to_vec(data, 1);
+//Desc:  计算原生压缩块的完整性校验值。
+//Params: [IN] data 未压缩内容
+//Result: CRC-32 校验码
+fn crc32(data: &[u8]) -> u32 {
     // 原生块的 CRC-32 覆盖整个未压缩的列表，不能沿用任一 ZLB 段的 Adler-32。
     let mut crc = u32::MAX;
     for &byte in data {
@@ -397,11 +396,20 @@ pub(super) fn display_block(data: &[u8]) -> Vec<u8> {
             crc = (crc >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(crc & 1));
         }
     }
+    !crc
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  将跨段的 OLE 显示列表封装成单个原生块，复用同一套三角带和通道校验。
+//Params: [IN] data 已通过各段 zlib 校验的完整显示列表
+//Result: 仅包含原始显示列表的内存文件，用于提取显示网格。
+pub(super) fn display_block(data: &[u8]) -> Vec<u8> {
+    let compressed = miniz_oxide::deflate::compress_to_vec(data, 1);
     let mut block = vec![1, 0, 0, 0, 0, 0, 0, 4];
     block.extend(BLOCK);
     for field in [
         0x41,
-        !crc,
+        crc32(data),
         compressed.len() as u32,
         data.len() as u32,
         DISPLAY.len() as u32,
@@ -537,6 +545,19 @@ fn thread_pitch(bytes: &[u8], index: usize) -> Option<f32> {
 //Note:  部分版本将预留空间计入压缩长度。只修正完整 DEFLATE 流后的纯零尾部，
 //       保留块结束位置作为后续缓存单元的锚点，原始 CRC 和解压长度仍由 cadmpeg 校验。
 pub(super) fn prepare(bytes: &[u8]) -> (Cow<'_, [u8]>, Display) {
+    prepare_sections(bytes, None)
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  校验并展开原生显示记录，装配体还需要读取独立存储的面网格。
+//Params: [IN] bytes 原文件字节
+//        [OUT] faces 装配体面网格目录及数据流，独立零件不读取
+//Result: 校正后的文件视图和显示列表
+pub(super) fn prepare_sections<'a>(
+    bytes: &'a [u8],
+    mut faces: Option<&mut HashMap<String, Vec<u8>>>,
+) -> (Cow<'a, [u8]>, Display) {
+    let mut remaining = MAX_PAYLOAD;
     let mut input = Cow::Borrowed(bytes);
     let mut display = Display::default();
     let mut states = HashMap::new();
@@ -588,7 +609,8 @@ pub(super) fn prepare(bytes: &[u8]) -> (Cow<'_, [u8]>, Display) {
         let config = path
             .strip_prefix(b"Contents/Config-")
             .and_then(|v| std::str::from_utf8(v).ok()?.parse::<usize>().ok());
-        if path != DISPLAY && path != STATES && config.is_none() && raw.last() != Some(&0) {
+        let cache = faces.is_some() && path.starts_with(b"FaceTessellations/") && size <= remaining;
+        if !cache && path != DISPLAY && path != STATES && config.is_none() && raw.last() != Some(&0) {
             continue;
         }
         let mut decoded = vec![0; size];
@@ -611,7 +633,10 @@ pub(super) fn prepare(bytes: &[u8]) -> (Cow<'_, [u8]>, Display) {
                 corrected.insert(at, (used as u32, (moved - 12) as u32));
             }
         }
-        if path == DISPLAY {
+        if cache && let Some(store) = &mut faces && length(&header[10..]) == Some(crc32(&decoded) as usize) {
+            remaining -= size;
+            store.insert(String::from_utf8(path).unwrap(), decoded);
+        } else if path == DISPLAY {
             display.data = decoded;
         } else if let Some(id) = config {
             configs.push((id, thread_pitch(&decoded, id)));
@@ -650,6 +675,33 @@ fn tag(bytes: &[u8]) -> Option<u16> {
 struct Visual {
     color: Color,
     thread: bool,
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  提取首个面类之前声明的文档外观，作为未指定颜色时的默认值。
+//Params: [IN] bytes 文档显示列表
+//Result: 解析出的默认颜色，未声明外观时为空
+pub(super) fn document_color(bytes: &[u8]) -> Option<Color> {
+    let marker = bytes.windows(FACE.len()).position(|w| w == FACE)?;
+    let at = bytes[..marker].windows(VISUAL.len()).position(|w| w == VISUAL)?;
+    Some(visual(&bytes[at + VISUAL.len()..])?.color)
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  读取组件显示记录末尾的默认状态外观，保留逐面显式材质的优先级。
+//Params: [IN] data 当前组件的外观数据，不含相邻实例
+//Result: 当前组件的默认颜色，未保存此属性时为空
+pub(super) fn component_color(data: &[u8]) -> Option<Color> {
+    data.windows(8).enumerate().rev().find_map(|(i, fields)| {
+        if fields != [1, 0, 0, 0, 255, 255, 255, 255] && fields != [255, 255, 255, 255, 2, 0, 0, 0] {
+            return None;
+        }
+        let tail = &data[i + 8..];
+        if !matches!(tag(tail), Some(0x8001..=0xfffe)) {
+            return None;
+        }
+        Some(visual(&tail[2..])?.color)
+    })
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -819,26 +871,14 @@ fn face_appearance(
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  在已解码网格之间定位面外观，按存档对象序号还原复用的外观。
-//Params: [IN] display 当前显示列表和配置
-//        [IN] meshes 解码器输出的网格
-//        [OUT] threads 带装饰螺纹的显示面及其逐顶点纹理重复次数
-//Result: 以网格标识索引的面颜色。无法确认归属的面沿用原有绑定。
-pub(super) fn face_colors<'a>(
-    display: &Display,
-    meshes: &'a [Tessellation],
-    threads: &mut HashMap<&'a TessellationId, Vec<f32>>,
-) -> HashMap<&'a TessellationId, Color> {
-    let bytes = &display.data;
-    let state = display.state;
-    let mut colors = HashMap::new();
-    let Some(marker) = bytes.windows(FACE.len()).position(|w| w == FACE) else {
-        return colors;
-    };
-    let part = bytes[..marker]
-        .windows(VISUAL.len())
-        .position(|w| w == VISUAL)
-        .and_then(|at| visual(&bytes[at + VISUAL.len()..]));
+//Desc:  按原始面序号与六个通道的数据核对显示网格在文件中的位置。
+//Params: [IN] bytes 显示列表
+//        [IN] marker 第一个面类声明的起点
+//        [IN] meshes 解码后按标识排序的网格
+//Result: 依次返回面表的起止位置和网格，无法一一对应时返回空列表
+pub(super) fn face_spans<'a>(
+    bytes: &[u8], marker: usize, meshes: &'a [Tessellation],
+) -> Vec<(usize, usize, &'a Tessellation)> {
     let mut ordered: Vec<_> = meshes
         .iter()
         .filter_map(|mesh| {
@@ -854,21 +894,46 @@ pub(super) fn face_colors<'a>(
     let mut spans = Vec::new();
     for (index, mesh) in ordered {
         if index != spans.len() {
-            return colors;
+            return Vec::new();
         }
-        let Some(offset) = bytes[cursor..]
-            .windows(12)
-            .position(|w| w == [4, 0, 0, 0, 8, 0, 0, 0, 2, 0, 0, 0])
+        // 辅助通道、空表和三角面使用相同的开头。只有六个通道与解码结果
+        // 完整匹配才占用面序号，否则继续查找该面的实际位置。
+        let Some((start, size)) = bytes[cursor..].windows(12).enumerate()
+            .filter(|(_, w)| *w == [4, 0, 0, 0, 8, 0, 0, 0, 2, 0, 0, 0])
+            .find_map(|(offset, _)| {
+                let start = cursor + offset;
+                Some((start, table_size(&bytes[start..], mesh)?))
+            })
         else {
-            return colors;
-        };
-        let start = cursor + offset;
-        let Some(size) = table_size(&bytes[start..], mesh) else {
-            return colors;
+            return Vec::new();
         };
         cursor = start + size;
         spans.push((start, cursor, mesh));
     }
+    spans
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  在已解码网格之间定位面外观，按存档对象序号还原复用的外观。
+//Params: [IN] display 当前显示列表和配置
+//        [IN] meshes 解码器输出的网格
+//        [IN] use_part 独立零件允许继承文档外观，装配体使用各自组件的颜色
+//        [OUT] threads 带装饰螺纹的显示面及其逐顶点纹理重复次数
+//Result: 以网格标识索引的面颜色。无法确认归属的面沿用原有绑定。
+pub(super) fn face_colors<'a>(
+    display: &Display,
+    meshes: &'a [Tessellation],
+    use_part: bool,
+    threads: &mut HashMap<&'a TessellationId, Vec<f32>>,
+) -> HashMap<&'a TessellationId, Color> {
+    let bytes = &display.data;
+    let state = display.state;
+    let mut colors = HashMap::new();
+    let Some(marker) = bytes.windows(FACE.len()).position(|w| w == FACE) else {
+        return colors;
+    };
+    let part = if use_part { document_color(bytes) } else { None };
+    let spans = face_spans(bytes, marker, meshes);
     let Some(&(first, _, _)) = spans.first() else {
         return colors;
     };
@@ -947,7 +1012,7 @@ pub(super) fn face_colors<'a>(
             }
             next += 1;
             match appearance(&meta[p..], &mut next, &mut objects) {
-                Appearance::Explicit(c) => Some(c),
+                Appearance::Explicit(c) => Some(c.color),
                 Appearance::Inherit => part,
                 Appearance::Unknown => None,
             }
@@ -956,7 +1021,7 @@ pub(super) fn face_colors<'a>(
         };
         if let Some(c) = color {
             for id in &inherited {
-                colors.insert(*id, c.color);
+                colors.insert(*id, c);
             }
         }
         inherited.clear();

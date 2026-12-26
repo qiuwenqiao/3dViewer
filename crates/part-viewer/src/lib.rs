@@ -22,6 +22,7 @@ use cadmpeg_ir::{CadIr, Codec, DecodeFailure, DecodeResult};
 use cadmpeg_tessellate::{Options, Tessellator};
 use wasm_bindgen::prelude::*;
 
+mod sldasm;
 mod sldprt;
 
 #[wasm_bindgen(getter_with_clone)]
@@ -293,10 +294,27 @@ fn read_part(codec: &dyn Codec, bytes: &[u8]) -> Result<DecodeResult, DecodeFail
 //Result: 没有可用的显示三角形时返回空网格。
 fn display_mesh(ir: &CadIr, display: &sldprt::Display) -> PartMesh {
     let mut result = PartMesh::default();
+    display_groups(ir, display, &[], &[], std::slice::from_mut(&mut result));
+    result
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  在原显示列表中统一解析面外观，再按组件归属输出独立的局部网格。
+//Params: [IN] ir 解码后的模型
+//        [IN] display 与网格配套的显示数据
+//        [IN] groups 各面所属的网格下标，独立零件传空切片
+//        [IN] colors 各组件的默认外观，独立零件传空切片
+//        [OUT] results 按组件排列的网格
+fn display_groups(
+    ir: &CadIr, display: &sldprt::Display, groups: &[usize],
+    colors: &[Option<Color>], results: &mut [PartMesh],
+) {
     let palette = ColorPalette::from_ir(ir);
     let mut threads = HashMap::new();
-    let face_colors = sldprt::face_colors(display, &ir.model.tessellations, &mut threads);
-    for mesh in &ir.model.tessellations {
+    let face_colors = sldprt::face_colors(display, &ir.model.tessellations, colors.is_empty(), &mut threads);
+    for (i, mesh) in ir.model.tessellations.iter().enumerate() {
+        let group = groups.get(i).copied().unwrap_or(0);
+        let result = &mut results[group];
         if mesh.state.is_some() || mesh.triangle_count() == 0 {
             continue;
         }
@@ -312,6 +330,7 @@ fn display_mesh(ir: &CadIr, display: &sldprt::Display) -> PartMesh {
         }
 
         let fallback_color = face_colors.get(&mesh.id).copied()
+            .or_else(|| colors.get(group).copied().flatten())
             .or_else(|| palette.resolve_mesh(mesh));
         if let Some(mesh_colors) = mesh.colors() {
             for (tri_idx, triangle) in mesh.triangles().into_iter().enumerate() {
@@ -325,7 +344,7 @@ fn display_mesh(ir: &CadIr, display: &sldprt::Display) -> PartMesh {
                     }
                 }
                 .or(fallback_color);
-                push_color_range(&mut result, global_tri, global_tri, color);
+                push_color_range(result, global_tri, global_tri, color);
             }
         } else if !mesh.triangle_groups().is_empty() {
             let triangles = mesh.triangles();
@@ -344,7 +363,7 @@ fn display_mesh(ir: &CadIr, display: &sldprt::Display) -> PartMesh {
                         .and_then(|sid| palette.group_colors.get(&(&mesh.id, sid)).copied())
                         .or_else(|| group.face.as_ref().and_then(|f| palette.resolve_face(f)))
                         .or(fallback_color);
-                    push_color_range(&mut result, group_start, group_end - 1, group_color);
+                    push_color_range(result, group_start, group_end - 1, group_color);
                 }
             }
         } else {
@@ -353,7 +372,7 @@ fn display_mesh(ir: &CadIr, display: &sldprt::Display) -> PartMesh {
             }
             let tri_end = (result.indices.len() / 3) as u32;
             if tri_end > tri_start {
-                push_color_range(&mut result, tri_start, tri_end - 1, fallback_color);
+                push_color_range(result, tri_start, tri_end - 1, fallback_color);
             }
         }
         if let Some(turns) = threads.remove(&mesh.id) {
@@ -363,7 +382,6 @@ fn display_mesh(ir: &CadIr, display: &sldprt::Display) -> PartMesh {
             result.thread_v.extend(turns);
         }
     }
-    result
 }
 
 //////////////////////////////////////////////////////////////////////////

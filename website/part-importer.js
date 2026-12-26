@@ -2,15 +2,15 @@
 //Desc:  为 Online3DViewer 注册 Inventor 和 SolidWorks 零件导入器。
 
 {
-    const workerUrl = new URL('part-worker.js?v=3', document.currentScript.src);
+    const workerUrl = new URL('part-worker.js?v=4', document.currentScript.src);
 
     class PartImporter extends OV.Engine.ImporterOcct {
         //////////////////////////////////////////////////////////////////////////
-        //Desc:  仅接管独立零件，装配体还需要解析外部引用与实例变换。
+        //Desc:  接管独立零件和 SolidWorks 装配体。
         //Params: [IN] extension 查看器提供的小写扩展名
         //Result: 可以导入该格式时返回 true。
         CanImportExtension (extension) {
-            return extension === 'ipt' || extension === 'sldprt';
+            return extension === 'ipt' || extension === 'sldprt' || extension === 'sldasm';
         }
 
         //////////////////////////////////////////////////////////////////////////
@@ -25,43 +25,23 @@
                     onFinish();
                 };
                 this.worker.onmessage = ({data}) => {
+                    if (data.request) {
+                        this.worker.postMessage({content: this.callbacks.getFileBuffer?.(data.request) || null});
+                        return;
+                    }
                     if (data.error) {
                         this.SetError(data.error);
                         onFinish();
                         return;
                     }
 
-                    // 复用 OCCT 导入器的三角形、法线和分面颜色映射，无需把模型中转成 STEP 或 STL。
-                    const attributes = {position: {array: data.positions}};
-                    if (data.normals.length) {
-                        attributes.normal = {array: data.normals};
-                    }
-                    const brepFaces = [];
-                    const ranges = data.colorRanges || [];
-                    const colors = data.colorValues || [];
-                    for (let i = 0, c = 0; i + 1 < ranges.length && c + 3 < colors.length; i += 2, c += 4) {
-                        brepFaces.push({
-                            first: ranges[i],
-                            last: ranges[i + 1],
-                            solid: data.solid,
-                            color: [colors[c], colors[c + 1], colors[c + 2], colors[c + 3]]
-                        });
-                    }
-                    const mesh = {
-                        name: this.name,
-                        attributes,
-                        index: {array: data.indices},
-                        threadRanges: data.threadRanges,
-                        threadV: data.threadV,
-                        brep_faces: brepFaces
-                    };
                     const warning = document.getElementById('part_warning');
                     warning.textContent = data.warning;
                     warning.hidden = !data.warning;
                     this.ImportResultJson({
                         success: true,
-                        root: {meshes: [0], children: []},
-                        meshes: [mesh]
+                        root: data.instances ? {instances: data.instances} : {meshes: [0], children: []},
+                        meshes: (data.meshes || [data]).map(part => this.GetPartMesh(part))
                     }, onFinish);
                 };
                 this.worker.postMessage({extension: this.extension, content});
@@ -69,6 +49,58 @@
                 console.error(error);
                 this.SetError('无法启动零件解析器。');
                 onFinish();
+            }
+        }
+
+        //////////////////////////////////////////////////////////////////////////
+        //Desc:  转换工作线程传回的局部网格和材质区间。
+        //Params: [IN] data 单个零件的网格数据
+        //Result: OCCT 导入器使用的网格
+        GetPartMesh (data) {
+            // 复用 OCCT 导入器的三角形、法线和分面颜色映射，无需把模型中转成 STEP 或 STL。
+            const attributes = {position: {array: data.positions}};
+            if (data.normals.length) {
+                attributes.normal = {array: data.normals};
+            }
+            const brepFaces = [];
+            const ranges = data.colorRanges || [];
+            const colors = data.colorValues || [];
+            for (let i = 0, c = 0; i + 1 < ranges.length && c + 3 < colors.length; i += 2, c += 4) {
+                brepFaces.push({
+                    first: ranges[i],
+                    last: ranges[i + 1],
+                    solid: data.solid,
+                    color: [colors[c], colors[c + 1], colors[c + 2], colors[c + 3]]
+                });
+            }
+            return {
+                name: this.name,
+                attributes,
+                index: {array: data.indices},
+                threadRanges: data.threadRanges,
+                threadV: data.threadV,
+                brep_faces: brepFaces
+            };
+        }
+
+        //////////////////////////////////////////////////////////////////////////
+        //Desc:  装配实例共享局部网格，各自的节点持有绝对变换。
+        //Params: [IN] result 解码结果
+        //        [IN] node 当前节点
+        //        [IN/OUT] parent 模型的父节点
+        //        [IN/OUT] materials 面材质缓存
+        ImportNode (result, node, parent, materials) {
+            if (!node.instances) {
+                super.ImportNode(result, node, parent, materials);
+                return;
+            }
+            const indices = result.meshes.map(mesh => this.model.AddMesh(this.ImportMesh(mesh, materials)));
+            for (const {name, matrix, index} of node.instances) {
+                const child = new OV.Engine.Node();
+                child.SetName(name);
+                child.SetTransformation(new OV.Engine.Transformation(new OV.Engine.Matrix(Array.from(matrix))));
+                child.AddMeshIndex(indices[index]);
+                parent.AddChildNode(child);
             }
         }
 
@@ -122,7 +154,7 @@
             const [r, g, b, opacity = 1] = source.color;
             const alpha = Math.max(0, Math.min(255, Math.round(opacity * 255)));
             // SolidWorks 的 COLORREF 已经是 sRGB。Inventor 不透明面沿用原线性颜色转换。
-            if (this.extension !== 'sldprt' && alpha === 255) {
+            if (this.extension === 'ipt' && alpha === 255) {
                 return super.GetMaterialIndex(source, colorToMaterial);
             }
             const rgb = OV.Engine.RGBColorFromFloatComponents(r, g, b);
