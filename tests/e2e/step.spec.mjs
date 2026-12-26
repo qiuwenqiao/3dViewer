@@ -92,7 +92,7 @@ test('STEP 实体及覆盖面的中间色和暗色保持原文件的 sRGB 值', 
 //Desc:  从浏览器实际使用的 OCCT 网格读取表面积及各三角面的材质。
 //Params: [IN] page 测试页面
 //        [IN] text STEP 原件内容
-//Result: 网格表面积（平方毫米）、三角面材质及各边中点到 Z 轴的最小距离（毫米）
+//Result: 表面积（平方毫米）、三角面材质、包围盒（毫米）、绘制顺序和边中点到 Z 轴的最小距离（毫米）
 async function inspectStep(page, text) {
   await page.goto('/3d/website/index.html');
   await page.waitForFunction(() => Boolean(window.modelViewer));
@@ -109,14 +109,21 @@ async function inspectStep(page, text) {
       }));
       const model = importer.GetModel();
       const faces = [];
+      const bounds = [];
       let radius = Infinity;
       for (let i = 0; i < model.MeshCount(); ++i) {
         const mesh = model.GetMesh(i);
         const materials = [];
+        const max = [-Infinity, -Infinity, -Infinity];
         for (let j = 0; j < mesh.TriangleCount(); ++j) {
           const triangle = mesh.GetTriangle(j);
           const mat = model.GetMaterial(triangle.mat);
           const points = [triangle.v0, triangle.v1, triangle.v2].map(index => mesh.GetVertex(index));
+          for (const point of points) {
+            max[0] = Math.max(max[0], point.x);
+            max[1] = Math.max(max[1], point.y);
+            max[2] = Math.max(max[2], point.z);
+          }
           for (let k = 0; k < 3; ++k) {
             const a = points[k], b = points[(k + 1) % 3];
             radius = Math.min(radius, Math.hypot(a.x + b.x, a.y + b.y) / 2);
@@ -124,8 +131,9 @@ async function inspectStep(page, text) {
           materials.push([mat.color.r, mat.color.g, mat.color.b, mat.opacity]);
         }
         faces.push(materials);
+        bounds.push({max, order: mesh.renderOrder});
       }
-      return {area: engine.CalculateSurfaceArea(model), faces, radius};
+      return {area: engine.CalculateSurfaceArea(model), faces, radius, bounds};
     } finally {
       importer.Clear();
     }
@@ -227,4 +235,83 @@ test('OCCT 拆分交错排列的壳后，面色仍跟随原来的三角面', asy
   expect(faces).toHaveLength(2);
   expect(faces[0][1]).toEqual([5, 204, 255, 1]);
   expect(faces[1][1]).toEqual([255, 153, 0, 1]);
+});
+
+test('STEP 没有产品定义时仍能从独立曲面表示提取几何', async ({page}) => {
+  const text = tetrahedron.replace(/#[1-8]=[^;]+;/g, '')
+    .replace(/#9=[^;]+;\s*#10=[^;]+;/, `#9=MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',(#10),#11);
+#10=SHELL_BASED_SURFACE_MODEL('',(#15));`).replace('CLOSED_SHELL', 'OPEN_SHELL');
+  const {area} = await inspectStep(page, text);
+  expect(area).toBeCloseTo(150 + 50 * Math.sqrt(3), 3);
+});
+
+test('STEP 制图关系连接的实体表示可从产品入口加载', async ({page}) => {
+  const text = tetrahedron.replace('#8=SHAPE_DEFINITION_REPRESENTATION(#7,#9);', `#8=SHAPE_DEFINITION_REPRESENTATION(#7,#70);
+#70=SHAPE_REPRESENTATION('',(#54),#11);
+#71=MECHANICAL_DESIGN_AND_DRAUGHTING_RELATIONSHIP('','',#70,#9);`);
+  expect((await inspectStep(page, text)).faces[0]).toHaveLength(4);
+});
+
+test('STEP 映射零件的多边形共用错误支承平面时保留每个实例的位置和外形', async ({page}) => {
+  const text = tetrahedron.replace(/#5[123],\.T\./g, '#50,.T.')
+    .replace("('',(#10),#11)", "('',(#10,#54),#11)")
+    .replace('ENDSEC;\nEND-ISO', `#70=PRODUCT('A','A','',(#2));
+#71=PRODUCT_DEFINITION_FORMATION('','',#70);
+#72=PRODUCT_DEFINITION('design','',#71,#5);
+#73=PRODUCT_DEFINITION_SHAPE('','',#72);
+#74=SHAPE_DEFINITION_REPRESENTATION(#73,#75);
+#75=SHAPE_REPRESENTATION('',(#76,#77),#11);
+#76=MAPPED_ITEM('',#78,#54);
+#77=MAPPED_ITEM('',#78,#79);
+#78=REPRESENTATION_MAP(#54,#9);
+#79=AXIS2_PLACEMENT_3D('',#17,#58,#62);
+#80=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#72,#6,$);
+#81=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','','',#72,#6,$);
+ENDSEC;
+END-ISO`);
+  const {bounds, area} = await inspectStep(page, text);
+  expect(bounds.map(b => b.max)).toEqual([[10, 10, 10], [20, 10, 10]]);
+  expect(area).toBeCloseTo(300 + 100 * Math.sqrt(3), 3);
+});
+
+const strips = tetrahedron.replace('AUTOMOTIVE_DESIGN', 'AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF')
+  .replace(/#9=[^;]+;\s*#10=[^;]+;/, `#9=SHAPE_REPRESENTATION('',(#54),#11);
+#70=TESSELLATED_SHAPE_REPRESENTATION('',(#10),#11);
+#71=SHAPE_REPRESENTATION_RELATIONSHIP('','',#70,#9);
+#10=TESSELLATED_SOLID('',(#20),$);
+#72=COORDINATES_LIST('',7,((0.,0.,0.),(0.,1.,0.),(1.,0.,0.),(1.,1.,0.),(2.,0.,0.),(2.,1.,0.),(3.,0.,0.)));`)
+  .replace(/#15=[^;]+;/, '')
+  .replace(/#20=[\s\S]+?#32=/, `#20=COMPLEX_TRIANGULATED_FACE('',#72,7,((0.,0.,-1.)),#50,(1,2,3,4,5,6,7),((1,2,3,4),(3,4,5,6,7)),());
+#32=`);
+
+test('AP242 后续三角带比首条更长时保留末端三角形', async ({page}) => {
+  const {faces, area} = await inspectStep(page, strips);
+  expect(faces[0]).toHaveLength(5);
+  expect(area).toBeCloseTo(2.5, 5);
+});
+
+test('AP242 三角网格面的指定颜色优先于实体底色', async ({page}) => {
+  const {faces} = await inspectStep(page, strips);
+  expect(faces[0][0]).toEqual([5, 204, 255, 1]);
+});
+
+test('STEP 圆锥面接缝与参考轴反向时，三角网格覆盖凸台顶边', async ({page}) => {
+  const {bounds} = await inspectStep(page, readFileSync(new URL('../fixtures/cone-seam.step', import.meta.url), 'utf8'));
+  expect(bounds[0].max[1]).toBeCloseTo(13.19537, 4);
+});
+
+test('STEP 不透明共面实例按装配顺序绘制，后装入的实体覆盖前者', async ({page}) => {
+  const text = assembly.replace("('',(#54,#76),#11)", "('',(#54,#76,#82),#11)")
+    .replace('ENDSEC;\nEND-ISO', `#82=AXIS2_PLACEMENT_3D('',#17,#58,#62);
+#83=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#84,#86);
+#84=(REPRESENTATION_RELATIONSHIP('','',#9,#75)REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#85)SHAPE_REPRESENTATION_RELATIONSHIP());
+#85=ITEM_DEFINED_TRANSFORMATION('','',#54,#82);
+#86=PRODUCT_DEFINITION_SHAPE('','',#87);
+#87=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','T','',#72,#6,$);
+ENDSEC;
+END-ISO`);
+  const {bounds} = await inspectStep(page, text);
+  expect(bounds).toHaveLength(2);
+  expect(bounds[0].max).toEqual(bounds[1].max);
+  expect(bounds[0].order).toBeLessThan(bounds[1].order);
 });

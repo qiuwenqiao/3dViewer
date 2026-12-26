@@ -7,6 +7,7 @@ const StyleEntityTypes = new Set ([
     'PRODUCT_DEFINITION_FORMATION_WITH_SPECIFIED_SOURCE', 'SHAPE_DEFINITION_REPRESENTATION',
     'SHAPE_REPRESENTATION', 'SHAPE_REPRESENTATION_RELATIONSHIP', 'ADVANCED_BREP_SHAPE_REPRESENTATION',
     'FACETED_BREP_SHAPE_REPRESENTATION', 'MANIFOLD_SOLID_BREP', 'FACETED_BREP', 'CLOSED_SHELL',
+    'TESSELLATED_SHAPE_REPRESENTATION', 'TESSELLATED_SOLID',
     'NEXT_ASSEMBLY_USAGE_OCCURRENCE', 'BREP_WITH_VOIDS', 'ORIENTED_CLOSED_SHELL',
     'STYLED_ITEM', 'OVER_RIDING_STYLED_ITEM', 'PRESENTATION_STYLE_ASSIGNMENT', 'SURFACE_STYLE_USAGE', 'SURFACE_SIDE_STYLE',
     'SURFACE_STYLE_FILL_AREA', 'FILL_AREA_STYLE', 'FILL_AREA_STYLE_COLOUR', 'COLOUR_RGB',
@@ -91,6 +92,39 @@ async function ReadPartMeshes (text, readParts)
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  按 OCCT 合并装配的顺序展开子件和装配自身的实体。
+//Params: [IN] id 当前产品定义编号
+//        [IN] children 各装配的有序使用关系
+//        [IN] productShells 产品自身的实体和面序
+//        [IN] limit 节点实际网格数
+//Result: 按网格顺序排列的实体，循环引用或数量超限时返回空数组
+function CollectShells (id, children, productShells, limit)
+{
+    const group = [];
+    const active = new Set ();
+    const stack = [{ id, next: 0 }];
+    while (stack.length) {
+        const current = stack.at (-1);
+        const parts = children.get (current.id);
+        if (parts && current.next < parts.length) {
+            active.add (current.id);
+            const child = parts[current.next++];
+            if (active.has (child)) return [];
+            stack.push ({ id: child, next: 0 });
+        } else {
+            // 混合产品可同时拥有子件和自己的体，后者在所有子件之后。
+            for (const shell of productShells.get (current.id) || []) {
+                if (group.length === limit) return [];
+                group.push (shell);
+            }
+            active.delete (current.id);
+            stack.pop ();
+        }
+    }
+    return group;
+}
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  根据产品定义和零件网格补全装配实例丢失的面样式及 STEP 透明度。
 //Params: [IN] buffer 原始 STEP 文件字节
 //        [IN/OUT] result OCCT 已完成定位的装配与实体网格，保留已有的实例颜色
@@ -99,7 +133,7 @@ async function ReadPartMeshes (text, readParts)
 export async function RestoreStepStyles (buffer, result, readParts)
 {
     const text = new TextDecoder ().decode (buffer);
-    if (!/SURFACE_STYLE_TRANSPARENT|NEXT_ASSEMBLY_USAGE_OCCURRENCE|OVER_RIDING_STYLED_ITEM/i.test (text)) return;
+    if (!/SURFACE_STYLE_TRANSPARENT|NEXT_ASSEMBLY_USAGE_OCCURRENCE|OVER_RIDING_STYLED_ITEM|TESSELLATED_SOLID/i.test (text)) return;
     const entities = ReadStyleEntities (text);
     const styles = new Map ();
     const representations = new Map ();
@@ -115,7 +149,12 @@ export async function RestoreStepStyles (buffer, result, readParts)
             const target = entity.refs.at (override ? -2 : -1);
             if (style && (override || !styles.has (target))) styles.set (target, style);
         } else if (entity.type === 'SHAPE_REPRESENTATION_RELATIONSHIP') {
-            representations.set (first, second);
+            // AP242 的离散表示可以在关系的第一端，另一端才是产品的形状入口。
+            if (entities.get (first)?.type === 'TESSELLATED_SHAPE_REPRESENTATION') {
+                representations.set (second, first);
+            } else {
+                representations.set (first, second);
+            }
         } else if (entity.type === 'NEXT_ASSEMBLY_USAGE_OCCURRENCE') {
             if (!children.has (first)) children.set (first, []);
             children.get (first).push (second);
@@ -142,6 +181,11 @@ export async function RestoreStepStyles (buffer, result, readParts)
         const shells = [];
         for (const solidId of shape.refs) {
             const solid = entities.get (solidId);
+            if (solid?.type === 'TESSELLATED_SOLID') {
+                const faces = solid.args.match (/\(\s*(#[\d#,\s]+)\)/)?.[1].match (/#\d+/g);
+                if (faces) shells.push ({ solidId, faces, tessellated: true });
+                continue;
+            }
             if (!['MANIFOLD_SOLID_BREP', 'FACETED_BREP', 'BREP_WITH_VOIDS'].includes (solid?.type)) continue;
             // OCCT 在外壳之后依次列出各内腔的面。遗漏内壳会让整组的面索引错位。
             const faces = solid.refs.flatMap (ref => {
@@ -162,15 +206,23 @@ export async function RestoreStepStyles (buffer, result, readParts)
     // 多实体产品按形状表示中的引用顺序展开，逐个核实面数后再使用对应样式。
     const nodes = [{ node: result.root }];
     while (nodes.length > 0) {
-        const { node, parentRef } = nodes.pop ();
+        const { node, parentRef, tessellated } = nodes.pop ();
         const ids = byName.get (node.name);
         const id = ids?.length === 1 ? ids[0] : parentRef;
         const parts = children.get (id) || [];
+        const solids = productShells.get (id)?.filter (shell => shell.tessellated) || [];
+        const solidCount = node.children.filter (child => child.name === 'SOLID').length;
+        let nextSolid = 0;
         for (const [i, child] of node.children.entries ()) {
-            nodes.push ({ node: child, parentRef: parts.length === node.children.length ? parts[i] : undefined });
+            // 同一产品附带辅助壳时，OCCT 会把离散实体另列为 SOLID 子节点。
+            nodes.push ({
+                node: child,
+                parentRef: parts.length === node.children.length ? parts[i] : undefined,
+                tessellated: child.name === 'SOLID' && solids.length === solidCount ? solids[nextSolid++] : undefined
+            });
         }
         if (!node.meshes.length) continue;
-        const group = productShells.get (id) || parts.flatMap (part => productShells.get (part) || []);
+        const group = tessellated ? [tessellated] : CollectShells (id, children, productShells, node.meshes.length);
         const matches = group.length === node.meshes.length && group.every ((shell, i) =>
             shell.faces.length === result.meshes[node.meshes[i]].brep_faces.length
         );
@@ -191,7 +243,7 @@ export async function RestoreStepStyles (buffer, result, readParts)
                 list => list?.length === 1 && list[0].faces.length === mesh.brep_faces.length
             );
             const shell = candidates.length === 1 ? candidates[0][0] : (matches ? group[i] : null);
-            const solid = shell || (group.length === 1 ? group[0] : null);
+            const solid = shell || (group.length === 1 && !parts.length ? group[0] : null);
             if (!solid) continue;
             const style = styles.get (solid.solidId);
             if (style) {

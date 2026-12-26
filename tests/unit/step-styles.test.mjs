@@ -54,3 +54,18 @@ test('同名子件合并到父节点后仍按装配引用和内外壳面序恢�
   assert.deepEqual(meshes[1].brep_faces[5].color, [1, 0, 0]);
   assert.equal(meshes[1].brep_faces[0].color, null);
 });
+
+test('混合装配先展开下级零件再匹配自身实体，匿名网格也保留面色与底色', async () => {
+  const nested = new TextDecoder().decode(source)
+    .replace("#3,#23", "#13,#23")
+    .replace("#31=STYLED_ITEM('',(#34),#100)", "#31=STYLED_ITEM('',(#34),#17)");
+  const meshes = [8, 4].map(length => ({
+    name: '',
+    brep_faces: Array.from({length}, () => ({color: null})),
+  }));
+  await RestoreStepStyles(new TextEncoder().encode(nested),
+    {root: {name: 'A', meshes: [0, 1], children: []}, meshes},
+    async () => ({success: true, root: {name: '', children: [], meshes: []}}));
+  assert.deepEqual(meshes[0].brep_faces[5].color, [1, 0, 0]);
+  assert.deepEqual(meshes[1].color, [1, 0, 0]);
+});

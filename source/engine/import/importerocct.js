@@ -7,6 +7,7 @@ import { ConvertThreeGeometryToMesh } from '../threejs/threeutils.js';
 import { ImporterBase } from './importerbase.js';
 import { ApplyIgesLevels, ReadIges } from './iges.js';
 import { ImportIgesCurves } from './igescurves.js';
+import { PrepareStepGeometry } from './stepgeometry.js';
 import { RefineStepSurfaces } from './stepmesh.js';
 import { RestoreStepStyles } from './stepstyles.js';
 import { ColorToMaterialConverter, CreateOcctWorker } from './importerutils.js';
@@ -58,6 +59,11 @@ export class ImporterOcct extends ImporterBase
                         worker.addEventListener ('message', event => resolve (event.data), { once: true });
                         worker.postMessage ({ format, buffer, params });
                     }));
+                    // 装配件端面可能与安装面等深。按实例次序覆盖，避免材质创建顺序决定遮挡。
+                    // 透明面仍需由渲染器按相机距离排序。
+                    for (const [index, mesh] of ev.data.meshes.entries ()) {
+                        if (mesh.alpha == null && !mesh.brep_faces.some (face => face.alpha != null)) mesh.renderOrder = index;
+                    }
                 }
                 this.ImportResultJson (ev.data, onFinish, iges);
             }, { once: true });
@@ -92,7 +98,7 @@ export class ImporterOcct extends ImporterBase
             let fileBuffer = new Uint8Array (fileContent);
             let iges = null;
             if (format === 'step') {
-                fileBuffer = RefineStepSurfaces (fileBuffer);
+                fileBuffer = PrepareStepGeometry (RefineStepSurfaces (fileBuffer));
             } else if (format === 'iges') {
                 iges = ReadIges (fileBuffer);
                 fileBuffer = iges.input;
