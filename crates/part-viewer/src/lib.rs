@@ -22,6 +22,8 @@ use cadmpeg_ir::{CadIr, Codec, DecodeFailure, DecodeResult};
 use cadmpeg_tessellate::{Options, Tessellator};
 use wasm_bindgen::prelude::*;
 
+mod sldprt;
+
 #[wasm_bindgen(getter_with_clone)]
 #[derive(Default)]
 pub struct PartMesh {
@@ -32,6 +34,12 @@ pub struct PartMesh {
     pub color_ranges: Vec<u32>,
     /// 与 color_ranges 一一对应的 RGBA 浮点颜色 [r, g, b, a, ...]，分量范围 0.0..=1.0。
     pub color_values: Vec<f32>,
+    /// 每个装饰螺纹面的三角形起止（右开）、首顶点及其在 thread_v 中的偏移。
+    pub thread_ranges: Vec<u32>,
+    /// 螺纹面逐顶点的轴向距离，以螺距为单位。
+    pub thread_v: Vec<f32>,
+    /// 仅在 SolidWorks 零件的所有体均为封闭实体时启用透明材质背面剔除。
+    pub solid: bool,
     pub warning: String,
 }
 
@@ -281,10 +289,13 @@ fn read_part(codec: &dyn Codec, bytes: &[u8]) -> Result<DecodeResult, DecodeFail
 //////////////////////////////////////////////////////////////////////////
 //Desc:  合并当前配置保存的显示网格，保留每个面的独立顶点和对应的面/体颜色区间。
 //Params: [IN] ir 解析得到的零件模型
+//        [IN] display SolidWorks 原生显示列表和配置，无显示列表时为空
 //Result: 没有可用的显示三角形时返回空网格。
-fn display_mesh(ir: &CadIr) -> PartMesh {
+fn display_mesh(ir: &CadIr, display: &sldprt::Display) -> PartMesh {
     let mut result = PartMesh::default();
     let palette = ColorPalette::from_ir(ir);
+    let mut threads = HashMap::new();
+    let face_colors = sldprt::face_colors(display, &ir.model.tessellations, &mut threads);
     for mesh in &ir.model.tessellations {
         if mesh.state.is_some() || mesh.triangle_count() == 0 {
             continue;
@@ -300,7 +311,8 @@ fn display_mesh(ir: &CadIr) -> PartMesh {
             result.normals.extend([n.x as f32, n.y as f32, n.z as f32]);
         }
 
-        let fallback_color = palette.resolve_mesh(mesh);
+        let fallback_color = face_colors.get(&mesh.id).copied()
+            .or_else(|| palette.resolve_mesh(mesh));
         if let Some(mesh_colors) = mesh.colors() {
             for (tri_idx, triangle) in mesh.triangles().into_iter().enumerate() {
                 let global_tri = tri_start + tri_idx as u32;
@@ -343,6 +355,12 @@ fn display_mesh(ir: &CadIr) -> PartMesh {
             if tri_end > tri_start {
                 push_color_range(&mut result, tri_start, tri_end - 1, fallback_color);
             }
+        }
+        if let Some(turns) = threads.remove(&mesh.id) {
+            result.thread_ranges.extend([
+                tri_start, (result.indices.len() / 3) as u32, base, result.thread_v.len() as u32,
+            ]);
+            result.thread_v.extend(turns);
         }
     }
     result
@@ -551,9 +569,15 @@ fn scan_visual_payload_alphas(
     }
 }
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  收集零件透明度，并在读取 OLE 流时保留分段显示列表。
+//Params: [IN] bytes 原文件
+//        [OUT] segmented 跨多个 ZLB 段的完整显示列表
+//Result: 返回按名称及颜色索引的透明度表，分段损坏时返回错误。
 fn extract_sldprt_alphas(
     bytes: &[u8],
-) -> (HashMap<(String, [u8; 3]), u8>, HashMap<[u8; 3], u8>) {
+    segmented: &mut Vec<u8>,
+) -> Result<(HashMap<(String, [u8; 3]), u8>, HashMap<[u8; 3], u8>), String> {
     const NATIVE_MARKER: [u8; 6] = [0x14, 0x00, 0x06, 0x00, 0x08, 0x00];
     const OLE_MAGIC: [u8; 8] = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
     const ZLB_MAGIC: [u8; 16] = [
@@ -580,9 +604,18 @@ fn extract_sldprt_alphas(
                     continue;
                 };
                 let raw = view.window();
+                if stream.path().ends_with("/DisplayLists__ZLB") && raw.starts_with(&ZLB_MAGIC) {
+                    let (display, count) = sldprt::unpack_display(raw)
+                        .ok_or("零件显示列表压缩段不完整。")?;
+                    scan_visual_payload_alphas(&display, &mut by_name_rgb, &mut by_rgb);
+                    if count > 1 {
+                        *segmented = display;
+                    }
+                    continue;
+                }
                 if raw.len() > 24
                     && raw.starts_with(&ZLB_MAGIC)
-                    && let Ok(dec) = miniz_oxide::inflate::decompress_to_vec_zlib(&raw[24..])
+                    && let Ok(dec) = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&raw[24..], 64 * 1024 * 1024)
                 {
                     scan_visual_payload_alphas(&dec, &mut by_name_rgb, &mut by_rgb);
                 } else {
@@ -606,7 +639,7 @@ fn extract_sldprt_alphas(
                     && let Some(start) = (i + 26).checked_add(pre_sz)
                     && let Some(end) = start.checked_add(comp_sz)
                     && end <= bytes.len()
-                    && let Ok(dec) = miniz_oxide::inflate::decompress_to_vec(&bytes[start..end])
+                    && let Ok(dec) = miniz_oxide::inflate::decompress_to_vec_with_limit(&bytes[start..end], uncomp_sz)
                 {
                     scan_visual_payload_alphas(&dec, &mut by_name_rgb, &mut by_rgb);
                 }
@@ -614,13 +647,19 @@ fn extract_sldprt_alphas(
             i += 1;
         }
     }
-    (by_name_rgb, by_rgb)
+    Ok((by_name_rgb, by_rgb))
 }
 
-fn apply_sldprt_visual_transparency(ir: &mut CadIr, bytes: &[u8]) {
-    let (by_name_rgb, by_rgb) = extract_sldprt_alphas(bytes);
+//////////////////////////////////////////////////////////////////////////
+//Desc:  为没有独立显示面外观的网格补充透明度。
+//Params: [IN/OUT] ir 已解析的零件
+//        [IN] bytes 原始零件内容
+//Result: 返回需要重新解析的跨段显示列表，分段损坏时返回错误。
+fn apply_sldprt_visual_transparency(ir: &mut CadIr, bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut segmented = Vec::new();
+    let (by_name_rgb, by_rgb) = extract_sldprt_alphas(bytes, &mut segmented)?;
     if by_rgb.values().all(|&a| a == 255) {
-        return;
+        return Ok(segmented);
     }
     for appearance in &mut ir.model.appearances {
         let Some(c) = appearance.base_color else {
@@ -664,6 +703,7 @@ fn apply_sldprt_visual_transparency(ir: &mut CadIr, bytes: &[u8]) {
             }
         }
     }
+    Ok(segmented)
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -678,23 +718,46 @@ pub fn decode(extension: &str, bytes: &[u8]) -> Result<PartMesh, String> {
         "sldprt" => &SldprtCodec,
         _ => return Err("不支持的零件格式".into()),
     };
-    let part = read_part(codec, bytes).map_err(|e| format!("零件解析失败，{e}"))?;
+    let (input, mut display) = if extension == "sldprt" && !bytes.starts_with(&[0xd0, 0xcf]) {
+        sldprt::prepare(bytes)
+    } else {
+        (std::borrow::Cow::Borrowed(bytes), sldprt::Display::default())
+    };
+    let part = read_part(codec, &input).map_err(|e| format!("零件解析失败，{e}"))?;
     let (mut ir, report, _) = part.into_parts();
     if extension == "sldprt" {
-        apply_sldprt_visual_transparency(&mut ir, bytes);
+        let segmented = apply_sldprt_visual_transparency(&mut ir, bytes)?;
+        if !segmented.is_empty() {
+            // OLE 读取器只交付首段中的完整面，必须以整条流重新建表，不能追加分段网格。
+            let (full, _, _) = read_part(codec, &sldprt::display_block(&segmented))
+                .map_err(|e| format!("零件显示列表解析失败，{e}"))?.into_parts();
+            ir.model.tessellations = full.model.tessellations;
+            display.data = segmented;
+        }
     }
-    let mut result = display_mesh(&ir);
+    let mut result = display_mesh(&ir, &display);
+    let has_display = !display.data.is_empty() && !result.indices.is_empty();
     if result.indices.is_empty() {
+        if extension == "sldprt" {
+            sldprt::restore_boundaries(&mut ir);
+        }
         normalize_spheres(&mut ir);
         result = mesh_faces(&ir);
     }
     if result.indices.is_empty() {
         return Err("文件中没有可显示的三维零件。".into());
     }
+    result.solid = extension == "sldprt" && !ir.geometry.bodies.is_empty()
+        && ir.geometry.bodies.iter().all(|body| body.kind == cadmpeg_ir::topology::BodyKind::Solid);
     if report
         .losses
         .iter()
-        .any(|loss| loss.severity >= Severity::Error)
+        .any(|loss| {
+            // 图形体没有转成 B-rep 不影响已从原生显示列表读取的图形。
+            loss.severity >= Severity::Error && !(has_display
+                && loss.code.namespace() == "sldprt"
+                && loss.code.local_code() == "geometry.mesh-body-not-transferred")
+        })
     {
         result.warning.push_str("部分数据无法解析，请核对原图。");
     }

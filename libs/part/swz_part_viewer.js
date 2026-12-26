@@ -63,6 +63,34 @@ export class PartMesh {
         return v1;
     }
     /**
+     * 仅在 SolidWorks 零件的所有体均为封闭实体时启用透明材质背面剔除。
+     * @returns {boolean}
+     */
+    get solid() {
+        const ret = wasm.__wbg_get_partmesh_solid(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
+     * 每个装饰螺纹面的三角形起止（右开）、首顶点及其在 thread_v 中的偏移。
+     * @returns {Uint32Array}
+     */
+    get thread_ranges() {
+        const ret = wasm.__wbg_get_partmesh_thread_ranges(this.__wbg_ptr);
+        var v1 = getArrayU32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
+    }
+    /**
+     * 螺纹面逐顶点的轴向距离，以螺距为单位。
+     * @returns {Float32Array}
+     */
+    get thread_v() {
+        const ret = wasm.__wbg_get_partmesh_thread_v(this.__wbg_ptr);
+        var v1 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
+    }
+    /**
      * @returns {string}
      */
     get warning() {
@@ -118,6 +146,31 @@ export class PartMesh {
         const ptr0 = passArrayF32ToWasm0(arg0, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
         wasm.__wbg_set_partmesh_positions(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
+     * 仅在 SolidWorks 零件的所有体均为封闭实体时启用透明材质背面剔除。
+     * @param {boolean} arg0
+     */
+    set solid(arg0) {
+        wasm.__wbg_set_partmesh_solid(this.__wbg_ptr, arg0);
+    }
+    /**
+     * 每个装饰螺纹面的三角形起止（右开）、首顶点及其在 thread_v 中的偏移。
+     * @param {Uint32Array} arg0
+     */
+    set thread_ranges(arg0) {
+        const ptr0 = passArray32ToWasm0(arg0, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.__wbg_set_partmesh_thread_ranges(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
+     * 螺纹面逐顶点的轴向距离，以螺距为单位。
+     * @param {Float32Array} arg0
+     */
+    set thread_v(arg0) {
+        const ptr0 = passArrayF32ToWasm0(arg0, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.__wbg_set_partmesh_thread_v(this.__wbg_ptr, ptr0, len0);
     }
     /**
      * @param {string} arg0
