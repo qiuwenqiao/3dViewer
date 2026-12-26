@@ -1,3 +1,5 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  显示模型单位、几何量和材质详情。
 import { RunTaskAsync } from '../engine/core/taskrunner.js';
 import { SubCoord3D } from '../engine/geometry/coord3d.js';
 import { GetBoundingBox, IsTwoManifold } from '../engine/model/modelutils.js';
@@ -12,9 +14,15 @@ import { RGBColorToHexString } from '../engine/model/color.js';
 import { Unit } from '../engine/model/unit.js';
 import { Loc } from '../engine/core/localization.js';
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  获取模型单位的显示名称。
+//Params: [IN] unit 模型长度单位
+//Result: 本地化名称或通用单位符号
 function UnitToString (unit)
 {
     switch (unit) {
+        case Unit.Micron:
+            return 'µm';
         case Unit.Millimeter:
             return Loc ('Millimeter');
         case Unit.Centimeter:

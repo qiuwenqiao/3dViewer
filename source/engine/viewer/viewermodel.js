@@ -255,7 +255,9 @@ export class ViewerMainModel
             let line = new THREE.LineSegments (edges, new THREE.LineBasicMaterial ({
                 color: edgeColor
             }));
-            line.applyMatrix4 (mesh.matrixWorld);
+            line.matrixAutoUpdate = false;
+            line.matrix.copy (mesh.matrixWorld);
+            line.matrixWorldNeedsUpdate = true;
             line.userData = mesh.userData;
             line.__swzEdgeSourceMesh = mesh;
             line.visible = IsObjectVisible (mesh);

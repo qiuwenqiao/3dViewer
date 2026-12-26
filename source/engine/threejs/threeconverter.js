@@ -314,6 +314,10 @@ export class ThreeNodeTree
 		this.AddNode (model.GetRootNode (), threeRootNode);
 	}
 
+	//////////////////////////////////////////////////////////////////////////
+	//Desc:  递归创建渲染节点并记录挂载的网格、相机和光源。
+	//Params: [IN] node 模型节点
+	//        [IN/OUT] threeNode 对应的渲染节点
 	AddNode (node, threeNode)
 	{
 		this.nodeIdToThreeNode.set (node.GetId (), threeNode);
@@ -330,6 +334,13 @@ export class ThreeNodeTree
 			let matrix = node.GetTransformation ().GetMatrix ();
 			let threeMatrix = new THREE.Matrix4 ().fromArray (matrix.Get ());
 			threeNode.applyMatrix4 (threeMatrix);
+			// 错切或奇异矩阵无法通过平移、旋转和缩放还原，禁止逐帧重组覆盖原矩阵。
+			const composed = new THREE.Matrix4 ().compose (threeNode.position, threeNode.quaternion, threeNode.scale);
+			if (threeMatrix.elements.some ((value, i) => !IsEqual (value, composed.elements[i]))) {
+				threeNode.matrixAutoUpdate = false;
+				threeNode.matrix.copy (threeMatrix);
+				threeNode.matrixWorldNeedsUpdate = true;
+			}
 		}
 
 		let lightIndex = node.GetLightIndex ();
@@ -871,6 +882,81 @@ vec3 swzScatterIrr = vec3( 0.0 );
 	});
 }
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  逐层采样 3MF 表面属性，按声明顺序在线性空间混色。
+//Params: [IN/OUT] threeMaterial 接收着色器和额外纹理的渲染材质
+//        [IN] material 含 3MF 属性层的模型材质
+//        [IN] handler 负责纹理解码及加载计数的材质处理器
+function Apply3mfLayers (threeMaterial, material, handler)
+{
+	const hasBase = material.layers3mf[0].base;
+	let declarations = '';
+	let attributes = '';
+	let vertex = '';
+	let fragment = '';
+	const uniforms = {};
+	// 基材先保留，其他层独立累积颜色和覆盖率，最后将结果覆盖在基材上。
+	const layers = hasBase ? material.layers3mf.slice (1) : material.layers3mf;
+	if (hasBase) {
+		const base = ConvertColorToThreeColor (material.color);
+		uniforms.swzBase = {value : new THREE.Vector4 (base.r, base.g, base.b, material.opacity)};
+		declarations += 'uniform vec4 swzBase;\n';
+	}
+	// 每张贴图可使用独立的 UV 和平铺方式，不能在导入阶段直接合并位图。
+	for (const [i, layer] of layers.entries ()) {
+		let sample;
+		const outside = [];
+		if (layer.vertex) {
+			fragment += '#ifdef USE_COLOR_ALPHA\nvec4 swzVertex = vColor;\n#else\nvec4 swzVertex = vec4(vColor.rgb, 1.0);\n#endif\n';
+			sample = 'swzVertex';
+		} else {
+			const channel = layer.channel;
+			const name = 'swzMap' + channel;
+			const uv = 'swzUv' + channel;
+			declarations += `varying vec2 ${uv};\n`;
+			vertex += `${uv} = uv${channel || ''};\n`;
+			if (channel > 0) {
+				// Three.js 仅为内置贴图使用的通道自动声明属性，自定义采样需自行补齐。
+				attributes += `#ifndef USE_UV${channel}\nattribute vec2 uv${channel};\n#endif\n`;
+				uniforms[name] = {value : null};
+				handler.LoadFaceTexture (threeMaterial, layer.map, texture => {
+					threeMaterial.userData[name] = texture;
+					uniforms[name].value = texture;
+				});
+			}
+			sample = `texture2D(${channel ? name : 'map'}, ${uv})`;
+			if (layer.map.clipU) outside.push (`${uv}.x < 0.0 || ${uv}.x > 1.0`);
+			if (layer.map.clipV) outside.push (`${uv}.y < 0.0 || ${uv}.y > 1.0`);
+		}
+		fragment += `vec4 swzLayer${i} = sRGBTransferEOTF(${sample});\n`;
+		// none 在底层与 clamp 相同，叠加层越界时只清除 Alpha，保留边缘色。
+		if ((hasBase || i > 0) && outside.length) fragment += `if (${outside.join (' || ')}) swzLayer${i}.a = 0.0;\n`;
+		if (i === 0) {
+			fragment += 'vec4 swzResult = swzLayer0;\n';
+			if (!hasBase) fragment += 'swzResult.a = 1.0;\n';
+		} else if (layer.method === 'multiply') {
+			fragment += `swzResult *= swzLayer${i};\n`;
+		} else {
+			fragment += `swzResult = mix(swzResult, vec4(swzLayer${i}.rgb, 1.0), swzLayer${i}.a);\n`;
+		}
+	}
+	if (hasBase) {
+		fragment += 'swzResult = mix(sRGBTransferEOTF(swzBase), vec4(swzResult.rgb, 1.0), swzResult.a);\n';
+	}
+	// 与普通漫反射贴图共用查看器的 sRGB 数值输出管线。
+	fragment += 'diffuseColor = sRGBTransferOETF(swzResult);\n';
+	threeMaterial.userData.layers3mf = true;
+	AddOnBeforeCompileHook (threeMaterial, '3mf:' + fragment, shader => {
+		Object.assign (shader.uniforms, uniforms);
+		const samplers = Object.keys (uniforms).filter (key => key.startsWith ('swzMap'))
+			.map (key => 'uniform sampler2D ' + key + ';\n').join ('');
+		shader.vertexShader = attributes + declarations + shader.vertexShader.replace ('#include <uv_vertex>', '#include <uv_vertex>\n' + vertex);
+		shader.fragmentShader = declarations + samplers + shader.fragmentShader
+			.replace ('#include <map_fragment>', fragment)
+			.replace ('#include <color_fragment>', '');
+	});
+}
+
 function ToThreeWrapping (wrapMode)
 {
 	if (wrapMode === 33071) {
@@ -1125,7 +1211,7 @@ export class ThreeMaterialHandler
 			threeMaterial = usePhysicalExt
 				? new THREE.MeshPhysicalMaterial (materialParams)
 				: new THREE.MeshStandardMaterial (materialParams);
-			if (material.vertexColors) {
+			if (material.vertexColors && !material.layers3mf) {
 				ApplyLinearVertexColorShader (threeMaterial);
 			}
 			if (material.type === MaterialType.Physical) {
@@ -1268,6 +1354,9 @@ export class ThreeMaterialHandler
 			}
 		}
 
+		if (material.layers3mf) {
+			Apply3mfLayers (threeMaterial, material, this);
+		}
 		if (!useSpecGlossTextures) {
 			this.LoadFaceTexture (threeMaterial, material.diffuseMap, (threeTexture) => {
 				if (!material.multiplyDiffuseMap) {

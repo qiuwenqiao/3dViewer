@@ -37,6 +37,11 @@ export function createViewerTestProbe(website) {
             depthWrite: mat.depthWrite ?? true,
             side: mat.side ?? THREE.DoubleSide,
           });
+          // 本征色复核仍需合成每个 3MF 属性层，仅去掉光照。
+          if (mat.userData?.layers3mf) {
+            basic.onBeforeCompile = mat.onBeforeCompile;
+            basic.customProgramCacheKey = mat.customProgramCacheKey;
+          }
           if (mat.userData?.linearVertexColors) {
             ApplyLinearVertexColorShader(basic);
           }

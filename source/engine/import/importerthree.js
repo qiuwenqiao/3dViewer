@@ -19,7 +19,7 @@ import { TGALoader } from 'three/examples/jsm/loaders/TGALoader.js';
 import { FBXLoader } from './fbxloader.js';
 import { ColladaLoader } from 'three/examples/jsm/loaders/ColladaLoader.js';
 import { VRMLLoader } from 'three/examples/jsm/loaders/VRMLLoader.js';
-import { ThreeMFLoader } from 'three/examples/jsm/loaders/3MFLoader.js';
+import { Load3mf } from './3mfloader.js';
 import { AMFLoader } from 'three/examples/jsm/loaders/AMFLoader.js';
 
 export class ImporterThreeBase extends ImporterBase
@@ -583,14 +583,14 @@ export class ImporterThree3mf extends ImporterThreeBase
         return Direction.Z;
     }
 
-    CreateLoader (manager)
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  直接导入包内部件，避免中间场景拆解错切矩阵或丢弃多层材质。
+    //Params: [IN] fileContent 3MF 压缩包
+    //        [IN] onFinish 模型填充完成后的回调
+    ImportContent (fileContent, onFinish)
     {
-        return new ThreeMFLoader (manager);
-    }
-
-    GetMainObject (loadedObject)
-    {
-        return loadedObject;
+        Load3mf (fileContent, this.model);
+        onFinish ();
     }
 }
 
