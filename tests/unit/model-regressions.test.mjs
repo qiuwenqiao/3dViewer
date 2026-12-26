@@ -283,7 +283,111 @@ test('OBJ 引用的两份 MTL 各自解析同名贴图，导出 GLB 后仍是两
 
 const plyHeader = 'ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n';
 
+const objTriangle = 'v 0 0 0\nv 1 0 0\nv 0 1 0\n';
+
+test('OBJ 缺少法线表时仍保留有效 UV 并生成面法线', async () => {
+  const mesh = (await read(objTriangle + 'vt 0 0\nvt 1 0\nvt 0 1\nf 1/1/1 2/2/2 3/3/3', 'obj')).GetMesh(0);
+  const face = mesh.GetTriangle(0);
+  assert.equal(mesh.GetTextureUV(face.u1).x, 1);
+  assert.equal(mesh.GetNormal(face.n0).z, 1);
+});
+
+test('OBJ 缺少 UV 表或单个 UV 越界时保留文件指定的法线', async () => {
+  for (const uv of ['', 'vt 0 0\nvt 1 0\n']) {
+    const mesh = (await read(objTriangle + uv + 'vn 0 1 0\nf 1/1/-1 2/2/-1 3/3/-1', 'obj')).GetMesh(0);
+    assert.equal(mesh.TextureUVCount(), 0);
+    assert.equal(mesh.GetNormal(mesh.GetTriangle(0).n2).y, 1);
+  }
+});
+
+test('OBJ 非法索引只舍弃所在图元，重复面角不产生零面积三角形', async () => {
+  const bad = 'f 1 2 12 3\nf 0 2 3\nf 1 -4 3\nl 1 2 7\n';
+  const model = await read(objTriangle + bad + 'f -3 -2 -2 -1\nl 2 3', 'obj');
+  assert.equal(model.TriangleCount(), 1);
+  assert.equal(model.LineCount(), 1);
+  assert.ok(Math.abs(CalculateSurfaceArea(model) - 0.5) < 1e-12);
+  await assert.rejects(read(objTriangle + bad, 'obj'));
+});
+
+test('OBJ 顶点颜色只将非有限分量置零，保留相邻顶点的渐变', async () => {
+  const mesh = (await read('v 0 0 0 nan 0.5 Infinity\nv 1 0 0 0.65 1 0\nv 0 1 0 1 0 0\nf 1 2 3', 'obj')).GetMesh(0);
+  assert.deepEqual(mesh.GetVertexColor(0), new RGBColor(0, 128, 0));
+  assert.deepEqual(mesh.GetVertexColor(1), new RGBColor(166, 255, 0));
+});
+
+test('OBJ 字节顶点色保留暗部和灰阶，MTL 继续使用归一化色值', async () => {
+  const model = await read('newmtl plate\nKd 1 0.5 0\nusemtl plate\nv 0 0 0 1 0 1\nv 1 0 0 188 188 188\nv 0 1 0 300 -1 8\nf 1 2 3', 'obj');
+  const mesh = model.GetMesh(0);
+  assert.deepEqual(mesh.GetVertexColor(0), new RGBColor(1, 0, 1));
+  assert.deepEqual(mesh.GetVertexColor(1), new RGBColor(188, 188, 188));
+  assert.deepEqual(mesh.GetVertexColor(2), new RGBColor(255, 0, 8));
+  assert.deepEqual(model.GetMaterial(0).color, new RGBColor(255, 128, 0));
+});
+
+test('OBJ 曲面四边形保持首条内对角线，凹四边形不填平缺口', async () => {
+  const mesh = (await read('v 0 0 0\nv 0 1 0\nv 1 1 0.5\nv 1 0 0\nf 1 2 3 4', 'obj')).GetMesh(0);
+  for (let i = 0; i < 2; i++) {
+    const t = mesh.GetTriangle(i);
+    const shared = [t.v0, t.v1, t.v2].map(index => mesh.GetVertex(index)).filter(p => p.x === p.y);
+    assert.equal(shared.length, 2);
+    assert.ok(mesh.GetNormal(t.n0).z < 0);
+  }
+  const dart = await read('v 0 0 0\nv 1 10 0\nv 2 0 0\nv 1 1 0\nf 1 2 3 4', 'obj');
+  assert.ok(Math.abs(CalculateSurfaceArea(dart) - 9) < 1e-12);
+});
+
+test('OBJ 自交五角星和交叉九边形覆盖中心并保留全部面角', async () => {
+  const star = await read('v 0 10 0\nv 6 -8 0\nv -9 3 0\nv 9 3 0\nv -6 -8 0\nf 1 2 3 4 5', 'obj');
+  assert.equal(star.TriangleCount(), 3);
+  const ray = new THREE.Raycaster(new THREE.Vector3(0,0,1), new THREE.Vector3(0,0,-1));
+  assert.ok(ray.intersectObject(await convert(star), true).length > 0);
+  const ring = await read('v 199 196 9\nv 44 131 9\nv 109 96 9\nv 12 120 9\nv 16 26 9\nv 148 115 9\nv 195 25 9\nv 58 64 9\nv 61 38 9\nf 1 2 3 4 5 6 7 8 9', 'obj');
+  assert.equal(ring.TriangleCount(), 7);
+  assert.equal(ring.VertexCount(), 9);
+  // 两翼的有向面积相互抵消，轮廓仍有实际覆盖范围。
+  const eight = await read('v 0 0 1\nv 2 2 1\nv 4 0 1\nv 4 2 1\nv 2 0 1\nv 0 2 1\nf 1 2 3 4 5 6', 'obj');
+  assert.equal(eight.TriangleCount(), 4);
+});
+
+test('OBJ 往返桥边连接的孔和孤岛保留空隙，不按自交轮廓补面', async () => {
+  const vertices = [[0,0],[20,0],[20,20],[0,20], [4,4],[4,16],[16,16],[16,4], [8,8],[12,8],[12,12],[8,12]];
+  const obj = vertices.map(([x,y]) => 'v ' + x + ' ' + y + ' 0').join('\n');
+  const model = await read(obj + '\nf 1 2 3 4 1 5 6 7 8 5 9 10 11 12 9 5', 'obj');
+  assert.ok(Math.abs(CalculateSurfaceArea(model) - (400 - 144 + 16)) < 1e-9);
+  const root = await convert(model);
+  const ray = new THREE.Raycaster(new THREE.Vector3(6, 5, 1), new THREE.Vector3(0,0,-1));
+  assert.equal(ray.intersectObject(root, true).length, 0);
+  ray.ray.origin.set(10, 9, 1);
+  assert.ok(ray.intersectObject(root, true).length > 0);
+});
+
+test('OBJ 远原点面和线保留局部精度、世界取景和拾取坐标', async () => {
+  const model = await read('v 123456 0 0\nv 123456.125 0 0\nv 123456 1 0\nv 123456.001 1 0\nf 1 2 3\nl 3 4', 'obj');
+  const root = await convert(model);
+  const bounds = new THREE.Box3().setFromObject(root, true);
+  assert.equal(bounds.min.x, 123456);
+  assert.equal(bounds.max.x, 123456.125);
+  const mesh = root.getObjectByProperty('isMesh', true);
+  const line = root.getObjectByProperty('isLine', true);
+  assert.ok(Math.abs(mesh.geometry.attributes.position.getX(0)) < 1);
+  assert.ok(Math.abs(new THREE.Box3().setFromObject(line, true).max.x - 123456.001) < 1e-8);
+  const ray = new THREE.Raycaster(new THREE.Vector3(123456.05, 0.25, 1), new THREE.Vector3(0,0,-1));
+  assert.deepEqual(ray.intersectObject(mesh)[0].point.toArray(), [123456.05, 0.25, 0]);
+});
+
 for (const ext of ['obj', 'off', 'ply']) {
+  test(ext + ' 直角折叠四边形保留两个相互垂直的三角面', async () => {
+    const vertices = ['0 0 0', '0 -1 0', '-1 -1 -1', '0 -1 -1'];
+    const body = vertices.join('\n') + '\n4 0 1 2 3';
+    const model = await read({
+      obj: vertices.map(row => 'v ' + row).join('\n') + '\nf 1 2 3 4',
+      off: 'OFF\n4 1 0\n' + body,
+      ply: plyHeader.replace('vertex 3', 'vertex 4') + body,
+    }[ext], ext);
+    assert.equal(model.TriangleCount(), 2);
+    assert.ok(Math.abs(CalculateSurfaceArea(model) - 1) < 1e-12);
+  });
+
   test(ext + ' 纯 CR 换行保留注释后的顶点和末行三角面', async () => {
     const body = '0 0 0\r1 0 0\r0 1 0\r3 0 1 2';
     const model = await read({

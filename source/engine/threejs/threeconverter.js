@@ -1690,6 +1690,26 @@ export class ThreeMeshMaterialHandler
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  在转为 Float32 前将远离原点的几何移到局部中心，减少斜视投影时的大数相消。
+//Params: [IN/OUT] vertices 按 xyz 展开的双精度坐标
+//Result: 需加回渲染对象的局部平移量，普通网格为零向量
+function CenterDistantVertices (vertices)
+{
+	const box = new THREE.Box3 ().setFromArray (vertices);
+	const center = box.getCenter (new THREE.Vector3 ());
+	// 距离超过跨度的 1024 倍时，单精度投影已损失约 10 位有效精度。
+	if (center.length () <= 1024 * box.getSize (new THREE.Vector3 ()).length ()) {
+		return center.set (0, 0, 0);
+	}
+	for (let i = 0; i < vertices.length; i += 3) {
+		vertices[i] -= center.x;
+		vertices[i + 1] -= center.y;
+		vertices[i + 2] -= center.z;
+	}
+	return center;
+}
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  建立场景并登记模型独占的材质缓存，以便切换模型时统一回收。
 //Params: [IN] model 源模型
 //        [IN] conversionParams 转换选项
@@ -1703,6 +1723,12 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		return Boolean (mat && mat.transparent && !(mat.alphaTest > 0.0));
 	}
 
+	//////////////////////////////////////////////////////////////////////////
+	//Desc:  按材质子集建立三角网格并映射面角属性。
+	//Params: [IN] meshInstance 源网格实例
+	//        [IN] subsetIndices 子集中的三角形索引
+	//        [IN] materialHandler 材质缓存
+	//Result: 可渲染网格，子集为空时返回 null
 	function BuildThreeTriangleMeshFromSubset (meshInstance, subsetIndices, materialHandler)
 	{
 		if (subsetIndices.length === 0) {
@@ -1925,6 +1951,8 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		}
 		meshMaterialHandler.Finalize (processedTriangleCount);
 
+		// 蒙皮绑定矩阵依赖原始顶点坐标。普通网格的平移由 CPU 合并到模型视图矩阵。
+		const center = isSkinned ? new THREE.Vector3 () : CenterDistantVertices (vertices);
 		threeGeometry.setAttribute ('position', new THREE.Float32BufferAttribute (vertices, 3));
 		if (vertexColors.length !== 0) {
 			threeGeometry.setAttribute ('color', new THREE.Float32BufferAttribute (vertexColors, useColorAlpha ? 4 : 3));
@@ -1962,6 +1990,7 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 			? new THREE.SkinnedMesh (threeGeometry, meshMaterialHandler.meshThreeMaterials)
 			: new THREE.Mesh (threeGeometry, meshMaterialHandler.meshThreeMaterials);
 		threeMesh.name = mesh.GetName ();
+		threeMesh.position.copy (center);
 		if (hasMorphs) {
 			let initialWeights = mesh.GetMorphWeights ();
 			threeMesh.morphTargetInfluences = new Array (srcMorphTargets.length).fill (0.0);
@@ -2093,6 +2122,7 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		}
 		meshMaterialHandler.Finalize (segmentCount);
 
+		const center = CenterDistantVertices (vertices);
 		threeGeometry.setAttribute ('position', new THREE.Float32BufferAttribute (vertices, 3));
 		if (colors.length > 0) {
 			threeGeometry.setAttribute ('color', new THREE.Float32BufferAttribute (colors, mesh.HasVertexColorAlpha () ? 4 : 3));
@@ -2100,6 +2130,7 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 
 		let hasVariants = meshMaterialHandler.meshVariantMaterials.some ((v) => v !== null);
 		let threeLine = new THREE.LineSegments (threeGeometry, meshMaterialHandler.meshThreeMaterials);
+		threeLine.position.copy (center);
 		threeLine.userData = {
 			originalMeshInstance : meshInstance,
 			originalMaterials : meshMaterialHandler.meshOriginalMaterials,
@@ -2144,6 +2175,7 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 					if (mesh.HasVertexColorAlpha ()) colors.push (mesh.GetVertexColorAlpha (ps.colors[j]));
 				}
 			}
+			const center = CenterDistantVertices (vertices);
 			threeGeometry.setAttribute ('position', new THREE.Float32BufferAttribute (vertices, 3));
 			if (colors.length > 0) {
 				threeGeometry.setAttribute ('color', new THREE.Float32BufferAttribute (colors, mesh.HasVertexColorAlpha () ? 4 : 3));
@@ -2152,6 +2184,7 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 
 			let threeMat = materialHandler.GetThreeMaterial (ps.mat, MaterialGeometryType.Point, false);
 			let threePoints = new THREE.Points (threeGeometry, threeMat);
+			threePoints.position.copy (center);
 			threePoints.name = mesh.GetName ();
 			threePoints.userData = {
 				originalMeshInstance : meshInstance,

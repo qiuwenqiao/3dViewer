@@ -12,7 +12,6 @@ import { Mesh } from '../model/mesh.js';
 import { Triangle } from '../model/triangle.js';
 import { ImporterBase } from './importerbase.js';
 import { TriangulatePolygon, NameFromLine, ParametersFromLine, ReadLines, UpdateMaterialTransparency } from './importerutils.js';
-import { Loc } from '../core/localization.js';
 
 class ObjMeshConverter
 {
@@ -79,12 +78,28 @@ class ObjMeshConverter
     }
 }
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  将 OBJ 和 MTL 中的颜色分量限制在有效范围，避免非有限数污染整面插值。
+//Params: [IN] value 原始色值
+//        [IN] maximum 归一化颜色取 1，字节颜色取 255
+//Result: 归一化分量，非有限值按零处理
+function ColorFraction (value, maximum)
+{
+    return Number.isFinite (value) ? Math.max (0, Math.min (1, value / maximum)) : 0;
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  读取 MTL 的归一化颜色。
+//Params: [IN] r 红色分量文本
+//        [IN] g 绿色分量文本
+//        [IN] b 蓝色分量文本
+//Result: 字节范围的材质颜色
 function CreateColor (r, g, b)
 {
     return RGBColorFromFloatComponents (
-        parseFloat (r),
-        parseFloat (g),
-        parseFloat (b)
+        ColorFraction (Number (r), 1),
+        ColorFraction (Number (g), 1),
+        ColorFraction (Number (b), 1)
     );
 }
 
@@ -135,6 +150,10 @@ export class ImporterObj extends ImporterBase
         this.materialNameToIndex = new Map ();
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  读取 OBJ 并按整个文件的顶点色范围统一换算颜色。
+    //Params: [IN] fileContent OBJ 文件缓冲区
+    //        [IN] onFinish 解析完成回调
     ImportContent (fileContent, onFinish)
     {
         let textContent = ArrayBufferToUtf8String (fileContent);
@@ -143,6 +162,22 @@ export class ImporterObj extends ImporterBase
                 this.ProcessLine (line);
             }
         });
+        // 字节色中的 0 和 1 也可能出现在首个面，读完所有顶点后才能确定量程。
+        if (this.globalVertexColors.length > 0) {
+            const byteColors = this.globalVertexColors.some (color =>
+                [color.r, color.g, color.b].some (v => Number.isInteger (v) && v > 1));
+            const maximum = byteColors ? 255 : 1;
+            for (const { mesh } of this.meshNameToConverter.values ()) {
+                for (let i = 0; i < mesh.VertexColorCount (); i++) {
+                    const color = mesh.GetVertexColor (i);
+                    color.Set (
+                        Math.round (255 * ColorFraction (color.r, maximum)),
+                        Math.round (255 * ColorFraction (color.g, maximum)),
+                        Math.round (255 * ColorFraction (color.b, maximum))
+                    );
+                }
+            }
+        }
         onFinish ();
     }
 
@@ -186,6 +221,12 @@ export class ImporterObj extends ImporterBase
         }
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  收集 OBJ 的几何数据和原始顶点色，并按当前分组建立图元。
+    //Params: [IN] keyword OBJ 关键字
+    //        [IN] parameters 命令参数
+    //        [IN] line 包含组名或对象名的原始行
+    //Result: 是否已处理该命令
     ProcessMeshParameter (keyword, parameters, line)
     {
         if (keyword === 'g' || keyword === 'o') {
@@ -205,7 +246,7 @@ export class ImporterObj extends ImporterBase
                 parseFloat (parameters[2])
             ));
             if (parameters.length >= 6) {
-                this.globalVertexColors.push (CreateColor (parameters[3], parameters[4], parameters[5]));
+                this.globalVertexColors.push (new RGBColor (Number (parameters[3]), Number (parameters[4]), Number (parameters[5])));
             }
             return true;
         } else if (keyword === 'vn') {
@@ -232,6 +273,7 @@ export class ImporterObj extends ImporterBase
                 return true;
             }
             this.ProcessLineCommand (parameters);
+            return true;
         } else if (keyword === 'f') {
             if (parameters.length < 3) {
                 return true;
@@ -410,119 +452,104 @@ export class ImporterObj extends ImporterBase
         return false;
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  校验整条折线后再写入网格，避免坏索引留下孤立顶点或截断后续图元。
+    //Params: [IN] parameters 按折线顺序排列的顶点引用
     ProcessLineCommand (parameters)
     {
+        const indices = parameters.map (param => this.GetRelativeIndex (param.split ('/')[0], this.globalVertices.length));
+        if (indices.includes (null)) {
+            return;
+        }
         if (this.currentMeshConverter === null) {
             this.AddNewMesh ('');
         }
-
-        let vertices = [];
-        for (let i = 0; i < parameters.length; i++) {
-            let vertexParams = parameters[i].split ('/');
-            let vertexIndex = this.GetRelativeIndex (parseInt (vertexParams[0], 10), this.globalVertices.length);
-            let meshVertexIndex = this.currentMeshConverter.AddVertex (vertexIndex, this.globalVertices);
-            if (meshVertexIndex === null) {
-                this.SetError (Loc ('Invalid vertex index.'));
-                break;
-            }
-            vertices.push (meshVertexIndex);
-        }
-
-        let line = new Line (vertices);
+        const vertices = indices.map (index => this.currentMeshConverter.AddVertex (index, this.globalVertices));
+        const line = new Line (vertices);
         if (this.currentMaterialIndex !== null) {
             line.mat = this.currentMaterialIndex;
         }
-
         this.currentMeshConverter.AddLine (line);
     }
 
     //////////////////////////////////////////////////////////////////////////
-    //Desc:  三角化 OBJ 面，并同步映射每个面角的顶点、颜色、法线和纹理坐标。
+    //Desc:  解析面角索引，按三角化后的原始面角映射颜色、法线和纹理坐标。
     //Params: [IN] parameters 面指令的索引组
     ProcessFaceCommand (parameters)
     {
-        let vertices = [];
-        let colors = [];
-        let normals = [];
-        let uvs = [];
+        const vertices = [];
+        const normals = [];
+        const uvs = [];
+        for (const parameter of parameters) {
+            const [v, vt, vn] = parameter.split ('/');
+            const index = this.GetRelativeIndex (v, this.globalVertices.length);
+            // 位置无效会改变轮廓，必须在三角化前舍弃整条面指令。
+            if (index === null) {
+                return;
+            }
+            vertices.push (index);
+            if (vt) {
+                uvs.push (this.GetRelativeIndex (vt, this.globalUvs.length));
+            }
+            if (vn) {
+                normals.push (this.GetRelativeIndex (vn, this.globalNormals.length));
+            }
+        }
 
         if (this.currentMeshConverter === null) {
             this.AddNewMesh ('');
         }
-
-        for (let i = 0; i < parameters.length; i++) {
-            let vertexParams = parameters[i].split ('/');
-            vertices.push (this.GetRelativeIndex (parseInt (vertexParams[0], 10), this.globalVertices.length));
-            if (this.globalVertices.length === this.globalVertexColors.length) {
-                colors.push (this.GetRelativeIndex (parseInt (vertexParams[0], 10), this.globalVertices.length));
-            }
-            if (vertexParams.length > 1 && vertexParams[1].length > 0) {
-                uvs.push (this.GetRelativeIndex (parseInt (vertexParams[1], 10), this.globalUvs.length));
-            }
-            if (vertexParams.length > 2 && vertexParams[2].length > 0) {
-                normals.push (this.GetRelativeIndex (parseInt (vertexParams[2], 10), this.globalNormals.length));
-            }
-        }
-
+        // 可选属性按面独立校验。缺少法线时由模型整理阶段根据三角形绕序生成。
+        const hasNormals = normals.length === vertices.length && !normals.includes (null);
+        const hasUvs = uvs.length === vertices.length && !uvs.includes (null);
+        const hasColors = this.globalVertices.length === this.globalVertexColors.length;
         const points = vertices.map (index => this.globalVertices[index]);
+        const converter = this.currentMeshConverter;
         for (const [a, b, c] of TriangulatePolygon (points)) {
-            let v0 = this.currentMeshConverter.AddVertex (vertices[a], this.globalVertices);
-            let v1 = this.currentMeshConverter.AddVertex (vertices[b], this.globalVertices);
-            let v2 = this.currentMeshConverter.AddVertex (vertices[c], this.globalVertices);
-            if (v0 === null || v1 === null || v2 === null) {
-                this.SetError (Loc ('Invalid vertex index.'));
-                break;
+            const triangle = new Triangle (
+                converter.AddVertex (vertices[a], this.globalVertices),
+                converter.AddVertex (vertices[b], this.globalVertices),
+                converter.AddVertex (vertices[c], this.globalVertices)
+            );
+            if (hasColors) {
+                triangle.SetVertexColors (
+                    converter.AddVertexColor (vertices[a], this.globalVertexColors),
+                    converter.AddVertexColor (vertices[b], this.globalVertexColors),
+                    converter.AddVertexColor (vertices[c], this.globalVertexColors)
+                );
             }
-
-            let triangle = new Triangle (v0, v1, v2);
-
-            if (colors.length === vertices.length) {
-                let c0 = this.currentMeshConverter.AddVertexColor (colors[a], this.globalVertexColors);
-                let c1 = this.currentMeshConverter.AddVertexColor (colors[b], this.globalVertexColors);
-                let c2 = this.currentMeshConverter.AddVertexColor (colors[c], this.globalVertexColors);
-                if (c0 === null || c1 === null || c2 === null) {
-                    this.SetError (Loc ('Invalid vertex color index.'));
-                    break;
-                }
-                triangle.SetVertexColors (c0, c1, c2);
+            if (hasNormals) {
+                triangle.SetNormals (
+                    converter.AddNormal (normals[a], this.globalNormals),
+                    converter.AddNormal (normals[b], this.globalNormals),
+                    converter.AddNormal (normals[c], this.globalNormals)
+                );
             }
-
-            if (normals.length === vertices.length) {
-                let n0 = this.currentMeshConverter.AddNormal (normals[a], this.globalNormals);
-                let n1 = this.currentMeshConverter.AddNormal (normals[b], this.globalNormals);
-                let n2 = this.currentMeshConverter.AddNormal (normals[c], this.globalNormals);
-                if (n0 === null || n1 === null || n2 === null) {
-                    this.SetError (Loc ('Invalid normal index.'));
-                    break;
-                }
-                triangle.SetNormals (n0, n1, n2);
+            if (hasUvs) {
+                triangle.SetTextureUVs (
+                    converter.AddUV (uvs[a], this.globalUvs),
+                    converter.AddUV (uvs[b], this.globalUvs),
+                    converter.AddUV (uvs[c], this.globalUvs)
+                );
             }
-
-            if (uvs.length === vertices.length) {
-                let u0 = this.currentMeshConverter.AddUV (uvs[a], this.globalUvs);
-                let u1 = this.currentMeshConverter.AddUV (uvs[b], this.globalUvs);
-                let u2 = this.currentMeshConverter.AddUV (uvs[c], this.globalUvs);
-                if (u0 === null || u1 === null || u2 === null) {
-                    this.SetError (Loc ('Invalid uv index.'));
-                    break;
-                }
-                triangle.SetTextureUVs (u0, u1, u2);
-            }
-
             if (this.currentMaterialIndex !== null) {
                 triangle.mat = this.currentMaterialIndex;
             }
-
-            this.currentMeshConverter.AddTriangle (triangle);
+            converter.AddTriangle (triangle);
         }
     }
 
-    GetRelativeIndex (index, count)
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  以当前属性表为基准解析 OBJ 的正向或负向索引。
+    //Params: [IN] token 面或线中的索引文本
+    //        [IN] count 已读取的对应属性数量
+    //Result: 从零开始的索引，非法、为零或越界时返回 null
+    GetRelativeIndex (token, count)
     {
-        if (index > 0) {
-            return index - 1;
-        } else {
-            return count + index;
+        const index = Number (token);
+        if (!Number.isInteger (index) || index === 0 || index > count || index < -count) {
+            return null;
         }
+        return index > 0 ? index - 1 : count + index;
     }
 }
