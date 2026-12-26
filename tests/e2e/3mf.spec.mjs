@@ -39,8 +39,9 @@ function object(triangles = face + '/>', x = 2, attrs = '') {
 //        [IN] xml 主模型内容
 //        [IN] files 其他部件
 //        [IN] root 根关系目标
-//Result: 面数、坐标、材质与纹理索引
-async function inspect(page, xml, files = {}, root = '3D/main.model') {
+//        [IN] implicit 对隐式体检查第一张面的颜色及射线交点，避免传回整张细分网格
+//Result: 坐标、材质、纹理索引及可选拾取位置
+async function inspect(page, xml, files = {}, root = '3D/main.model', implicit = false) {
   const entries = {
     '_rels/.rels': `<Relationships><Relationship Target="/${root}" Id="r" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>`,
     [root]: xml, ...files
@@ -49,7 +50,7 @@ async function inspect(page, xml, files = {}, root = '3D/main.model') {
     [key, typeof value === 'string' ? strToU8(value) : value])));
   await page.goto('/3d/website/index.html');
   await page.waitForFunction(() => Boolean(window.OV?.Engine));
-  return page.evaluate(async bytes => {
+  return page.evaluate(async ({bytes, implicit}) => {
     const engine = window.OV.Engine;
     const importer = new engine.ImporterThree3mf();
     await new Promise((resolve, reject) => importer.Import('test.3mf', '3mf', new Uint8Array(bytes).buffer, {
@@ -61,9 +62,13 @@ async function inspect(page, xml, files = {}, root = '3D/main.model') {
     const model = importer.GetModel();
     const box = engine.GetBoundingBox(model);
     const faces = [];
+    let lowest;
+    model.EnumerateVertices(p => {
+      if (!lowest || p.y < lowest[1] || (p.y === lowest[1] && (p.x < lowest[0] || (p.x === lowest[0] && p.z < lowest[2])))) lowest = [p.x, p.y, p.z];
+    });
     model.EnumerateMeshInstances(instance => {
       const mesh = instance.mesh;
-      for (let i = 0; i < mesh.TriangleCount(); i++) {
+      for (let i = 0; i < (implicit ? 1 : mesh.TriangleCount()); i++) {
         const tri = mesh.GetTriangle(i);
         const mat = model.GetMaterial(tri.mat);
         faces.push({
@@ -84,8 +89,22 @@ async function inspect(page, xml, files = {}, root = '3D/main.model') {
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       textures = window.modelViewerTest.getViewMetrics().textures;
     }
-    return {faces, encrypted: model.hasEncryptedParts, min: box.min, max: box.max, unit: model.GetUnit(), textures};
-  }, Array.from(data));
+    let hit;
+    if (implicit) {
+      const root = await new Promise(resolve => {
+        engine.ConvertModelToThreeObject(model, new engine.ModelToThreeConversionParams(), new engine.ModelToThreeConversionOutput(),
+          {onTextureLoaded: () => {}, onModelLoaded: resolve});
+      });
+      root.updateMatrixWorld(true);
+      const origin = root.position.clone().set(0.34, 0.27, 3), direction = root.position.clone().set(0, 0, -1);
+      const intersections = [];
+      root.traverse(obj => {
+        if (obj.isMesh) obj.raycast({ray:{origin, direction}, near:0, far:10}, intersections);
+      });
+      hit = intersections.sort((a, b) => a.distance - b.distance)[0]?.point.z;
+    }
+    return {faces, hit, closed: !implicit && engine.IsTwoManifold(model), area: engine.CalculateSurfaceArea(model), lowest, encrypted: model.hasEncryptedParts, min: box.min, max: box.max, unit: model.GetUnit(), textures};
+  }, {bytes: Array.from(data), implicit});
 }
 
 test('根关系选择主模型，组件和构建项跨目录引用的同号零件分别加载', async ({page}) => {
@@ -237,3 +256,122 @@ for (const [operation, min, max] of [['intersection', 1, 2], ['union', 0, 3]]) {
     expect(group.max.x).toBeCloseTo(5 + max);
   });
 }
+
+test('空构建清单和全加密构建项分别说明无法显示的原因', async ({page}) => {
+  await expect(inspect(page, part(object(), ''))).rejects.toThrow(/构建清单为空/);
+  await expect(inspect(page, part('', '<item p:path="/secret.model" objectid="1"/>'), {
+    'secret.model': new Uint8Array([1, 2, 3]),
+    '3D/_rels/main.model.rels': '<Relationships><Relationship Type="http://schemas.openxmlformats.org/package/2006/relationships/encryptedfile" Target="/secret.model"/></Relationships>'
+  })).rejects.toThrow(/加密/);
+});
+
+test('跨部件位移网格按通道、纹理原点及方向生成起伏，并封闭阶跃边界', async ({page}) => {
+  // 只有左下角为蓝色，其他三个像素为红色。整个方形面朝向负 Y。
+  const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFklEQVR4AWP8z8DwnwEImBgZ/jOAAAAlGQMCUyfcdAAAAABJRU5ErkJggg==', 'base64');
+  const body = `<d:displacement2d id="2" path="/a.png" channel="B" filter="nearest" tilestyleu="none" tilestylev="none"/>
+    <d:normvectorgroup id="3"><d:normvector x="0" y="-1" z="0"/></d:normvectorgroup>
+    <d:disp2dgroup id="4" dispid="2" nid="3" height="4">
+    <d:disp2dcoord u="0" v="0" n="0"/><d:disp2dcoord u="1" v="0" n="0"/>
+    <d:disp2dcoord u="1" v="1" n="0"/><d:disp2dcoord u="0" v="1" n="0"/></d:disp2dgroup>
+    <object id="1"><d:displacementmesh><d:vertices>
+    <d:vertex x="0" y="0" z="0"/><d:vertex x="2" y="0" z="0"/>
+    <d:vertex x="2" y="0" z="2"/><d:vertex x="0" y="0" z="2"/>
+    </d:vertices><d:triangles did="4">
+    <d:triangle v1="0" v2="1" v3="2" d1="0" d2="1" d3="2"/>
+    <d:triangle v1="0" v2="2" v3="3" d1="0" d2="2" d3="3"/>
+    </d:triangles></d:displacementmesh></object>`;
+  const main = part('', '<item p:path="/other.model" objectid="1" transform="1 0 0 0 1 0 0 0 1 5 0 0"/>');
+  const files = {'a.png': image, 'other.model': part(body, '').replace('<model ', '<model xmlns:d="http://schemas.3mf.io/3dmanufacturing/displacement/2023/10" ')};
+  const result = await inspect(page, main, files);
+  expect(result.min.y).toBe(-4);
+  expect(result.area).toBeCloseTo(20);
+  expect(result.lowest).toEqual([5, -4, 0]);
+  files['other.model'] = files['other.model'].replace('nearest', 'linear');
+  const linear = await inspect(page, main, files);
+  expect(linear.min.y).toBeCloseTo(-4);
+  expect(linear.area).toBeLessThan(result.area);
+  // 位移对象也能作为布尔树的操作数，内层高度须先于外部平移生效。
+  const closed = files['other.model'].replace('linear', 'nearest')
+    .replace('</d:vertices>', '<d:vertex x="0" y="1" z="0"/><d:vertex x="2" y="1" z="0"/>' +
+      '<d:vertex x="2" y="1" z="2"/><d:vertex x="0" y="1" z="2"/></d:vertices>')
+    .replace('</d:triangles>', [[6,5,4],[7,6,4],[1,0,4],[1,4,5],[2,1,5],[2,5,6],[3,2,6],[3,6,7],[0,3,7],[0,7,4]]
+      .map(([a,b,c]) => '<d:triangle v1="'+a+'" v2="'+b+'" v3="'+c+'"/>').join('') + '</d:triangles>');
+  expect((await inspect(page, main, {...files, 'other.model':closed})).closed).toBe(true);
+  // 四个像素高度均不同，阶梯中间的竖边和四周的侧壁也必须两两配对。
+  const ramp = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAGklEQVR4AWNkYDjwn4HBnoGZgeFBAwPDQwYAJagEROGnSwIAAAAASUVORK5CYII=', 'base64');
+  expect((await inspect(page, main, {'a.png':ramp, 'other.model':closed})).closed).toBe(true);
+  // 公共对角线反向插值，中心恰在舍入分界上时也不能在板内额外生成两堵墙。
+  const shifted = closed.replaceAll('x="0"', 'x="0.000000003"');
+  expect((await inspect(page, main, {'a.png':ramp, 'other.model':shifted})).closed).toBe(true);
+  const union = closed.replace('</resources>',
+    '<object id="5"><booleanshape operation="union" objectid="1"><boolean objectid="1" transform="1 0 0 0 1 0 0 0 1 6 0 0"/></booleanshape></object></resources>');
+  const combined = await inspect(page, main.replace('objectid="1"', 'objectid="5"'), {...files, 'other.model':union});
+  expect(combined.min.y).toBe(-4);
+  expect(combined.max.x).toBe(13);
+  const relief = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAUAAAAECAYAAABGM/VAAAAARUlEQVR4AQXBMQ2AMAAAsLJwI4CLk4PsQgIaEDAVCzKmAgEIQAkauMmS0XZMjRkRKw6BDQk3HlSBERk7LhQ9LwYs+HD6AZyLCmdxLshIAAAAAElFTkSuQmCC', 'base64');
+  // 将起伏板与偏移的立方体求交，多个斜面在一个网格顶点相交时仍需保持闭合。
+  const slab = (id, h, displaced) => {
+    const vertices = [[25,25,h],[25,0,h],[25,25,0],[25,0,0],[0,25,h],[0,25,0],[0,0,h],[0,0,0]]
+      .map(([x,y,z]) => '<vertex x="'+x+'" y="'+y+'" z="'+z+'"/>').join('');
+    const tris = [[4,6,0],[0,6,1],[0,1,2],[5,0,2],[3,6,7],[6,4,7],[1,6,3],[7,4,5],[4,0,5],[2,1,3],[3,5,2],[7,5,3]];
+    const uv = [' d1="3" d2="0" d3="2"', ' d1="2" d2="0" d3="1"'];
+    const faces = tris.map(([a,b,c], i) => '<triangle v1="'+a+'" v2="'+b+'" v3="'+c+'"'+
+      (displaced && i < 2 ? uv[i] : '')+'/>').join('');
+    const mesh = displaced ? 'd:displacementmesh' : 'mesh';
+    return '<object id="'+id+'"><'+mesh+'><vertices>'+vertices+'</vertices><triangles did="4">'+faces+'</triangles></'+mesh+'></object>';
+  };
+  const clipped = closed.replace('nearest', 'linear').replace('y="-1" z="0"', 'y="0" z="1"')
+    .replace(/<object id="1">.*?<\/object>/s, slab(1, 5, true) + slab(6, 25, false) +
+      '<object id="5"><booleanshape operation="intersection" objectid="1"><boolean objectid="6" transform="1 0 0 0 1 0 0 0 1 10 10 0"/></booleanshape></object>');
+  const overlap = await inspect(page, main.replace('objectid="1"', 'objectid="5"'), {'a.png':relief, 'other.model':clipped});
+  expect(overlap.min.x).toBeCloseTo(15);
+  expect(overlap.max.y).toBeCloseTo(25);
+  expect(overlap.closed).toBe(true);
+});
+
+test('隐式函数按位置调用子函数，等值面只取求值域内的球体并保留体颜色', async ({page}) => {
+  const xml = part(`<i:implicitfunction id="3"><i:in><i:vector identifier="pos"/></i:in>
+    <i:length identifier="len"><i:in><i:vectorref identifier="A" ref="inputs.pos"/></i:in><i:out><i:scalar identifier="result"/></i:out></i:length>
+    <i:constant identifier="r" value="1"><i:out><i:scalar identifier="value"/></i:out></i:constant>
+    <i:subtraction identifier="sub"><i:in><i:scalarref identifier="A" ref="len.result"/><i:scalarref identifier="B" ref="r.value"/></i:in>
+    <i:out><i:scalar identifier="result"/></i:out></i:subtraction><i:out><i:scalarref identifier="shape" ref="sub.result"/></i:out></i:implicitfunction>
+    <i:implicitfunction id="4"><i:in><i:vector identifier="pos"/></i:in>
+    <i:constresourceid identifier="id" value="3"><i:out><i:resourceid identifier="value"/></i:out></i:constresourceid>
+    <i:functioncall identifier="call"><i:in><i:resourceref identifier="functionID" ref="id.value"/><i:vectorref identifier="pos" ref="inputs.pos"/></i:in>
+    <i:out><i:scalar identifier="shape"/></i:out></i:functioncall>
+    <i:constvec identifier="red" x="1" y="0" z="0"><i:out><i:vector identifier="vector"/></i:out></i:constvec>
+    <i:out><i:scalarref identifier="shape" ref="call.shape"/><i:vectorref identifier="color" ref="red.vector"/></i:out></i:implicitfunction>
+    <v:volumedata id="5"><v:color functionid="4" channel="color"/></v:volumedata>
+    <object id="2"><mesh><vertices><vertex x="-2" y="-2" z="-2"/><vertex x="2" y="2" z="2"/></vertices></mesh></object>
+    <object id="1"><v:levelset functionid="4" meshid="2" meshbboxonly="true" channel="shape" volumeid="5"/></object>`)
+    .replace('<model ', '<model xmlns:i="http://schemas.3mf.io/3dmanufacturing/implicit/2023/12" xmlns:v="http://schemas.3mf.io/3dmanufacturing/volumetric/2022/01" ');
+  const result = await inspect(page, xml, {}, undefined, true);
+  expect(result.max.x).toBeCloseTo(1, 2);
+  expect(result.min.y).toBeCloseTo(-1, 2);
+  expect(result.area).toBeCloseTo(4 * Math.PI, 1);
+  expect(result.faces[0].colors[0]).toMatchObject({r:255, g:0, b:0});
+  // 求值域可能远大于被包围的实体，检查小球未被粗采样退化为八面体。
+  const wide = xml.replaceAll('="-2"', '="-80"').replaceAll('="2" y="2" z="2"', '="80" y="80" z="80"');
+  expect((await inspect(page, wide, {}, undefined, true)).area).toBeCloseTo(4 * Math.PI, 1);
+  // 早期隐式扩展以 function 命名，先用齐次矩阵缩放，再按分量截取单元坐标。
+  const legacy = xml.replaceAll('i:implicitfunction', 'i:function')
+    .replace('<i:length identifier="len">', `
+    <i:constmat identifier="scale" matrix="2 0 0 0 0 2 0 0 0 0 2 0 0 0 0 1"><i:in><i:scalarref identifier="m00" ref=""/></i:in><i:out><i:matrix identifier="matrix"/></i:out></i:constmat>
+    <i:matvecmultiplication identifier="transform"><i:in><i:matrixref identifier="A" ref="scale.matrix"/><i:vectorref identifier="B" ref="inputs.pos"/></i:in><i:out><i:vector identifier="result"/></i:out></i:matvecmultiplication>
+    <i:constvec identifier="cell" x="6" y="6" z="6"><i:out><i:vector identifier="vector"/></i:out></i:constvec>
+    <i:fmod identifier="repeat"><i:in><i:vectorref identifier="A" ref="transform.result"/><i:vectorref identifier="B" ref="cell.vector"/></i:in><i:out><i:vector identifier="result"/></i:out></i:fmod>
+    <i:length identifier="len">`)
+    .replace('ref="inputs.pos"/></i:in><i:out><i:scalar identifier="result"', 'ref="repeat.result"/></i:in><i:out><i:scalar identifier="result"');
+  const scaled = await inspect(page, legacy, {}, undefined, true);
+  expect(scaled.min.x).toBeCloseTo(-0.5, 3);
+  expect(scaled.max.y).toBeCloseTo(0.5, 3);
+  // 周期小于粗网格的两倍步长时，拾取必须命中最外层曲面，不能返回盒面或内部细胞。
+  const dense = xml.replace('<i:out><i:scalarref identifier="shape" ref="sub.result"/>', `
+    <i:constant identifier="frequency" value="50"><i:out><i:scalar identifier="value"/></i:out></i:constant>
+    <i:multiplication identifier="mul"><i:in><i:scalarref identifier="A" ref="len.result"/><i:scalarref identifier="B" ref="frequency.value"/></i:in><i:out><i:scalar identifier="result"/></i:out></i:multiplication>
+    <i:cos identifier="wave"><i:in><i:scalarref identifier="A" ref="mul.result"/></i:in><i:out><i:scalar identifier="result"/></i:out></i:cos>
+    <i:max identifier="clip"><i:in><i:scalarref identifier="A" ref="wave.result"/><i:scalarref identifier="B" ref="sub.result"/></i:in><i:out><i:scalar identifier="result"/></i:out></i:max>
+    <i:out><i:scalarref identifier="shape" ref="clip.result"/>`);
+  const outerRadius = 15.5 * Math.PI / 50;
+  expect((await inspect(page, dense, {}, undefined, true)).hit).toBeCloseTo(Math.sqrt(outerRadius ** 2 - 0.34 ** 2 - 0.27 ** 2), 4);
+});

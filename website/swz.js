@@ -157,7 +157,7 @@ function attachViewer(website) {
                 const extra = Array.isArray(options?.extraFiles) ? options.extraFiles.filter(Boolean) : [];
                 const fileList = [file, ...extra];
                 return new Promise((resolve, reject) => {
-                    OV.SetWebsiteEventHandler(event => {
+                    OV.SetWebsiteEventHandler((event, label, params) => {
                         if (event === 'model_loaded') {
                             onWebsiteEvent(event);
                             if (website.model.isOcctModel) {
@@ -180,7 +180,7 @@ function attachViewer(website) {
                             }
                             resolve();
                         } else if (['no_importable_file', 'failed_to_load_file', 'import_failed'].includes(event)) {
-                            reject(new Error('三维模型加载失败'));
+                            reject(new Error(params?.error_message || '三维模型加载失败'));
                         }
                     });
                     website.LoadModelFromFileList(fileList);

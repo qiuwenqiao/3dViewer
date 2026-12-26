@@ -896,7 +896,8 @@ var WebIFC = (() => {
                     return { positions: new Float64Array(0), indices: new Uint32Array(0), stats: { triangles: 0, volume: 0, emptyB: true } };
                   }
                   try {
-                    const prev = memo.get(keyOf(a));
+                    const meshOpts = opts.exactTriangles ? { distTol: tol, exactTriangles: true, concur: false, untwist: false } : { distTol: tol };
+                    const prev = memo.get(keyOf(a) + (opts.exactTriangles ? ":tri" : ""));
                     let A, T;
                     if (prev) {
                       A = prev;
@@ -904,10 +905,10 @@ var WebIFC = (() => {
                       stats.reused++;
                     } else {
                       T = PL.table({});
-                      A = FM.fromMesh(T, RP.repair(scaled(a, u), { tol }), { distTol: tol });
+                      A = FM.fromMesh(T, RP.repair(scaled(a, u), { tol }), meshOpts);
                       stats.fresh++;
                     }
-                    const B = FM.fromMesh(T, RP.repair(scaled(b, u), { tol }), { distTol: tol });
+                    const B = FM.fromMesh(T, RP.repair(scaled(b, u), { tol }), meshOpts);
                     const X = BO.boolean(o, A, B);
                     const m2 = TM.toMesh(X, { weld: opts.outWeld || 1e-6 }), v = VM.check(m2);
                     if (v.naked || v.misoriented) throw new Error("geokernel.webifcBool: resultat obert (" + v.naked + " nues, " + v.misoriented + " mal orientades)");
@@ -925,7 +926,7 @@ var WebIFC = (() => {
                     }
                     const out = scaled(m2, 1 / u);
                     out.indices = Uint32Array.from(m2.indices);
-                    memo.set(keyOf(out), X);
+                    memo.set(keyOf(out) + (opts.exactTriangles ? ":tri" : ""), X);
                     if (memo.size > MAX) memo.delete(memo.keys().next().value);
                     return { positions: out.positions, indices: out.indices, stats: { triangles: m2.indices.length / 3, volume: v.volume / (u * u * u), reused: !!prev, degenerateForWebifc: degW } };
                   } catch (e) {
@@ -1221,7 +1222,7 @@ var WebIFC = (() => {
                   const dist = (x) => (x[0] - p0[0]) * n0[0] + (x[1] - p0[1]) * n0[1] + (x[2] - p0[2]) * n0[2];
                   const members = [s];
                   tris[s].g = gi;
-                  for (let q = 0; q < members.length; q++) {
+                  for (let q = 0; !opts.exactTriangles && q < members.length; q++) {
                     const t = tris[members[q]];
                     for (let k = 0; k < 3; k++) {
                       const o = tw[3 * members[q] + k], to = tris[o];
@@ -1246,6 +1247,14 @@ var WebIFC = (() => {
                     }
                     A += t.ar;
                     t.v.forEach((x) => vs.add(x));
+                  }
+                  // 位移面每个网格点可连接多个不同斜率的面。分别拟合法线与中心会使
+                  // 这些面不再共点，须由同一网格上的三个顶点直接构造有向平面。
+                  if (opts.exactTriangles) {
+                    const [p, q, r] = tris[m2[0]].v.map((i) => V[i].map(T.toGrid));
+                    const [x, y, z] = q.map((v, i) => v - p[i]), [u, v, w] = r.map((v, i) => v - p[i]);
+                    const a = y * w - z * v, b = z * u - x * w, d = x * v - y * u;
+                    return T.fromInts(a, b, d, -(a * p[0] + b * p[1] + d * p[2]));
                   }
                   return SNAP.snap(T, n, [c[0] / A, c[1] / A, c[2] / A], [...vs].map((x) => V[x]), { angTol, distTol });
                 });

@@ -164,7 +164,7 @@ export class ViewerMainModel
     GetEdgeGeometry (mesh, edge = null)
     {
         if (!mesh.isSkinnedMesh && !mesh.morphTargetInfluences?.length) {
-            return edge ? edge.geometry : new THREE.EdgesGeometry (mesh.geometry, this.edgeSettings.edgeThreshold);
+            return edge ? edge.geometry : new THREE.EdgesGeometry (mesh.userData.implicitSurface?.sampled ?? mesh.geometry, this.edgeSettings.edgeThreshold);
         }
 
         // EdgesGeometry 仅读取基础坐标，先求出真正显示的顶点，再按变形后的面夹角筛选边线。
@@ -279,7 +279,10 @@ export class ViewerMainModel
         let boundingBox = new THREE.Box3 ();
         this.EnumerateMeshesAndLines ((mesh) => {
             if (IsObjectVisible (mesh, includeAnimated) && needToProcess (mesh.userData)) {
-                boundingBox.union (new THREE.Box3 ().setFromObject (mesh, true));
+                // 隐式体的光栅化范围向外多留了一格，尺寸及相机取景以采样曲面为准。
+                const surface = mesh.userData.implicitSurface;
+                boundingBox.union (surface ? surface.sampled.boundingBox.clone ().applyMatrix4 (mesh.matrixWorld) :
+                    new THREE.Box3 ().setFromObject (mesh, true));
                 hasMesh = true;
             }
         });

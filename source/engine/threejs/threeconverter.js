@@ -1,5 +1,6 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  将模型层级、材质、网格及动画转换为 Three.js 对象。
+import { RenderImplicitSurface } from './threelevelset.js';
 import { RunTasksBatch } from '../core/taskrunner.js';
 import { IsEqual } from '../geometry/geometry.js';
 import { CreateObjectUrl, CreateObjectUrlWithMimeType } from '../io/bufferutils.js';
@@ -2132,6 +2133,7 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 			hasTangents : subsetHasTangents
 		};
 
+		if (mesh.implicitSurface) RenderImplicitSurface (threeMesh, mesh.implicitSurface);
 		return threeMesh;
 	}
 

@@ -11,6 +11,8 @@ import { Mesh } from '../model/mesh.js';
 import { Node } from '../model/node.js';
 import { Triangle } from '../model/triangle.js';
 import { Unit } from '../model/unit.js';
+import { LevelSetMesh } from './3mfimplicit.js';
+import { DisplaceMesh } from './3mfdisplacement.js';
 import { LoadExternalLibrary } from './importerutils.js';
 
 //////////////////////////////////////////////////////////////////////////
@@ -199,7 +201,7 @@ function ApplyProperties (part, mesh, triangle, pid, indices, model)
 //        [IN] geometry 网格 XML
 //        [IN/OUT] model 接收网格和材质的模型
 //Result: 尚未加入场景的网格，无三角面时返回 null
-function ReadMesh (part, object, geometry, model)
+async function ReadMesh (part, object, geometry, model)
 {
     const mesh = new Mesh ();
     mesh.SetName (object.getAttribute ('name') ?? '');
@@ -220,6 +222,8 @@ function ReadMesh (part, object, geometry, model)
         }
         mesh.AddTriangle (triangle);
     }
+    // 布尔操作数与构建项共用此入口，先在对象坐标中完成位移再应用各自的变换。
+    if (geometry.localName === 'displacementmesh' && mesh.TriangleCount ()) await DisplaceMesh (part, geometry, mesh);
     return mesh.TriangleCount () ? mesh : null;
 }
 
@@ -230,19 +234,20 @@ function ReadMesh (part, object, geometry, model)
 //        [IN/OUT] model 接收操作数的显示属性
 //        [IN/OUT] active 当前递归链上的组件和布尔表达式，防止循环引用
 //Result: 只含运算结果的网格，空交集返回 null
-function BooleanMesh (part, shape, model, active)
+async function BooleanMesh (part, shape, model, active)
 {
     if (active.has (shape)) throw new Error ('3MF 布尔对象循环引用');
     active.add (shape);
     const operation = shape.getAttribute ('operation');
     let result = null;
+    let displaced = false;
     for (const ref of [shape, ...Children (shape, 'boolean')]) {
         const object = part.resources.get (ref.getAttribute ('objectid'));
-        const geometry = object && Children (object, 'mesh')[0];
+        const geometry = object && (Children (object, 'mesh')[0] ?? Children (object, 'displacementmesh')[0]);
         const nested = object && Children (object, 'booleanshape')[0];
         // 内层结果位于所引用对象自身的坐标系，外层变换只对完成运算的结果施加一次。
-        const mesh = nested ? BooleanMesh (part, nested, model, active) :
-            geometry && ReadMesh (part, object, geometry, model);
+        const mesh = nested ? await BooleanMesh (part, nested, model, active) :
+            geometry && await ReadMesh (part, object, geometry, model);
         if (!mesh && !nested) throw new Error ('3MF 布尔操作数缺少网格');
         const transform = ref.hasAttribute ('transform') ? ReadTransform (ref.getAttribute ('transform')) : new Transformation ();
         const reversed = transform.GetMatrix ().Determinant () < 0;
@@ -255,14 +260,19 @@ function BooleanMesh (part, shape, model, active)
             const {v0, v1, v2} = mesh.GetTriangle (i);
             indices.push (v0, reversed ? v2 : v1, reversed ? v1 : v2);
         }
+        displaced ||= geometry?.localName === 'displacementmesh' || Boolean (mesh?.hasDisplacement);
         const operand = {positions, indices};
         if (!result || (!result.indices.length && operation === 'union')) result = operand;
-        else if (result.indices.length && indices.length) result = globalThis.geokernel.webifcBool (operation, result, operand);
-        else if (operation === 'intersection') result = {positions : [], indices : []};
+        else if (result.indices.length && indices.length) {
+            // 位移细分后相邻斜面不能近似合并。修复容差与布尔内核的顶点焊接精度一致。
+            const options = displaced ? {exactTriangles : true, tol : 1e-9} : undefined;
+            result = globalThis.geokernel.webifcBool (operation, result, operand, options);
+        } else if (operation === 'intersection') result = {positions : [], indices : []};
     }
     active.delete (shape);
     if (!result.indices.length) return null;
     const mesh = new Mesh ();
+    mesh.hasDisplacement = displaced;
     const {positions, indices} = result;
     for (let i = 0; i < positions.length; i += 3) {
         mesh.AddVertex (new Coord3D (positions[i], positions[i + 1], positions[i + 2]));
@@ -375,7 +385,7 @@ export async function Load3mf (content, model)
 
         const properties = ReadProperties (resources, ReadTexture);
         const encrypted = new Set (relations.filter (rel => rel.type === 'encryptedfile' && rel.target).map (rel => rel.target));
-        const part = {path, root, resources, properties, encrypted, reference : Reference, meshes : new Map (), materials : new Map ()};
+        const part = {path, root, resources, properties, encrypted, readTexture : ReadTexture, reference : Reference, meshes : new Map (), materials : new Map ()};
         parts.set (path, part);
         return part;
     }
@@ -405,20 +415,22 @@ export async function Load3mf (content, model)
         node.SetName (object.getAttribute ('name') ?? '');
         if (ref.hasAttribute ('transform')) node.SetTransformation (ReadTransform (ref.getAttribute ('transform')));
         parent.AddChildNode (node);
-        const geometry = Children (object, 'mesh')[0];
+        const geometry = Children (object, 'mesh')[0] ?? Children (object, 'displacementmesh')[0];
         const shape = Children (object, 'booleanshape')[0];
-        if (geometry || shape) {
+        const levelset = Children (object, 'levelset')[0];
+        if (geometry || shape || levelset) {
             if (!part.meshes.has (id)) {
                 // 同一棵布尔树的操作数共用内核，普通网格无需加载。
-                if (!geometry) await LoadExternalLibrary ('webifc');
-                let mesh = geometry ? ReadMesh (part, object, geometry, model) : BooleanMesh (part, shape, model, active);
+                if (shape) await LoadExternalLibrary ('webifc');
+                let mesh = levelset ? LevelSetMesh (part, object, levelset) :
+                    geometry ? await ReadMesh (part, object, geometry, model) : await BooleanMesh (part, shape, model, active);
                 // 梁格可由作者另附三角网格用于预览，引用的是同部件的对象编号。
                 const display = geometry && Children (geometry, 'beamlattice')[0]?.getAttribute ('representationmesh');
                 if (!mesh && display) {
                     const resource = part.resources.get (display);
                     const surface = resource && Children (resource, 'mesh')[0];
                     if (!surface) throw new Error ('3MF 梁格显示网格无效：' + display);
-                    mesh = ReadMesh (part, resource, surface, model);
+                    mesh = await ReadMesh (part, resource, surface, model);
                 }
                 part.meshes.set (id, mesh ? model.AddMesh (mesh) : null);
             }
@@ -441,7 +453,10 @@ export async function Load3mf (content, model)
     model.SetUnit (units[main.root.getAttribute ('unit') ?? 'millimeter'] ?? Unit.Unknown);
     const build = Children (main.root, 'build')[0];
     if (!build) throw new Error ('3MF 缺少构建清单');
-    for (const item of Children (build, 'item')) await AddInstance (main, item, model.GetRootNode ());
+    const items = Children (build, 'item');
+    if (!items.length) throw new Error ('3MF 构建清单为空，没有指定要显示的对象。');
+    for (const item of items) await AddInstance (main, item, model.GetRootNode ());
+    if (model.hasEncryptedParts && !model.MeshCount ()) throw new Error ('3MF 模型部件已加密，没有可直接预览的几何数据。');
 
     // 部分旧导出器把所有显示色的保留字节写成零。仅整模都不可见时恢复不透明度。
     const materials = Array.from ({length : model.MaterialCount ()}, (_, i) => model.GetMaterial (i));
