@@ -11,7 +11,7 @@ import { PhongMaterial, TextureMap } from '../model/material.js';
 import { Mesh } from '../model/mesh.js';
 import { Triangle } from '../model/triangle.js';
 import { ImporterBase } from './importerbase.js';
-import { NameFromLine, ParametersFromLine, ReadLines, UpdateMaterialTransparency } from './importerutils.js';
+import { TriangulatePolygon, NameFromLine, ParametersFromLine, ReadLines, UpdateMaterialTransparency } from './importerutils.js';
 import { Loc } from '../core/localization.js';
 
 class ObjMeshConverter
@@ -436,6 +436,9 @@ export class ImporterObj extends ImporterBase
         this.currentMeshConverter.AddLine (line);
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  三角化 OBJ 面，并同步映射每个面角的顶点、颜色、法线和纹理坐标。
+    //Params: [IN] parameters 面指令的索引组
     ProcessFaceCommand (parameters)
     {
         let vertices = [];
@@ -461,10 +464,11 @@ export class ImporterObj extends ImporterBase
             }
         }
 
-        for (let i = 0; i < vertices.length - 2; i++) {
-            let v0 = this.currentMeshConverter.AddVertex (vertices[0], this.globalVertices);
-            let v1 = this.currentMeshConverter.AddVertex (vertices[i + 1], this.globalVertices);
-            let v2 = this.currentMeshConverter.AddVertex (vertices[i + 2], this.globalVertices);
+        const points = vertices.map (index => this.globalVertices[index]);
+        for (const [a, b, c] of TriangulatePolygon (points)) {
+            let v0 = this.currentMeshConverter.AddVertex (vertices[a], this.globalVertices);
+            let v1 = this.currentMeshConverter.AddVertex (vertices[b], this.globalVertices);
+            let v2 = this.currentMeshConverter.AddVertex (vertices[c], this.globalVertices);
             if (v0 === null || v1 === null || v2 === null) {
                 this.SetError (Loc ('Invalid vertex index.'));
                 break;
@@ -473,9 +477,9 @@ export class ImporterObj extends ImporterBase
             let triangle = new Triangle (v0, v1, v2);
 
             if (colors.length === vertices.length) {
-                let c0 = this.currentMeshConverter.AddVertexColor (colors[0], this.globalVertexColors);
-                let c1 = this.currentMeshConverter.AddVertexColor (colors[i + 1], this.globalVertexColors);
-                let c2 = this.currentMeshConverter.AddVertexColor (colors[i + 2], this.globalVertexColors);
+                let c0 = this.currentMeshConverter.AddVertexColor (colors[a], this.globalVertexColors);
+                let c1 = this.currentMeshConverter.AddVertexColor (colors[b], this.globalVertexColors);
+                let c2 = this.currentMeshConverter.AddVertexColor (colors[c], this.globalVertexColors);
                 if (c0 === null || c1 === null || c2 === null) {
                     this.SetError (Loc ('Invalid vertex color index.'));
                     break;
@@ -484,9 +488,9 @@ export class ImporterObj extends ImporterBase
             }
 
             if (normals.length === vertices.length) {
-                let n0 = this.currentMeshConverter.AddNormal (normals[0], this.globalNormals);
-                let n1 = this.currentMeshConverter.AddNormal (normals[i + 1], this.globalNormals);
-                let n2 = this.currentMeshConverter.AddNormal (normals[i + 2], this.globalNormals);
+                let n0 = this.currentMeshConverter.AddNormal (normals[a], this.globalNormals);
+                let n1 = this.currentMeshConverter.AddNormal (normals[b], this.globalNormals);
+                let n2 = this.currentMeshConverter.AddNormal (normals[c], this.globalNormals);
                 if (n0 === null || n1 === null || n2 === null) {
                     this.SetError (Loc ('Invalid normal index.'));
                     break;
@@ -495,9 +499,9 @@ export class ImporterObj extends ImporterBase
             }
 
             if (uvs.length === vertices.length) {
-                let u0 = this.currentMeshConverter.AddUV (uvs[0], this.globalUvs);
-                let u1 = this.currentMeshConverter.AddUV (uvs[i + 1], this.globalUvs);
-                let u2 = this.currentMeshConverter.AddUV (uvs[i + 2], this.globalUvs);
+                let u0 = this.currentMeshConverter.AddUV (uvs[a], this.globalUvs);
+                let u1 = this.currentMeshConverter.AddUV (uvs[b], this.globalUvs);
+                let u2 = this.currentMeshConverter.AddUV (uvs[c], this.globalUvs);
                 if (u0 === null || u1 === null || u2 === null) {
                     this.SetError (Loc ('Invalid uv index.'));
                     break;

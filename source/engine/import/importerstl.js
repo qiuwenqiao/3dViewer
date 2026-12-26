@@ -1,3 +1,5 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  读取 STL 的文本或二进制三角面。
 import { Coord3D } from '../geometry/coord3d.js';
 import { Direction, IsPositive } from '../geometry/geometry.js';
 import { BinaryReader } from '../io/binaryreader.js';
@@ -37,6 +39,10 @@ export class ImporterStl extends ImporterBase
         this.triangle = null;
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  解析并检查末尾是否存在未结束的面。
+    //Params: [IN] fileContent STL 数据
+    //        [IN] onFinish 解析结束通知
     ImportContent (fileContent, onFinish)
     {
         if (this.IsBinaryStlFile (fileContent)) {
@@ -48,6 +54,9 @@ export class ImporterStl extends ImporterBase
                     this.ProcessLine (line);
                 }
             });
+            if (this.triangle !== null) {
+                this.SetError ('Incomplete STL facet.');
+            }
         }
         onFinish ();
     }
@@ -70,6 +79,9 @@ export class ImporterStl extends ImporterBase
         return true;
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  解析文本 STL 的面、法线和顶点。
+    //Params: [IN] line 当前行
     ProcessLine (line)
     {
         if (line[0] === '#') {
@@ -129,8 +141,10 @@ export class ImporterStl extends ImporterBase
         }
 
         if (keyword === 'endfacet' && this.triangle !== null) {
-            if (this.triangle.v0 !== -1 && this.triangle.v1 !== -1 && this.triangle.v2 !== null) {
+            if (this.triangle.v0 !== -1 && this.triangle.v1 !== -1 && this.triangle.v2 !== -1) {
                 this.mesh.AddTriangle (this.triangle);
+            } else {
+                this.SetError ('Incomplete STL facet.');
             }
             this.triangle = null;
             return;

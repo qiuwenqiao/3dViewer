@@ -12,7 +12,10 @@ import {ExporterObj} from '../../source/engine/export/exporterobj.js';
 import {ExporterStl} from '../../source/engine/export/exporterstl.js';
 import {FileFormat, FileSource} from '../../source/engine/io/fileutils.js';
 import {RGBColor} from '../../source/engine/model/color.js';
-import {CalculateVolume} from '../../source/engine/model/quantities.js';
+import {ImporterObj} from '../../source/engine/import/importerobj.js';
+import {ImporterPly} from '../../source/engine/import/importerply.js';
+import {ImporterOff} from '../../source/engine/import/importeroff.js';
+import {CalculateSurfaceArea, CalculateVolume} from '../../source/engine/model/quantities.js';
 import {IsTwoManifold} from '../../source/engine/model/modelutils.js';
 import {ConvertModelToThreeObject, ModelToThreeConversionParams, ModelToThreeConversionOutput} from '../../source/engine/threejs/threeconverter.js';
 import {Viewer} from '../../source/engine/viewer/viewer.js';
@@ -51,12 +54,12 @@ function fixture(nodes = [{mesh: 0}], positions = [0,0,0, 1,0,0, 0,1,0]) {
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  通过正式导入器读取内存模型。
-//Params: [IN] data glTF 对象或 GLB 二进制
+//Params: [IN] data glTF 对象、文本或二进制数据
+//        [IN] ext 文件扩展名
 //Result: 完成解析和网格整理的模型，解析失败时拒绝
-function read(data) {
-  const importer = new ImporterGltf();
-  const ext = data instanceof ArrayBuffer ? 'glb' : 'gltf';
-  const bytes = ext === 'glb' ? data : new TextEncoder().encode(JSON.stringify(data)).buffer;
+function read(data, ext = data instanceof ArrayBuffer ? 'glb' : 'gltf') {
+  const importer = new ({glb: ImporterGltf, gltf: ImporterGltf, obj: ImporterObj, off: ImporterOff, ply: ImporterPly})[ext]();
+  const bytes = data instanceof ArrayBuffer ? data : new TextEncoder().encode(typeof data === 'string' ? data : JSON.stringify(data)).buffer;
   return new Promise((resolve, reject) => importer.Import('test.' + ext, ext, bytes, {
     getDefaultMaterialColor: () => new RGBColor(200, 200, 200),
     getDefaultLineMaterialColor: () => new RGBColor(0, 0, 0),
@@ -231,4 +234,199 @@ test('OBJ 引用的两份 MTL 各自解析同名贴图，导出 GLB 后仍是两
     const pixels = [0, 1].map(i => new TextDecoder().decode(obj.GetMaterial(i).diffuseMap.buffer));
     assert.deepEqual(pixels, ['left pixels', 'right pixels']);
   }
+});
+
+const plyHeader = 'ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n';
+
+for (const ext of ['obj', 'off', 'ply']) {
+  test(ext + ' 凹面三角化保留缺口、面积和绕序', async () => {
+    const contour = [[0,0],[3,0],[3,3],[2,3],[2,1],[1,1],[1,3],[0,3]];
+    for (const vertical of [false, true]) {
+      const rows = contour.map(([x,y]) => vertical ? [0,x,y] : [x,y,0]);
+      if (vertical) rows.reverse();
+      const vertices = rows.map(row => row.join(' '));
+      const body = vertices.join('\n') + '\n8 0 1 2 3 4 5 6 7';
+      const model = await read({
+        obj: vertices.map(row => 'v ' + row).join('\n') + '\nf 1 2 3 4 5 6 7 8',
+        off: 'OFF\n8 1 0\n' + body,
+        ply: plyHeader.replace('vertex 3', 'vertex 8') + body,
+      }[ext], ext);
+      assert.equal(model.TriangleCount(), 6);
+      assert.ok(Math.abs(CalculateSurfaceArea(model) - 7) < 1e-6);
+      const mesh = model.GetMesh(0);
+      for (let i = 0; i < mesh.TriangleCount(); i++) {
+        const n = mesh.GetNormal(mesh.GetTriangle(i).n0);
+        assert.equal(vertical ? n.x : n.z, vertical ? -1 : 1);
+      }
+      const ray = new THREE.Raycaster(new THREE.Vector3(1.5,2,1), new THREE.Vector3(0,0,-1));
+      if (!vertical) assert.equal(ray.intersectObject(await convert(model), true).length, 0);
+    }
+  });
+}
+
+test('ASCII PLY 按顶点和面读取颜色，跳过面纹理坐标列表', async () => {
+  const rgb = 'property uchar red\nproperty uchar green\nproperty uchar blue\n';
+  const body = '0 0 0 255 0 0\n1 0 0 0 255 0\n0 1 0 0 0 255\n3 0 1 2';
+  const mesh = (await read(plyHeader.replace('element face', rgb + 'element face') + body, 'ply')).GetMesh(0);
+  assert.deepEqual(mesh.GetVertexColor(mesh.GetTriangle(0).c1), new RGBColor(0,255,0));
+  const header = plyHeader.replace('end_header', 'property list uchar float texcoord\n' + rgb + 'property uchar alpha\nend_header');
+  const model = await read(header + '0 0 0\n1 0 0\n0 1 0\n3 0 1 2 6 0 0 1 0 0 1 25 50 75 128', 'ply');
+  const material = model.GetMaterial(model.GetMesh(0).GetTriangle(0).mat);
+  assert.deepEqual(material.color, new RGBColor(25,50,75));
+  assert.equal(material.opacity, 128 / 255);
+});
+
+for (const binary of [false, true]) {
+  test((binary ? '二进制' : 'ASCII') + ' PLY 按字段名识别坐标和面索引', async () => {
+    const header = plyHeader.replace('property float x', 'property float quality\nproperty float x')
+      .replace('property list', 'property uchar quality\nproperty list');
+    const rows = [12,0,0,0, 13,1,0,0, 14,0,1,0];
+    const bytes = Buffer.concat([Buffer.from(header.replace('ascii','binary_little_endian')),
+      Buffer.from(new Float32Array(rows).buffer), Buffer.from([3,3]), Buffer.from(new Int32Array([0,1,2]).buffer)]);
+    const mesh = (await read(binary ? bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length) :
+      header + '12 0 0 0\n13 1 0 0\n14 0 1 0\n3 3 0 1 2', 'ply')).GetMesh(0);
+    assert.deepEqual([mesh.GetVertex(0).x, mesh.GetVertex(1).x, mesh.GetVertex(2).y, mesh.GetTriangle(0).v2], [0,1,1,2]);
+  });
+}
+
+test('UTF-8 中文 PLY 注释不截断首个顶点', async () => {
+  const model = await read(plyHeader.replace('element vertex', 'comment 中文\nelement vertex') +
+    '0 0 0\n1 0 0\n0 1 0\n3 0 1 2', 'ply');
+  assert.equal(model.TriangleCount(), 1);
+  assert.equal(model.GetMesh(0).GetVertex(0).x, 0);
+});
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  用实际场景对象执行选中、可见性和动画操作，省略 WebGL 绘制。
+//Params: [IN] gltf 场景数据
+//Result: 查看器、场景根和最后一个图元
+async function scene(gltf) {
+  const viewer = new Viewer();
+  viewer.mainModel = new ViewerMainModel(new THREE.Scene());
+  viewer.shadingModel = {SetShadingType() {}};
+  viewer.Render = () => {};
+  const root = await convert(await read(gltf));
+  viewer.SetMainObject(root);
+  root.updateMatrixWorld(true);
+  let mesh;
+  viewer.mainModel.EnumerateMeshesAndLines(object => { mesh = object; });
+  return {viewer, root, mesh};
+}
+
+test('共享几何的节点分别显示各自的序列号', async () => {
+  const {gltf} = fixture([{mesh: 0, extras: {serial: 'LEFT'}}, {mesh: 0, extras: {serial: 'RIGHT'}}]);
+  const model = await read(gltf);
+  const props = [];
+  model.EnumerateMeshInstances(instance => props.push(Array.from({length: instance.PropertyGroupCount()},
+    (_, i) => instance.GetPropertyGroup(i).GetProperty(0).value)));
+  assert.equal(model.MeshCount(), 1);
+  assert.deepEqual(props, [['LEFT'], ['RIGHT']]);
+});
+
+test('隐藏节点下的蒙皮不参与绘制和取景', async () => {
+  const {gltf, add} = fixture([{mesh: 0, skin: 0, extensions: {KHR_node_visibility: {visible: false}}}, {name: 'joint'}]);
+  gltf.extensionsUsed = ['KHR_node_visibility'];
+  gltf.skins = [{joints: [1]}];
+  const attrs = gltf.meshes[0].primitives[0].attributes;
+  attrs.JOINTS_0 = add(Array(12).fill(0), 'VEC4', {componentType: 5123});
+  gltf.bufferViews[attrs.JOINTS_0].byteLength = 24;
+  attrs.WEIGHTS_0 = add([1,0,0,0, 1,0,0,0, 1,0,0,0], 'VEC4');
+  const {viewer, root, mesh} = await scene(gltf);
+  assert.ok(mesh.isSkinnedMesh);
+  const visible = [];
+  root.traverseVisible(o => { if (o.isMesh) visible.push(o.type); });
+  assert.deepEqual(visible, []);
+  assert.equal(viewer.GetBoundingBox(() => true), null);
+});
+
+test('点云可以高亮并恢复原始单材质', async () => {
+  const {gltf} = fixture();
+  gltf.meshes[0].primitives[0].mode = 0;
+  const {viewer, mesh} = await scene(gltf);
+  const original = mesh.material;
+  viewer.SetMeshesHighlight(new RGBColor(0,255,0), () => true);
+  assert.ok(mesh.material.isPointsMaterial);
+  assert.equal(mesh.material.color.getHex(), 0x00ff00);
+  viewer.SetMeshesHighlight(null, () => false);
+  assert.equal(mesh.material, original);
+});
+
+for (const mode of [0, 3]) {
+  test((mode === 0 ? '点' : '线') + '渲染缓冲区保留逐顶点透明度', async () => {
+    const {gltf, add} = fixture();
+    const prim = gltf.meshes[0].primitives[0];
+    prim.mode = mode;
+    prim.attributes.COLOR_0 = add([1,0,0,0.25, 0,1,0,0.5, 0,0,1,1], 'VEC4');
+    gltf.materials[0].alphaMode = 'BLEND';
+    const {mesh} = await scene(gltf);
+    const attr = mesh.geometry.attributes.color;
+    assert.deepEqual([attr.itemSize, attr.getW(0), attr.getW(1)], [4, 0.25, 0.5]);
+    assert.ok([mesh.material].flat()[0].transparent);
+  });
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  构造支持红蓝切换且带顶点色的模型。
+//Result: 可操作的场景和图元
+function variantScene() {
+  const {gltf, add} = fixture();
+  const prim = gltf.meshes[0].primitives[0];
+  gltf.extensionsUsed = ['KHR_materials_variants'];
+  gltf.extensions = {KHR_materials_variants: {variants: [{name: 'blue'}]}};
+  prim.extensions = {KHR_materials_variants: {mappings: [{material: 1, variants: [0]}]}};
+  gltf.materials = [
+    {pbrMetallicRoughness: {baseColorFactor: [1,0,0,1]}},
+    {pbrMetallicRoughness: {baseColorFactor: [0,0,1,1]}},
+  ];
+  prim.attributes.COLOR_0 = add([1,0,0, 0,1,0, 0,0,1], 'VEC3');
+  return scene(gltf);
+}
+
+test('高亮期间切换变体，取消高亮后显示新材质', async () => {
+  const {viewer, mesh} = await variantScene();
+  viewer.SetMeshesHighlight(new RGBColor(0,255,0), () => true);
+  viewer.SetActiveMaterialVariant(0);
+  const selected = mesh.material[0].color.getHex();
+  viewer.SetMeshesHighlight(null, () => false);
+  assert.deepEqual([selected, mesh.material[0].color.getHex()], [0x00ff00, 0x0000ff]);
+});
+
+test('切换材质变体后继续使用顶点色', async () => {
+  const {viewer, mesh} = await variantScene();
+  viewer.SetActiveMaterialVariant(0);
+  assert.equal(mesh.material[0].vertexColors, true);
+});
+
+test('形变动画各帧的描边与面同步移动', async () => {
+  const {gltf, add} = fixture();
+  gltf.meshes[0].primitives[0].targets = [{POSITION: add([0,0,2, 0,0,2, 0,0,2], 'VEC3', {min: [0,0,2], max: [0,0,2]})}];
+  gltf.meshes[0].weights = [0];
+  gltf.animations = [{samplers: [{input: add([0,1], 'SCALAR', {min: [0], max: [1]}), output: add([0,1], 'SCALAR')}],
+    channels: [{sampler: 0, target: {node: 0, path: 'weights'}}]}];
+  const {viewer, mesh} = await scene(gltf);
+  viewer.mainModel.SetEdgeSettings(new EdgeSettings(true, new RGBColor(0,0,0), 1));
+  for (const time of [0,0.5,0.75,0]) {
+    viewer.SetAnimationTime(time);
+    viewer.mainModel.UpdateWorldMatrix();
+    const face = mesh.getVertexPosition(0, new THREE.Vector3()).applyMatrix4(mesh.matrixWorld);
+    assert.equal(face.z, time * 2);
+    let edge;
+    viewer.mainModel.EnumerateEdges(o => { edge = o; });
+    const positions = edge.geometry.attributes.position;
+    assert.equal(positions.count, 6);
+    for (let i = 0; i < positions.count; i++) {
+      assert.equal(new THREE.Vector3().fromBufferAttribute(positions, i).applyMatrix4(edge.matrixWorld).z, face.z);
+    }
+  }
+});
+
+test('有色和无色图元混合导出 GLB 后，无色顶点保持白色乘数', async () => {
+  const {gltf, add} = fixture();
+  const primitives = gltf.meshes[0].primitives;
+  primitives[0].attributes.COLOR_0 = add([1,0,0, 0,1,0, 0,0,1], 'VEC3');
+  primitives.push({attributes: {POSITION: 0}, material: 0});
+  const files = [];
+  new ExporterGltf().ExportContent(new ExporterModel(await read(gltf)), FileFormat.Binary, files, () => {});
+  const mesh = (await read(files[0].GetBufferContent())).GetMesh(0);
+  assert.deepEqual(mesh.GetVertexColor(mesh.GetTriangle(1).c0), new RGBColor(255,255,255));
 });

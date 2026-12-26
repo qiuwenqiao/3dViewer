@@ -2,25 +2,11 @@
 //Desc:  管理场景中的模型、边线、取景范围和拾取结果。
 
 import { RGBColor } from '../model/color.js';
-import { ConvertColorToThreeColor, DisposeThreeObjects, GetLineSegmentsProjectedDistance } from '../threejs/threeutils.js';
+import { ConvertColorToThreeColor, DisposeThreeObjects, GetLineSegmentsProjectedDistance, IsObjectVisible } from '../threejs/threeutils.js';
 
 import * as THREE from 'three';
 
 const LineThresholdInPixels = 10.0;
-
-//////////////////////////////////////////////////////////////////////////
-//Desc:  判断物体是否在整条场景层级中可见。
-//Params: [IN] object 网格、线段或点集
-//Result: 物体及其所有祖先均可见时返回 true
-function IsObjectVisible (object)
-{
-    for (let current = object; current !== null; current = current.parent) {
-        if (!current.visible) {
-            return false;
-        }
-    }
-    return true;
-}
 
 export const IntersectionMode =
 {
@@ -171,7 +157,44 @@ export class ViewerMainModel
     }
 
     //////////////////////////////////////////////////////////////////////////
-    //Desc:  同步独立边线树中的世界变换和实际可见性。
+    //Desc:  按当前形变和蒙皮计算边线，姿态未变化时复用现有几何。
+    //Params: [IN] mesh 描边来源网格
+    //        [IN/OUT] edge 需要同步的边线，首次生成时为 null
+    //Result: 与当前姿态对应的边线几何
+    GetEdgeGeometry (mesh, edge = null)
+    {
+        if (!mesh.isSkinnedMesh && !mesh.morphTargetInfluences?.length) {
+            return edge ? edge.geometry : new THREE.EdgesGeometry (mesh.geometry, this.edgeSettings.edgeThreshold);
+        }
+
+        // EdgesGeometry 仅读取基础坐标，先求出真正显示的顶点，再按变形后的面夹角筛选边线。
+        const count = mesh.geometry.attributes.position.count;
+        const previous = edge?.geometry.__swzPositions;
+        const positions = previous || new THREE.BufferAttribute (new Float32Array (count * 3), 3);
+        const vertex = new THREE.Vector3 ();
+        let changed = !previous;
+        for (let i = 0; i < count; i++) {
+            mesh.getVertexPosition (i, vertex);
+            const x = Math.fround (vertex.x), y = Math.fround (vertex.y), z = Math.fround (vertex.z);
+            if (positions.getX (i) !== x || positions.getY (i) !== y || positions.getZ (i) !== z) {
+                positions.setXYZ (i, x, y, z);
+                changed = true;
+            }
+        }
+        if (!changed) {
+            return edge.geometry;
+        }
+        const deformed = new THREE.BufferGeometry ();
+        deformed.setAttribute ('position', positions);
+        deformed.setIndex (mesh.geometry.index);
+        const geometry = new THREE.EdgesGeometry (deformed, this.edgeSettings.edgeThreshold);
+        geometry.__swzPositions = positions;
+        if (edge) edge.geometry.dispose ();
+        return geometry;
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  同步独立边线树中的形变、世界变换和实际可见性。
     SyncEdgeTransforms ()
     {
         if (this.edgeModel.IsEmpty ()) {
@@ -182,6 +205,9 @@ export class ViewerMainModel
             let sourceMesh = edge.__swzEdgeSourceMesh;
             if (sourceMesh) {
                 edge.visible = IsObjectVisible (sourceMesh);
+                if (edge.visible) {
+                    edge.geometry = this.GetEdgeGeometry (sourceMesh, edge);
+                }
                 edge.matrixAutoUpdate = false;
                 edge.matrix.copy (sourceMesh.matrixWorld);
                 edge.matrixWorldNeedsUpdate = true;
@@ -225,7 +251,7 @@ export class ViewerMainModel
 
         this.UpdateWorldMatrix ();
         this.EnumerateMeshes ((mesh) => {
-            let edges = new THREE.EdgesGeometry (mesh.geometry, this.edgeSettings.edgeThreshold);
+            let edges = this.GetEdgeGeometry (mesh);
             let line = new THREE.LineSegments (edges, new THREE.LineBasicMaterial ({
                 color: edgeColor
             }));
@@ -242,14 +268,15 @@ export class ViewerMainModel
     //////////////////////////////////////////////////////////////////////////
     //Desc:  计算符合筛选条件的可见对象的世界包围盒。
     //Params: [IN] needToProcess 按网格用户数据筛选的回调
-    //Result: 包围盒，没有可见对象时返回 null
-    GetBoundingBox (needToProcess)
+    //        [IN] includeAnimated 是否计入可由动画显示的节点
+    //Result: 包围盒，没有符合条件的对象时返回 null
+    GetBoundingBox (needToProcess, includeAnimated = false)
     {
         this.mainModel.UpdateWorldMatrix ();
         let hasMesh = false;
         let boundingBox = new THREE.Box3 ();
         this.EnumerateMeshesAndLines ((mesh) => {
-            if (IsObjectVisible (mesh) && needToProcess (mesh.userData)) {
+            if (IsObjectVisible (mesh, includeAnimated) && needToProcess (mesh.userData)) {
                 boundingBox.union (new THREE.Box3 ().setFromObject (mesh, true));
                 hasMesh = true;
             }
@@ -260,9 +287,17 @@ export class ViewerMainModel
         return boundingBox;
     }
 
-    GetBoundingSphere (needToProcess)
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  计算网格包围球，初次取景没有可见网格时考虑可由动画显示的节点。
+    //Params: [IN] needToProcess 网格筛选回调
+    //        [IN] initialFit 是否执行首次取景
+    //Result: 世界包围球，没有符合条件的网格时为 null
+    GetBoundingSphere (needToProcess, initialFit = false)
     {
         let boundingBox = this.GetBoundingBox (needToProcess);
+        if (boundingBox === null && initialFit) {
+            boundingBox = this.GetBoundingBox (needToProcess, true);
+        }
         if (boundingBox === null) {
             return null;
         }

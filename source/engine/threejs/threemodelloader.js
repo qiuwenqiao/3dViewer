@@ -1,3 +1,5 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  管理模型加载及 Three.js 场景转换的生命周期。
 import { Direction } from '../geometry/geometry.js';
 import { Importer } from '../import/importer.js';
 import { RevokeObjectUrl } from '../io/bufferutils.js';
@@ -23,6 +25,11 @@ export class ThreeModelLoader
         return this.inProgress;
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  加载模型并在完成通知后释放加载状态。
+    //Params: [IN] inputFiles 输入文件
+    //        [IN] settings 导入设置
+    //        [IN] callbacks 加载进度和结果回调
     LoadModel (inputFiles, settings, callbacks)
     {
         if (this.inProgress) {
@@ -70,14 +77,20 @@ export class ThreeModelLoader
                             let rotation = new THREE.Quaternion ().setFromAxisAngle (new THREE.Vector3 (1.0, 0.0, 0.0), -Math.PI / 2.0);
                             threeObject.quaternion.multiply (rotation);
                         }
-                        callbacks.onModelFinished (importResult, threeObject);
-                        this.inProgress = false;
+                        try {
+                            callbacks.onModelFinished (importResult, threeObject);
+                        } finally {
+                            this.inProgress = false;
+                        }
                     }
                 });
             },
             onImportError : (importError) => {
-                callbacks.onLoadError (importError);
-                this.inProgress = false;
+                try {
+                    callbacks.onLoadError (importError);
+                } finally {
+                    this.inProgress = false;
+                }
             }
         });
     }

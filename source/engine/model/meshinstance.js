@@ -142,9 +142,12 @@ export class MeshInstance extends ModelObject3D
         }
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  统计共享网格属性和本节点的实例属性。
+    //Result: 两类属性组的总数
     PropertyGroupCount ()
     {
-        return this.mesh.PropertyGroupCount ();
+        return this.mesh.PropertyGroupCount () + this.node.PropertyGroupCount ();
     }
 
     AddPropertyGroup (propertyGroup)
@@ -152,9 +155,14 @@ export class MeshInstance extends ModelObject3D
         return this.mesh.AddPropertyGroup (propertyGroup);
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  按共享网格属性在前、实例属性在后的顺序查找属性组。
+    //Params: [IN] index 从零开始的属性组索引
+    //Result: 对应属性组，越界时为 undefined
     GetPropertyGroup (index)
     {
-        return this.mesh.GetPropertyGroup (index);
+        const shared = this.mesh.PropertyGroupCount ();
+        return index < shared ? this.mesh.GetPropertyGroup (index) : this.node.GetPropertyGroup (index - shared);
     }
 
     GetTransformedMesh ()

@@ -1,3 +1,5 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  读取 OFF 模型的顶点、多边形和颜色。
 import { Coord3D } from '../geometry/coord3d.js';
 import { Direction } from '../geometry/geometry.js';
 import { ArrayBufferToUtf8String } from '../io/bufferutils.js';
@@ -5,7 +7,7 @@ import { RGBColor, ColorComponentFromFloat } from '../model/color.js';
 import { Mesh } from '../model/mesh.js';
 import { Triangle } from '../model/triangle.js';
 import { ImporterBase } from './importerbase.js';
-import { ColorToMaterialConverter, ParametersFromLine, ReadLines } from './importerutils.js';
+import { TriangulatePolygon, ColorToMaterialConverter, ParametersFromLine, ReadLines } from './importerutils.js';
 
 export class ImporterOff extends ImporterBase
 {
@@ -55,6 +57,9 @@ export class ImporterOff extends ImporterBase
         onFinish ();
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  按文件顺序读取顶点和面并保留原始颜色。
+    //Params: [IN] line 当前行
     ProcessLine (line)
     {
         function CreateColorComponent (str)
@@ -122,10 +127,10 @@ export class ImporterOff extends ImporterBase
                     );
                     materialIndex = this.colorToMaterial.GetMaterialIndex (color.r, color.g, color.b);
                 }
-                for (let i = 0; i < vertexCount - 2; i++) {
-                    let v0 = parseInt (parameters[1]);
-                    let v1 = parseInt (parameters[i + 2]);
-                    let v2 = parseInt (parameters[i + 3]);
+                const indices = parameters.slice (1, vertexCount + 1).map (Number);
+                const points = indices.map (index => this.mesh.GetVertex (index));
+                for (const [a, b, c] of TriangulatePolygon (points)) {
+                    const v0 = indices[a], v1 = indices[b], v2 = indices[c];
                     let triangle = new Triangle (v0, v1, v2);
                     if (hasVertexColors) {
                         triangle.SetVertexColors (v0, v1, v2);

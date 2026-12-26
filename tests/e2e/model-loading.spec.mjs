@@ -94,3 +94,99 @@ test('本地百分号文件名保持原文', async ({page}) => {
   }, triangle(1));
   expect(names).toEqual(['100%.gltf', 'part%20A.gltf']);
 });
+
+for (const [name, data] of [
+  ['short.stl', 'solid demo\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nendloop\nendfacet\nendsolid demo'],
+  ['short.gltf', triangle(1, 'data:application/octet-stream;base64,AAAAAA==')],
+  ['short.ply', 'ply\nformat binary_little_endian 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n'],
+]) {
+  test(name + ' 截断后拒绝加载，排队的正常模型仍能打开', async ({page}) => {
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    const result = await page.evaluate(async ([name, data, good]) => {
+      const first = window.modelViewer.openFile(new File([data], name));
+      const second = window.modelViewer.openFile(new File([good], 'ok.gltf'));
+      const settled = await Promise.allSettled([first, second]);
+      return [settled.map(r => r.status), window.modelViewerTest.getModelSummary()?.triangleCount];
+    }, [name, data, triangle(1)]);
+    expect(result).toEqual([['rejected', 'fulfilled'], 1]);
+    expect(errors).toEqual([]);
+  });
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  为浏览器夹具增加独立的浮点访问器。
+//Params: [IN/OUT] model glTF 对象
+//        [IN] values 浮点分量
+//        [IN] type 标量或二维坐标
+//Result: 新增访问器索引
+function addData(model, values, type) {
+  const bytes = Buffer.from(new Float32Array(values).buffer);
+  const index = model.buffers.length;
+  model.buffers.push({byteLength: bytes.length, uri: 'data:application/octet-stream;base64,' + bytes.toString('base64')});
+  model.bufferViews.push({buffer: index, byteLength: bytes.length});
+  model.accessors.push({bufferView: index, componentType: 5126, type, count: values.length / (type === 'SCALAR' ? 1 : 2)});
+  return index;
+}
+
+test('极小与极大模型自动取景时全部顶点均在裁剪范围内', async ({page}) => {
+  const depths = await page.evaluate(async model => {
+    const result = [];
+    for (const scale of [0.001, 1e6]) {
+      model.nodes[0].scale = [scale, scale, scale];
+      await window.modelViewer.openFile(new File([JSON.stringify(model)], 'scale.gltf'));
+      result.push(window.modelViewerTest.getViewMetrics().depths);
+    }
+    return result;
+  }, JSON.parse(triangle(1)));
+  expect(depths.map(values => values.length === 3 && values.every(z => Math.abs(z) <= 1))).toEqual([true, true]);
+});
+
+test('初始全隐藏的模型在动画显示后位于画面中央', async ({page}) => {
+  const model = JSON.parse(triangle(1));
+  model.nodes[0] = {mesh: 0, translation: [500,0,0], extensions: {KHR_node_visibility: {visible: false}}};
+  model.extensionsUsed = ['KHR_animation_pointer', 'KHR_node_visibility'];
+  const input = addData(model, [0,0.5,1], 'SCALAR');
+  Object.assign(model.accessors[input], {min: [0], max: [1]});
+  const output = addData(model, [0,1,1], 'SCALAR');
+  model.animations = [{
+    samplers: [{input, output, interpolation: 'STEP'}],
+    channels: [{sampler: 0, target: {path: 'pointer', extensions: {
+      KHR_animation_pointer: {pointer: '/nodes/0/extensions/KHR_node_visibility/visible'},
+    }}}],
+  }];
+  const result = await page.evaluate(async text => {
+    await window.modelViewer.openFile(new File([text], 'show.gltf'));
+    window.modelViewerTest.setAnimationPlaying(false);
+    window.modelViewerTest.setAnimationTime(0.75);
+    return [window.modelViewerTest.getModelSummary().sceneBox.center, window.modelViewerTest.getViewMetrics().focus];
+  }, JSON.stringify(model));
+  expect(result[0][0]).toBeCloseTo(500.5);
+  expect(result[1]).toEqual(result[0]);
+});
+
+test('反复替换贴图模型并打开无贴图模型后释放 GPU 纹理', async ({page}) => {
+  const model = JSON.parse(triangle(1));
+  model.meshes[0].primitives[0].attributes.TEXCOORD_0 = addData(model, [0,0,1,0,0,1], 'VEC2');
+  const counts = await page.evaluate(async model => {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 16;
+    const ctx = canvas.getContext('2d');
+    const counts = [];
+    const plain = JSON.stringify(model);
+    model.materials = [{pbrMetallicRoughness: {baseColorTexture: {index: 0}}}];
+    model.meshes[0].primitives[0].material = 0;
+    model.textures = [{source: 0}];
+    for (let i = 0; i < 5; i++) {
+      ctx.fillStyle = 'rgb(' + (i * 30) + ',100,200)';
+      ctx.fillRect(0,0,16,16);
+      model.images = [{uri: canvas.toDataURL()}];
+      const text = i === 0 || i === 4 ? plain : JSON.stringify(model);
+      await window.modelViewer.openFile(new File([text], i + '.gltf'));
+      counts.push(window.modelViewerTest.getViewMetrics().textures);
+    }
+    return counts;
+  }, model);
+  expect(counts[1]).toBeGreaterThan(counts[0]);
+  expect(counts).toEqual([counts[0], counts[1], counts[1], counts[1], counts[0]]);
+});

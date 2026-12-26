@@ -1,3 +1,6 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  保存场景节点的层级、实例属性与局部变换。
+import { ModelObject3D } from './object.js';
 import { Transformation } from '../geometry/transformation.js';
 
 class NodeIdGenerator
@@ -15,11 +18,13 @@ class NodeIdGenerator
     }
 }
 
-export class Node
+export class Node extends ModelObject3D
 {
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  创建具有独立名称与属性组的场景节点。
     constructor ()
     {
-        this.name = '';
+        super ();
         this.parent = null;
         this.transformation = new Transformation ();
         this.trs = null;
@@ -50,16 +55,6 @@ export class Node
     GetId ()
     {
         return this.id;
-    }
-
-    GetName ()
-    {
-        return this.name;
-    }
-
-    SetName (name)
-    {
-        this.name = name;
     }
 
     HasParent ()

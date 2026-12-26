@@ -355,24 +355,27 @@ export class Viewer
         this.AdjustClippingPlanesToSphere (boundingSphere);
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  按场景尺度和取景距离计算裁剪范围，兼顾窄窗口。
+    //Params: [IN] boundingSphere 世界包围球，空场景不调整
     AdjustClippingPlanesToSphere (boundingSphere)
     {
         if (boundingSphere === null) {
             return;
         }
-        if (boundingSphere.radius < 10.0) {
-            this.camera.near = 0.01;
-            this.camera.far = 100.0;
-        } else if (boundingSphere.radius < 100.0) {
-            this.camera.near = 0.1;
-            this.camera.far = 1000.0;
-        } else if (boundingSphere.radius < 1000.0) {
-            this.camera.near = 10.0;
-            this.camera.far = 10000.0;
-        } else {
-            this.camera.near = 100.0;
-            this.camera.far = 1000000.0;
+        const {center, radius} = boundingSphere;
+        if (radius <= 0) {
+            return;
         }
+        const focus = new Coord3D (center.x, center.y, center.z);
+        const fit = this.navigation.GetFitToSphereCamera (focus, radius);
+        if (fit === null) {
+            return;
+        }
+        // 首次取景时相机尚未移动，使用目标距离，避免沿用上个模型的数量级。
+        const distance = CoordDistance3D (fit.eye, fit.center);
+        this.camera.near = radius * 0.001;
+        this.camera.far = Math.max (radius * 100, distance + 2 * radius);
 
         this.cameraValidator.ForceUpdate ();
         this.Render ();
@@ -832,6 +835,10 @@ export class Viewer
         this.Render ();
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  设置选中高亮，取消时释放临时材质并恢复当前变体。
+    //Params: [IN] highlightColor 高亮色，取消全部高亮时可为空
+    //        [IN] isHighlighted 按网格判断是否高亮的回调
     SetMeshesHighlight (highlightColor, isHighlighted)
     {
         let withPolygonOffset = this.mainModel.HasLinesOrEdges ();
@@ -844,6 +851,9 @@ export class Viewer
                 }
             } else {
                 if (mesh.userData.threeMaterials !== null) {
+                    for (const material of new Set ([mesh.material].flat ())) {
+                        material.dispose ();
+                    }
                     mesh.material = mesh.userData.threeMaterials;
                     mesh.userData.threeMaterials = null;
                 }
@@ -877,9 +887,14 @@ export class Viewer
         return this.mainModel.GetBoundingBox (needToProcess);
     }
 
-    GetBoundingSphere (needToProcess)
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  按筛选条件返回当前场景的包围球。
+    //Params: [IN] needToProcess 网格筛选回调
+    //        [IN] initialFit 首次取景允许考虑可由动画显示的节点
+    //Result: 世界包围球，空场景时为 null
+    GetBoundingSphere (needToProcess, initialFit = false)
     {
-        return this.mainModel.GetBoundingSphere (needToProcess);
+        return this.mainModel.GetBoundingSphere (needToProcess, initialFit);
     }
 
     EnumerateMeshesAndLinesUserData (enumerator)

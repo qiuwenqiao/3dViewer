@@ -1,3 +1,5 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  提供 Three.js 场景可见性、材质及资源管理工具。
 import { Coord2D } from '../geometry/coord2d.js';
 import { Coord3D } from '../geometry/coord3d.js';
 import { Segment2D, SegmentPointDistance2D } from '../geometry/line2d.js';
@@ -248,8 +250,17 @@ export function CreateHighlightMaterial (originalMaterial, highlightColor, withP
     return material;
 }
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  为点、线、面生成与原材质结构匹配的高亮材质。
+//Params: [IN] originalMaterials 单材质或材质数组
+//        [IN] highlightColor 高亮色
+//        [IN] withPolygonOffset 是否使用深度偏移
+//Result: 单个高亮材质或数组
 export function CreateHighlightMaterials (originalMaterials, highlightColor, withPolygonOffset)
 {
+    if (!Array.isArray (originalMaterials)) {
+        return CreateHighlightMaterial (originalMaterials, highlightColor, withPolygonOffset);
+    }
     let typeToHighlightMaterial = new Map ();
     let highlightMaterials = [];
     for (let originalMaterial of originalMaterials) {
@@ -264,12 +275,39 @@ export function CreateHighlightMaterials (originalMaterials, highlightColor, wit
     return highlightMaterials;
 }
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  检查网格及其原始节点层级的可见性。
+//Params: [IN] object 网格、线段或点集
+//        [IN] includeAnimated 初始取景时是否考虑动画能显示的节点
+//Result: 所有祖先和自身均满足可见条件时返回 true
+export function IsObjectVisible (object, includeAnimated = false)
+{
+    for (let current = object; current !== null; current = current.__swzVisibilityNode || current.parent) {
+        if (current.__swzVisibilityNode) continue;
+        if (!current.visible && !(includeAnimated && current.userData?.canAnimateVisible)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  释放场景独占的几何、骨架、材质及贴图，共享的环境贴图由查看器管理。
+//Params: [IN] mainObject 待移除的场景根，null 表示没有场景
 export function DisposeThreeObjects (mainObject)
 {
     if (mainObject === null) {
         return;
     }
 
+    const materials = new Set ();
+    const textures = new Set ();
+    for (const cache of mainObject.__swzMaterialCaches || []) {
+        for (const material of cache.values ()) {
+            materials.add (material);
+        }
+        cache.clear ();
+    }
     let disposedSkeletons = new Set ();
     mainObject.traverse ((obj) => {
         if (obj.isSkinnedMesh && obj.skeleton && !disposedSkeletons.has (obj.skeleton)) {
@@ -277,12 +315,8 @@ export function DisposeThreeObjects (mainObject)
             obj.skeleton.dispose ();
         }
         if (obj.isMesh || obj.isLineSegments || obj.isPoints) {
-            if (Array.isArray (obj.material)) {
-                for (let material of obj.material) {
-                    material.dispose ();
-                }
-            } else if (obj.material) {
-                obj.material.dispose ();
+            for (const material of [obj.material].flat ()) {
+                if (material) materials.add (material);
             }
             obj.userData = null;
             if (obj.geometry) {
@@ -290,6 +324,21 @@ export function DisposeThreeObjects (mainObject)
             }
         }
     });
+    for (const material of materials) {
+        // 自定义透射和散射贴图存放在 userData 中，金属度与粗糙度可能共用贴图。
+        for (const source of [material, material.userData]) {
+            for (const [key, value] of Object.entries (source)) {
+                if (key !== 'envMap' && value?.isTexture) textures.add (value);
+            }
+        }
+        material.dispose ();
+    }
+    const bitmaps = new Set ();
+    for (const texture of textures) {
+        if (texture.image?.close) bitmaps.add (texture.image);
+        texture.dispose ();
+    }
+    for (const image of bitmaps) image.close ();
 }
 
 export function GetLineSegmentsProjectedDistance (camera, canvasWidth, canvasHeight, lineSegments, screenPoint)

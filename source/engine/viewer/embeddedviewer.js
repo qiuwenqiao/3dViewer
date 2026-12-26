@@ -1,3 +1,5 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  为嵌入网页的查看器提供文件加载和相机控制。
 import { IsDefined } from '../core/core.js';
 import { Direction } from '../geometry/geometry.js';
 import { InputFilesFromFileObjects, InputFilesFromUrls } from '../import/importerfiles.js';
@@ -106,6 +108,9 @@ export class EmbeddedViewer
      * internally, you should use LoadModelFromUrlList or LoadModelFromFileList instead.
      * @param {InputFile[]} inputFiles List of model files.
      */
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  加载嵌入模型并在首次取景时处理可见性动画。
+    //Params: [IN] inputFiles 主文件和依赖文件列表
     LoadModelFromInputFiles (inputFiles)
     {
         if (inputFiles === null || inputFiles.length === 0) {
@@ -148,9 +153,7 @@ export class EmbeddedViewer
                 this.progressDiv = null;
                 this.canvas.style.display = 'inherit';
                 this.viewer.SetMainObject (threeObject);
-                let boundingSphere = this.viewer.GetBoundingSphere ((meshUserData) => {
-                    return true;
-                });
+                let boundingSphere = this.viewer.GetBoundingSphere (() => true, true);
                 this.viewer.AdjustClippingPlanesToSphere (boundingSphere);
                 if (this.parameters.camera) {
                     this.viewer.SetCamera (this.parameters.camera);

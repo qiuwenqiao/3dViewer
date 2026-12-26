@@ -1,7 +1,51 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  提供导入器共用的文本、材质和多边形处理方法。
+import { ShapeUtils, Vector2 } from 'three';
 import { IsLower } from '../geometry/geometry.js';
 import { PhongMaterial } from '../model/material.js';
 import { RGBColor, IntegerToHexString } from '../model/color.js';
 import { LoadExternalLibraryFromUrl } from '../io/externallibs.js';
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  将简单多边形投影到面积最大的坐标平面，按原绕序三角化。
+//Params: [IN] points 按轮廓排列的三维顶点
+//Result: 每个三角形在原轮廓中的三个局部索引，供调用方同步读取面角属性
+export function TriangulatePolygon (points)
+{
+    if (points.some (point => !point)) {
+        throw new Error ('Invalid vertex index.');
+    }
+    if (points.length < 3) {
+        return [];
+    }
+    if (points.length === 3) {
+        return [[0, 1, 2]];
+    }
+
+    // Newell 法线的最大分量对应投影后失真最小的平面，竖直面也可处理。
+    let nx = 0, ny = 0, nz = 0;
+    for (let i = 0; i < points.length; i++) {
+        const a = points[i];
+        const b = points[(i + 1) % points.length];
+        nx += (a.y - b.y) * (a.z + b.z);
+        ny += (a.z - b.z) * (a.x + b.x);
+        nz += (a.x - b.x) * (a.y + b.y);
+    }
+    const largest = Math.max (Math.abs (nx), Math.abs (ny), Math.abs (nz));
+    const contour = points.map (p => {
+        if (largest === Math.abs (nz)) return new Vector2 (p.x, p.y);
+        if (largest === Math.abs (ny)) return new Vector2 (p.z, p.x);
+        return new Vector2 (p.y, p.z);
+    });
+    const clockwise = ShapeUtils.isClockWise (contour);
+    const triangles = ShapeUtils.triangulateShape (contour, []);
+    if (clockwise) {
+        for (const indices of triangles) {
+            indices.reverse ();
+        }
+    }
+    return triangles;
+}
 
 export function NameFromLine (line, startIndex, commentChar)
 {

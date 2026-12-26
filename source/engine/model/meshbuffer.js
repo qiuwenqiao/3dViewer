@@ -89,12 +89,18 @@ export function ConvertMeshToMeshBuffer (mesh)
 {
     function AddVertexToPrimitiveBuffer (mesh, indices, primitiveBuffer, meshVertexToPrimitiveVertices)
     {
+        //////////////////////////////////////////////////////////////////////////
+        //Desc:  获取面角颜色，缺色时用白色保持材质乘积不变。
+        //Params: [IN] mesh 源网格
+        //        [IN] colorIndex 颜色索引，无颜色时为 null
+        //        [IN] forceColors 是否必须填充颜色通道
+        //Result: 顶点颜色，无需填充且无色时返回 null
         function GetColorOrDefault (mesh, colorIndex, forceColors)
         {
             if (colorIndex !== null) {
                 return mesh.GetVertexColor (colorIndex);
             } else if (forceColors) {
-                return new RGBColor (0, 0, 0);
+                return new RGBColor (255, 255, 255);
             } else {
                 return null;
             }

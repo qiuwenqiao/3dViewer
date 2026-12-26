@@ -1,3 +1,5 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  将 glTF 指针动画应用到场景对象及材质。
 import { LinearToSRGB } from '../model/color.js';
 
 const TEXTURE_POINTER_MAP = {
@@ -150,6 +152,10 @@ export class GltfAnimationPointerDriver
         this.restSnapshots.push (restoreFn);
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  建立指针动画绑定并记录可被动画显示的节点。
+    //Params: [IN] track 指针动画轨道
+    //Result: 采样绑定，无法绑定时为 null
     BuildBinding (track)
     {
         let ptr = track.pointer;
@@ -164,6 +170,9 @@ export class GltfAnimationPointerDriver
             }
             let sub = nodeMatch[2];
             if (sub === 'extensions/KHR_node_visibility/visible') {
+                if (track.values.some (value => value >= 0.5)) {
+                    threeNode.userData.canAnimateVisible = true;
+                }
                 let initialVisible = threeNode.visible;
                 this.CaptureRest ('node_vis_' + threeNode.uuid, () => {
                     threeNode.visible = initialVisible;

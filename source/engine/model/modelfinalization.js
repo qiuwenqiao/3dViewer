@@ -1,3 +1,5 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  整理模型中的几何、材质和节点。
 import { CopyObjectAttributes } from '../core/core.js';
 import { AddCoord3D, Coord3D, CoordIsEqual3D } from '../geometry/coord3d.js';
 import { RGBColor } from './color.js';
@@ -27,41 +29,48 @@ class ModelFinalizer
         this.FinalizeNodes (model);
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  同步各图元的默认材质及其变体对顶点颜色的使用。
+    //Params: [IN/OUT] model 待整理模型
     FinalizeMaterials (model)
     {
         if (model.VertexColorCount () === 0) {
             return;
         }
 
-        let materialHasVertexColors = new Map ();
-        for (let meshIndex = 0; meshIndex < model.MeshCount (); meshIndex++) {
-            let mesh = model.GetMesh (meshIndex);
-            for (let triangleIndex = 0; triangleIndex < mesh.TriangleCount (); triangleIndex++) {
-                let triangle = mesh.GetTriangle (triangleIndex);
-                let hasVertexColors = triangle.HasVertexColors ();
-                if (!materialHasVertexColors.has (triangle.mat)) {
-                    materialHasVertexColors.set (triangle.mat, hasVertexColors);
-                } else if (hasVertexColors) {
-                    materialHasVertexColors.set (triangle.mat, true);
-                }
+        const coloredMaterials = new Set ();
+        //////////////////////////////////////////////////////////////////////////
+        //Desc:  收集带颜色图元可能使用的所有材质。
+        //Params: [IN] item 三角形、线或点集
+        function CollectMaterials (item)
+        {
+            if (item.mat !== null) {
+                coloredMaterials.add (item.mat);
             }
-            for (let lineIndex = 0; lineIndex < mesh.LineCount (); lineIndex++) {
-                let line = mesh.GetLine (lineIndex);
-                if (line.HasVertexColors () && line.mat !== null) {
-                    materialHasVertexColors.set (line.mat, true);
-                }
-            }
-            for (let psIndex = 0; psIndex < mesh.PointSetCount (); psIndex++) {
-                let ps = mesh.GetPointSet (psIndex);
-                if (ps.colors !== null && ps.colors.length > 0 && ps.mat !== null) {
-                    materialHasVertexColors.set (ps.mat, true);
+            if (item.variantMaterials) {
+                for (const index of Object.values (item.variantMaterials)) {
+                    coloredMaterials.add (index);
                 }
             }
         }
 
-        for (let [materialIndex, hasVertexColors] of materialHasVertexColors) {
-            let material = model.GetMaterial (materialIndex);
-            material.vertexColors = hasVertexColors;
+        for (let meshIndex = 0; meshIndex < model.MeshCount (); meshIndex++) {
+            const mesh = model.GetMesh (meshIndex);
+            for (let i = 0; i < mesh.TriangleCount (); i++) {
+                const triangle = mesh.GetTriangle (i);
+                if (triangle.HasVertexColors ()) CollectMaterials (triangle);
+            }
+            for (let i = 0; i < mesh.LineCount (); i++) {
+                const line = mesh.GetLine (i);
+                if (line.HasVertexColors ()) CollectMaterials (line);
+            }
+            for (let i = 0; i < mesh.PointSetCount (); i++) {
+                const points = mesh.GetPointSet (i);
+                if (points.colors?.length) CollectMaterials (points);
+            }
+        }
+        for (const index of coloredMaterials) {
+            model.GetMaterial (index).vertexColors = true;
         }
     }
 

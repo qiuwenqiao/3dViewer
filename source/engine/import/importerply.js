@@ -1,3 +1,5 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  按 PLY 文件头描述的字段顺序读取文本和二进制网格。
 import { Coord3D } from '../geometry/coord3d.js';
 import { Direction } from '../geometry/geometry.js';
 import { BinaryReader } from '../io/binaryreader.js';
@@ -7,7 +9,7 @@ import { PhongMaterial } from '../model/material.js';
 import { Mesh } from '../model/mesh.js';
 import { Triangle } from '../model/triangle.js';
 import { ImporterBase } from './importerbase.js';
-import { ParametersFromLine, ReadLines, UpdateMaterialTransparency } from './importerutils.js';
+import { ParametersFromLine, ReadLines, TriangulatePolygon, UpdateMaterialTransparency } from './importerutils.js';
 import { Loc } from '../core/localization.js';
 
 const PlyHeaderCheckResult =
@@ -77,29 +79,21 @@ class PlyHeader
         return null;
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  检查编码、坐标字段和可生成三角面的元素。
+    //Result: 文件头检查结果
     Check ()
     {
         let vertex = this.GetElement ('vertex');
-        if (vertex === null || vertex.length === 0 || vertex.format.length < 3) {
+        if (!vertex || !vertex.count || !['x', 'y', 'z'].every (name => vertex.format.some (field => field.isSingle && field.name === name))) {
             return PlyHeaderCheckResult.NoVertices;
         }
-
-        let face = this.GetElement ('face');
-        if (this.format === 'ascii') {
-            if (face === null || face.count === 0 || face.format.length < 0) {
-                return PlyHeaderCheckResult.NoFaces;
-            }
-        } else if (this.format === 'binary_little_endian' || this.format === 'binary_big_endian') {
-            let triStrips = this.GetElement ('tristrips');
-            let hasFaces = (face !== null && face.count > 0 && face.format.length > 0);
-            let hasTriStrips = (triStrips !== null && triStrips.count > 0 && triStrips.format.length > 0);
-            if (!hasFaces && !hasTriStrips) {
-                return PlyHeaderCheckResult.NoFaces;
-            }
-        } else {
+        if (!['ascii', 'binary_little_endian', 'binary_big_endian'].includes (this.format)) {
             return PlyHeaderCheckResult.UnknownError;
         }
-
+        if (!this.GetElement ('face')?.count && !this.GetElement ('tristrips')?.count) {
+            return PlyHeaderCheckResult.NoFaces;
+        }
         return PlyHeaderCheckResult.Ok;
     }
 }
@@ -163,19 +157,17 @@ export class ImporterPly extends ImporterBase
         this.model.AddMeshToRootNode (this.mesh);
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  按文件头的字节长度定位正文，再解码文本或读取二进制。
+    //Params: [IN] fileContent PLY 文件缓冲区
+    //        [IN] onFinish 解析完成通知
     ImportContent (fileContent, onFinish)
     {
         let headerString = this.GetHeaderContent (fileContent);
         let header = this.ReadHeader (headerString);
         let checkResult = header.Check ();
         if (checkResult === PlyHeaderCheckResult.Ok) {
-            if (header.format === 'ascii') {
-                let contentString = ArrayBufferToUtf8String (fileContent);
-                contentString = contentString.substring (headerString.length);
-                this.ReadAsciiContent (header, contentString);
-            } else if (header.format === 'binary_little_endian' || header.format === 'binary_big_endian') {
-                this.ReadBinaryContent (header, fileContent, headerString.length);
-            }
+            this.ReadContent (header, fileContent, headerString.length);
         } else {
             if (checkResult === PlyHeaderCheckResult.NoVertices) {
                 this.SetError (Loc ('The model contains no vertices.'));
@@ -238,196 +230,117 @@ export class ImporterPly extends ImporterBase
         return header;
     }
 
-    ReadAsciiContent (header, fileContent)
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  依次读取声明的标量和列表，按名称而非固定列号解释坐标、索引和颜色。
+    //Params: [IN] header 已校验的文件头
+    //        [IN] fileContent 文件缓冲区
+    //        [IN] headerLength 正文起始字节偏移
+    ReadContent (header, fileContent, headerLength)
     {
-        let vertex = header.GetElement ('vertex');
-        let face = header.GetElement ('face');
-        let foundVertex = 0;
-        let foundFace = 0;
-        ReadLines (fileContent, (line) => {
-            if (this.WasError ()) {
-                return;
-            }
+        let tokens = null;
+        let reader = null;
+        if (header.format === 'ascii') {
+            const text = ArrayBufferToUtf8String (new Uint8Array (fileContent, headerLength));
+            tokens = text.matchAll (/^[ \t]*comment\b[^\n]*|\S+/gm);
+        } else {
+            reader = new BinaryReader (fileContent, header.format === 'binary_little_endian');
+            reader.Skip (headerLength);
+        }
 
-            let parameters = ParametersFromLine (line, null);
-            if (parameters.length === 0 || parameters[0] === 'comment') {
-                return;
-            }
-
-            if (foundVertex < vertex.count) {
-                if (parameters.length >= 3) {
-                    this.mesh.AddVertex (new Coord3D (
-                        parseFloat (parameters[0]),
-                        parseFloat (parameters[1]),
-                        parseFloat (parameters[2])
-                    ));
-                    foundVertex += 1;
+        //////////////////////////////////////////////////////////////////////////
+        //Desc:  消费一个标量，遇到截断或不支持的二进制类型时终止导入。
+        //Params: [IN] type PLY 标量类型名
+        //Result: 当前字段数值
+        function ReadScalar (type)
+        {
+            if (tokens !== null) {
+                let token = tokens.next ().value;
+                while (token && token[0].trimStart ().startsWith ('comment')) {
+                    token = tokens.next ().value;
                 }
-                return;
-            }
-
-            if (face !== null && foundFace < face.count) {
-                if (parameters.length >= 4) {
-                    let vertexCount = parseInt (parameters[0], 10);
-                    if (parameters.length < vertexCount + 1) {
-                        return;
-                    }
-                    for (let i = 0; i < vertexCount - 2; i++) {
-                        let v0 = parseInt (parameters[1]);
-                        let v1 = parseInt (parameters[i + 2]);
-                        let v2 = parseInt (parameters[i + 3]);
-                        let triangle = new Triangle (v0, v1, v2);
-                        this.mesh.AddTriangle (triangle);
-                    }
-                    foundFace += 1;
+                if (!token || !Number.isFinite (Number (token[0]))) {
+                    throw new Error ('Invalid PLY value.');
                 }
-                return;
+                return Number (token[0]);
             }
-        });
+            switch (type) {
+                case 'char': case 'int8': return reader.ReadCharacter8 ();
+                case 'uchar': case 'uint8': return reader.ReadUnsignedCharacter8 ();
+                case 'short': case 'int16': return reader.ReadInteger16 ();
+                case 'ushort': case 'uint16': return reader.ReadUnsignedInteger16 ();
+                case 'int': case 'int32': return reader.ReadInteger32 ();
+                case 'uint': case 'uint32': return reader.ReadUnsignedInteger32 ();
+                case 'float': case 'float32': return reader.ReadFloat32 ();
+                case 'double': case 'float64': case 'double64': return reader.ReadDouble64 ();
+                default: throw new Error ('Unknown PLY type: ' + type);
+            }
+        }
+
+        const materials = new PlyMaterialHandler (this.model);
+        for (const element of header.GetElements ()) {
+            const fields = Object.create (null);
+            for (let i = 0; i < element.count; i++) {
+                for (const field of element.format) {
+                    if (field.isSingle) {
+                        fields[field.name] = ReadScalar (field.elemType);
+                    } else {
+                        const count = ReadScalar (field.countType);
+                        if (!Number.isInteger (count) || count < 0) {
+                            throw new Error ('Invalid PLY list length.');
+                        }
+                        const list = [];
+                        for (let j = 0; j < count; j++) {
+                            list.push (ReadScalar (field.elemType));
+                        }
+                        fields[field.name] = list;
+                    }
+                }
+                const hasColor = fields.red !== undefined && fields.green !== undefined && fields.blue !== undefined;
+                const alpha = fields.alpha ?? 255;
+                if (element.name === 'vertex') {
+                    this.mesh.AddVertex (new Coord3D (fields.x, fields.y, fields.z));
+                    if (hasColor) {
+                        this.mesh.AddVertexColor (new RGBColor (fields.red, fields.green, fields.blue), alpha / 255);
+                    }
+                } else if (element.name === 'face' || element.name === 'tristrips') {
+                    const indices = fields.vertex_indices ?? fields.vertex_index;
+                    if (!Array.isArray (indices)) {
+                        throw new Error ('Missing PLY vertex indices.');
+                    }
+                    const material = hasColor ? materials.GetMaterialIndexByColor ([fields.red, fields.green, fields.blue, alpha]) : null;
+                    this.AddFaces (indices, element.name === 'tristrips', material);
+                }
+            }
+        }
     }
 
-    ReadBinaryContent (header, fileContent, headerLength)
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  展开多边形或三角条带，并将颜色关联到生成的三角形。
+    //Params: [IN] indices 顶点索引，条带中 -1 表示重启
+    //        [IN] strip 是否为三角条带
+    //        [IN] material 面材质索引，null 表示优先使用顶点色
+    AddFaces (indices, strip, material)
     {
-        function ReadByFormat (reader, format)
-        {
-            function ReadType (reader, type)
-            {
-                if (type === 'char' || type === 'int8') {
-                    return reader.ReadCharacter8 ();
-                } else if (type === 'uchar' || type === 'uint8') {
-                    return reader.ReadUnsignedCharacter8 ();
-                } else if (type === 'short' || type === 'int16') {
-                    return reader.ReadInteger16 ();
-                } else if (type === 'ushort' || type === 'uint16') {
-                    return reader.ReadUnsignedInteger16 ();
-                } else if (type === 'int' || type === 'int32') {
-                    return reader.ReadInteger32 ();
-                } else if (type === 'uint' || type === 'uint32') {
-                    return reader.ReadUnsignedInteger32 ();
-                } else if (type === 'float' || type === 'float32') {
-                    return reader.ReadFloat32 ();
-                } else if (type === 'double' || type === 'double64') {
-                    return reader.ReadDouble64 ();
+        const triangles = [];
+        if (strip) {
+            let start = 0;
+            for (let i = 0; i < indices.length; i++) {
+                if (indices[i] === -1) {
+                    start = i + 1;
+                } else if (i - start >= 2) {
+                    triangles.push ((i - start) % 2 === 0 ? [i - 2, i - 1, i] : [i - 2, i, i - 1]);
                 }
-                return null;
-            }
-
-            if (format.isSingle) {
-                return ReadType (reader, format.elemType);
-            } else {
-                let list = [];
-                let count = ReadType (reader, format.countType);
-                for (let i = 0; i < count; i++) {
-                    list.push (ReadType (reader, format.elemType));
-                }
-                return list;
             }
         }
-
-        function SkipFormat (reader, format, startIndex)
-        {
-            for (let i = startIndex; i < format.length; i++) {
-                ReadByFormat (reader, format[i]);
+        const faces = strip ? triangles : TriangulatePolygon (indices.map (index => this.mesh.GetVertex (index)));
+        for (const [a, b, c] of faces) {
+            const triangle = new Triangle (indices[a], indices[b], indices[c]);
+            if (material !== null) {
+                triangle.mat = material;
+            } else if (this.mesh.VertexColorCount () > 0) {
+                triangle.SetVertexColors (triangle.v0, triangle.v1, triangle.v2);
             }
-        }
-
-        function SkipAndGetColor (reader, format, startIndex)
-        {
-            let r = null;
-            let g = null;
-            let b = null;
-            let a = 255;
-
-            for (let i = startIndex; i < format.length; i++) {
-                let currFormat = format[i];
-                let val = ReadByFormat (reader, currFormat);
-                if (currFormat.name === 'red') {
-                    r = val;
-                } else if (currFormat.name === 'green') {
-                    g = val;
-                } else if (currFormat.name === 'blue') {
-                    b = val;
-                } else if (currFormat.name === 'alpha') {
-                    a = val;
-                }
-            }
-
-            if (r !== null && g !== null && b !== null) {
-                return [r, g, b, a];
-            }
-
-            return null;
-        }
-
-        let reader = null;
-        if (header.format === 'binary_little_endian') {
-            reader = new BinaryReader (fileContent, true);
-        } else if (header.format === 'binary_big_endian') {
-            reader = new BinaryReader (fileContent, false);
-        } else {
-            return;
-        }
-        reader.Skip (headerLength);
-
-        let materialHandler = new PlyMaterialHandler (this.model);
-        let elements = header.GetElements ();
-        for (let elementIndex = 0; elementIndex < elements.length; elementIndex++) {
-            let element = elements[elementIndex];
-            if (element.name === 'vertex') {
-                for (let vertexIndex = 0; vertexIndex < element.count; vertexIndex++) {
-                    let x = ReadByFormat (reader, element.format[0]);
-                    let y = ReadByFormat (reader, element.format[1]);
-                    let z = ReadByFormat (reader, element.format[2]);
-                    let color = SkipAndGetColor (reader, element.format, 3);
-                    if (color !== null) {
-                        this.mesh.AddVertexColor (new RGBColor (color[0], color[1], color[2]));
-                    }
-                    this.mesh.AddVertex (new Coord3D (x, y, z));
-                }
-            } else if (element.name === 'face') {
-                for (let faceIndex = 0; faceIndex < element.count; faceIndex++) {
-                    let vertices = ReadByFormat (reader, element.format[0]);
-                    let faceColor = SkipAndGetColor (reader, element.format, 1);
-                    for (let i = 0; i < vertices.length - 2; i++) {
-                        let v0 = vertices[0];
-                        let v1 = vertices[i + 1];
-                        let v2 = vertices[i + 2];
-                        let triangle = new Triangle (v0, v1, v2);
-                        if (faceColor !== null) {
-                            triangle.mat = materialHandler.GetMaterialIndexByColor (faceColor);
-                        } else if (this.mesh.VertexColorCount () > 0) {
-                            triangle.SetVertexColors (v0, v1, v2);
-                        }
-                        this.mesh.AddTriangle (triangle);
-                    }
-                }
-            } else if (element.name === 'tristrips') {
-                for (let triStripIndex = 0; triStripIndex < element.count; triStripIndex++) {
-                    let vertices = ReadByFormat (reader, element.format[0]);
-                    SkipFormat (reader, element.format, 1);
-                    let ccw = true;
-                    for (let i = 0; i < vertices.length - 2; i++) {
-                        let v0 = vertices[i];
-                        let v1 = vertices[i + 1];
-                        let v2 = vertices[i + 2];
-                        if (v2 === -1) {
-                            i += 2;
-                            ccw = true;
-                            continue;
-                        }
-                        if (!ccw) {
-                            let tmp = v1;
-                            v1 = v2;
-                            v2 = tmp;
-                        }
-                        ccw = !ccw;
-                        let triangle = new Triangle (v0, v1, v2);
-                        this.mesh.AddTriangle (triangle);
-                    }
-                }
-            } else {
-                SkipFormat (reader, element.format, 0);
-            }
+            this.mesh.AddTriangle (triangle);
         }
     }
 }

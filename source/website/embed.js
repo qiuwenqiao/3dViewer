@@ -1,3 +1,5 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  管理独立嵌入页面的模型加载与相机设置。
 import { CreateModelUrlParameters } from '../engine/parameters/parameterlist.js';
 import { TransformFileHostUrls } from '../engine/io/fileutils.js';
 import { ImportSettings } from '../engine/import/importer.js';
@@ -108,12 +110,13 @@ export class Embed
         this.viewer.Resize (windowWidth, windowHeight);
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  显示模型并选择指定相机或初始取景范围。
+    //Params: [IN] threeObject 已转换的场景根
     OnModelFinished (threeObject)
     {
         this.viewer.SetMainObject (threeObject);
-        let boundingSphere = this.viewer.GetBoundingSphere ((meshUserData) => {
-            return true;
-        });
+        let boundingSphere = this.viewer.GetBoundingSphere (() => true, true);
         this.viewer.AdjustClippingPlanesToSphere (boundingSphere);
         let camera = this.hashHandler.GetCameraFromHash ();
         if (camera !== null) {

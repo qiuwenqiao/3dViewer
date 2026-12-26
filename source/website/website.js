@@ -1,3 +1,5 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  管理网站主界面的模型加载与查看操作。
 import { GetFileExtension, TransformFileHostUrls } from '../engine/io/fileutils.js';
 import { InputFilesFromFileObjects, InputFilesFromUrls } from '../engine/import/importerfiles.js';
 import { ImportErrorCode, ImportSettings } from '../engine/import/importer.js';
@@ -428,12 +430,15 @@ export class Website
         this.parameters.fileInput.click ();
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  对用户可见的模型取景，首次加载同时初始化裁剪面。
+    //Params: [IN] onLoad 是否为模型加载后的首次取景
     FitModelToWindow (onLoad)
     {
         let animation = !onLoad;
         let boundingSphere = this.viewer.GetBoundingSphere ((meshUserData) => {
             return this.navigator.IsMeshVisible (meshUserData.originalMeshInstance.id);
-        });
+        }, onLoad);
         if (onLoad) {
             this.viewer.AdjustClippingPlanesToSphere (boundingSphere);
         }

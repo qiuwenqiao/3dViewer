@@ -1,3 +1,5 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  导入 glTF 和 GLB 场景、材质、节点和动画。
 import { Coord2D } from '../geometry/coord2d.js';
 import { ArrayToCoord3D, Coord3D } from '../geometry/coord3d.js';
 import { Coord4D } from '../geometry/coord4d.js';
@@ -1062,6 +1064,11 @@ export class ImporterGltf extends ImporterBase
         return true;
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  读取并检查声明的外部及内嵌缓冲区。
+    //Params: [IN] gltf 场景描述
+    //        [IN] startIndex 首个待加载的缓冲区索引
+    //Result: 缓冲区完整时为 true
     LoadExternalBuffers (gltf, startIndex)
     {
         if (!Array.isArray (gltf.buffers)) {
@@ -1093,6 +1100,10 @@ export class ImporterGltf extends ImporterBase
             }
             if (buffer === null) {
                 this.SetError (Loc ('One of the requested buffers is missing.'));
+                return false;
+            }
+            if (buffer.byteLength < gltfBuffer.byteLength) {
+                this.SetError ('Incomplete glTF buffer.');
                 return false;
             }
             this.bufferContents[i] = buffer;
@@ -1247,6 +1258,10 @@ export class ImporterGltf extends ImporterBase
         }
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  在扩展库就绪后解析场景，异步失败也通知加载方。
+    //Params: [IN] gltf 场景描述
+    //        [IN] onFinish 完成回调
     ProcessMainFile (gltf, onFinish)
     {
         let unsupportedExtensions = this.gltfExtensions.GetUnsupportedExtensions (gltf.extensionsRequired);
@@ -1258,8 +1273,12 @@ export class ImporterGltf extends ImporterBase
 
         this.gltfExtensions.LoadLibraries (gltf, {
             onSuccess : () => {
-                this.DecodeMeshoptBufferViews (gltf);
-                this.ImportModel (gltf);
+                try {
+                    this.DecodeMeshoptBufferViews (gltf);
+                    this.ImportModel (gltf);
+                } catch (error) {
+                    this.SetError (error.message);
+                }
                 onFinish ();
             },
             onError : (message) => {
@@ -2689,6 +2708,12 @@ export class ImporterGltf extends ImporterBase
         }
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  建立节点并保留实例属性，避免写入共享几何。
+    //Params: [IN] gltf 场景描述
+    //        [IN] gltfNode 当前节点描述
+    //        [IN/OUT] parentNode 接收子节点的父节点
+    //        [IN] gltfNodeIndex 原始节点索引，缺省为 null
     ImportNode (gltf, gltfNode, parentNode, gltfNodeIndex = null)
     {
         let isJoint = (gltfNodeIndex !== null && gltfNodeIndex !== undefined && this.skinJointNodeIndices.has (gltfNodeIndex));
@@ -2755,9 +2780,8 @@ export class ImporterGltf extends ImporterBase
             } else {
                 targetMeshIndex = this.GetOrImportMesh (gltf, gltfNode.mesh, hasSkin);
             }
-            let mesh = this.model.GetMesh (targetMeshIndex);
-            this.ImportProperties (mesh, gltfNode.extras, Loc ('Node properties'));
-            this.ImportXmpProperties (gltf, mesh, gltfNode);
+            this.ImportProperties (node, gltfNode.extras, Loc ('Node properties'));
+            this.ImportXmpProperties (gltf, node, gltfNode);
 
             if (hasSkin) {
                 node.AddMeshIndex (targetMeshIndex);
@@ -2796,6 +2820,7 @@ export class ImporterGltf extends ImporterBase
                         ArrayToCoord3D (scales[k] || [1.0, 1.0, 1.0])
                     );
                     instNode.SetTransformation (new Transformation (instMat));
+                    node.CloneProperties (instNode);
                     instNode.AddMeshIndex (targetMeshIndex);
                     node.AddChildNode (instNode);
                 }

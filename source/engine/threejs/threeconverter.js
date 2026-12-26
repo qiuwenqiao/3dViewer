@@ -1,3 +1,5 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  将模型层级、材质、网格及动画转换为 Three.js 对象。
 import { RunTasksBatch } from '../core/taskrunner.js';
 import { IsEqual } from '../geometry/geometry.js';
 import { CreateObjectUrl, CreateObjectUrlWithMimeType } from '../io/bufferutils.js';
@@ -7,7 +9,7 @@ import { MaterialSource, MaterialType } from '../model/material.js';
 import { MeshInstance, MeshInstanceId } from '../model/meshinstance.js';
 import { IsEmptyMesh } from '../model/meshutils.js';
 import { GltfAnimationPointerDriver } from './gltfpointerdriver.js';
-import { ConvertColorToThreeColor, GetShadingType, ShadingType } from './threeutils.js';
+import { ConvertColorToThreeColor, GetShadingType, IsObjectVisible, ShadingType } from './threeutils.js';
 
 import * as THREE from 'three';
 import { KTX2Loader } from 'three/examples/jsm/loaders/KTX2Loader.js';
@@ -1546,6 +1548,12 @@ export class ThreeMeshMaterialHandler
 	}
 }
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  建立场景并登记模型独占的材质缓存，以便切换模型时统一回收。
+//Params: [IN] model 源模型
+//        [IN] conversionParams 转换选项
+//        [OUT] conversionOutput 默认材质和资源地址
+//        [IN] callbacks 纹理及场景加载通知
 export function ConvertModelToThreeObject (model, conversionParams, conversionOutput, callbacks)
 {
 	function IsAlphaBlendedMaterial (materialIndex)
@@ -1878,6 +1886,11 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		return resultMeshes;
 	}
 
+	//////////////////////////////////////////////////////////////////////////
+	//Desc:  展开线段端点，保留各端点的颜色及透明度。
+	//Params: [IN] meshInstance 模型实例
+	//        [IN] materialHandler 材质缓存
+	//Result: 线段对象，无线段时为 null
 	function CreateThreeLineMesh (meshInstance, materialHandler)
 	{
 		let mesh = meshInstance.mesh;
@@ -1921,8 +1934,10 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 					if (lineColors !== null) {
 						let vc = ConvertColorToThreeColor (mesh.GetVertexColor (lineColors[j]));
 						colors.push (vc.r, vc.g, vc.b);
+						if (mesh.HasVertexColorAlpha ()) colors.push (mesh.GetVertexColorAlpha (lineColors[j]));
 					} else {
 						colors.push (1.0, 1.0, 1.0);
+						if (mesh.HasVertexColorAlpha ()) colors.push (1.0);
 					}
 				};
 				vertices.push (vertex.x, vertex.y, vertex.z);
@@ -1939,7 +1954,7 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 
 		threeGeometry.setAttribute ('position', new THREE.Float32BufferAttribute (vertices, 3));
 		if (colors.length > 0) {
-			threeGeometry.setAttribute ('color', new THREE.Float32BufferAttribute (colors, 3));
+			threeGeometry.setAttribute ('color', new THREE.Float32BufferAttribute (colors, mesh.HasVertexColorAlpha () ? 4 : 3));
 		}
 
 		let hasVariants = meshMaterialHandler.meshVariantMaterials.some ((v) => v !== null);
@@ -1956,6 +1971,11 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		return threeLine;
 	}
 
+	//////////////////////////////////////////////////////////////////////////
+	//Desc:  为每个点集创建带颜色和透明度的点云对象。
+	//Params: [IN] meshInstance 模型实例
+	//        [IN] materialHandler 材质缓存
+	//Result: 点云对象数组
 	function CreateThreePointMeshes (meshInstance, materialHandler)
 	{
 		let mesh = meshInstance.mesh;
@@ -1980,11 +2000,12 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 				if (hasColors) {
 					let c = ConvertColorToThreeColor (mesh.GetVertexColor (ps.colors[j]));
 					colors.push (c.r, c.g, c.b);
+					if (mesh.HasVertexColorAlpha ()) colors.push (mesh.GetVertexColorAlpha (ps.colors[j]));
 				}
 			}
 			threeGeometry.setAttribute ('position', new THREE.Float32BufferAttribute (vertices, 3));
 			if (colors.length > 0) {
-				threeGeometry.setAttribute ('color', new THREE.Float32BufferAttribute (colors, 3));
+				threeGeometry.setAttribute ('color', new THREE.Float32BufferAttribute (colors, mesh.HasVertexColorAlpha () ? 4 : 3));
 			}
 			threeGeometry.computeBoundingSphere ();
 
@@ -2005,6 +2026,15 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		return results;
 	}
 
+	//////////////////////////////////////////////////////////////////////////
+	//Desc:  转换实例并登记蒙皮、形变及变体绑定。
+	//Params: [IN/OUT] threeRootNode 场景根
+	//        [IN/OUT] threeObject 原始节点
+	//        [IN] meshInstance 网格实例
+	//        [IN] materialHandler 材质缓存
+	//        [OUT] pendingSkinnedMeshes 待绑定蒙皮
+	//        [OUT] nodeIdToMorphMeshes 形变对象映射
+	//        [OUT] variantTargets 变体对象列表
 	function ConvertMesh (threeRootNode, threeObject, meshInstance, materialHandler, pendingSkinnedMeshes, nodeIdToMorphMeshes, variantTargets)
 	{
 		if (IsEmptyMesh (meshInstance.mesh)) {
@@ -2017,7 +2047,12 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		for (let triangleMesh of triangleMeshes) {
 			if (triangleMesh.isSkinnedMesh && skin !== null) {
 				// Per glTF 2.0 section 3.7.3.1, 蒙皮网格忽略自身节点变换，挂至模型根节点避免节点零缩放导致 bindMatrixInverse 奇异
-				threeRootNode.add (triangleMesh);
+				// 独立的父组只继承可见性，不继承变换，也不覆盖用户对网格的显隐选择。
+				const visibilityGroup = new THREE.Group ();
+				visibilityGroup.__swzVisibilityNode = threeObject;
+				Object.defineProperty (visibilityGroup, 'visible', { get : () => IsObjectVisible (threeObject) });
+				visibilityGroup.add (triangleMesh);
+				threeRootNode.add (visibilityGroup);
 				pendingSkinnedMeshes.push ({
 					nodeId : nodeId,
 					skinnedMesh : triangleMesh,
@@ -2089,6 +2124,12 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		}
 	}
 
+	//////////////////////////////////////////////////////////////////////////
+	//Desc:  切换材质变体，高亮期间只替换取消高亮时恢复的材质。
+	//Params: [IN] model 源模型
+	//        [IN] variantTargets 支持切换的对象
+	//        [IN] materialHandler 材质缓存
+	//Result: 变体控制器，无可用变体时为 null
 	function CreateMaterialVariantController (model, variantTargets, materialHandler)
 	{
 		let variants = model.GetMaterialVariants ();
@@ -2119,7 +2160,12 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 						}
 						return materialHandler.GetThreeMaterial (origMats[gIdx], geomType, hasTan);
 					});
-					obj.material = Array.isArray (obj.material) ? nextMats : nextMats[0];
+					const next = Array.isArray (obj.material) ? nextMats : nextMats[0];
+					if (obj.userData.threeMaterials !== null) {
+						obj.userData.threeMaterials = next;
+					} else {
+						obj.material = next;
+					}
 				}
 				return activeVariant;
 			}
@@ -2173,5 +2219,10 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 	let stateHandler = new ThreeConversionStateHandler (callbacks);
 	let materialHandler = new ThreeMaterialHandler (model, stateHandler, conversionParams, conversionOutput);
 	let threeObject = new THREE.Object3D ();
+	// 保留缓存引用以覆盖后续按需创建、切换后已不在场景中的变体材质。
+	threeObject.__swzMaterialCaches = [
+		materialHandler.modelToThreeMaterial, materialHandler.modelToThreeMaterialNoTangent,
+		materialHandler.modelToThreeLineMaterial, materialHandler.modelToThreePointMaterial
+	];
 	ConvertNodeHierarchy (threeObject, model, materialHandler, stateHandler);
 }
