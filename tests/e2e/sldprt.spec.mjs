@@ -409,3 +409,52 @@ test('SLDASM 外部零件随主文件打开，缺失时明确拒绝空装配', a
   expect(result.message).toContain('没有可显示的三维网格');
   expect(result).toMatchObject({meshCount: 1, meshInstanceCount: 2, triangleCount: 6});
 });
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  构造改名子装配中的压缩实例，或没有几何范围的空虚拟件和外部引用。
+//Params: [IN] state 指定保存的组件状态
+//Result: 两个可见实例外加待检查记录的装配文件
+function assemblyWithReference(state) {
+  const text = value => Buffer.concat([words(0xfffeff + value.length * 0x1000000), Buffer.from(value, 'utf16le')]);
+  const base = assemblyFile('inline');
+  const start = 8 + 26 + 'Contents/DisplayLists'.length;
+  const display = inflateRawSync(base.subarray(start, start + base.readUInt32LE(8 + 14)));
+  const suppressed = state === '压缩组件';
+  const virtual = state === '空虚拟件' || state === '虚拟件缓存丢失';
+  const name = virtual ? 'unused^sub' : 'attached';
+  const path = 'old-1@root/' + name + '-1@old';
+  const record = Buffer.concat([
+    text(path), Buffer.from([0]), Buffer.from(new Float64Array([0, 0, 0, 1]).buffer),
+    Buffer.from([0]), Buffer.from(new Float64Array([0, 0, 0, -1, -1, -1, 1, 1, 1, -2]).buffer), Buffer.alloc(2),
+    text('Default'), Buffer.alloc(12), text(name), text('C:\\cad\\' + name + '.SLDPRT'),
+    words(0, 0, 6), Buffer.from(new Float64Array([1000]).buffer),
+    words(1, Number(suppressed), 1, suppressed ? 0xffffffff : 0, suppressed ? 1 : 33, 0, 0, 32, 0xffffffff, Number(virtual)),
+  ]);
+  const directory = Buffer.concat([
+    words(2, 1, 1, 1), text(path), words(102, 0, 0, 0, 0, 12, 34),
+    ...(state === '空虚拟件' ? [text(''), words(0xffffffff, 0)] : [text('000-000-001'), words(0, 0)]),
+  ]);
+  return Buffer.concat([
+    words(1, 0x4000000), block('Contents/DisplayLists', Buffer.concat([display, record])),
+    base.subarray(start + base.readUInt32LE(8 + 14)),
+    ...(virtual ? [block('FaceTessellations/Directory', directory)] : []),
+  ]);
+}
+
+for (const state of ['压缩组件', '空虚拟件', '虚拟件缓存丢失', '缺失外部件']) {
+  test('SLDASM 缺网格告警区分组件状态 ' + state, async ({page}) => {
+    await page.goto('/3d/website/index.html');
+    await page.waitForFunction(() => Boolean(window.modelViewer && window.modelViewerTest));
+    const result = await page.evaluate(async bytes => {
+      await window.modelViewer.openFile(new File([new Uint8Array(bytes)], 'top.SLDASM'));
+      const {meshInstanceCount, triangleCount} = window.modelViewerTest.getModelSummary();
+      const warning = document.getElementById('part_warning');
+      return {meshInstanceCount, triangleCount, message: warning.textContent, hidden: warning.hidden};
+    }, [...assemblyWithReference(state)]);
+    const missing = state === '缺失外部件' || state === '虚拟件缓存丢失';
+    expect(result).toEqual({
+      meshInstanceCount: 2, triangleCount: 6, hidden: !missing,
+      message: missing ? '有 1 个组件缺少可用网格，请核对装配引用。' : '',
+    });
+  });
+}

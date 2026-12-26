@@ -36,7 +36,16 @@ impl Assembly {
     }
 }
 
+#[derive(PartialEq)]
+enum ComponentState {
+    Active,
+    Suppressed,
+    VirtualWithoutBounds,
+    EmptyVirtual,
+}
+
 struct Record {
+    state: ComponentState,
     offset: usize,
     path: String,
     config: String,
@@ -82,6 +91,39 @@ fn strings(data: &[u8]) -> impl Iterator<Item = (usize, String, &[u8])> {
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  核对显示记录中的空范围、压缩标记和配置，识别未参与显示的实例。
+//Params: [IN] bounds 位姿后保存的包围盒和包围球
+//        [IN] fields 引用文件路径后的组件属性
+//Result: 证据不足时仍按活动组件处理，保留外部零件查找和缺件告警
+fn component_state(bounds: &[u8], fields: &[u8]) -> ComponentState {
+    // 空范围的最大角为 (-1,-1,-1)，包围球半径为 -2。单凭空范围无法区分
+    // 压缩组件、仅含基准面的虚拟件和确实未能解析的外部导入件。
+    let Some(range) = bounds.get(1..81) else {
+        return ComponentState::Active;
+    };
+    if !range
+        .chunks_exact(8)
+        .zip([0., 0., 0., -1., -1., -1., 1., 1., 1., -2.])
+        .all(|(bytes, value)| f64::from_le_bytes(bytes.try_into().unwrap()) == value)
+    {
+        return ComponentState::Active;
+    }
+    let field = |at: usize| {
+        fields
+            .get(at..at + 4)
+            .map(|v| u32::from_le_bytes(v.try_into().unwrap()))
+    };
+    // 另存后子装配的旧实例名可能已不在当前树里。压缩记录同时没有活动配置。
+    if field(24) == Some(1) && field(32) == Some(u32::MAX) {
+        ComponentState::Suppressed
+    } else if field(56) == Some(1) {
+        ComponentState::VirtualWithoutBounds
+    } else {
+        ComponentState::Active
+    }
+}
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  读取实例的世界变换与引用，子装配的显示记录已经包含父级变换。
 //Params: [IN] offset 原始记录位置
 //        [IN] path 带所属装配名的实例路径
@@ -122,6 +164,7 @@ fn record(offset: usize, path: String, data: &[u8]) -> Option<Record> {
     }
 
     // 配置名与文档名之间有三个整数。组件外观会使这一组字段的位置后移。
+    let mut state = ComponentState::Active;
     let mut config = String::new();
     let mut file = String::new();
     for (_, name, rest) in strings(&data[size..]) {
@@ -129,15 +172,17 @@ fn record(offset: usize, path: String, data: &[u8]) -> Option<Record> {
             break;
         }
         if let Some((_, tail)) = rest.get(12..).and_then(string)
-            && let Some((source, _)) = string(tail)
+            && let Some((source, fields)) = string(tail)
             && source.to_ascii_lowercase().ends_with(".sldprt")
         {
+            state = component_state(&data[size..], fields);
             config = name;
             file = source;
             break;
         }
     }
     Some(Record {
+        state,
         offset,
         path,
         config,
@@ -205,7 +250,7 @@ fn separate(
         .collect();
     for (_, path, fields) in strings(dir) {
         let Some(&i) = paths.get(&path) else { continue };
-        let Some((file, _)) = fields.get(28..).and_then(string) else {
+        let Some((file, tail)) = fields.get(28..).and_then(string) else {
             continue;
         };
         let alias = u64::from_le_bytes(fields[12..20].try_into().unwrap());
@@ -218,6 +263,13 @@ fn separate(
                 .entry(format!("FaceTessellations/{file}"))
                 .or_default()
                 .insert(id, i);
+        } else if id != 0
+            && records[i].state == ComponentState::VirtualWithoutBounds
+            && tail.starts_with(&u32::MAX.to_le_bytes())
+        {
+            // 目录明确给出空文件名和无效块号，且没有指向共享网格的别名。
+            // 目录缺失或有文件名却读不到缓存时，不能把组件当成空件。
+            records[i].state = ComponentState::EmptyVirtual;
         }
     }
     for (file, mut ids) in chunks {
@@ -348,7 +400,10 @@ pub fn decode_assembly(bytes: &[u8]) -> Result<Assembly, String> {
                 .and_then(|def| definitions.get(def).copied())
                 .or_else(|| sources.get(&(&r.file, &r.config)).copied())
         };
-        if (mesh.is_none() && r.file.is_empty()) || components[i].0 {
+        if components[i].0
+            || r.state == ComponentState::Suppressed
+            || (mesh.is_none() && (r.file.is_empty() || r.state == ComponentState::EmptyVirtual))
+        {
             continue;
         }
         let name = r

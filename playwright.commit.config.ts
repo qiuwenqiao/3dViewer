@@ -11,7 +11,9 @@ const chromeExecutablePath = path.join(
   'chrome.exe',
 );
 
-const url = 'http://127.0.0.1:5960';
+// 多个测试任务需要各自启动对应版本的查看器服务，避免端口冲突或误用其他构建。
+const port = process.env.SWZ_COMMIT_TEST_PORT || '5960';
+const url = `http://127.0.0.1:${port}`;
 
 export default defineConfig({
   testDir: './tests/e2e',
@@ -34,7 +36,7 @@ export default defineConfig({
   },
   webServer: {
     command: 'node tools/dev-server.mjs',
-    env: {...process.env, PORT: '5960'},
+    env: {...process.env, PORT: port},
     url: `${url}/3d/website/index.html`,
     reuseExistingServer: false,
     timeout: 30_000,
