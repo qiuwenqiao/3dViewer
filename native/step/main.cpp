@@ -67,19 +67,41 @@ static void refineRuledSurfaces(const TopoDS_Shape& shape) {
 //////////////////////////////////////////////////////////////////////////
 //Desc:  使用与网页 STEP 导入器相同的弦高和角度公差离散化实体
 //Params: [IN/OUT] shape 写入三角网格的自由形状
+//        [IN] offsetArc 独立圆柱片的圆弧端点是否超出圆平面的连接公差
 //        [OUT] hasTriangulatedFace 至少存在一个有效三角面时置为 true
 //Result: 网格化失败或有面缺失时返回 false，避免缓存残缺装配
-static bool meshShape(const TopoDS_Shape& shape, bool& hasTriangulatedFace) {
+static bool meshShape(const TopoDS_Shape& shape, bool offsetArc, bool& hasTriangulatedFace) {
     Bnd_Box box;
-    BRepBndLib::Add(shape, box, false);
+    // GLB 仅离散面。独立的无限辅助直线不参与弦高计算，否则其范围会把圆孔粗化为四边形。
+    for (TopExp_Explorer face(shape, TopAbs_FACE); face.More(); face.Next()) {
+        BRepBndLib::Add(face.Current(), box, false);
+    }
     if (box.IsVoid()) return true; // STEP 装配允许仅含定位信息或缺失外参的空节点。
     double x, y, z, xmax, ymax, zmax;
     box.Get(x, y, z, xmax, ymax, zmax);
     double deflection = ((xmax - x) + (ymax - y) + (zmax - z)) / 3.0 * 0.001;
+    // 当未裁剪的支承面远大于拓扑范围时，用实际裁剪边界重新计算弦高，避免椭圆孔退化为折线。
+    Bnd_Box vertices;
+    for (TopExp_Explorer it(shape, TopAbs_VERTEX); it.More(); it.Next()) {
+        vertices.Add(BRep_Tool::Pnt(TopoDS::Vertex(it.Current())));
+    }
+    if (!vertices.IsVoid()) {
+        vertices.Get(x, y, z, xmax, ymax, zmax);
+        const double span = (xmax - x) + (ymax - y) + (zmax - z);
+        if (span > 0 && deflection > 100 * span / 3.0 * 0.001) {
+            Bnd_Box trimmed;
+            BRepBndLib::AddOptimal(shape, trimmed, false, false);
+            if (!trimmed.IsVoid() && !trimmed.IsOpen()) {
+                trimmed.Get(x, y, z, xmax, ymax, zmax);
+                deflection = ((xmax - x) + (ymax - y) + (zmax - z)) / 3.0 * 0.001;
+            }
+        }
+    }
     if (deflection < Precision::Confusion()) deflection = 1.0;
     refineRuledSurfaces(shape);
     // 与网页端一致，限制法向转角，避免螺旋 B 样条中段退化为零面积三角形。
-    BRepMesh_IncrementalMesh mesh(shape, deflection, false, 0.2, true);
+    // 独立圆柱片的弧端点超差时保留默认转角，避免在端点跳变处加密出尖条。
+    BRepMesh_IncrementalMesh mesh(shape, deflection, false, offsetArc ? 0.5 : 0.2, true);
     if (!mesh.IsDone()) return false;
     for (TopExp_Explorer face(shape, TopAbs_FACE); face.More(); face.Next()) {
         TopLoc_Location location;
@@ -159,7 +181,8 @@ int main(int argc, char* argv[]) try {
     }
     std::vector<Handle(StepVisual_TessellatedSolid)> solids;
     std::unordered_map<int, int> contexts;
-    if (!prepareGeometry(reader.ChangeReader(), sandboxMode ? rootRel : "input", solids, contexts)) return 2;
+    bool offsetArc = false;
+    if (!prepareGeometry(reader.ChangeReader(), sandboxMode ? rootRel : "input", solids, contexts, offsetArc)) return 2;
     if (!reader.Transfer(doc)) return 3;
     applyTessellatedColors(reader.ChangeReader(), doc, solids);
     applyOccurrenceColors(reader, doc, contexts);
@@ -171,7 +194,7 @@ int main(int argc, char* argv[]) try {
     if (labels.IsEmpty()) return 4;
     bool hasTriangulatedFace = false;
     for (int i = 1; i <= labels.Length(); ++i) {
-        if (!meshShape(shapes->GetShape(labels.Value(i)), hasTriangulatedFace)) return 5;
+        if (!meshShape(shapes->GetShape(labels.Value(i)), offsetArc, hasTriangulatedFace)) return 5;
     }
     if (!hasTriangulatedFace) return 5;
 

@@ -135,3 +135,41 @@ test('分离的小裁剪面按局部尺度网格化并保留两侧面积', async
   });
   for (const area of areas) assert.ok(Math.abs(area - 0.02315) < 0.001, '裁剪面积异常 ' + area);
 });
+
+test('缺少面边界记录的立方体仍有六个完整的面', async () => {
+  const model = await convert(readFileSync('tests/fixtures/step-orphan-loop.step'));
+  const area = CalculateSurfaceArea(model) * 1e6;
+  assert.ok(Math.abs(area - 2400) < 0.01, '实测值 ' + area);
+});
+
+test('紧凑变换的平移副本保留箱体与圆角面积', async () => {
+  const model = await convert(readFileSync('tests/fixtures/step-replicas.step'));
+  const area = CalculateSurfaceArea(model) * 1e6;
+  assert.ok(Math.abs(area - 1583.708) < 0.15, '实测值 ' + area);
+});
+
+test('按裁剪后尺寸划分椭圆孔，保留孔的半长轴', async () => {
+  const model = await convert(readFileSync('tests/fixtures/step-oversized-support.step'));
+  let extent = -Infinity;
+  model.EnumerateTriangleVertices((a, b, c) => { extent = Math.max(extent, a.y * 1000, b.y * 1000, c.y * 1000); });
+  assert.ok(Math.abs(extent - 12.7) < 0.03, '实测值 ' + extent);
+});
+
+test('偏离支撑圆的端点附近没有向外突出的尖条', async () => {
+  const model = await convert(readFileSync('tests/fixtures/step-offset-arc.step'));
+  let extent = -Infinity;
+  model.EnumerateTriangleVertices((a, b, c) => { extent = Math.max(extent, a.x * 1000, b.x * 1000, c.x * 1000); });
+  assert.ok(Math.abs(extent + 6.8255584) < 0.0001, '实测值 ' + extent);
+});
+
+test('公差超过短边时仍保留相邻窄面', async () => {
+  const model = await convert(readFileSync('tests/fixtures/step-tight-trim.step'));
+  const area = CalculateSurfaceArea(model) * 1e6;
+  assert.ok(Math.abs(area - 4748.33) < 1, '实测值 ' + area);
+});
+
+test('相反方向定义的窄带边界在两侧都有实际面积', async () => {
+  const model = await convert(readFileSync('tests/fixtures/step-reversed-strip.step'));
+  const area = CalculateSurfaceArea(model) * 1e6;
+  assert.ok(Math.abs(area - 9.8e-7) < 2.5e-7, '实测值 ' + area);
+});

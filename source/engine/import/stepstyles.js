@@ -248,14 +248,13 @@ export async function RestoreStepStyles (buffer, result, readParts)
         }
         if (!node.meshes.length) continue;
         const group = tessellated ? [tessellated] : CollectShells (id, children, productShells, node.meshes.length);
-        const matches = group.length === node.meshes.length && group.every ((shell, i) =>
-            shell.faces.length === result.meshes[node.meshes[i]].brep_faces.length
-        );
         const local = definitions.get (node.name)?.filter (list => list.length === node.meshes.length &&
             list.every ((mesh, i) => mesh.brep_faces.length === result.meshes[node.meshes[i]].brep_faces.length));
         for (const [i, index] of node.meshes.entries ()) {
             const mesh = result.meshes[index];
-            const override = (matches && group[i].occurrence) || occurrence;
+            // OCCT 拆面后壳序仍可对应，实例色和实体底色不依赖面序。仅逐面覆盖色需要核对面数。
+            const part = group.length === node.meshes.length ? group[i] : null;
+            const override = part?.occurrence || occurrence;
             if (override) {
                 mesh.color = override.color;
                 mesh.alpha = override.alpha;
@@ -277,8 +276,9 @@ export async function RestoreStepStyles (buffer, result, readParts)
             const candidates = (byName.get (mesh.name) || []).map (key => productShells.get (key)).filter (
                 list => list?.length === 1 && list[0].faces.length === mesh.brep_faces.length
             );
-            const shell = candidates.length === 1 ? candidates[0][0] : (matches ? group[i] : null);
-            const solid = shell || (group.length === 1 && !parts.length ? group[0] : null);
+            const shell = candidates.length === 1 ? candidates[0][0] :
+                (part?.faces.length === mesh.brep_faces.length ? part : null);
+            const solid = shell || part || (group.length === 1 && !parts.length ? group[0] : null);
             if (!solid) continue;
             const style = styles.get (solid.solidId);
             if (style) {

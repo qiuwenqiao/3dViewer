@@ -1,6 +1,6 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  将 OCCT 网页接口无法直接传递的 STEP 几何表示整理为等价的内存输入。
-import { Vector3 } from 'three';
+import { Box3, Vector3 } from 'three';
 
 const SolidRepresentations = new Set (['ADVANCED_BREP_SHAPE_REPRESENTATION', 'FACETED_BREP_SHAPE_REPRESENTATION']);
 const GeometryTypes = new Set ([
@@ -9,6 +9,8 @@ const GeometryTypes = new Set ([
     'FACE_SURFACE', 'POLY_LOOP', 'PLANE', 'ADVANCED_FACE', 'FACE_OUTER_BOUND', 'FACE_BOUND',
     'EDGE_LOOP', 'ORIENTED_EDGE', 'EDGE_CURVE', 'VERTEX_POINT', 'CONICAL_SURFACE', 'AXIS2_PLACEMENT_3D',
     'CARTESIAN_POINT', 'DIRECTION', 'LINE', 'SURFACE_CURVE', 'SEAM_CURVE', 'PCURVE',
+    'CYLINDRICAL_SURFACE', 'CIRCLE', 'GEOMETRIC_SET', 'GEOMETRIC_CURVE_SET',
+    'CARTESIAN_TRANSFORMATION_OPERATOR_2D', 'CARTESIAN_TRANSFORMATION_OPERATOR_3D',
     'B_SPLINE_CURVE_WITH_KNOTS', 'B_SPLINE_SURFACE_WITH_KNOTS', 'UNCERTAINTY_MEASURE_WITH_UNIT'
 ]);
 
@@ -129,51 +131,133 @@ function AlignCone (face, get, add)
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  计算两条共端点样条围成的曲面修剪带相对公共弦线的偏离上界。
+//Desc:  根据参数曲线所属平面和邻面共边方向恢复缺失的面边界。
+//Params: [IN] face 缺少唯一边界的平面
+//        [IN] entities 原件几何索引
+//        [IN] add 向内存副本追加边界并返回编号
+//Result: 恢复后的面记录，无法唯一确定时保留原记录
+function RestoreBound (face, entities, add)
+{
+    const get = ref => entities.get (ref);
+    const forward = entry => /\.T\.\s*\)$/i.test (entry.value);
+    const used = new Set ();
+    const adjacent = new Map ();
+    for (const bound of entities.values ()) {
+        if (bound.type !== 'FACE_BOUND' && bound.type !== 'FACE_OUTER_BOUND') continue;
+        used.add (bound.refs[0]);
+        const loop = get (bound.refs[0]);
+        if (loop?.type !== 'EDGE_LOOP') continue;
+        for (const ref of loop.refs) {
+            const edge = get (ref);
+            if (edge?.type !== 'ORIENTED_EDGE') continue;
+            const id = edge.refs[0];
+            adjacent.set (id, adjacent.has (id) ? null : forward (edge) === forward (bound));
+        }
+    }
+    let candidate = null;
+    for (const [id, loop] of entities) {
+        if (loop.type !== 'EDGE_LOOP' || used.has (id) || loop.refs.length < 3) continue;
+        let orientation;
+        const matches = loop.refs.every (ref => {
+            const edge = get (ref);
+            const other = adjacent.get (edge?.refs[0]);
+            const curve = get (get (edge?.refs[0])?.refs[2]);
+            if (other == null || curve?.type !== 'SURFACE_CURVE' || !curve.refs.some (p =>
+                get (p)?.type === 'PCURVE' && get (p).refs[0] === face.refs[1])) return false;
+            // 同一实体的相邻面必须沿相反方向使用公共边。
+            const sense = forward (edge) !== other;
+            orientation ??= sense;
+            return orientation === sense;
+        });
+        if (!matches) continue;
+        if (candidate) return face.value;
+        candidate = "FACE_BOUND(''," + id + (orientation ? ',.T.)' : ',.F.)');
+    }
+    return candidate ? face.value.replace (/#\d+(?=\s*\)\s*,\s*#)/, add (candidate)) : face.value;
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  检查独立圆柱片的圆弧端点是否偏离圆弧所在平面。
+//Params: [IN] face 圆柱片
+//        [IN] get 按引用读取实体
+//        [IN] tolerance 文件声明的连接公差
+//Result: 圆弧与拓扑端点的轴向间距超过公差时返回 true
+function HasOffsetArc (face, get, tolerance)
+{
+    const loop = get (get (face.refs[0])?.refs[0]);
+    if (loop?.type !== 'EDGE_LOOP' || !tolerance) return false;
+    for (const ref of loop.refs) {
+        const edge = get (get (ref)?.refs[0]);
+        const circle = get (edge?.refs[2]);
+        if (circle?.type !== 'CIRCLE') continue;
+        const frame = get (circle.refs[0]);
+        const center = Coordinates (get (frame?.refs[0]));
+        const axis = Coordinates (get (frame?.refs[1]))?.normalize ();
+        if (!center || !axis) continue;
+        for (const vertex of edge.refs.slice (0, 2)) {
+            const point = Coordinates (get (get (vertex)?.refs[0]));
+            if (point && Math.abs (point.sub (center).dot (axis)) > tolerance) return true;
+        }
+    }
+    return false;
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  计算样条曲面修剪边的最短弦长或共端点修剪带相对弦线的偏离上界。
 //Params: [IN] face 待检查的曲面记录
 //        [IN] get 按引用读取实体
-//Result: 控制点到弦线的最大距离，单位同原件；不适用时返回 Infinity
-function SplineStripDeviation (face, get)
+//        [IN/OUT] limits 按原件单位记录可能被连接公差吞没的最小尺寸
+function CheckSplineTrim (face, get, limits)
 {
-    if (face.refs.length !== 2 || get (face.refs[1])?.type !== 'B_SPLINE_SURFACE_WITH_KNOTS') return Infinity;
+    if (face.refs.length !== 2 || get (face.refs[1])?.type !== 'B_SPLINE_SURFACE_WITH_KNOTS') return;
     const loop = get (get (face.refs[0])?.refs[0]);
-    if (loop?.type !== 'EDGE_LOOP' || loop.refs.length !== 2) return Infinity;
+    if (loop?.type !== 'EDGE_LOOP') return;
+    if (loop.refs.length > 2) {
+        for (const ref of loop.refs) {
+            const edge = get (get (ref)?.refs[0]);
+            if (get (edge?.refs[2])?.type !== 'B_SPLINE_CURVE_WITH_KNOTS') continue;
+            const start = Coordinates (get (get (edge.refs[0])?.refs[0]));
+            const end = Coordinates (get (get (edge.refs[1])?.refs[0]));
+            if (start && end && !start.equals (end)) limits.chord = Math.min (limits.chord, start.distanceTo (end));
+        }
+        return;
+    }
     const [first, second] = loop.refs.map (get);
-    if (first?.type !== 'ORIENTED_EDGE' || second?.type !== 'ORIENTED_EDGE' ||
-        /\.T\.\s*\)$/i.test (first.value) === /\.T\.\s*\)$/i.test (second.value)) return Infinity;
+    if (first?.type !== 'ORIENTED_EDGE' || second?.type !== 'ORIENTED_EDGE') return;
+    // 底层曲线可以反向存储，按环中的实际行进方向核对首尾。
+    const reverse = /\.T\.\s*\)$/i.test (first.value) === /\.T\.\s*\)$/i.test (second.value);
     const a = get (first.refs[0]), b = get (second.refs[0]);
     if (a?.type !== 'EDGE_CURVE' || b?.type !== 'EDGE_CURVE' || a === b ||
-        a.refs[0] !== b.refs[0] || a.refs[1] !== b.refs[1]) return Infinity;
+        a.refs[0] !== b.refs[reverse ? 1 : 0] || a.refs[1] !== b.refs[reverse ? 0 : 1]) return;
     const origin = Coordinates (get (get (a.refs[0])?.refs[0]));
     const end = Coordinates (get (get (a.refs[1])?.refs[0]));
-    if (!origin || !end || origin.equals (end)) return Infinity;
+    if (!origin || !end || origin.equals (end)) return;
     const direction = end.sub (origin).normalize ();
     let deviation = 0;
     for (const edge of [a, b]) {
         const curve = get (edge.refs[2]);
-        if (curve?.type !== 'B_SPLINE_CURVE_WITH_KNOTS' || !curve.refs.length) return Infinity;
+        if (curve?.type !== 'B_SPLINE_CURVE_WITH_KNOTS' || !curve.refs.length) return;
         for (const ref of curve.refs) {
             const point = Coordinates (get (ref));
-            if (!point) return Infinity;
+            if (!point) return;
             deviation = Math.max (deviation, point.sub (origin).cross (direction).length ());
         }
     }
-    return deviation;
+    limits.strip = Math.min (limits.strip, deviation);
 }
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  为独立形状补充产品入口，并在交给 OCCT 前规范化几何引用。
 //Params: [IN] buffer 原始 STEP 文件字节
-//        [IN/OUT] params OCCT 网格参数，遇到同端点样条修剪带时降低相对弦高
+//        [IN/OUT] params OCCT 网格参数，按裁剪后的几何尺寸和边界调整离散精度
 //Result: 仅替换有问题的记录，未改动时直接返回原字节
 export function PrepareStepGeometry (buffer, params = null)
 {
     // 按单字节定位记录，只改写 ASCII 几何字段，保留产品名称等原始字节。
     const text = new TextDecoder ('latin1').decode (buffer);
-    const checkStrips = params && /\bB_SPLINE_SURFACE_WITH_KNOTS\s*\(/i.test (text) &&
-        /\bEDGE_LOOP\s*\(\s*'(?:''|[^'])*'\s*,\s*\(\s*#\d+\s*,\s*#\d+\s*\)/i.test (text);
+    const checkStrips = params && /\bB_SPLINE_SURFACE_WITH_KNOTS\s*\(/i.test (text);
     if (!checkStrips && /\bSHAPE_DEFINITION_REPRESENTATION\s*\(/i.test (text) &&
-        !/\b(?:MECHANICAL_DESIGN_AND_DRAUGHTING_RELATIONSHIP|COMPLEX_TRIANGULATED_FACE|POLY_LOOP|CONICAL_SURFACE)\s*\(/i.test (text)) return buffer;
+        !/\b(?:MECHANICAL_DESIGN_AND_DRAUGHTING_RELATIONSHIP|COMPLEX_TRIANGULATED_FACE|POLY_LOOP|CONICAL_SURFACE|OPEN_SHELL|GEOMETRIC_(?:CURVE_)?SET|CARTESIAN_TRANSFORMATION_OPERATOR_[23]D)\s*\(/i.test (text)) return buffer;
     const records = /'(?:''|[^'])*'|\/\*[\s\S]*?\*\/|#(\d+)\s*=\s*((?:'(?:''|[^'])*'|[^';])*)\s*;/gi;
     const entities = new Map ();
     const placements = [];
@@ -196,10 +280,38 @@ export function PrepareStepGeometry (buffer, params = null)
     }
 
     const get = ref => entities.get (ref);
-    let deviation = Infinity;
-    if (checkStrips) {
+    const limits = { strip: Infinity, chord: Infinity };
+    if (params) {
+        const vertices = new Box3 (), poles = new Box3 ();
+        let faceCount = 0, cylinder = null, tolerance = 0;
         for (const entry of entities.values ()) {
-            if (entry.type === 'ADVANCED_FACE') deviation = Math.min (deviation, SplineStripDeviation (entry, get));
+            if (entry.type === 'ADVANCED_FACE') {
+                ++faceCount;
+                if (get (entry.refs[1])?.type === 'CYLINDRICAL_SURFACE') cylinder = entry;
+                if (checkStrips) CheckSplineTrim (entry, get, limits);
+            } else if (entry.type === 'UNCERTAINTY_MEASURE_WITH_UNIT') {
+                const measure = /\bLENGTH_MEASURE\s*\(\s*([+\d.E-]+)/i.exec (entry.value);
+                if (measure) tolerance = Math.max (tolerance, Number (measure[1]));
+            } else if (checkStrips && entry.type === 'VERTEX_POINT') {
+                const point = Coordinates (get (entry.refs[0]));
+                if (point) vertices.expandByPoint (point);
+            } else if (entry.type === 'B_SPLINE_SURFACE_WITH_KNOTS' &&
+                /^\w+\s*\(\s*'(?:''|[^'])*'\s*,\s*(?:1\s*,|\d+\s*,\s*1\s*,)/.test (entry.value)) {
+                for (const ref of entry.refs) {
+                    const point = Coordinates (get (ref));
+                    if (point) poles.expandByPoint (point);
+                }
+            }
+        }
+        // 直纹支承面可远超裁剪范围。OCCT 用控制网包围盒计算弦高，按拓扑顶点跨度抵消数量级偏差。
+        const span = vertices.getSize (new Vector3 ()).manhattanLength ();
+        const support = poles.getSize (new Vector3 ()).manhattanLength ();
+        if (span > 0 && support > 100 * span && params.linearDeflectionType === 'bounding_box_ratio') {
+            params.linearDeflection *= span / support;
+        }
+        // 偏离圆平面的端点与圆弧之间存在跳变。单片模型沿用 OCCT 默认转角，避免加密到跳变处形成尖条。
+        if (faceCount === 1 && cylinder && HasOffsetArc (cylinder, get, tolerance)) {
+            params.angularDeflection = 0.5;
         }
     }
     const added = [];
@@ -226,13 +338,37 @@ export function PrepareStepGeometry (buffer, params = null)
             definitions.set (id, definition);
             const shape = add (`PRODUCT_DEFINITION_SHAPE('','',${definition})`);
             add (`SHAPE_DEFINITION_REPRESENTATION(${shape},${id})`);
-        } else if (type === 'UNCERTAINTY_MEASURE_WITH_UNIT' && Number.isFinite (deviation)) {
-            // 两条边均落在连接公差内时，投影可能重合。网页接口仅支持全局网格参数，
-            // 不能给普通双边曲面都增加细分。
+        } else if (type === 'SHAPE_REPRESENTATION') {
+            // 独立辅助直线的两端在 OCCT 中可达 ±2e100，会把全模弦高放大到无法离散圆孔。
+            // 网页接口只输出面网格。仅从表示中的辅助集合排除无限直线，不动实体边的曲线引用。
+            const items = [];
+            for (const ref of refs.slice (0, -1)) {
+                const set = get (ref);
+                if (set?.type === 'GEOMETRIC_SET' || set?.type === 'GEOMETRIC_CURVE_SET') {
+                    const bounded = set.refs.filter (item => get (item)?.type !== 'LINE');
+                    if (bounded.length !== set.refs.length) {
+                        if (bounded.length) items.push (add (set.type + "('',(" + bounded.join (',') + '))'));
+                        continue;
+                    }
+                }
+                items.push (ref);
+            }
+            if (items.length && (items.length !== refs.length - 1 || items.some ((item, i) => item !== refs[i]))) {
+                replacement = value.replace (/\([#\d,\s]+\)(?=\s*,\s*#\d+\s*\)$)/, '(' + items.join (',') + ')');
+            }
+        } else if (type.startsWith ('CARTESIAN_TRANSFORMATION_OPERATOR_') &&
+            value.replace (/'(?:''|[^'])*'/g, '').split (',').length === (type.endsWith ('3D') ? 6 : 5)) {
+            // 紧凑写法省略两个继承字段。只插入空字段，保留名称字节、方向、原点与缩放。
+            const start = text.indexOf ('(', entry.start) + 1;
+            chunks.push (buffer.subarray (offset, start), encoder.encode ("'','',"));
+            offset = start;
+            continue;
+        } else if (type === 'UNCERTAINTY_MEASURE_WITH_UNIT') {
+            // 短边端点和窄带双边都可能被连接公差吸附。仅窄带需要同时约束网格弦高。
             const measure = /\bLENGTH_MEASURE\s*\(\s*([+\d.E-]+)/i.exec (value);
-            if (measure && Number (measure[1]) > Math.max (deviation, 1e-7)) {
+            if (measure && Number (measure[1]) > Math.max (Math.min (limits.chord, limits.strip), 1e-7)) {
                 replacement = value.replace (measure[0], 'LENGTH_MEASURE(1.E-7');
-                params.linearDeflection = Math.min (params.linearDeflection, 0.00005);
+                if (Number (measure[1]) > limits.strip) params.linearDeflection = Math.min (params.linearDeflection, 0.00005);
             }
         } else if (type === 'MECHANICAL_DESIGN_AND_DRAUGHTING_RELATIONSHIP' &&
             get (refs[0])?.type === 'SHAPE_REPRESENTATION' && SolidRepresentations.has (get (refs[1])?.type)) {
@@ -242,7 +378,8 @@ export function PrepareStepGeometry (buffer, params = null)
         } else if (type === 'FACE_SURFACE') {
             replacement = RepairFacet (entry, get, add);
         } else if (type === 'ADVANCED_FACE') {
-            replacement = AlignCone (entry, get, add);
+            replacement = refs.length === 2 && !get (refs[0]) && get (refs[1])?.type === 'PLANE'
+                ? RestoreBound (entry, entities, add) : AlignCone (entry, get, add);
         }
         if (replacement === value) continue;
         chunks.push (buffer.subarray (offset, entry.start));

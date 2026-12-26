@@ -31,6 +31,9 @@
 #include <StepData_UndefinedEntity.hxx>
 #include <StepGeom_Axis2Placement3d.hxx>
 #include <StepGeom_CartesianPoint.hxx>
+#include <StepGeom_CartesianTransformationOperator2d.hxx>
+#include <StepGeom_CartesianTransformationOperator3d.hxx>
+#include <StepGeom_Circle.hxx>
 #include <StepGeom_ConicalSurface.hxx>
 #include <StepGeom_Direction.hxx>
 #include <StepGeom_Line.hxx>
@@ -350,14 +353,61 @@ static void expandStrips(const std::string& record, const Handle(StepVisual_Comp
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  从原件恢复 OCCT 截断的三角带及未识别的实例样式上下文。
+//Desc:  补读省略两个继承字段、导致 OCCT 未初始化原点的二维或三维变换。
+//Params: [IN] record 已去除名称及空白的原始记录
+//        [IN/OUT] op 供副本引用的变换对象
+//        [IN] entities 按文件编号查找变换的原点和方向
+//Result: 参数完整且引用类型正确时返回 true
+static bool restoreOperator(const std::string& record, const Handle(StepGeom_CartesianTransformationOperator)& op,
+                            const std::unordered_map<int, Handle(Standard_Transient)>& entities) {
+    auto start = record.find("(,");
+    if (start == std::string::npos || record.back() != ')') return false;
+    auto spatial = Handle(StepGeom_CartesianTransformationOperator3d)::DownCast(op);
+    std::istringstream args(record.substr(start + 2, record.size() - start - 3));
+    std::vector<std::string> fields;
+    for (std::string field; std::getline(args, field, ',');) fields.push_back(field);
+    if (fields.size() != (spatial.IsNull() ? 4 : 5)) return false;
+    auto resolve = [&](const std::string& field) -> Handle(Standard_Transient) {
+        if (field.empty() || field[0] != '#') return {};
+        int id;
+        auto end = field.data() + field.size();
+        auto ref = std::from_chars(field.data() + 1, end, id);
+        if (ref.ec != std::errc() || ref.ptr != end) return {};
+        auto found = entities.find(id);
+        return found == entities.end() ? Handle(Standard_Transient)() : found->second;
+    };
+    auto x = Handle(StepGeom_Direction)::DownCast(resolve(fields[0]));
+    auto y = Handle(StepGeom_Direction)::DownCast(resolve(fields[1]));
+    auto origin = Handle(StepGeom_CartesianPoint)::DownCast(resolve(fields[2]));
+    if (origin.IsNull() || (x.IsNull() && fields[0] != "$") || (y.IsNull() && fields[1] != "$")) return false;
+    double scale = 1.0;
+    const bool hasScale = fields[3] != "$";
+    if (hasScale) {
+        std::istringstream number(fields[3]);
+        if (!(number >> scale) || !number.eof() || !std::isfinite(scale)) return false;
+    }
+    Handle(TCollection_HAsciiString) name = new TCollection_HAsciiString("");
+    if (spatial.IsNull()) {
+        op->Init(name, !x.IsNull(), x, !y.IsNull(), y, origin, hasScale, scale);
+    } else {
+        auto z = Handle(StepGeom_Direction)::DownCast(resolve(fields[4]));
+        if (z.IsNull() && fields[4] != "$") return false;
+        spatial->Init(name, !x.IsNull(), x, !y.IsNull(), y, origin, hasScale, scale, !z.IsNull(), z);
+    }
+    return true;
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  从原件恢复 OCCT 截断的三角带、紧凑变换及未识别的实例样式上下文。
 //Params: [IN] path 已通过路径校验的根文件
 //        [IN/OUT] faces 按 STEP 文件实体编号索引的复杂三角面
 //        [IN/OUT] contexts 为每个装配覆盖样式补齐对应的关系编号
-//Result: 读取文件成功时返回 true
+//        [IN/OUT] entities 待恢复的变换及其引用对象
+//Result: 读取文件并成功恢复变换时返回 true
 static bool restoreStepRecords(const std::filesystem::path& path,
                           const std::unordered_map<int, Handle(StepVisual_ComplexTriangulatedFace)>& faces,
-                          std::unordered_map<int, int>& contexts) {
+                          std::unordered_map<int, int>& contexts,
+                          const std::unordered_map<int, Handle(Standard_Transient)>& entities) {
     std::ifstream input(path, std::ios::binary);
     if (!input) return false;
     std::string record;
@@ -377,6 +427,11 @@ static bool restoreStepRecords(const std::filesystem::path& path,
                 if (parsed.ec == std::errc() && *parsed.ptr == '=') {
                     auto found = faces.find(id);
                     if (found != faces.end()) expandStrips(record, found->second);
+                    auto item = entities.find(id);
+                    if (item != entities.end()) {
+                        auto op = Handle(StepGeom_CartesianTransformationOperator)::DownCast(item->second);
+                        if (!op.IsNull() && !restoreOperator(record, op, entities)) return false;
+                    }
                     // OCCT 的样式选择类型未保留变换关系。只读取单个上下文，避免误配多级路径。
                     auto context = contexts.find(id);
                     auto pos = context == contexts.end() ? std::string::npos : record.rfind(",(#");
@@ -428,9 +483,9 @@ static double splineStripDeviation(const Handle(StepShape_EdgeCurve)& edge,
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  检查双边修剪带的宽度，将完全重合的边还原为相邻面的公共边。
+//Desc:  检查短修剪边与双边修剪带的宽度，将完全重合的边还原为相邻面的公共边。
 //Params: [IN/OUT] shell 可能包含退化修剪带的面集
-//        [IN/OUT] deviation 所有样条曲面修剪带中最小的偏离上界，单位同原件
+//        [IN/OUT] deviation 样条曲面的最小非零边弦长或修剪带偏离上界，单位同原件
 static void repairTrimStrips(const Handle(StepShape_ConnectedFaceSet)& shell, double& deviation) {
     if (shell->CfsFaces().IsNull()) return;
     std::unordered_map<const StepShape_Edge*, Handle(StepShape_Edge)> shared;
@@ -441,7 +496,24 @@ static void repairTrimStrips(const Handle(StepShape_ConnectedFaceSet)& shell, do
         if (face.IsNull() || face->Bounds().IsNull() || face->NbBounds() != 1 ||
             face->BoundsValue(1).IsNull() || face->FaceGeometry().IsNull()) continue;
         auto loop = Handle(StepShape_EdgeLoop)::DownCast(face->BoundsValue(1)->Bound());
-        if (loop.IsNull() || loop->EdgeList().IsNull() || loop->NbEdgeList() != 2) continue;
+        if (loop.IsNull() || loop->EdgeList().IsNull()) continue;
+        if (loop->NbEdgeList() > 2 && face->FaceGeometry()->IsKind(STANDARD_TYPE(StepGeom_BSplineSurface))) {
+            // 连接公差超过短边长度时，投影可能把两个端点吸附到一起，破坏整个裁剪环。
+            for (int j = 1; j <= loop->NbEdgeList(); ++j) {
+                auto oriented = loop->EdgeListValue(j);
+                if (oriented.IsNull()) continue;
+                auto edge = Handle(StepShape_EdgeCurve)::DownCast(oriented->EdgeElement());
+                if (edge.IsNull() || Handle(StepGeom_BSplineCurve)::DownCast(edge->EdgeGeometry()).IsNull()) continue;
+                auto a = Handle(StepShape_VertexPoint)::DownCast(edge->EdgeStart());
+                auto b = Handle(StepShape_VertexPoint)::DownCast(edge->EdgeEnd());
+                gp_Pnt start, end;
+                if (!a.IsNull() && !b.IsNull() &&
+                    readPoint(Handle(StepGeom_CartesianPoint)::DownCast(a->VertexGeometry()), start) &&
+                    readPoint(Handle(StepGeom_CartesianPoint)::DownCast(b->VertexGeometry()), end) &&
+                    start.Distance(end) > 0.0) deviation = std::min(deviation, start.Distance(end));
+            }
+        }
+        if (loop->NbEdgeList() != 2) continue;
         auto first = loop->EdgeListValue(1), second = loop->EdgeListValue(2);
         if (first.IsNull() || second.IsNull()) continue;
         auto a = Handle(StepShape_EdgeCurve)::DownCast(first->EdgeElement());
@@ -463,7 +535,6 @@ static void repairTrimStrips(const Handle(StepShape_ConnectedFaceSet)& shell, do
             }
             continue;
         }
-        if (a->EdgeStart() != b->EdgeStart() || a->SameSense() != b->SameSense()) continue;
         auto c1 = Handle(StepGeom_BSplineCurve)::DownCast(a->EdgeGeometry());
         auto c2 = Handle(StepGeom_BSplineCurve)::DownCast(b->EdgeGeometry());
         if (c1.IsNull() || c2.IsNull()) continue;
@@ -471,6 +542,7 @@ static void repairTrimStrips(const Handle(StepShape_ConnectedFaceSet)& shell, do
             // 连接公差大于窄带宽度时，两条不同的三维边会被投影到同一参数曲线上。
             deviation = std::min(deviation, splineStripDeviation(a, c1, c2));
         } else if (face->FaceGeometry()->IsKind(STANDARD_TYPE(StepGeom_Plane))) {
+            if (a->EdgeStart() != b->EdgeStart() || a->SameSense() != b->SameSense()) continue;
             // 只有控制点、权重和节点均一致时才合并。仅端点相同的曲线仍可能围出真实面积。
             auto curve = StepToGeom::MakeBSplineCurve(c1);
             auto other = StepToGeom::MakeBSplineCurve(c2);
@@ -507,29 +579,125 @@ static void repairTrimStrips(const Handle(StepShape_ConnectedFaceSet)& shell, do
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  从未使用的边环中找出属于缺失平面边界的唯一闭环。
+//Params: [IN] model 原始 STEP 模型
+//        [IN/OUT] face 仅缺一个边界记录的平面
+//Result: 所有边的参数曲线和邻面方向均能确认时补齐边界并返回 true
+static bool restoreBound(const Handle(StepData_StepModel)& model, const Handle(StepShape_FaceSurface)& face) {
+    std::unordered_set<const StepShape_EdgeLoop*> used;
+    std::unordered_map<const StepShape_Edge*, int> adjacent;
+    for (int i = 1; i <= model->NbEntities(); ++i) {
+        auto bound = Handle(StepShape_FaceBound)::DownCast(model->Value(i));
+        if (bound.IsNull()) continue;
+        auto loop = Handle(StepShape_EdgeLoop)::DownCast(bound->Bound());
+        if (loop.IsNull() || loop->EdgeList().IsNull()) continue;
+        used.insert(loop.get());
+        for (int j = 1; j <= loop->NbEdgeList(); ++j) {
+            auto edge = loop->EdgeListValue(j);
+            if (edge.IsNull()) continue;
+            auto entry = adjacent.emplace(edge->EdgeElement().get(), edge->Orientation() == bound->Orientation() ? 1 : -1);
+            if (!entry.second) entry.first->second = 0;
+        }
+    }
+    Handle(StepShape_FaceBound) candidate;
+    for (int i = 1; i <= model->NbEntities(); ++i) {
+        auto loop = Handle(StepShape_EdgeLoop)::DownCast(model->Value(i));
+        if (loop.IsNull() || used.count(loop.get()) || loop->EdgeList().IsNull() || loop->NbEdgeList() < 3) continue;
+        int sense = 0;
+        int j = 1;
+        for (; j <= loop->NbEdgeList(); ++j) {
+            auto oriented = loop->EdgeListValue(j);
+            if (oriented.IsNull()) break;
+            auto edge = Handle(StepShape_EdgeCurve)::DownCast(oriented->EdgeElement());
+            if (edge.IsNull() || !adjacent[edge.get()]) break;
+            auto curve = Handle(StepGeom_SurfaceCurve)::DownCast(edge->EdgeGeometry());
+            if (curve.IsNull() || curve->AssociatedGeometry().IsNull()) break;
+            bool onPlane = false;
+            for (int k = 1; k <= curve->NbAssociatedGeometry(); ++k) {
+                auto pc = curve->AssociatedGeometryValue(k).Pcurve();
+                if (!pc.IsNull() && pc->BasisSurface() == face->FaceGeometry()) onPlane = true;
+            }
+            // 相邻面沿相反方向使用公共边，整环必须得出相同的方向。
+            int direction = oriented->Orientation() ? -adjacent[edge.get()] : adjacent[edge.get()];
+            if (!onPlane || (sense && direction != sense)) break;
+            sense = direction;
+        }
+        if (j <= loop->NbEdgeList()) continue;
+        if (!candidate.IsNull()) return false;
+        candidate = new StepShape_FaceBound;
+        candidate->Init(new TCollection_HAsciiString(""), loop, sense > 0);
+    }
+    if (candidate.IsNull()) return false;
+    face->Bounds()->SetValue(1, candidate);
+    return true;
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  判断独立圆柱片的圆弧端点是否超出圆弧平面的连接公差。
+//Params: [IN] face 唯一的曲面
+//        [IN] tolerance 原件单位下的连接公差
+//Result: 存在轴向偏移超差的圆弧时返回 true
+static bool hasOffsetArc(const Handle(StepShape_FaceSurface)& face, double tolerance) {
+    if (tolerance <= 0 || Handle(StepGeom_CylindricalSurface)::DownCast(face->FaceGeometry()).IsNull() ||
+        face->Bounds().IsNull() || face->NbBounds() != 1 || face->BoundsValue(1).IsNull()) return false;
+    auto loop = Handle(StepShape_EdgeLoop)::DownCast(face->BoundsValue(1)->Bound());
+    if (loop.IsNull() || loop->EdgeList().IsNull()) return false;
+    for (int i = 1; i <= loop->NbEdgeList(); ++i) {
+        auto oriented = loop->EdgeListValue(i);
+        if (oriented.IsNull()) continue;
+        auto edge = Handle(StepShape_EdgeCurve)::DownCast(oriented->EdgeElement());
+        if (edge.IsNull()) continue;
+        auto circle = Handle(StepGeom_Circle)::DownCast(edge->EdgeGeometry());
+        if (circle.IsNull()) continue;
+        auto frame = circle->Position().Axis2Placement3d();
+        gp_Pnt center, point;
+        gp_Vec axis;
+        if (frame.IsNull() || !readPoint(frame->Location(), center) || !readDirection(frame->Axis(), axis)) continue;
+        for (const auto& end : {edge->EdgeStart(), edge->EdgeEnd()}) {
+            auto vertex = Handle(StepShape_VertexPoint)::DownCast(end);
+            if (!vertex.IsNull() && readPoint(Handle(StepGeom_CartesianPoint)::DownCast(vertex->VertexGeometry()), point)
+                && std::abs(gp_Vec(center, point).Dot(axis)) > tolerance) return true;
+        }
+    }
+    return false;
+}
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  修复 OCCT 未识别的产品几何关联及影响网格化的面定义。
 //Params: [IN/OUT] reader 已通过外参检查、尚未传递的 STEP 读取器
 //        [IN] path 已通过校验的根文件路径
 //        [OUT] solids 供形状传递后恢复面色的离散实体
 //        [OUT] contexts 供形状传递后恢复颜色的装配关系编号
-//Result: 原件重新读取失败时返回 false
+//        [OUT] offsetArc 独立圆柱片具有偏离圆平面的弧端点
+//Result: 读取失败或无法确定缺失的变换和边界时返回 false
 static bool prepareGeometry(STEPControl_Reader& reader, const std::filesystem::path& path,
                             std::vector<Handle(StepVisual_TessellatedSolid)>& solids,
-                            std::unordered_map<int, int>& contexts) {
+                            std::unordered_map<int, int>& contexts, bool& offsetArc) {
     std::unordered_map<int, Handle(StepVisual_ComplexTriangulatedFace)> strips;
     auto model = reader.StepModel();
     bool hasProduct = false, hasGeometry = false, hasPlacement = false;
     bool changedRelations = false;
+    Handle(StepShape_FaceSurface) singleFace;
+    int faceCount = 0;
+    std::unordered_map<int, Handle(Standard_Transient)> operators;
     double deviation = RealLast(), tolerance = 0.0;
     for (int i = 1; i <= model->NbEntities(); ++i) {
         auto entity = model->Value(i);
         auto face = Handle(StepShape_FaceSurface)::DownCast(entity);
         if (!face.IsNull()) {
+            ++faceCount;
+            singleFace = face;
             if (face->Bounds().IsNull() || face->NbBounds() == 0) continue;
             auto plane = Handle(StepGeom_Plane)::DownCast(face->FaceGeometry());
+            if (face->NbBounds() == 1 && face->BoundsValue(1).IsNull()) {
+                if (plane.IsNull() || !restoreBound(model, face)) return false;
+                changedRelations = true;
+            }
             auto cone = Handle(StepGeom_ConicalSurface)::DownCast(face->FaceGeometry());
             if (!plane.IsNull()) repairFacet(face, plane);
             if (!cone.IsNull()) alignCone(face, cone);
+        } else if (auto op = Handle(StepGeom_CartesianTransformationOperator)::DownCast(entity)) {
+            if (op->LocalOrigin().IsNull()) operators.emplace(model->IdentLabel(entity), entity);
         } else if (auto shell = Handle(StepShape_ConnectedFaceSet)::DownCast(entity)) {
             repairTrimStrips(shell, deviation);
         } else if (auto measure = Handle(StepBasic_UncertaintyMeasureWithUnit)::DownCast(entity)) {
@@ -562,6 +730,17 @@ static bool prepareGeometry(STEPControl_Reader& reader, const std::filesystem::p
             changedRelations = true;
         }
     }
+    offsetArc = faceCount == 1 && hasOffsetArc(singleFace, tolerance);
+    if (!operators.empty()) {
+        for (int i = 1; i <= model->NbEntities(); ++i) {
+            auto entity = model->Value(i);
+            if (entity->IsKind(STANDARD_TYPE(StepGeom_CartesianPoint)) || entity->IsKind(STANDARD_TYPE(StepGeom_Direction)))
+                operators.emplace(model->IdentLabel(entity), entity);
+        }
+        changedRelations = true;
+    }
+    if ((!strips.empty() || !contexts.empty() || !operators.empty()) &&
+        !restoreStepRecords(path, strips, contexts, operators)) return false;
     if (changedRelations) reader.WS()->ComputeGraph(true);
     if (tolerance > std::max(deviation, Precision::Confusion())) {
 #if OCC_VERSION_HEX >= 0x070800
@@ -580,7 +759,7 @@ static bool prepareGeometry(STEPControl_Reader& reader, const std::filesystem::p
         Interface_Static::SetIVal("read.step.product.mode", 0);
 #endif
     }
-    return (strips.empty() && contexts.empty()) || restoreStepRecords(path, strips, contexts);
+    return true;
 }
 
 //////////////////////////////////////////////////////////////////////////

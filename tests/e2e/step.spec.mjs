@@ -213,3 +213,35 @@ test('装配尺度大于窄带宽度时仍可见小曲面和窄平面', async ({
   expect(faces[1].length).toBeGreaterThan(0);
   expect(faces[2].length).toBeGreaterThan(0);
 });
+
+test('缺少面边界记录的立方体仍有六个完整的面', async ({page}) => {
+  const {area} = await inspectStep(page, readFileSync(new URL('../fixtures/step-orphan-loop.step', import.meta.url), 'utf8'));
+  expect(Math.abs(area - 2400)).toBeLessThan(0.01);
+});
+
+test('紧凑变换的平移副本保留箱体与圆角面积', async ({page}) => {
+  const {area} = await inspectStep(page, readFileSync(new URL('../fixtures/step-replicas.step', import.meta.url), 'utf8'));
+  expect(Math.abs(area - 1583.708)).toBeLessThan(0.15);
+});
+
+test('按裁剪后尺寸划分椭圆孔，保留孔的半长轴', async ({page}) => {
+  const {bounds} = await inspectStep(page, readFileSync(new URL('../fixtures/step-oversized-support.step', import.meta.url), 'utf8'));
+  const extent = Math.max(...bounds.map(b => b.max[1]));
+  expect(Math.abs(extent - 12.7)).toBeLessThan(0.03);
+});
+
+test('偏离支撑圆的端点附近没有向外突出的尖条', async ({page}) => {
+  const {bounds} = await inspectStep(page, readFileSync(new URL('../fixtures/step-offset-arc.step', import.meta.url), 'utf8'));
+  const extent = Math.max(...bounds.map(b => b.max[0]));
+  expect(Math.abs(extent + 6.8255584)).toBeLessThan(0.0001);
+});
+
+test('公差超过短边时仍保留相邻窄面', async ({page}) => {
+  const {area} = await inspectStep(page, readFileSync(new URL('../fixtures/step-tight-trim.step', import.meta.url), 'utf8'));
+  expect(Math.abs(area - 4748.33)).toBeLessThan(1);
+});
+
+test('相反方向定义的窄带边界在两侧都有实际面积', async ({page}) => {
+  const {area} = await inspectStep(page, readFileSync(new URL('../fixtures/step-reversed-strip.step', import.meta.url), 'utf8'));
+  expect(Math.abs(area - 9.8e-7)).toBeLessThan(2.5e-7);
+});

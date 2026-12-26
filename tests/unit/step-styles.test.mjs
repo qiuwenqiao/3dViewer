@@ -84,3 +84,15 @@ test('辅助曲面关系不覆盖同一产品的实体关系和装配面色', as
     async () => ({success: true, root: {name: '', children: [], meshes: []}}));
   assert.deepEqual(meshes[0].brep_faces[0].color, [1, 0, 0]);
 });
+
+test('合并装配中单个壳被拆面不影响同组可匹配零件的颜色', async () => {
+  const styled = new TextEncoder().encode(new TextDecoder().decode(source) + "#41=STYLED_ITEM('',(#34),#27);");
+  const meshes = [4, 9].map(length => ({
+    name: '', brep_faces: Array.from({length}, () => ({color: null})),
+  }));
+  await RestoreStepStyles(styled, {root: {name: 'A', meshes: [0, 1], children: []}, meshes},
+    async () => ({success: true, root: {name: '', children: [], meshes: []}}));
+  assert.deepEqual(meshes[0].brep_faces[0].color, [1, 0, 0]);
+  assert.deepEqual(meshes[1].color, [1, 0, 0]);
+  assert.ok(meshes[1].brep_faces.every(face => face.color === null));
+});
