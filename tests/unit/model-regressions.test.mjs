@@ -101,6 +101,82 @@ test('纯 CR 换行的 ASCII STL 完整加载 20 毫米立方体', async () => {
   assert.deepEqual([min.x, min.y, min.z, max.x, max.y, max.z], [0, 0, 0, 20, 20, 20]);
 });
 
+test('ASCII STL 的多个 solid 保留各自名称、网格和顶点范围', async () => {
+  const lines = [];
+  for (const [name, z] of [['left foot', 0], ['head', 12]]) {
+    lines.push('solid ' + name, 'facet normal 0 0 1', 'outer loop',
+      'vertex 0 0 ' + z, 'vertex 1 0 ' + z, 'vertex 0 1 ' + z,
+      'endloop', 'endfacet', 'endsolid ' + name);
+  }
+  const model = await read(lines.join('\n'), 'stl');
+  assert.equal(model.MeshCount(), 2);
+  assert.equal(model.MeshInstanceCount(), 2);
+  for (const [i, name] of ['left foot', 'head'].entries()) {
+    const mesh = model.GetMesh(i);
+    assert.equal(mesh.GetName(), name);
+    assert.equal(mesh.TriangleCount(), 1);
+    assert.equal(GetBoundingBox(mesh).min.z, i * 12);
+  }
+});
+
+test('ASCII STL 的四顶点 facet 完整覆盖竖直矩形，两侧不重叠且法线一致', async () => {
+  const model = await read([
+    'solid panel', 'facet normal 1 0 0',
+    'vertex 10 20 0', 'vertex 10 20 10', 'vertex 10 10 10', 'vertex 10 10 0',
+    'endfacet', 'endsolid panel',
+  ].join('\n'), 'stl');
+  const mesh = model.GetMesh(0);
+  assert.equal(mesh.TriangleCount(), 2);
+  assert.equal(CalculateSurfaceArea(model), 100);
+  const used = new Set();
+  for (let i = 0; i < 2; ++i) {
+    const t = mesh.GetTriangle(i);
+    assert.equal(mesh.GetNormal(t.n0).x, 1);
+    for (const v of [t.v0, t.v1, t.v2]) used.add(v);
+  }
+  assert.equal(used.size, 4);
+});
+
+test('ASCII STL 未闭合的面不能被下一个 facet 或 solid 覆盖', async () => {
+  for (const next of ['', 'solid next\n']) {
+    const text = 'solid part\nfacet normal 0 0 1\nvertex 0 0 0\n' + next +
+      'facet normal 0 0 1\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendfacet\nendsolid';
+    await assert.rejects(read(text, 'stl'), /Incomplete STL facet/);
+  }
+});
+
+test('二进制 STL 的 COLOR= 默认色、面色和透明度传入渲染材质，普通属性不误作面色', async () => {
+  const bytes = new ArrayBuffer(84 + 3 * 50);
+  const view = new DataView(bytes);
+  view.setUint32(80, 3, true);
+  for (const [i, attribute] of [0x8000, 0x001f, 0x7e00].entries()) {
+    const pos = 84 + i * 50;
+    [0,0,i, 1,0,i, 0,1,i].forEach((value, j) => view.setFloat32(pos + 12 + 4 * j, value, true));
+    view.setUint16(pos + 48, attribute, true);
+  }
+  const plain = await read(bytes, 'stl');
+  assert.equal(plain.MaterialCount(), 1);
+  assert.deepEqual(plain.GetMaterial(0).color, new RGBColor(200, 200, 200));
+  new Uint8Array(bytes).set([...new TextEncoder().encode('COLOR='), 120, 110, 70, 128], 18);
+  const model = await read(bytes, 'stl');
+  const mesh = model.GetMesh(0);
+  for (const [i, rgb] of [[120,110,70], [255,0,0], [0,132,255]].entries()) {
+    const material = model.GetMaterial(mesh.GetTriangle(i).mat);
+    assert.deepEqual(material.color, new RGBColor(...rgb));
+    assert.equal(material.opacity, 128 / 255);
+    assert.equal(material.transparent, true);
+  }
+  const root = await convert(model);
+  const colors = [];
+  root.traverse(obj => {
+    if (obj.isMesh) {
+      // 使用查看器的输出色彩空间，避免 Node 默认的 sRGB 转换再次提亮材质。
+      for (const mat of [obj.material].flat()) colors.push(mat.color.getHexString(THREE.LinearSRGBColorSpace));
+    }
+  });
+  assert.deepEqual(colors.sort(), ['0084ff', '786e46', 'ff0000']);
+});
+
 for (const binary of [false, true]) {
   test((binary ? '二进制' : 'ASCII') + ' STL 按顶点绕序纠正反向和偏斜的面法线', async () => {
     // 底面朝 +Z，侧面朝 +X，文件分别给出反向法线和仍在同一半球的偏斜法线。

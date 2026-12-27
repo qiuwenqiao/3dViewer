@@ -5,8 +5,8 @@
 # 三维模型显示差异的处理标准
 
 - 采集视觉回归基准和复核显示差异前，按文件扩展名路由到权威参照软件（本阶段暂不覆盖 `.ipt` 和 `.3dm`）：
-  - `sldprt`：使用 **SOLIDWORKS eDrawings 2025**（达索原厂内核）。
-  - `stp / step`、`igs / iges`：主基准使用 **SOLIDWORKS eDrawings 2025**（HOOPS Exchange 独立内核）；若与查看器存在差异，再用 **FreeCAD**（OpenCASCADE 内核）按相同取景补采复核。与其中任一款权威软件一致，即判定显示正常；与两者均不一致时列入待排查项。
+  - `sldprt`：使用 **SOLIDWORKS eDrawings 2027**（达索原厂内核）。
+  - `stp / step`、`igs / iges`：主基准使用 **SOLIDWORKS eDrawings 2027**（HOOPS Exchange 独立内核）；若与查看器存在差异，再用 **FreeCAD**（OpenCASCADE 内核）按相同取景补采复核。与其中任一款权威软件一致，即判定显示正常；与两者均不一致时列入待排查项。
   - `fcstd`、`brep / brp`、`ifc`：使用 **FreeCAD**（原厂 / IfcOpenShell 内核）。
   - `glb / gltf`、`obj (+mtl)`、`fbx`、`dae`、`stl`、`ply`、`bim`、`off`：主基准使用 **Blender 4.2 LTS** 无头正交渲染；需要跨引擎核对网格拓扑或贴图时可用 **F3D**（`off` 用 **FreeCAD**）复核。
   - `3mf`、`amf`、`3ds`、`wrl`：主基准使用 **F3D** 无头正交渲染（`3mf` 可用 **FreeCAD** 复核）。

@@ -6,7 +6,8 @@ import {isDeepStrictEqual as same} from 'node:util';
 import {DEFAULT_VIEWS, ENGINES} from './formats.mjs';
 
 const SHA256_RE = /^[a-f0-9]{64}$/;
-const VALID_ENGINES = Object.values(ENGINES);
+// 旧台账必须保留实际采集版本，复核结论仍按完整证据精确匹配。
+const VALID_ENGINES = [...Object.values(ENGINES), 'eDrawings 2025'];
 const VALID_CATEGORIES = ['minor-rendering', 'deferred', 'resource', 'defect', 'fixed'];
 
 export function acceptedMinor(review, evidence) {

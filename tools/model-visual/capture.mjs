@@ -1,7 +1,7 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  按文件格式调度四大参照引擎（eDrawings / Blender / FreeCAD / F3D），采集多视角正交无损基准并写入哈希回执。
 import {execFileSync} from 'node:child_process';
-import {copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync} from 'node:fs';
+import {copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {captureWithF3d} from './capture-f3d.mjs';
@@ -19,24 +19,12 @@ const FREECAD_CMD =
   process.env.SWZ_FREECAD_CMD ||
   join(process.env.LOCALAPPDATA || '', 'Programs', 'FreeCAD 26.3', 'bin', 'freecadcmd.exe');
 
-function detectEdrawingsInterop() {
-  if (process.env.SWZ_EDRAWINGS_INTEROP) return process.env.SWZ_EDRAWINGS_INTEROP;
-  if (existsSync(COMMON_FILES_DIR)) {
-    const dirs = readdirSync(COMMON_FILES_DIR, {withFileTypes: true})
-      .filter(e => e.isDirectory() && /^eDrawings\d{4}$/i.test(e.name))
-      .map(e => e.name)
-      .sort()
-      .reverse();
-    for (const name of dirs) {
-      const candidate = join(COMMON_FILES_DIR, name, 'eDrawings.Interop.EModelViewControl.dll');
-      if (existsSync(candidate)) return candidate;
-    }
-  }
-  return join(COMMON_FILES_DIR, 'eDrawings2025', 'eDrawings.Interop.EModelViewControl.dll');
-}
-
+//////////////////////////////////////////////////////////////////////////
+//Desc:  按指定版本编译采集器，控件实际版本由采集回执再次确认。
+//Result: 可执行文件的绝对路径，未找到组件或编译失败时抛出异常
 function ensureEdCaptureExe() {
-  const edrawingsInterop = detectEdrawingsInterop();
+  const edrawingsInterop = process.env.SWZ_EDRAWINGS_INTEROP ||
+    join(COMMON_FILES_DIR, ENGINES.EDRAWINGS.replace(' ', ''), 'eDrawings.Interop.EModelViewControl.dll');
   if (!existsSync(edrawingsInterop)) {
     throw new Error(`未找到 eDrawings 组件: ${edrawingsInterop}`);
   }
@@ -69,8 +57,17 @@ function ensureEdCaptureExe() {
   return exeDest;
 }
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  核实采集版本、原件与图片哈希后保存基准。
+//Params: [IN] item 采集任务
+//        [IN] workDir 采集器输出目录
+//        [IN] destDir 基准库中对应原件的目录
 function finalizeReferenceDir(item, workDir, destDir) {
   const framesMeta = JSON.parse(readFileSync(join(workDir, 'frames.json'), 'utf8'));
+  // COM 可能指向其他年份的控件，不能仅凭互操作程序集名称认定新基准版本。
+  if (item.engine === ENGINES.EDRAWINGS && framesMeta.engine !== item.engine) {
+    throw new Error(`实际采集版本为 ${framesMeta.engine}，要求 ${item.engine}`);
+  }
   const frames = framesMeta.frames.map(f => {
     const pngPath = join(workDir, `${f.view}.png`);
     const unlitPath = join(workDir, `${f.view}.unlit.png`);
@@ -115,6 +112,11 @@ function finalizeReferenceDir(item, workDir, destDir) {
   writeFileSync(join(destDir, 'reference.json'), JSON.stringify(reference, null, 2), 'utf8');
 }
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  按格式和基准层级采集原件。eDrawings 缓存年份不符时重新采集。
+//Params: [IN] manifestItems 含文件路径及可选 SHA-256 的模型清单
+//        [IN] options 基准库、视图尺寸、引擎筛选、备选基准和强制重采选项
+//Result: 已复用的数量及逐项失败原因
 export function captureModels(manifestItems, options = {}) {
   const libraryDir = resolve(options.libraryDir || defaultLibraryDir());
   const tier = options.alternate ? 'alternate' : 'primary';
@@ -142,7 +144,9 @@ export function captureModels(manifestItems, options = {}) {
       if (filterEngine && engine !== filterEngine) continue;
 
       const destDir = join(libraryDir, tier, normalized.sha256);
-      if (!force && existsSync(join(destDir, 'reference.json'))) {
+      const recordPath = join(destDir, 'reference.json');
+      if (!force && existsSync(recordPath) &&
+          (engine !== ENGINES.EDRAWINGS || JSON.parse(readFileSync(recordPath, 'utf8')).engine === engine)) {
         skipped.push(normalized.sha256);
         continue;
       }
@@ -163,7 +167,7 @@ export function captureModels(manifestItems, options = {}) {
     }
   }
 
-  // 1. eDrawings 2025（每个模型在独立非输入桌面采集，绝不干扰前台）
+  // 1. eDrawings 2027（每个模型在独立非输入桌面采集，绝不干扰前台）
     const edJobs = byEngine.get(ENGINES.EDRAWINGS) || [];
     if (edJobs.length) {
       const edExe = ensureEdCaptureExe();

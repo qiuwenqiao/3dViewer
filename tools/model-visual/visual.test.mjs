@@ -29,6 +29,9 @@ test('formatRule 按三维格式精确路由主基准与双核仲裁基准，并
   assert.equal(formatRule('gear.SLDPRT').expectedUp, 'Y');
   assert.equal(formatRule('assy.step').primary, ENGINES.EDRAWINGS);
   assert.equal(formatRule('assy.step').alternate, ENGINES.FREECAD);
+  for (const ext of ['sldprt', 'sldasm', 'step', 'stp', 'igs', 'iges']) {
+    assert.equal(formatRule('part.' + ext).primary, 'eDrawings 2027');
+  }
   assert.equal(isEdrawingsEngine('eDrawings 2027'), true);
   assert.equal(enginesCompatible('eDrawings 2027', ENGINES.EDRAWINGS), true);
   assert.equal(enginesCompatible('Blender 4.2', ENGINES.EDRAWINGS), false);
@@ -135,6 +138,16 @@ test('checkDefaultUpOrientation 捕获 SolidWorks 零件被按 Z-up 错误旋转
     checkDefaultUpOrientation(sldRule, {upVector: [-Math.SQRT1_2, 0, 0, Math.SQRT1_2]}),
     /默认上方向错误/,
   );
+});
+
+test('2025 的历史复核可读取，但不能用于批准 2027 的新差异', () => {
+  const id = 'b'.repeat(64), view = 'top';
+  const evidence = {id, view, engine: 'eDrawings 2025'};
+  const reviews = indexReviews([{evidence, category: 'minor-rendering', approved: true,
+    reviewer: 'swz', reason: '边界抗锯齿'}]);
+  const frame = {id, view, status: 'pending', evidence};
+  assert.equal(decideFrame(frame, reviews).status, 'reviewed');
+  assert.equal(decideFrame({...frame, evidence: {...evidence, engine: 'eDrawings 2027'}}, reviews).status, 'pending');
 });
 
 test('policy 状态机强制要求 fixed 关联仓库中真实存在的回归测试用例', () => {

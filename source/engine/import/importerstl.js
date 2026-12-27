@@ -7,7 +7,7 @@ import { ArrayBufferToUtf8String } from '../io/bufferutils.js';
 import { Mesh } from '../model/mesh.js';
 import { Triangle } from '../model/triangle.js';
 import { ImporterBase } from './importerbase.js';
-import { NameFromLine, ParametersFromLine, ReadLines } from './importerutils.js';
+import { ColorToMaterialConverter, NameFromLine, ParametersFromLine, ReadLines, TriangulatePolygon } from './importerutils.js';
 
 export class ImporterStl extends ImporterBase
 {
@@ -26,17 +26,21 @@ export class ImporterStl extends ImporterBase
         return Direction.Z;
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  释放当前网格和未结束面的顶点。
     ClearContent ()
     {
         this.mesh = null;
-        this.triangle = null;
+        this.facetVertices = null;
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  创建首个实体的网格，兼容没有 solid 声明的文本文件。
     ResetContent ()
     {
         this.mesh = new Mesh ();
         this.model.AddMeshToRootNode (this.mesh);
-        this.triangle = null;
+        this.facetVertices = null;
     }
 
     //////////////////////////////////////////////////////////////////////////
@@ -54,7 +58,7 @@ export class ImporterStl extends ImporterBase
                     this.ProcessLine (line);
                 }
             });
-            if (this.triangle !== null) {
+            if (this.facetVertices !== null) {
                 this.SetError ('Incomplete STL facet.');
             }
         }
@@ -94,51 +98,61 @@ export class ImporterStl extends ImporterBase
         }
 
         let keyword = parameters[0];
+        // 新的面或实体不能覆盖尚未结束的轮廓，否则截断文件也会报告导入成功。
+        if (this.facetVertices !== null && (keyword === 'facet' || keyword === 'solid' || keyword === 'endsolid')) {
+            this.SetError ('Incomplete STL facet.');
+            return;
+        }
         if (keyword === 'solid') {
-            if (parameters.length > 1) {
-                let name = NameFromLine (line, keyword.length, '#');
-                this.mesh.SetName (name);
+            // 同一文件可以依次声明多个实体，后面的名称不能覆盖已读入的部件。
+            if (this.mesh.TriangleCount () > 0) {
+                this.mesh = new Mesh ();
+                this.model.AddMeshToRootNode (this.mesh);
             }
+            this.mesh.SetName (NameFromLine (line, keyword.length, '#'));
             return;
         }
 
         if (keyword === 'facet') {
             // 文件法线可能反向或偏斜，留给模型整理阶段按顶点绕序计算面法线。
-            this.triangle = new Triangle (-1, -1, -1);
+            this.facetVertices = [];
             return;
         }
 
-        if (keyword === 'vertex' && this.triangle !== null) {
+        if (keyword === 'vertex' && this.facetVertices !== null) {
             if (parameters.length >= 4) {
-                let vertexIndex = this.mesh.AddVertex (new Coord3D (
+                this.facetVertices.push (new Coord3D (
                     parseFloat (parameters[1]),
                     parseFloat (parameters[2]),
                     parseFloat (parameters[3])
                 ));
-                if (this.triangle.v0 === -1) {
-                    this.triangle.v0 = vertexIndex;
-                } else if (this.triangle.v1 === -1) {
-                    this.triangle.v1 = vertexIndex;
-                } else if (this.triangle.v2 === -1) {
-                    this.triangle.v2 = vertexIndex;
-                }
             }
             return;
         }
 
-        if (keyword === 'endfacet' && this.triangle !== null) {
-            if (this.triangle.v0 !== -1 && this.triangle.v1 !== -1 && this.triangle.v2 !== -1) {
-                this.mesh.AddTriangle (this.triangle);
-            } else {
+        if (keyword === 'endfacet' && this.facetVertices !== null) {
+            const points = this.facetVertices;
+            if (points.length < 3) {
                 this.SetError ('Incomplete STL facet.');
+            } else {
+                // 有些文本文件把整块多边形写入一个 facet。按轮廓剖分，不能只取前三个顶点。
+                const start = this.mesh.VertexCount ();
+                for (const point of points) this.mesh.AddVertex (point);
+                if (points.length === 3) {
+                    this.mesh.AddTriangle (new Triangle (start, start + 1, start + 2));
+                } else {
+                    for (const [a, b, c] of TriangulatePolygon (points)) {
+                        this.mesh.AddTriangle (new Triangle (start + a, start + b, start + c));
+                    }
+                }
             }
-            this.triangle = null;
+            this.facetVertices = null;
             return;
         }
     }
 
     //////////////////////////////////////////////////////////////////////////
-    //Desc:  按文件中的顶点顺序读取二进制 STL 三角面。
+    //Desc:  按顶点顺序读取二进制 STL 三角面，保留 Magics 扩展的整体颜色与逐面颜色。
     //Params: [IN] fileContent 已按面数校验长度的 STL 缓冲区
     ProcessBinary (fileContent)
     {
@@ -157,6 +171,11 @@ export class ImporterStl extends ImporterBase
             return mesh.AddVertex (coord);
         }
 
+        // 属性字并不一定代表颜色。只有文件头明确给出 COLOR= 和完整 RGBA 时才按 Magics 解释。
+        const header = new Uint8Array (fileContent, 0, 80);
+        const marker = String.fromCharCode (...header).indexOf ('COLOR=');
+        const color = marker >= 0 && marker + 10 <= header.length ? header.subarray (marker + 6, marker + 10) : null;
+        const materials = color ? new ColorToMaterialConverter (this.model) : null;
         let reader = new BinaryReader (fileContent, true);
         reader.Skip (80);
         let triangleCount = reader.ReadUnsignedInteger32 ();
@@ -166,8 +185,20 @@ export class ImporterStl extends ImporterBase
             let v0 = AddVertex (this.mesh, reader);
             let v1 = AddVertex (this.mesh, reader);
             let v2 = AddVertex (this.mesh, reader);
-            reader.Skip (2);
-            this.mesh.AddTriangle (new Triangle (v0, v1, v2));
+            const attribute = reader.ReadUnsignedInteger16 ();
+            const triangle = new Triangle (v0, v1, v2);
+            if (color) {
+                // 最高位为 1 时沿用整体色，否则由低到高为 R、G、B 各五位，透明度仍取文件头。
+                if (attribute & 0x8000) {
+                    triangle.SetMaterial (materials.GetMaterialIndex (...color));
+                } else {
+                    const r = Math.round ((attribute & 31) * 255 / 31);
+                    const g = Math.round (((attribute >> 5) & 31) * 255 / 31);
+                    const b = Math.round (((attribute >> 10) & 31) * 255 / 31);
+                    triangle.SetMaterial (materials.GetMaterialIndex (r, g, b, color[3]));
+                }
+            }
+            this.mesh.AddTriangle (triangle);
         }
     }
 }

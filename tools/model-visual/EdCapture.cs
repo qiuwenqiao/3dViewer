@@ -1,5 +1,5 @@
 //////////////////////////////////////////////////////////////////////////
-//Desc:  在临时非输入桌面中托管 SOLIDWORKS eDrawings 2025 控件，只读采集正交多视角无损 PNG 与精确相机矩阵。
+//Desc:  在临时非输入桌面中托管 SOLIDWORKS eDrawings 2027 控件，只读采集正交多视角无损 PNG 与精确相机矩阵。
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -71,7 +71,13 @@ public static class EdCapture {
         };
     }
 
-    // Worker 模式：运行在隔离桌面上，执行只读开图与多视角采集
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  在隔离桌面只读打开模型，保存多视角图像、相机参数与控件实际版本。
+    //Params: [IN] filePath 模型原件路径
+    //        [IN] outDir 采集结果目录
+    //        [IN] width 目标图像宽度，单位为像素
+    //        [IN] height 目标图像高度，单位为像素
+    //Result: 成功返回 0，开图、取景或保存失败返回对应的非零退出码
     private static int RunWorker(string filePath, string outDir, int width, int height) {
         SetProcessDPIAware();
         Application.EnableVisualStyles();
@@ -203,12 +209,12 @@ public static class EdCapture {
             }
 
             string buildVersion = ctrl.BuildNumber ?? "";
-            string engineName = "eDrawings 2025";
             var dotIdx = buildVersion.IndexOf('.');
             int major;
-            if (dotIdx > 0 && int.TryParse(buildVersion.Substring(0, dotIdx), out major) && major >= 30) {
-                engineName = "eDrawings " + (1992 + major);
+            if (dotIdx <= 0 || !int.TryParse(buildVersion.Substring(0, dotIdx), out major) || major < 30) {
+                throw new InvalidOperationException("无法识别 eDrawings 版本: " + buildVersion);
             }
+            string engineName = "eDrawings " + (1992 + major);
             File.WriteAllText(
                 Path.Combine(outDir, "frames.json"),
                 "{\"engine\":\"" + engineName + "\",\"build\":\"" + buildVersion.Replace("\"", "") + "\",\"frames\":[" + string.Join(",", framesJson) + "]}",

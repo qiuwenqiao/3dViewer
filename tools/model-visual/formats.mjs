@@ -8,7 +8,7 @@ export const FRAME_SIZE = [512, 512];
 export const DEFAULT_VIEWS = ['iso', 'front', 'right', 'top'];
 
 export const ENGINES = {
-  EDRAWINGS: 'eDrawings 2025',
+  EDRAWINGS: 'eDrawings 2027',
   BLENDER: 'Blender 4.2',
   FREECAD: 'FreeCAD 26.3',
   F3D: 'F3D 4.0',
