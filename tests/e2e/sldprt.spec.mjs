@@ -733,3 +733,63 @@ test('SLDASM 跨组件与子装配保留内联面外观引用及组件级透明�
   const translucentWhite = meshes.flat().filter(t => t.rgba[0] === 255 && t.rgba[1] === 255 && t.rgba[2] === 255 && Math.abs(t.rgba[3] - 89) <= 2).length;
   expect(translucentWhite).toBe(1);
 });
+
+test('SLDPRT 识别带 p2m 材质路径的渲染外观色与无单状态时的双状态一致继承面', async ({page}) => {
+  const scalars = Buffer.from(new Float64Array([1, 1, 0.5, 0.3125, 0, 0]).buffer);
+  const p2mVisual = Buffer.concat([
+    Buffer.from([0, 0, 0, 0]), Buffer.alloc(8),
+    utf16(''), utf16('Steel'), scalars,
+    words(1), Buffer.alloc(104),
+    utf16('C:\\data\\graphics\\materials\\metal\\steel\\satin finish stainless steel.p2m'),
+    Buffer.alloc(46),
+    Buffer.from([255, 254, 255, 0, 1, 0, 0, 0, 1, 0, 0, 0]),
+    words(51, 0),
+    utf16('satinfinishstainlesssteel'),
+    Buffer.from([2, 0xff, 0xf2, 0xe8, 0]),
+  ]);
+  const dl = Buffer.concat([
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('moVisualProperties_c'), p2mVisual,
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempBodyTessData_c'), Buffer.from([1, 0]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempFaceTessData_c'),
+    triFaceTable(), Buffer.alloc(196),
+    // 双状态均继承 (0, 0)，不提供 VisualStates（模拟多配置零件）
+    Buffer.from([2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0]),
+    Buffer.from([255, 255, 1, 0, 16, 0]), Buffer.from('uoBodyPropInfo_c'), Buffer.from([0, 0]),
+  ]);
+  const file = Buffer.concat([words(1, 0x4000000), block('Contents/DisplayLists', dl)]);
+  const faces = await readFaces(page, file, 'rgba');
+  expect(faces).toEqual([[255, 242, 232, 255]]);
+});
+
+test('SLDASM 装配级组件外观覆盖优先于独立面缓存中的零件逐面颜色', async ({page}) => {
+  const dl = Buffer.concat([
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('moVisualProperties_c'), visualRecord([192, 192, 192]),
+    Buffer.from([255, 255, 1, 0, 23, 0]), Buffer.from('uoTempAssemblySHDData_c'),
+    asmRecordHeader('ring-1@top', 'C:\\cad\\ring.SLDPRT', visualRecord([0xbc, 0xc1, 0xc9])),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempPartTessData_c'), Buffer.from([1, 0]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempBodyTessData_c'), Buffer.from([2, 0]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempFaceTessData_c'),
+    words(1, 0xffffffff), Buffer.from([1, 0x80]), visualRecord([0, 255, 0]),
+    Buffer.from([10, 0x80]), words(1, 0xffffffff), Buffer.from([1, 0x80]), visualRecord([0, 255, 0]),
+    Buffer.from([255, 255, 1, 0, 16, 0]), Buffer.from('uoBodyPropInfo_c'), Buffer.from([0, 0]),
+    words(1, 0xffffffff), Buffer.from([1, 0x80]), visualRecord([0, 255, 0]),
+  ]);
+  const id = words(0x4444, 0x5555);
+  const dir = Buffer.concat([utf16('ring-1@top'), Buffer.alloc(20), id, utf16('000-000-001'), Buffer.alloc(8)]);
+  const cache = Buffer.concat([
+    words(0), id, words(0), triFaceTable(), Buffer.alloc(196),
+    Buffer.from([10, 0x80]), triFaceTable(), Buffer.alloc(196),
+  ]);
+  const file = Buffer.concat([
+    words(1, 0x4000000),
+    block('Contents/DisplayLists', dl),
+    block('FaceTessellations/Directory', dir),
+    block('FaceTessellations/000-000-001', cache),
+  ]);
+  const meshes = await readAssemblyMeshes(page, file);
+  expect(meshes).toHaveLength(1);
+  expect(meshes[0].map(t => t.rgba)).toEqual([
+    [188, 193, 201, 255],
+    [188, 193, 201, 255],
+  ]);
+});

@@ -90,13 +90,92 @@
       overflow-y: auto;
       padding: 6px;
     }
+    .format-section {
+      margin-bottom: 6px;
+      border: 1px solid #1f2937;
+      border-radius: 8px;
+      background: #0b1220;
+      overflow: hidden;
+    }
+    .format-header {
+      width: 100%;
+      background: #162033;
+      color: #f1f5f9;
+      border: none;
+      padding: 8px 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 600;
+      text-align: left;
+    }
+    .format-header:hover { background: #1e293b; }
+    .format-header.open {
+      background: #1e3a5f;
+      color: #fff;
+      border-bottom: 1px solid #1f2937;
+    }
+    .format-left {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+    .format-arrow {
+      font-size: 10px;
+      width: 12px;
+      text-align: center;
+      color: #94a3b8;
+      flex-shrink: 0;
+    }
+    .format-header.open .format-arrow { color: #93c5fd; }
+    .format-count {
+      font-size: 11px;
+      font-weight: 500;
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: #0f172a;
+      color: #94a3b8;
+      flex-shrink: 0;
+    }
+    .format-header.open .format-count {
+      background: rgba(15, 23, 42, 0.55);
+      color: #dbeafe;
+    }
+    .format-body {
+      padding: 4px;
+    }
+    .load-more-btn {
+      width: 100%;
+      margin-top: 4px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px dashed #334155;
+      background: #0f172a;
+      color: #93c5fd;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .load-more-btn:hover {
+      background: #1e293b;
+      border-color: #60a5fa;
+    }
+    .load-more-btn:disabled {
+      opacity: 0.6;
+      cursor: wait;
+    }
     .group-title {
       font-size: 11px;
       font-weight: 600;
       color: #94a3b8;
-      padding: 8px 6px 4px;
-      text-transform: uppercase;
-      letter-spacing: 0.03em;
+      padding: 6px 6px 3px;
+      letter-spacing: 0.02em;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
     .item {
       display: flex;
@@ -275,13 +354,14 @@
         <div class="title-row">
           <span class="title">本地模型预览</span>
           <div style="display:flex;gap:4px;">
+            <button class="btn secondary" id="refreshBtn" type="button" title="重新扫描本地样本目录">刷新</button>
             <button class="btn secondary active" id="toggleRefBtn" type="button" title="展开/折叠右侧权威基准对照">对照</button>
             <button class="btn" id="pickBtn" type="button">打开文件</button>
           </div>
           <input id="fileInput" type="file" multiple hidden>
         </div>
-        <input class="search" id="searchInput" type="search" placeholder="搜索文件名（如 glb / Helmet / ClearCoat）...">
-        <div class="hint">绿点表示已有权威基准图；可直接拖入本地模型到窗口任意位置</div>
+        <input class="search" id="searchInput" type="search" placeholder="搜索文件名或路径（如 sldasm / Helmet / 1..）...">
+        <div class="hint" id="listHint">按格式分类按需展开；点击模型时自动匹配权威基准图，也支持拖入本地文件</div>
       </div>
       <div class="list" id="sampleList"></div>
       <div class="status" id="statusBar">正在初始化查看器...</div>
@@ -326,7 +406,9 @@
     const overlayEl = document.getElementById('dropOverlay');
     const fileInput = document.getElementById('fileInput');
     const pickBtn = document.getElementById('pickBtn');
+    const refreshBtn = document.getElementById('refreshBtn');
     const toggleRefBtn = document.getElementById('toggleRefBtn');
+    const listHint = document.getElementById('listHint');
     const refPane = document.getElementById('refPane');
     const refEngineBadge = document.getElementById('refEngineBadge');
     const refBody = document.getElementById('refBody');
@@ -339,8 +421,16 @@
       right: '右视 (right)',
       top: '俯视 (top)',
     };
+    const PAGE_SIZE = 100;
 
-    let allSamples = [];
+    let formatSummary = [];
+    let totalSampleCount = 0;
+    const expandedFormats = new Set();
+    const formatState = new Map(); // id -> { items, total, hasMore, loading }
+    let searchQuery = '';
+    let searchState = { items: [], total: 0, hasMore: false, loading: false };
+    let searchTimer = null;
+    let searchSeq = 0;
     let activeRelPath = null;
     let viewerReadyPromise = null;
     let dragCounter = 0;
@@ -516,16 +606,22 @@
     });
 
     const MODEL_EXTS = new Set([
-      'glb', 'gltf', 'stp', 'step', 'igs', 'iges', 'sldprt', 'fcstd', 'brep', 'brp',
+      'glb', 'gltf', 'stp', 'step', 'igs', 'iges', 'sldprt', 'sldasm', 'fcstd', 'brep', 'brp',
       'ifc', 'obj', 'fbx', 'dae', 'stl', 'ply', 'bim', 'off', '3mf', 'amf', '3ds', 'wrl'
     ]);
+
+    function updateActiveHighlight() {
+      for (const el of listEl.querySelectorAll('.item')) {
+        el.classList.toggle('active', el.dataset.relPath === activeRelPath);
+      }
+    }
 
     async function openLocalFiles(files) {
       if (!files.length) return;
       const main = files.find(f => MODEL_EXTS.has((f.name.split('.').pop() || '').toLowerCase())) || files[0];
       const extras = files.filter(f => f !== main);
       activeRelPath = null;
-      renderList();
+      updateActiveHighlight();
       setStatus(`正在加载 ${main.name}...`);
       sha256Hex(main).then(loadReferenceForSha).catch(() => loadReferenceForSha(null));
       try {
@@ -540,14 +636,15 @@
     async function openSample(sample) {
       activeRelPath = sample.relPath;
       location.hash = 'file=' + encodeURIComponent(sample.relPath);
-      renderList();
+      updateActiveHighlight();
       setStatus(`正在加载 ${sample.name}...`);
-      loadReferenceForSha(sample.sha256);
+      refEngineBadge.textContent = '查询基准中...';
       try {
         const resp = await fetch('/api/sample-file?path=' + encodeURIComponent(sample.relPath));
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const blob = await resp.blob();
         const file = new File([blob], sample.name);
+        sha256Hex(file).then(loadReferenceForSha).catch(() => loadReferenceForSha(null));
         const extraFiles = [];
         for (const comp of sample.companions || []) {
           const cr = await fetch('/api/sample-file?path=' + encodeURIComponent(comp.relPath));
@@ -563,40 +660,208 @@
       }
     }
 
-    function renderList() {
-      const q = searchEl.value.trim().toLowerCase();
-      const filtered = q
-        ? allSamples.filter(s => s.relPath.toLowerCase().includes(q))
-        : allSamples;
-
+    function appendGroupedItems(container, items) {
       const groups = new Map();
-      for (const s of filtered) {
+      for (const s of items) {
         const list = groups.get(s.group) || [];
         list.push(s);
         groups.set(s.group, list);
       }
-
-      listEl.innerHTML = '';
-      for (const [group, items] of groups.entries()) {
+      for (const [group, list] of groups.entries()) {
         const gt = document.createElement('div');
         gt.className = 'group-title';
-        gt.textContent = `${group} (${items.length})`;
-        listEl.appendChild(gt);
+        gt.title = group;
+        gt.textContent = `${group} (${list.length})`;
+        container.appendChild(gt);
 
-        for (const s of items) {
+        for (const s of list) {
           const el = document.createElement('div');
           el.className = 'item' + (s.relPath === activeRelPath ? ' active' : '');
-          el.title = s.relPath + (s.hasRef ? '（已采集权威基准图）' : '（暂无基准图）');
-          el.innerHTML = `<span class="ref-dot${s.hasRef ? ' ready' : ''}"></span><span class="item-name"></span><span class="item-ext"></span>`;
+          el.dataset.relPath = s.relPath;
+          el.title = `${s.relPath} (${(s.size / 1024).toFixed(1)} KB)`;
+          el.innerHTML = '<span class="item-name"></span><span class="item-ext"></span>';
           el.querySelector('.item-name').textContent = s.name;
           el.querySelector('.item-ext').textContent = s.ext;
           el.addEventListener('click', () => openSample(s));
-          listEl.appendChild(el);
+          container.appendChild(el);
         }
       }
-      if (!filtered.length) {
-        listEl.innerHTML = '<div class="group-title">无匹配模型，可直接拖入本地文件预览</div>';
+    }
+
+    async function fetchFormatPage(formatId, append = false) {
+      let state = formatState.get(formatId);
+      if (!state) {
+        state = { items: [], total: 0, hasMore: false, loading: false };
+        formatState.set(formatId, state);
       }
+      if (state.loading) return;
+      state.loading = true;
+      renderList();
+      const offset = append ? state.items.length : 0;
+      try {
+        const url = `/api/samples?format=${encodeURIComponent(formatId)}&offset=${offset}&limit=${PAGE_SIZE}`;
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        state.items = append ? state.items.concat(data.samples || []) : (data.samples || []);
+        state.total = data.total ?? state.items.length;
+        state.hasMore = Boolean(data.hasMore);
+      } catch (err) {
+        setStatus(`加载 ${formatId} 列表失败：${err.message || err}`, true);
+      } finally {
+        state.loading = false;
+        renderList();
+      }
+    }
+
+    async function fetchSearchPage(query, append = false) {
+      const seq = ++searchSeq;
+      searchState.loading = true;
+      renderList();
+      const offset = append ? searchState.items.length : 0;
+      try {
+        const url = `/api/samples?q=${encodeURIComponent(query)}&offset=${offset}&limit=${PAGE_SIZE}`;
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        if (seq !== searchSeq) return;
+        searchState.items = append ? searchState.items.concat(data.samples || []) : (data.samples || []);
+        searchState.total = data.total ?? searchState.items.length;
+        searchState.hasMore = Boolean(data.hasMore);
+      } catch (err) {
+        if (seq === searchSeq) {
+          setStatus(`搜索失败：${err.message || err}`, true);
+        }
+      } finally {
+        if (seq === searchSeq) {
+          searchState.loading = false;
+          renderList();
+        }
+      }
+    }
+
+    function toggleFormat(formatId) {
+      if (expandedFormats.has(formatId)) {
+        expandedFormats.delete(formatId);
+        renderList();
+        return;
+      }
+      expandedFormats.add(formatId);
+      const state = formatState.get(formatId);
+      if (!state || (!state.items.length && !state.loading)) {
+        fetchFormatPage(formatId, false);
+      } else {
+        renderList();
+      }
+    }
+
+    function renderList() {
+      const scrollTop = listEl.scrollTop;
+      listEl.innerHTML = '';
+
+      if (searchQuery) {
+        if (searchState.loading && !searchState.items.length) {
+          listEl.innerHTML = '<div class="group-title">正在搜索...</div>';
+          return;
+        }
+        if (!searchState.items.length) {
+          listEl.innerHTML = '<div class="group-title">无匹配模型，可直接拖入本地文件预览</div>';
+          return;
+        }
+        const summary = document.createElement('div');
+        summary.className = 'group-title';
+        summary.textContent = `搜索结果：已显示 ${searchState.items.length} / ${searchState.total}`;
+        listEl.appendChild(summary);
+        appendGroupedItems(listEl, searchState.items);
+        if (searchState.hasMore) {
+          const more = document.createElement('button');
+          more.className = 'load-more-btn';
+          more.type = 'button';
+          more.disabled = searchState.loading;
+          more.textContent = searchState.loading
+            ? '正在加载...'
+            : `加载更多（已显示 ${searchState.items.length} / ${searchState.total}）`;
+          more.addEventListener('click', () => fetchSearchPage(searchQuery, true));
+          listEl.appendChild(more);
+        }
+        listEl.scrollTop = scrollTop;
+        return;
+      }
+
+      if (!formatSummary.length) {
+        listEl.innerHTML = '<div class="group-title">sample 目录暂无模型，可直接拖入本地文件预览</div>';
+        return;
+      }
+
+      for (const fmt of formatSummary) {
+        const isOpen = expandedFormats.has(fmt.id);
+        const section = document.createElement('div');
+        section.className = 'format-section';
+
+        const header = document.createElement('button');
+        header.type = 'button';
+        header.className = 'format-header' + (isOpen ? ' open' : '');
+        header.dataset.format = fmt.id;
+        header.innerHTML =
+          `<span class="format-left"><span class="format-arrow">${isOpen ? '▼' : '▶'}</span><span class="format-label"></span></span>` +
+          `<span class="format-count">${fmt.count}</span>`;
+        header.querySelector('.format-label').textContent = fmt.label;
+        header.addEventListener('click', () => toggleFormat(fmt.id));
+        section.appendChild(header);
+
+        if (isOpen) {
+          const body = document.createElement('div');
+          body.className = 'format-body';
+          const state = formatState.get(fmt.id);
+          if (!state || (state.loading && !state.items.length)) {
+            const loading = document.createElement('div');
+            loading.className = 'group-title';
+            loading.textContent = '正在加载...';
+            body.appendChild(loading);
+          } else {
+            appendGroupedItems(body, state.items);
+            if (state.hasMore) {
+              const more = document.createElement('button');
+              more.className = 'load-more-btn';
+              more.type = 'button';
+              more.disabled = state.loading;
+              more.textContent = state.loading
+                ? '正在加载...'
+                : `加载更多（已显示 ${state.items.length} / ${state.total}）`;
+              more.addEventListener('click', () => fetchFormatPage(fmt.id, true));
+              body.appendChild(more);
+            }
+          }
+          section.appendChild(body);
+        }
+
+        listEl.appendChild(section);
+      }
+      listEl.scrollTop = scrollTop;
+    }
+
+    async function loadFormats(forceRefresh = false) {
+      const url = forceRefresh ? '/api/sample-formats?refresh=1' : '/api/sample-formats';
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      formatSummary = data.formats || [];
+      totalSampleCount = data.total || 0;
+      listHint.textContent = `共 ${formatSummary.length} 种格式 / ${totalSampleCount} 个样本，点击格式按需展开；支持拖入本地文件`;
+      if (forceRefresh) {
+        formatState.clear();
+        for (const id of [...expandedFormats]) {
+          if (!formatSummary.some(f => f.id === id)) {
+            expandedFormats.delete(id);
+          } else {
+            fetchFormatPage(id, false);
+          }
+        }
+        if (searchQuery) {
+          fetchSearchPage(searchQuery, false);
+        }
+      }
+      renderList();
     }
 
     pickBtn.addEventListener('click', () => fileInput.click());
@@ -605,25 +870,53 @@
       fileInput.value = '';
       await openLocalFiles(files);
     });
-    searchEl.addEventListener('input', renderList);
+    refreshBtn.addEventListener('click', async () => {
+      setStatus('正在刷新本地样本索引...');
+      try {
+        await loadFormats(true);
+        setStatus(`已刷新索引：${formatSummary.length} 种格式，共 ${totalSampleCount} 个模型`);
+      } catch (err) {
+        setStatus(`刷新失败：${err.message || err}`, true);
+      }
+    });
+    searchEl.addEventListener('input', () => {
+      const q = searchEl.value.trim();
+      clearTimeout(searchTimer);
+      if (!q) {
+        searchQuery = '';
+        searchState = { items: [], total: 0, hasMore: false, loading: false };
+        renderList();
+        return;
+      }
+      searchTimer = setTimeout(() => {
+        searchQuery = q;
+        searchState = { items: [], total: 0, hasMore: false, loading: false };
+        fetchSearchPage(q, false);
+      }, 180);
+    });
 
     async function init() {
       await waitForViewer();
-      setStatus('查看器就绪，点击左侧模型或拖入文件开始对照');
+      setStatus('查看器就绪，点击左侧格式按需展开或拖入文件开始对照');
       try {
-        const res = await fetch('/api/samples');
-        if (res.ok) {
-          const data = await res.json();
-          allSamples = data.samples || [];
-          renderList();
-          const hashMatch = /^#file=(.+)$/.exec(location.hash);
-          if (hashMatch) {
-            const target = decodeURIComponent(hashMatch[1]);
-            const found = allSamples.find(s => s.relPath === target);
-            if (found) await openSample(found);
+        await loadFormats(false);
+        const hashMatch = /^#file=(.+)$/.exec(location.hash);
+        if (hashMatch) {
+          const target = decodeURIComponent(hashMatch[1]);
+          const res = await fetch('/api/samples?path=' + encodeURIComponent(target));
+          if (res.ok) {
+            const data = await res.json();
+            const found = (data.samples || [])[0];
+            if (found) {
+              expandedFormats.add(found.format);
+              fetchFormatPage(found.format, false);
+              await openSample(found);
+            }
           }
         }
-      } catch {}
+      } catch (err) {
+        setStatus(`读取样本目录失败：${err.message || err}`, true);
+      }
     }
 
     init();

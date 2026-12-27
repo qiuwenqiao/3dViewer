@@ -1,6 +1,6 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  在相同正交取景下执行三维分层比对（前景轮廓与孔洞掩码 + 去光照本征色/色相 + 无光照纯色通道），输出局部区块证据。
-import {BACKGROUND_RGB, ENGINES} from './formats.mjs';
+import {BACKGROUND_RGB, ENGINES, isEdrawingsEngine} from './formats.mjs';
 
 const TILE_SIZE = 32;
 
@@ -130,7 +130,7 @@ export function compareModelImages(nativeImg, viewerImg, options = {}) {
   }
 
   const excludeEdrawingsTriad =
-    options.excludeEdrawingsTriad ?? options.engine === ENGINES.EDRAWINGS;
+    options.excludeEdrawingsTriad ?? isEdrawingsEngine(options.engine);
   const radius = options.radius ?? 2;
   const minTilePixels = options.minTilePixels ?? 26;
 

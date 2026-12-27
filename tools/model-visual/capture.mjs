@@ -1,7 +1,7 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  按文件格式调度四大参照引擎（eDrawings / Blender / FreeCAD / F3D），采集多视角正交无损基准并写入哈希回执。
 import {execFileSync} from 'node:child_process';
-import {copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs';
+import {copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {captureWithF3d} from './capture-f3d.mjs';
@@ -12,17 +12,33 @@ const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '..', '..');
 
 const CSC_EXE = 'C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe';
-const EDRAWINGS_INTEROP =
-  'C:\\Program Files\\Common Files\\eDrawings2025\\eDrawings.Interop.EModelViewControl.dll';
+const COMMON_FILES_DIR = 'C:\\Program Files\\Common Files';
 const BLENDER_EXE =
   process.env.SWZ_BLENDER_EXE || 'C:\\Program Files\\Blender Foundation\\Blender 4.2\\blender.exe';
 const FREECAD_CMD =
   process.env.SWZ_FREECAD_CMD ||
   join(process.env.LOCALAPPDATA || '', 'Programs', 'FreeCAD 26.3', 'bin', 'freecadcmd.exe');
 
+function detectEdrawingsInterop() {
+  if (process.env.SWZ_EDRAWINGS_INTEROP) return process.env.SWZ_EDRAWINGS_INTEROP;
+  if (existsSync(COMMON_FILES_DIR)) {
+    const dirs = readdirSync(COMMON_FILES_DIR, {withFileTypes: true})
+      .filter(e => e.isDirectory() && /^eDrawings\d{4}$/i.test(e.name))
+      .map(e => e.name)
+      .sort()
+      .reverse();
+    for (const name of dirs) {
+      const candidate = join(COMMON_FILES_DIR, name, 'eDrawings.Interop.EModelViewControl.dll');
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+  return join(COMMON_FILES_DIR, 'eDrawings2025', 'eDrawings.Interop.EModelViewControl.dll');
+}
+
 function ensureEdCaptureExe() {
-  if (!existsSync(EDRAWINGS_INTEROP)) {
-    throw new Error(`未找到 eDrawings 2025 组件: ${EDRAWINGS_INTEROP}`);
+  const edrawingsInterop = detectEdrawingsInterop();
+  if (!existsSync(edrawingsInterop)) {
+    throw new Error(`未找到 eDrawings 组件: ${edrawingsInterop}`);
   }
   const binDir = join(root, 'target', 'model-tools');
   mkdirSync(binDir, {recursive: true});
@@ -30,11 +46,11 @@ function ensureEdCaptureExe() {
   const exeDest = join(binDir, 'EdCapture.exe');
   const srcPath = join(here, 'EdCapture.cs');
   const hashPath = join(binDir, 'EdCapture.sha256');
-  const srcHash = sha256File(srcPath);
+  const srcHash = `${sha256File(srcPath)}|${edrawingsInterop}`;
   if (existsSync(exeDest) && existsSync(hashPath) && readFileSync(hashPath, 'utf8').trim() === srcHash) {
     return exeDest;
   }
-  copyFileSync(EDRAWINGS_INTEROP, dllDest);
+  copyFileSync(edrawingsInterop, dllDest);
   execFileSync(
     CSC_EXE,
     [

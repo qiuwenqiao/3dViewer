@@ -14,6 +14,14 @@ export const ENGINES = {
   F3D: 'F3D 4.0',
 };
 
+export function isEdrawingsEngine(engine) {
+  return /^eDrawings \d{4}$/.test(String(engine || ''));
+}
+
+export function enginesCompatible(actual, expected) {
+  return actual === expected || (isEdrawingsEngine(actual) && isEdrawingsEngine(expected));
+}
+
 // 按模型格式指定主基准软件、双核复核软件及查看器规范默认上方向（排除本阶段暂不处理的 ipt 与 3dm）
 const FORMAT_RULES = {
   sldprt: {

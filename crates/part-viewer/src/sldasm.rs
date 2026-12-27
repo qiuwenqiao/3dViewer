@@ -250,6 +250,7 @@ fn separate(
     records: &mut [Record],
     streams: &HashMap<String, Vec<u8>>,
     colors: &[Option<Color>],
+    overrides: &[Option<Color>],
     stubs: &HashMap<usize, Vec<sldprt::StubFace>>,
     meshes: &mut [PartMesh],
 ) -> Result<(), String> {
@@ -312,7 +313,15 @@ fn separate(
                 .map_err(|e| format!("装配面网格解析失败，{e}"))?
                 .into_parts();
             let comp_stubs = stubs.get(&records[i].offset).map(Vec::as_slice);
-            display_groups(&part, &display, &[], &colors[i..=i], comp_stubs, &mut meshes[i..=i]);
+            display_groups(
+                &part,
+                &display,
+                &[],
+                &colors[i..=i],
+                &overrides[i..=i],
+                comp_stubs,
+                &mut meshes[i..=i],
+            );
         }
     }
     Ok(())
@@ -372,6 +381,7 @@ pub fn decode_assembly(bytes: &[u8]) -> Result<Assembly, String> {
             .collect::<Result<Vec<_>, _>>()?;
     }
     let default_color = sldprt::document_color(data);
+    let overrides: Vec<_> = records.iter().map(|r| r.override_color).collect();
     let colors: Vec<_> = tails
         .into_iter()
         .enumerate()
@@ -384,14 +394,14 @@ pub fn decode_assembly(bytes: &[u8]) -> Result<Assembly, String> {
         })
         .collect();
     if !indices.is_empty() {
-        display_groups(&ir, &display, &indices, &colors, None, &mut meshes);
+        display_groups(&ir, &display, &indices, &colors, &overrides, None, &mut meshes);
     }
     let stubs = if streams.contains_key("FaceTessellations/Directory") {
         sldprt::stub_face_visuals(data, display.state)
     } else {
         HashMap::new()
     };
-    separate(&mut records, &streams, &colors, &stubs, &mut meshes)?;
+    separate(&mut records, &streams, &colors, &overrides, &stubs, &mut meshes)?;
     let components: Vec<_> = records.iter().map(|r| component(&ir, &r.path)).collect();
     let mut definitions = HashMap::new();
     let mut stored = HashMap::new();
@@ -782,5 +792,64 @@ mod tests {
             "shell-1 应保留装配级半透明白色覆盖 (a=0.35)，实际: {:?}",
             m.color_values
         );
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  验证装配级组件外观覆盖（包围盒之后）优先于零件内部逐面/体颜色（如绿色卡簧被装配统一覆盖为银灰）。
+    #[test]
+    fn component_post_bounds_override_beats_part_face_color() {
+        let mut dl = Vec::new();
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00moVisualProperties_c");
+        dl.extend_from_slice(&make_visual([192, 192, 192], "", 0.0, None));
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x17\x00uoTempAssemblySHDData_c");
+        let ov = make_visual([0xbc, 0xc1, 0xc9], "", 0.0, None);
+        dl.extend_from_slice(&make_record_header("ring-1@top", "C:\\cad\\ring.SLDPRT", Some(&ov)));
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempPartTessData_c");
+        dl.extend_from_slice(&1u16.to_le_bytes());
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempBodyTessData_c");
+        dl.extend_from_slice(&2u16.to_le_bytes());
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempFaceTessData_c");
+        // 零件面自身显式指定了亮绿色 #00FF00，但装配级组件覆盖指定了 #BCC1C9。
+        // 类编号：vis=1,2; asm=3,4; ov_vis=5; part=6,7; body=8,9; face=10 -> face_tag = 0x800a
+        dl.extend_from_slice(&[1, 0, 0, 0, 255, 255, 255, 255, 1, 0x80]);
+        dl.extend_from_slice(&make_visual([0, 255, 0], "", 0.0, None));
+        dl.extend_from_slice(&[10, 0x80, 1, 0, 0, 0, 255, 255, 255, 255, 1, 0x80]);
+        dl.extend_from_slice(&make_visual([0, 255, 0], "", 0.0, None));
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x10\x00uoBodyPropInfo_c");
+        dl.extend_from_slice(&[0, 0]);
+        dl.extend_from_slice(&[1, 0, 0, 0, 255, 255, 255, 255, 1, 0x80]);
+        dl.extend_from_slice(&make_visual([0, 255, 0], "", 0.0, None));
+
+        let id: u64 = 0x4444_5555_6666_7777;
+        let mut dir = Vec::new();
+        push_utf16(&mut dir, "ring-1@top");
+        dir.extend_from_slice(&[0u8; 20]);
+        dir.extend_from_slice(&id.to_le_bytes());
+        push_utf16(&mut dir, "000-000-001");
+        dir.extend_from_slice(&[0u8; 8]);
+
+        let mut cache = Vec::new();
+        cache.extend_from_slice(&0u32.to_le_bytes());
+        cache.extend_from_slice(&id.to_le_bytes());
+        cache.extend_from_slice(&0u32.to_le_bytes());
+        cache.extend_from_slice(&make_face_table());
+        cache.extend_from_slice(&[0u8; 196]);
+        cache.extend_from_slice(&[10, 0x80]);
+        cache.extend_from_slice(&make_face_table());
+        cache.extend_from_slice(&[0u8; 196]);
+
+        let raw = wrap_native(&[
+            ("Contents/DisplayLists", &dl),
+            ("FaceTessellations/Directory", &dir),
+            ("FaceTessellations/000-000-001", &cache),
+        ]);
+        let asm = decode_assembly(&raw).expect("带装配级颜色覆盖的独立缓存装配应正常解码");
+        let m = &asm.meshes[asm.instances[0].mesh.unwrap()];
+        let is_silver = m.color_values.chunks_exact(4).all(|c| {
+            (c[0] - 188.0 / 255.0).abs() < 0.02
+                && (c[1] - 193.0 / 255.0).abs() < 0.02
+                && (c[2] - 201.0 / 255.0).abs() < 0.02
+        });
+        assert!(is_silver && !m.color_values.is_empty(), "装配级覆盖 #BCC1C9 应覆盖零件面绿色，实际: {:?}", m.color_values);
     }
 }

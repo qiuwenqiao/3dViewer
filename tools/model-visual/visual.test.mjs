@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {PNG} from 'pngjs';
-import {BACKGROUND_RGB, ENGINES, formatRule, orthonormalBasis} from './formats.mjs';
+import {BACKGROUND_RGB, ENGINES, enginesCompatible, formatRule, isEdrawingsEngine, orthonormalBasis} from './formats.mjs';
 import {compareModelImages} from './compare.mjs';
 import {detectCadUnitScaleToMm, verifyProjection} from './replay.mjs';
 import {decideFrame, indexReviews, summarizeFrames} from './policy.mjs';
@@ -29,6 +29,9 @@ test('formatRule 按三维格式精确路由主基准与双核仲裁基准，并
   assert.equal(formatRule('gear.SLDPRT').expectedUp, 'Y');
   assert.equal(formatRule('assy.step').primary, ENGINES.EDRAWINGS);
   assert.equal(formatRule('assy.step').alternate, ENGINES.FREECAD);
+  assert.equal(isEdrawingsEngine('eDrawings 2027'), true);
+  assert.equal(enginesCompatible('eDrawings 2027', ENGINES.EDRAWINGS), true);
+  assert.equal(enginesCompatible('Blender 4.2', ENGINES.EDRAWINGS), false);
   assert.equal(formatRule('helmet.glb').primary, ENGINES.BLENDER);
   assert.equal(formatRule('house.ifc').primary, ENGINES.FREECAD);
   assert.equal(formatRule('part.3mf').primary, ENGINES.F3D);

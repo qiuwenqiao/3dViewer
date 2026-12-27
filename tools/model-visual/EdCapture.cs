@@ -203,9 +203,15 @@ public static class EdCapture {
             }
 
             string buildVersion = ctrl.BuildNumber ?? "";
+            string engineName = "eDrawings 2025";
+            var dotIdx = buildVersion.IndexOf('.');
+            int major;
+            if (dotIdx > 0 && int.TryParse(buildVersion.Substring(0, dotIdx), out major) && major >= 30) {
+                engineName = "eDrawings " + (1992 + major);
+            }
             File.WriteAllText(
                 Path.Combine(outDir, "frames.json"),
-                "{\"engine\":\"eDrawings 2025\",\"build\":\"" + buildVersion.Replace("\"", "") + "\",\"frames\":[" + string.Join(",", framesJson) + "]}",
+                "{\"engine\":\"" + engineName + "\",\"build\":\"" + buildVersion.Replace("\"", "") + "\",\"frames\":[" + string.Join(",", framesJson) + "]}",
                 new UTF8Encoding(false)
             );
             ctrl.CloseActiveDoc("");

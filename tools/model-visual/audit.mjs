@@ -4,7 +4,7 @@ import {existsSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {basename, join, resolve} from 'node:path';
 import {PNG} from 'pngjs';
 import {compareModelImages} from './compare.mjs';
-import {DEFAULT_VIEWS, formatRule} from './formats.mjs';
+import {DEFAULT_VIEWS, formatRule, isEdrawingsEngine} from './formats.mjs';
 import {defaultLibraryDir, loadAlternateReference, loadReference, sha256Bytes} from './library.mjs';
 import {decideFrame, indexReviews, summarizeFrames} from './policy.mjs';
 
@@ -124,7 +124,7 @@ function compareSingleEngineFrame(item, rule, refFrame, replayFrame, replayDir, 
     engine: rule.primary,
     planarEdgeOn: Boolean(view.planarEdgeOn),
     excludeEdrawingsTriad:
-      (tierLabel === 'primary' ? rule.primary : rule.alternate) === 'eDrawings 2025',
+      isEdrawingsEngine(tierLabel === 'primary' ? rule.primary : rule.alternate),
     nativeUnlitImg,
     viewerUnlitImg,
   });

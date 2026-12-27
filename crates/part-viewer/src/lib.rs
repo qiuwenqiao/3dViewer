@@ -294,7 +294,7 @@ fn read_part(codec: &dyn Codec, bytes: &[u8]) -> Result<DecodeResult, DecodeFail
 //Result: 没有可用的显示三角形时返回空网格。
 fn display_mesh(ir: &CadIr, display: &sldprt::Display) -> PartMesh {
     let mut result = PartMesh::default();
-    display_groups(ir, display, &[], &[], None, std::slice::from_mut(&mut result));
+    display_groups(ir, display, &[], &[], &[], None, std::slice::from_mut(&mut result));
     result
 }
 
@@ -304,6 +304,7 @@ fn display_mesh(ir: &CadIr, display: &sldprt::Display) -> PartMesh {
 //        [IN] display 与网格配套的显示数据
 //        [IN] groups 各面所属的网格下标，独立零件传空切片
 //        [IN] colors 各组件的默认外观，独立零件传空切片
+//        [IN] overrides 各组件在装配级显式指定的外观覆盖，优先于零件内部面/体色
 //        [IN] stub_faces 独立面缓存装配中由主 DisplayLists 解析出的逐面外观
 //        [OUT] results 按组件排列的网格
 fn display_groups(
@@ -311,6 +312,7 @@ fn display_groups(
     display: &sldprt::Display,
     groups: &[usize],
     colors: &[Option<Color>],
+    overrides: &[Option<Color>],
     stub_faces: Option<&[sldprt::StubFace]>,
     results: &mut [PartMesh],
 ) {
@@ -367,9 +369,11 @@ fn display_groups(
         if mesh.state.is_some() || mesh.triangle_count() == 0 {
             continue;
         }
-        let fallback_color = face_colors
-            .get(&mesh.id)
+        let fallback_color = overrides
+            .get(group)
             .copied()
+            .flatten()
+            .or_else(|| face_colors.get(&mesh.id).copied())
             .or_else(|| colors.get(group).copied().flatten())
             .or_else(|| palette.resolve_mesh(mesh));
         let face_thread = threads.remove(&mesh.id);

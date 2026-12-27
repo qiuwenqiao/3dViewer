@@ -5,7 +5,7 @@ import { basename, dirname, extname, join, resolve } from 'node:path';
 import { chromium } from 'playwright';
 import { IgesUnitScale } from '../../source/engine/import/iges.js';
 import { startStaticServer } from '../dev-server.mjs';
-import { BACKGROUND_RGB, formatRule } from './formats.mjs';
+import { BACKGROUND_RGB, formatRule, isEdrawingsEngine } from './formats.mjs';
 import { defaultLibraryDir, loadAlternateReference, loadReference, sha256Bytes } from './library.mjs';
 
 const CHROME_EXE = join(
@@ -89,7 +89,7 @@ export function companionAssets(mainFilePath) {
 //        [IN] ref 当前主基准或复核基准
 //Result: 一个相机长度单位对应的查看器单位数
 export function detectCadUnitScaleToMm(mainBytes, rule, ref) {
-  if (ref.engine !== 'eDrawings 2025') {
+  if (!isEdrawingsEngine(ref.engine)) {
     return rule.viewerUnitScale || 1;
   }
   if (rule.extension === 'igs' || rule.extension === 'iges') {

@@ -4,23 +4,12 @@ import {createServer} from 'node:http';
 import {existsSync, readdirSync, readFileSync, statSync} from 'node:fs';
 import {dirname, extname, join, normalize, relative, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {defaultLibraryDir, sha256File} from './model-visual/library.mjs';
+import {defaultLibraryDir} from './model-visual/library.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
-const DEFAULT_SAMPLES_DIR = process.env.SWZ_SAMPLES_DIR || resolve(root, 'sample');
+const samplesRoot = () => resolve(process.env.SWZ_SAMPLES_DIR || resolve(root, 'sample'));
 const SHA256_RE = /^[a-f0-9]{64}$/;
 const REF_FILE_RE = /^[a-z0-9_]+(?:\.unlit)?\.png$/;
-const sampleHashCache = new Map();
-
-function cachedSha256(filePath, st) {
-  const key = `${filePath}|${st.size}|${st.mtimeMs}`;
-  let h = sampleHashCache.get(key);
-  if (!h) {
-    h = sha256File(filePath);
-    sampleHashCache.set(key, h);
-  }
-  return h;
-}
 
 function lookupReferenceBySha(sha) {
   if (!SHA256_RE.test(sha || '')) return null;
@@ -52,57 +41,120 @@ function lookupReferenceBySha(sha) {
   if (!primary && !alternate) return null;
   return {sha256: sha, primary, alternate};
 }
-const MODEL_EXTS = new Set([
-  '.glb', '.gltf', '.stp', '.step', '.igs', '.iges', '.sldprt', '.fcstd', '.brep', '.brp',
-  '.ifc', '.obj', '.fbx', '.dae', '.stl', '.ply', '.bim', '.off', '.3mf', '.amf', '.3ds', '.wrl',
-]);
+const FORMAT_GROUPS = [
+  {id: 'sldasm', label: 'SLDASM', exts: ['.sldasm']},
+  {id: 'sldprt', label: 'SLDPRT', exts: ['.sldprt']},
+  {id: 'step', label: 'STEP (.stp / .step)', exts: ['.stp', '.step']},
+  {id: 'iges', label: 'IGES (.igs / .iges)', exts: ['.igs', '.iges']},
+  {id: 'gltf', label: 'glTF / GLB', exts: ['.glb', '.gltf']},
+  {id: 'obj', label: 'OBJ', exts: ['.obj']},
+  {id: 'fbx', label: 'FBX', exts: ['.fbx']},
+  {id: 'stl', label: 'STL', exts: ['.stl']},
+  {id: '3mf', label: '3MF', exts: ['.3mf']},
+  {id: 'ifc', label: 'IFC', exts: ['.ifc']},
+  {id: 'dae', label: 'DAE', exts: ['.dae']},
+  {id: 'ply', label: 'PLY', exts: ['.ply']},
+  {id: 'fcstd', label: 'FCStd', exts: ['.fcstd']},
+  {id: 'brep', label: 'BREP (.brep / .brp)', exts: ['.brep', '.brp']},
+  {id: 'amf', label: 'AMF', exts: ['.amf']},
+  {id: '3ds', label: '3DS', exts: ['.3ds']},
+  {id: 'wrl', label: 'WRL', exts: ['.wrl']},
+  {id: 'bim', label: 'BIM', exts: ['.bim']},
+  {id: 'off', label: 'OFF', exts: ['.off']},
+];
+const EXT_TO_FORMAT = new Map();
+for (const group of FORMAT_GROUPS) {
+  for (const ext of group.exts) {
+    EXT_TO_FORMAT.set(ext, group.id);
+  }
+}
+const MODEL_EXTS = new Set(EXT_TO_FORMAT.keys());
 const COMPANION_EXTS = new Set(['.mtl', '.bin', '.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tga']);
+const INDEX_CACHE_TTL_MS = 5000;
+let cachedIndex = null;
 
-function listSampleFiles(samplesDir) {
-  if (!existsSync(samplesDir)) return [];
-  const results = [];
-  const walk = dir => {
-    let entries;
-    try {
-      entries = readdirSync(dir, {withFileTypes: true});
-    } catch {
-      return;
-    }
-    const companionsInDir = entries
-      .filter(e => e.isFile() && COMPANION_EXTS.has(extname(e.name).toLowerCase()))
-      .map(e => ({
-        name: e.name,
-        relPath: relative(samplesDir, join(dir, e.name)).replaceAll('\\', '/'),
-      }));
-    for (const entry of entries) {
-      const full = join(dir, entry.name);
-      if (entry.isDirectory()) {
-        walk(full);
-      } else if (entry.isFile()) {
-        const ext = extname(entry.name).toLowerCase();
-        if (!MODEL_EXTS.has(ext)) continue;
-        const relPath = relative(samplesDir, full).replaceAll('\\', '/');
-        const group = dirname(relPath) === '.' ? 'root' : dirname(relPath);
-        const needCompanions = ['.obj', '.gltf', '.dae', '.fbx', '.3ds'].includes(ext);
-        const st = statSync(full);
-        const sha256 = cachedSha256(full, st);
-        const hasRef = existsSync(join(defaultLibraryDir(), 'primary', sha256, 'reference.json'));
-        results.push({
-          name: entry.name,
-          ext: ext.slice(1),
-          group,
-          relPath,
-          sha256,
-          hasRef,
-          size: st.size,
-          companions: needCompanions ? companionsInDir.filter(c => c.name !== entry.name) : [],
-        });
+//////////////////////////////////////////////////////////////////////////
+//Desc:  轻量扫描样本目录并按格式归类，不读取文件内容或计算哈希，保证万级模型秒开。
+export function buildSampleIndex(samplesDir) {
+  const all = [];
+  const byFormat = new Map(FORMAT_GROUPS.map(g => [g.id, []]));
+  const byPath = new Map();
+  if (existsSync(samplesDir)) {
+    const walk = dir => {
+      let entries;
+      try {
+        entries = readdirSync(dir, {withFileTypes: true});
+      } catch {
+        return;
       }
-    }
-  };
-  walk(samplesDir);
-  results.sort((a, b) => a.relPath.localeCompare(b.relPath));
-  return results;
+      const companionsInDir = entries
+        .filter(e => e.isFile() && COMPANION_EXTS.has(extname(e.name).toLowerCase()))
+        .map(e => ({
+          name: e.name,
+          relPath: relative(samplesDir, join(dir, e.name)).replaceAll('\\', '/'),
+        }));
+      for (const entry of entries) {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          walk(full);
+        } else if (entry.isFile()) {
+          const ext = extname(entry.name).toLowerCase();
+          const format = EXT_TO_FORMAT.get(ext);
+          if (!format) continue;
+          let st;
+          try {
+            st = statSync(full);
+          } catch {
+            continue;
+          }
+          const relPath = relative(samplesDir, full).replaceAll('\\', '/');
+          const group = dirname(relPath) === '.' ? 'root' : dirname(relPath);
+          const needCompanions = ['.obj', '.gltf', '.dae', '.fbx', '.3ds'].includes(ext);
+          const item = {
+            name: entry.name,
+            ext: ext.slice(1),
+            format,
+            group,
+            relPath,
+            size: st.size,
+            companions: needCompanions ? companionsInDir.filter(c => c.name !== entry.name) : [],
+          };
+          all.push(item);
+          byFormat.get(format).push(item);
+          byPath.set(relPath, item);
+        }
+      }
+    };
+    walk(samplesDir);
+  }
+  all.sort((a, b) => a.relPath.localeCompare(b.relPath));
+  for (const list of byFormat.values()) {
+    list.sort((a, b) => a.relPath.localeCompare(b.relPath));
+  }
+  const formats = FORMAT_GROUPS
+    .map(g => ({
+      id: g.id,
+      label: g.label,
+      exts: g.exts.map(e => e.slice(1)),
+      count: byFormat.get(g.id).length,
+    }))
+    .filter(f => f.count > 0);
+  return {samplesDir, total: all.length, formats, byFormat, byPath, all};
+}
+
+function getSampleIndex(samplesDir, forceRefresh = false) {
+  const now = Date.now();
+  if (
+    !forceRefresh &&
+    cachedIndex &&
+    cachedIndex.samplesDir === samplesDir &&
+    now - cachedIndex.at < INDEX_CACHE_TTL_MS
+  ) {
+    return cachedIndex.data;
+  }
+  const data = buildSampleIndex(samplesDir);
+  cachedIndex = {samplesDir, at: now, data};
+  return data;
 }
 const mimeTypes = {
   '.html': 'text/html; charset=utf-8',
@@ -143,9 +195,63 @@ export function startStaticServer(port = 0) {
         res.end(body);
         return;
       }
+      if (pathname === '/api/sample-formats') {
+        const samplesDir = samplesRoot();
+        const forceRefresh = url.searchParams.get('refresh') === '1';
+        const index = getSampleIndex(samplesDir, forceRefresh);
+        const body = Buffer.from(
+          JSON.stringify({samplesDir, total: index.total, formats: index.formats}),
+          'utf8',
+        );
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': body.length,
+          'Cache-Control': 'no-store',
+        });
+        res.end(body);
+        return;
+      }
       if (pathname === '/api/samples') {
-        const samplesDir = resolve(DEFAULT_SAMPLES_DIR);
-        const body = Buffer.from(JSON.stringify({samplesDir, samples: listSampleFiles(samplesDir)}), 'utf8');
+        const samplesDir = samplesRoot();
+        const forceRefresh = url.searchParams.get('refresh') === '1';
+        const index = getSampleIndex(samplesDir, forceRefresh);
+        const exactPath = url.searchParams.get('path');
+        if (exactPath) {
+          const item = index.byPath.get(exactPath) || null;
+          const samples = item ? [item] : [];
+          const body = Buffer.from(
+            JSON.stringify({samplesDir, total: samples.length, offset: 0, limit: 1, hasMore: false, samples}),
+            'utf8',
+          );
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Content-Length': body.length,
+            'Cache-Control': 'no-store',
+          });
+          res.end(body);
+          return;
+        }
+        const format = (url.searchParams.get('format') || '').toLowerCase();
+        const q = (url.searchParams.get('q') || '').trim().toLowerCase();
+        const offset = Math.max(0, Number.parseInt(url.searchParams.get('offset') || '0', 10) || 0);
+        const rawLimit = Number.parseInt(url.searchParams.get('limit') || '100', 10);
+        const limit = Math.min(500, Math.max(1, Number.isFinite(rawLimit) ? rawLimit : 100));
+        let source = format ? (index.byFormat.get(format) || []) : index.all;
+        if (q) {
+          source = source.filter(s => s.relPath.toLowerCase().includes(q));
+        }
+        const slice = source.slice(offset, offset + limit);
+        const body = Buffer.from(
+          JSON.stringify({
+            samplesDir,
+            total: source.length,
+            offset,
+            limit,
+            hasMore: offset + slice.length < source.length,
+            samples: slice,
+          }),
+          'utf8',
+        );
         res.writeHead(200, {
           'Content-Type': 'application/json; charset=utf-8',
           'Content-Length': body.length,
@@ -155,7 +261,7 @@ export function startStaticServer(port = 0) {
         return;
       }
       if (pathname === '/api/sample-file') {
-        const samplesDir = resolve(DEFAULT_SAMPLES_DIR);
+        const samplesDir = samplesRoot();
         const rel = url.searchParams.get('path') || '';
         const targetSample = resolve(samplesDir, rel);
         const relCheck = relative(samplesDir, targetSample);

@@ -3,7 +3,7 @@
 import {createHash} from 'node:crypto';
 import {existsSync, readFileSync} from 'node:fs';
 import {join, resolve} from 'node:path';
-import {DEFAULT_VIEWS, formatRule} from './formats.mjs';
+import {DEFAULT_VIEWS, enginesCompatible, formatRule} from './formats.mjs';
 
 const SHA256_RE = /^[a-f0-9]{64}$/;
 
@@ -75,7 +75,7 @@ export function loadReference(item, libraryDir = defaultLibraryDir()) {
   const rule = formatRule(item.file);
   const primaryDir = join(libraryDir, 'primary', item.sha256);
   const ref = readCheckedEngineRecord(primaryDir, item.sha256);
-  if (ref.engine !== rule.primary) {
+  if (!enginesCompatible(ref.engine, rule.primary)) {
     throw new Error(`主基准软件不符 (${item.file}): 记录为 ${ref.engine}，规则要求 ${rule.primary}`);
   }
   return ref;
@@ -87,7 +87,7 @@ export function loadAlternateReference(item, libraryDir = defaultLibraryDir()) {
   const altDir = join(libraryDir, 'alternate', item.sha256);
   if (!existsSync(join(altDir, 'reference.json'))) return null;
   const ref = readCheckedEngineRecord(altDir, item.sha256);
-  if (ref.engine !== rule.alternate) {
+  if (!enginesCompatible(ref.engine, rule.alternate)) {
     throw new Error(`复核基准软件不符 (${item.file}): 记录为 ${ref.engine}，规则要求 ${rule.alternate}`);
   }
   return ref;

@@ -848,14 +848,26 @@ pub(super) fn visual(bytes: &[u8]) -> Option<Visual> {
 //Params: [IN] data 六个材质标量之后的外观数据
 //Result: 返回渲染外观的 sRGB，未指定或格式不完整时返回 None。
 fn render_color(data: &[u8]) -> Option<[u8; 3]> {
-    let offsets: &[usize] = match length(data)? {
-        0 => &[44],
-        1 => &[174, 178],
+    let mut offsets = Vec::new();
+    match length(data)? {
+        0 => offsets.push(44),
+        1 => {
+            offsets.extend([174usize, 178]);
+            // 带非空 .p2m 材质路径时，外观头与名称紧随该 UTF-16LE 路径后偏移 46 + 20 字节处。
+            for base in [104usize, 108] {
+                if let Some((_, used)) = data.get(base..).and_then(read_utf16)
+                    && let Some(off) = base.checked_add(used).and_then(|n| n.checked_add(66))
+                    && !offsets.contains(&off)
+                {
+                    offsets.push(off);
+                }
+            }
+        }
         _ => return None,
-    };
-    for &offset in offsets {
+    }
+    for offset in offsets {
         if !data
-            .get(offset - 20..)?
+            .get(offset.checked_sub(20)?..)?
             .starts_with(&[255, 254, 255, 0, 1, 0, 0, 0, 1, 0, 0, 0])
         {
             continue;
@@ -954,7 +966,7 @@ fn face_appearance(
     };
     let Some(pos) = fields
         .windows(8)
-        .position(|w| w == SINGLE || (matches!(state, Some(1 | 2)) && w == PAIR))
+        .position(|w| w == SINGLE || w == PAIR)
     else {
         return Appearance::Unknown;
     };
@@ -976,7 +988,22 @@ fn face_appearance(
     };
     let a = appearance(first, next, objects);
     let b = appearance(second, next, objects);
-    if state == Some(2) { b } else { a }
+    match state {
+        Some(2) => b,
+        Some(1) => a,
+        // 多配置文档无法单凭 VisualStates 确定状态时，若两个状态完全一致则结果无歧义。
+        _ => match (a, b) {
+            (Appearance::Inherit, Appearance::Inherit) => Appearance::Inherit,
+            (Appearance::Explicit(va), Appearance::Explicit(vb))
+                if va.color == vb.color
+                    && va.thread == vb.thread
+                    && va.thread_pitch == vb.thread_pitch =>
+            {
+                Appearance::Explicit(va)
+            }
+            _ => Appearance::Unknown,
+        },
+    }
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -2822,5 +2849,52 @@ mod tests {
             rgba[0] < 0.05 && rgba[1] > 0.95 && rgba[2] > 0.95 && rgba[3] > 0.95
         });
         assert!(has_cyan, "局部装饰螺纹的未攻丝区域应继承青色，实际颜色: {:?}", mesh.color_values);
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  验证带非空 .p2m 路径的渲染外观颜色解析，以及无单显示状态时双状态一致 PAIR 面的继承色。
+    #[test]
+    fn render_color_after_p2m_path_and_unanimous_pair_without_state() {
+        let mut vis = Vec::new();
+        // 基础材质为纯黑 (0,0,0)，真实渲染外观在 flag=1 且 108 字节后的 .p2m 路径之后。
+        vis.extend_from_slice(&[0, 0, 0, 0]);
+        vis.extend_from_slice(&[0; 8]);
+        push_utf16(&mut vis, "");
+        push_utf16(&mut vis, "Steel");
+        for s in [1.0f64, 1.0, 0.5, 0.3125, 0.0, 0.0] {
+            vis.extend_from_slice(&s.to_le_bytes());
+        }
+        vis.extend_from_slice(&1u32.to_le_bytes()); // flag = 1
+        vis.extend_from_slice(&[0u8; 104]); // 108 字节处为 .p2m 路径
+        push_utf16(&mut vis, r"C:\data\graphics\materials\metal\steel\satin finish stainless steel.p2m");
+        vis.extend_from_slice(&[0u8; 46]);
+        vis.extend_from_slice(&[255, 254, 255, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+        vis.extend_from_slice(&51u32.to_le_bytes());
+        vis.extend_from_slice(&0u32.to_le_bytes());
+        push_utf16(&mut vis, "satinfinishstainlesssteel");
+        vis.extend_from_slice(&[2, 0xff, 0xf2, 0xe8, 0]); // #FFF2E8
+
+        let mut dl = Vec::new();
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00moVisualProperties_c");
+        dl.extend_from_slice(&vis);
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempBodyTessData_c");
+        dl.extend_from_slice(&1u16.to_le_bytes());
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempFaceTessData_c");
+        dl.extend_from_slice(&make_face_table(&[[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.0, 0.01, 0.0]]));
+        dl.extend_from_slice(&[0u8; 196]);
+        // 双状态均继承 (0, 0)，即使多配置文档无单一 VisualStates 也应明确继承文档色 #FFF2E8。
+        dl.extend_from_slice(&[2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0]);
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x10\x00uoBodyPropInfo_c");
+        dl.extend_from_slice(&[0, 0]);
+
+        let raw = super::display_block(&dl);
+        let mesh = decode("sldprt", &raw).expect("带 p2m 路径与双状态一致 PAIR 面的零件应正常解码");
+        let has_steel = mesh.color_values.chunks_exact(4).any(|rgba| {
+            (rgba[0] - 1.0).abs() < 0.02
+                && (rgba[1] - 242.0 / 255.0).abs() < 0.02
+                && (rgba[2] - 232.0 / 255.0).abs() < 0.02
+                && rgba[3] > 0.95
+        });
+        assert!(has_steel, "应提取 .p2m 后的渲染色 #FFF2E8，实际颜色: {:?}", mesh.color_values);
     }
 }
