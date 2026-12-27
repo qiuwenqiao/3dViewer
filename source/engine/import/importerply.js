@@ -151,10 +151,13 @@ export class ImporterPly extends ImporterBase
         this.mesh = null;
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  为当前 PLY 文件初始化网格和顶点透明材质索引。
     ResetContent ()
     {
         this.mesh = new Mesh ();
         this.model.AddMeshToRootNode (this.mesh);
+        this.vertexAlphaMaterial = null;
     }
 
     //////////////////////////////////////////////////////////////////////////
@@ -350,6 +353,17 @@ export class ImporterPly extends ImporterBase
                 triangle.mat = material;
             } else if (this.mesh.VertexColorCount () > 0) {
                 triangle.SetVertexColors (triangle.v0, triangle.v1, triangle.v2);
+                // 默认面材质关闭混合，着色器会丢弃顶点 Alpha。只给引用了非不透明顶点的面
+                // 开启混合，材质自身保持不透明度 1，避免与各顶点的渐变透明度重复相乘。
+                if (this.mesh.HasVertexColorAlpha () &&
+                    [triangle.c0, triangle.c1, triangle.c2].some (i => this.mesh.GetVertexColorAlpha (i) < 1)) {
+                    if (this.vertexAlphaMaterial === null) {
+                        const vertexMaterial = new PhongMaterial ();
+                        vertexMaterial.transparent = true;
+                        this.vertexAlphaMaterial = this.model.AddMaterial (vertexMaterial);
+                    }
+                    triangle.mat = this.vertexAlphaMaterial;
+                }
             }
             this.mesh.AddTriangle (triangle);
         }

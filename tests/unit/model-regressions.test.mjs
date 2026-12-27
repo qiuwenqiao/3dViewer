@@ -630,6 +630,30 @@ for (const ext of ['obj', 'off', 'ply']) {
   });
 }
 
+test('PLY 顶点 Alpha 只开启受影响面的混合，保留渐变且不重复乘透明度', async () => {
+  const header = plyHeader.replace('vertex 3', 'vertex 4').replace('element face 1',
+    'property uchar red\nproperty uchar green\nproperty uchar blue\nproperty uchar alpha\nelement face 2');
+  const model = await read(header + [
+    '0 0 0 255 0 0 255', '1 0 0 0 255 0 255', '0 1 0 0 0 255 255', '0 0 1 255 255 255 32',
+    '3 0 1 2', '3 1 0 3',
+  ].join('\n'), 'ply');
+  const mesh = model.GetMesh(0);
+  assert.equal(model.GetMaterial(mesh.GetTriangle(0).mat).transparent, false);
+  const translucent = model.GetMaterial(mesh.GetTriangle(1).mat);
+  assert.equal(translucent.transparent, true);
+  assert.equal(translucent.opacity, 1);
+  const root = await convert(model);
+  const alphas = [];
+  root.traverse(obj => {
+    if (obj.isMesh && obj.material[0].transparent) {
+      assert.equal(obj.material[0].depthWrite, false);
+      const color = obj.geometry.attributes.color;
+      for (let i = 0; i < color.count; i++) alphas.push(Math.round(color.getW(i) * 255));
+    }
+  });
+  assert.deepEqual(alphas, [255, 255, 32]);
+});
+
 test('ASCII PLY 按顶点和面读取颜色，跳过面纹理坐标列表', async () => {
   const rgb = 'property uchar red\nproperty uchar green\nproperty uchar blue\n';
   const body = '0 0 0 255 0 0\n1 0 0 0 255 0\n0 1 0 0 0 255\n3 0 1 2';

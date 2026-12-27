@@ -172,6 +172,10 @@ test('相对关系和小写纹理目录保留原图与 UV', async ({page}) => {
 });
 
 test('多属性面保留独立贴图坐标及渐变透明色', async ({page}) => {
+  const shaderErrors = [];
+  page.on('console', msg => {
+    if (msg.type() === 'error' && msg.text().includes('Shader Error')) shaderErrors.push(msg.text());
+  });
   const r = await inspect(page, part(texture + texture.replace('id="3"', 'id="5"').replace('id="4"', 'id="6"').replace('texid="3"', 'texid="5"') +
     '<m:colorgroup id="2"><m:color color="#0000FF00"/><m:color color="#FF000050"/></m:colorgroup>' +
     '<m:multiproperties id="7" pids="4 2 6" blendmethods="mix multiply"><m:multi pindices="0 0 1"/><m:multi pindices="1 1 2"/></m:multiproperties>' +
@@ -180,6 +184,15 @@ test('多属性面保留独立贴图坐标及渐变透明色', async ({page}) =>
   expect(r.textures).toBeGreaterThanOrEqual(2);
   expect(r.faces[0].uv1).toEqual({x:0,y:1});
   expect(r.faces[0].alpha).toEqual([0,80/255,0]);
+  // 无光照材质沿用多属性贴图的着色逻辑，重复切换时也必须能编译和链接。
+  await page.evaluate(() => {
+    for (const unlit of [true, false, true]) {
+      window.modelViewerTest.setOrthographicView({
+        center: [1,1,0], right: [1,0,0], up: [0,1,0], unit: 0.01, size: [512,512], unlit,
+      });
+    }
+  });
+  expect(shaderErrors).toEqual([]);
 });
 
 test('多属性覆盖层的透明区域露出基材，乘法叠层不会将基材一同抹去', async ({page}) => {

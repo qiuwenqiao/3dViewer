@@ -9,6 +9,7 @@ import { Camera, NavigationMode, ProjectionMode } from './camera.js';
 import { GetDomElementInnerDimensions } from './domutils.js';
 import { Navigation } from './navigation.js';
 import { ShadingModel } from './shadingmodel.js';
+import { TransparencyRenderer } from './transparency.js';
 import { ViewerModel, ViewerMainModel } from './viewermodel.js';
 
 import * as THREE from 'three';
@@ -168,12 +169,15 @@ export class UpVector
 
 export class Viewer
 {
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  初始化查看器、透明合成和动画状态。
     constructor ()
     {
         THREE.ColorManagement.enabled = false;
 
         this.canvas = null;
         this.renderer = null;
+        this.transparency = new TransparencyRenderer ();
         this.scene = null;
         this.mainModel = null;
         this.extraModel = null;
@@ -414,6 +418,8 @@ export class Viewer
         this.Render ();
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  同步导航相机和光照，按当前可见材质绘制场景。
     Render ()
     {
         let navigationCamera = this.navigation.GetCamera ();
@@ -443,7 +449,7 @@ export class Viewer
         }
 
         this.shadingModel.UpdateByCamera (navigationCamera);
-        this.renderer.render (this.scene, this.camera);
+        this.transparency.Render (this.renderer, this.scene, this.camera);
     }
 
     SetMainObject (object)
@@ -804,6 +810,8 @@ export class Viewer
         this.Render ();
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  清除场景模型、动画和透明合成资源。
     Clear ()
     {
         this.ClearAnimation ();
@@ -811,6 +819,7 @@ export class Viewer
         this.gltfCameras = [];
         this.mainModel.Clear ();
         this.extraModel.Clear ();
+        this.transparency.Dispose ();
         this.Render ();
     }
 
