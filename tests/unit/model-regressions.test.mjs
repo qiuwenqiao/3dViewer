@@ -264,6 +264,52 @@ test('ASCII STL 完全共线的多边形不扩大后续有效面的包围盒', a
   assert.equal(GetBoundingBox(model).max.x, 1);
 });
 
+test('ASCII STL 紧凑面记录保留同一行的多个面、混合大小写和实体名称', async () => {
+  const text = [
+    'solid QFN facet 20',
+    'facet normal 0 0 1 outer loop vertex 0 0 0 vertex 2 0 0 vertex 0 1 0 endloop endfacet FACET normal 0 0 1',
+    'outer loop VERTEX 0 0 1 vertex 2 0 1 # vertex 100 100 100',
+    'vertex 0 1 1 endloop ENDFACET',
+    'endsolid QFN facet 20',
+  ].join('\n');
+  const model = await read(text, 'stl');
+  const mesh = model.GetMesh(0);
+  assert.equal(mesh.GetName(), 'QFN facet 20');
+  assert.equal(mesh.TriangleCount(), 2);
+  assert.equal(GetBoundingBox(mesh).max.z, 1);
+  assert.equal(CalculateSurfaceArea(model), 2);
+  assert.equal(mesh.GetNormal(mesh.GetTriangle(1).n0).z, 1);
+});
+
+test('ASCII STL 紧凑写法遇到截断面必须报错，不能只交付前一个完整面', async () => {
+  const text = stlFacets([[0,0,0, 2,0,0, 0,1,0]], false);
+  await assert.rejects(read(text.replace('endfacet', 'endfacet facet normal 0 0 1 vertex 0 0 0'), 'stl'),
+    /Incomplete STL facet/);
+});
+
+test('二进制 STL 仅被零面积面引用的全零整体色不能让其余面消失', async () => {
+  const bytes = stlFacets([[0,0,0, 1,0,0, 0,1,0], [1,1,1, 2,2,2, 3,3,3]], true, [3614, 0x8000]);
+  new Uint8Array(bytes).set(new TextEncoder().encode('COLOR='));
+  const model = await read(bytes, 'stl');
+  assert.equal(model.TriangleCount(), 1);
+  const material = model.GetMaterial(model.GetMesh(0).GetTriangle(0).mat);
+  assert.deepEqual(material.color, new RGBColor(247,132,25));
+  assert.equal(material.opacity, 1);
+  const root = await convert(model);
+  const visible = [];
+  root.traverse(obj => {
+    if (obj.isMesh) for (const m of [obj.material].flat()) visible.push([m.opacity, m.transparent]);
+  });
+  assert.deepEqual(visible, [[1, false]]);
+});
+
+test('二进制 STL 的退化面不能把普通属性误判为 VisCAM 面色', async () => {
+  const bytes = stlFacets([[0,0,0, 0,0,0, 0,1,0], [0,0,0, 2,0,0, 0,1,0]], true, [0x801f, 0xfc00]);
+  const model = await read(bytes, 'stl');
+  assert.equal(model.TriangleCount(), 1);
+  assert.deepEqual(model.GetMaterial(model.GetMesh(0).GetTriangle(0).mat).color, new RGBColor(200,200,200));
+});
+
 test('ASCII STL 同一位置的反向面和其他实体不能合并', async () => {
   const face = [0,0,0, 1,0,0, 0,1,0];
   const first = stlFacets([face, face, [0,0,0, 0,1,0, 1,0,0]], false);
@@ -319,6 +365,34 @@ for (const separator of [',', '']) {
     assert.ok(renderMaterials.every(mat => mat.specular.r > mat.specular.b && mat.shininess > 0));
   });
 }
+
+test('478 号空文件头 STL 的红色插片与灰色部件在渲染时保持各自面色', async () => {
+  // 同一装配的两种颜色经 5 位量化后分别为 0x003a 与 0x4e73。
+  const faces = [0,1].map(z => [0,0,z, 1,0,z, 0,1,z]);
+  const model = await read(stlFacets(faces, true, [58, 20083]), 'stl');
+  const mesh = model.GetMesh(0);
+  const colors = [0,1].map(i => model.GetMaterial(mesh.GetTriangle(i).mat).color);
+  assert.deepEqual(colors, [new RGBColor(214,8,0), new RGBColor(156,156,156)]);
+  const root = await convert(model);
+  const rendered = [];
+  root.traverse(obj => {
+    if (obj.isMesh) for (const m of [obj.material].flat()) rendered.push([m.color.getHex(THREE.LinearSRGBColorSpace), m.opacity]);
+  });
+  assert.deepEqual(rendered.sort(), [[0xd60800,1], [0x9c9c9c,1]].sort());
+});
+
+test('二进制 STL 的单一属性、零填充、带标识头或退化面均不能触发无头分色', async () => {
+  const faces = [0,1,2].map(z => [0,0,z, 1,0,z, 0,1,z]);
+  for (const [header, words] of [['', [58,58,58]], ['', [58,0,20083]], ['CAD', [58,20083,58]]]) {
+    const bytes = stlFacets(faces, true, words);
+    new Uint8Array(bytes).set(new TextEncoder().encode(header));
+    const model = await read(bytes, 'stl');
+    assert.equal(model.MaterialCount(), 1);
+    assert.deepEqual(model.GetMaterial(0).color, new RGBColor(200,200,200));
+  }
+  const bytes = stlFacets([faces[0], Array(9).fill(0)], true, [58,20083]);
+  assert.deepEqual((await read(bytes, 'stl')).GetMaterial(0).color, new RGBColor(200,200,200));
+});
 
 test('二进制 STL 的 Radio dishes 全零整体色未被引用时仍能显示逐面颜色', async () => {
   const bytes = stlFacets([[0,0,0, 1,0,0, 0,1,0]], true, [26391]);

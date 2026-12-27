@@ -53,6 +53,35 @@ async function importFiles(inputs, deny) {
     }
 }
 
+test('分段 STL 跨读取边界解析同一行的多个顶点和面结束标记', async () => {
+    const text = 'solid IC\nfacet normal 0 0 1\nouter loop vertex 0 0 0 '.padEnd(16384, ' ') +
+        'vertex 2 0 0 vertex 0 3 0 endloop endfacet\nendsolid IC';
+    const {model} = await importFiles({'chip.stla': text});
+    assert.equal(model.TriangleCount(), 1);
+    const mesh = model.GetMesh(0);
+    assert.equal(mesh.GetVertex(mesh.GetTriangle(0).v2).y, 3);
+});
+
+test('分段 STL 只用有效记录判定无头分色，不重复读取属性字', async () => {
+    const buffer = new ArrayBuffer(84 + 3 * 50);
+    const view = new DataView(buffer);
+    view.setUint32(80, 3, true);
+    for (const [i, word] of [58, 0x8000, 20083].entries()) {
+        if (i !== 1) {
+            [0,0,i, 1,0,i, 0,1,i].forEach((v, j) => view.setFloat32(96 + i * 50 + j * 4, v, true));
+        }
+        view.setUint16(132 + i * 50, word, true);
+    }
+    const {model, reads} = await importFiles({'panel.stlb': buffer});
+    const mesh = model.GetMesh(0);
+    assert.equal(mesh.TriangleCount(), 2);
+    const colors = [0,1].map(i => model.GetMaterial(mesh.GetTriangle(i).mat).color);
+    assert.deepEqual(colors.map(c => [c.r, c.g, c.b]), [[214,8,0], [156,156,156]]);
+    for (const offset of [132,182,232]) {
+        assert.equal(reads.filter(([, start, length]) => start <= offset && start + length > offset).length, 1);
+    }
+});
+
 test('OBJ 与 MTL 按行读取，跨区间 UTF-8 和 CRLF 保留材质及顶点', async () => {
     const inputs = {
         'face.obj': 'mtllib face.mtl\r\nv 0 0 0\rv 2 0 0\nv 0 3 0\nusemtl 红色\nf 1 2 3',
