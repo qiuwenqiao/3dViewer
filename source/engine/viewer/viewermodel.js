@@ -14,6 +14,47 @@ export const IntersectionMode =
     MeshAndLine : 2
 };
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  按面夹角提取边线，排除没有表面积的三角形。
+//Params: [IN] geometry 当前姿态下用于描边的三角网格
+//        [IN] threshold 显示相邻面边界的最小角度，单位为度
+//Result: 可直接绘制的线段几何
+//Note:  Three.js 只跳过顶点重合的面，三个不同的共线点仍会产生线段。
+//       只过滤描边索引，保留原始网格，以便形变恢复后重新显示。
+function CreateEdgeGeometry (geometry, threshold)
+{
+    const positions = geometry.getAttribute ('position');
+    const index = geometry.getIndex ();
+    const count = index ? index.count : positions.count;
+    const a = new THREE.Vector3 ();
+    const b = new THREE.Vector3 ();
+    const c = new THREE.Vector3 ();
+    let indices = null;
+    for (let i = 0; i < count; i += 3) {
+        const ia = index ? index.getX (i) : i;
+        const ib = index ? index.getX (i + 1) : i + 1;
+        const ic = index ? index.getX (i + 2) : i + 2;
+        a.fromBufferAttribute (positions, ia);
+        b.fromBufferAttribute (positions, ib).sub (a);
+        c.fromBufferAttribute (positions, ic).sub (a);
+        b.cross (c);
+        if (b.x === 0 && b.y === 0 && b.z === 0) {
+            // 常见的完整网格沿用原索引，遇到第一个退化面才复制此前的有效面。
+            if (indices === null) {
+                indices = [];
+                for (let j = 0; j < i; j++) indices.push (index ? index.getX (j) : j);
+            }
+        } else if (indices !== null) {
+            indices.push (ia, ib, ic);
+        }
+    }
+    if (indices === null) return new THREE.EdgesGeometry (geometry, threshold);
+    const filtered = new THREE.BufferGeometry ();
+    filtered.setAttribute ('position', positions);
+    filtered.setIndex (indices);
+    return new THREE.EdgesGeometry (filtered, threshold);
+}
+
 export function SetThreeMeshPolygonOffset (mesh, offset)
 {
     function SetMaterialsPolygonOffset (materials, offset)
@@ -164,7 +205,7 @@ export class ViewerMainModel
     GetEdgeGeometry (mesh, edge = null)
     {
         if (!mesh.isSkinnedMesh && !mesh.morphTargetInfluences?.length) {
-            return edge ? edge.geometry : new THREE.EdgesGeometry (mesh.userData.implicitSurface?.sampled ?? mesh.geometry, this.edgeSettings.edgeThreshold);
+            return edge ? edge.geometry : CreateEdgeGeometry (mesh.userData.implicitSurface?.sampled ?? mesh.geometry, this.edgeSettings.edgeThreshold);
         }
 
         // EdgesGeometry 仅读取基础坐标，先求出真正显示的顶点，再按变形后的面夹角筛选边线。
@@ -187,7 +228,7 @@ export class ViewerMainModel
         const deformed = new THREE.BufferGeometry ();
         deformed.setAttribute ('position', positions);
         deformed.setIndex (mesh.geometry.index);
-        const geometry = new THREE.EdgesGeometry (deformed, this.edgeSettings.edgeThreshold);
+        const geometry = CreateEdgeGeometry (deformed, this.edgeSettings.edgeThreshold);
         geometry.__swzPositions = positions;
         if (edge) edge.geometry.dispose ();
         return geometry;

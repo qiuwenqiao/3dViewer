@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 ##########################################################################
-# Desc: 使用 Blender 4.2 LTS 无头模式采集 glb/gltf/obj/fbx/dae/stl/ply/bim 的正交四视角着色图与无光照本征色图。
+# Desc: 使用 Blender 4.2 LTS 无头模式采集 glb/gltf/obj/fbx/dae/stl/stla/stlb/ply/bim 的正交四视角着色图与无光照本征色图。
 import bpy
 import json
 import math
@@ -283,7 +283,7 @@ def load_model(filepath, ext, out_dir):
         bpy.ops.wm.obj_import(filepath=filepath, forward_axis="Y", up_axis="Z")
         fix_obj_srgb_kd_materials()
         return ident, "Y"
-    if ext == "stl":
+    if ext in ("stl", "stla", "stlb"):
         bpy.ops.wm.stl_import(filepath=filepath)
         return ident, "Z"
     if ext == "ply":

@@ -22,6 +22,14 @@ export function enginesCompatible(actual, expected) {
   return actual === expected || (isEdrawingsEngine(actual) && isEdrawingsEngine(expected));
 }
 
+const STL_RULE = {
+  primary: ENGINES.BLENDER,
+  alternate: ENGINES.F3D,
+  expectedUp: 'Z',
+  viewerUnitScale: 1,
+  space: 'file',
+};
+
 // 按模型格式指定主基准软件、双核复核软件及查看器规范默认上方向（排除本阶段暂不处理的 ipt 与 3dm）
 const FORMAT_RULES = {
   sldprt: {
@@ -132,13 +140,9 @@ const FORMAT_RULES = {
     viewerUnitScale: 1,
     space: 'file',
   },
-  stl: {
-    primary: ENGINES.BLENDER,
-    alternate: ENGINES.F3D,
-    expectedUp: 'Z',
-    viewerUnitScale: 1,
-    space: 'file',
-  },
+  stl: STL_RULE,
+  stla: STL_RULE,
+  stlb: STL_RULE,
   ply: {
     primary: ENGINES.BLENDER,
     alternate: ENGINES.F3D,

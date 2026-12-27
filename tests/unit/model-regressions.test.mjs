@@ -185,6 +185,27 @@ function stlFacets(faces, binary, attributes = []) {
 
 for (const binary of [false, true]) {
   const kind = binary ? '二进制' : 'ASCII';
+  test(kind + ' STL 的共线面不产生伪边线、孤立顶点或错误的取景范围', async () => {
+    const bytes = stlFacets([
+      [10,20,30, 20,40,60, 15,30,45],
+      [0,0,0, 2,0,0, 0,1,0],
+    ], binary, [31, 31 << 10]);
+    if (binary) new Uint8Array(bytes).set([...new TextEncoder().encode('COLOR='), 90,100,110,255]);
+    const model = await read(bytes, 'stl');
+    const mesh = model.GetMesh(0);
+    assert.equal(mesh.TriangleCount(), 1);
+    assert.equal(mesh.VertexCount(), 3);
+    assert.equal(GetBoundingBox(mesh).max.x, 2);
+    assert.equal(mesh.GetNormal(mesh.GetTriangle(0).n0).z, 1);
+    if (binary) assert.deepEqual(model.GetMaterial(mesh.GetTriangle(0).mat).color, new RGBColor(0,0,255));
+    const root = await convert(model);
+    let edges = 0;
+    root.traverse(obj => {
+      if (obj.isMesh) edges += new THREE.EdgesGeometry(obj.geometry).attributes.position.count / 2;
+    });
+    assert.equal(edges, 3);
+  });
+
   test(kind + ' STL 的重复外壳只计一次面积和体积，起始顶点轮换也不重复绘制', async () => {
     // 037 的两份闭合网格完全相同，202 还存在首个顶点不同的同向重复面。
     const faces = [
@@ -219,6 +240,29 @@ for (const binary of [false, true]) {
     }
   });
 }
+
+test('058 号二进制 STL 的极薄有效面保留法线和实际面积', async () => {
+  // 三条边长度已无法区分窄三角形与直线，但第三个顶点仍有可表示的高度差。
+  const model = await read(stlFacets([[
+    0.2030373364686966, 0.36000001430511475, 0.03200000151991844,
+    0.35200002789497375, 0.36000001430511475, 0.03200000151991844,
+    -0.20303331315517426, 0.36000001430511475, 0.03199999779462814,
+  ]], true), 'stl');
+  const mesh = model.GetMesh(0);
+  assert.equal(mesh.TriangleCount(), 1);
+  assert.equal(mesh.GetNormal(mesh.GetTriangle(0).n0).y, 1);
+  assert.ok(Math.abs(CalculateSurfaceArea(model) - 2.77464634601543e-10) < 1e-22);
+});
+
+test('ASCII STL 完全共线的多边形不扩大后续有效面的包围盒', async () => {
+  const text = stlFacets([[0,0,0, 1,0,0, 0,1,0]], false);
+  const panel = ['facet normal 0 0 0', 'vertex 8 0 0', 'vertex 9 0 0', 'vertex 10 0 0',
+    'vertex 11 0 0', 'endfacet'].join('\n');
+  const model = await read(text.replace('facet normal', panel + '\nfacet normal'), 'stl');
+  assert.equal(model.TriangleCount(), 1);
+  assert.equal(model.GetMesh(0).VertexCount(), 3);
+  assert.equal(GetBoundingBox(model).max.x, 1);
+});
 
 test('ASCII STL 同一位置的反向面和其他实体不能合并', async () => {
   const face = [0,0,0, 1,0,0, 0,1,0];
@@ -444,6 +488,40 @@ test('拉伸斜面后测量面夹角使用世界坐标下的实际法线', t => 
   }
   tool.UpdatePanel();
   assert.equal(values.at(-1), '26.6°');
+});
+
+for (const [ext, data] of [
+  ['obj', 'v 0 0 0\nv 1 0 0\nv 0 1 0\nv 2 2 2\nv 3 3 3\nv 4 4 4\nf 1 2 3\nf 4 5 6'],
+  ['off', 'OFF\n6 2 0\n0 0 0\n1 0 0\n0 1 0\n2 2 2\n3 3 3\n4 4 4\n3 0 1 2\n3 3 4 5'],
+  ['ply', ['ply', 'format ascii 1.0', 'element vertex 6', 'property float x', 'property float y',
+    'property float z', 'element face 2', 'property list uchar int vertex_indices', 'end_header',
+    '0 0 0', '1 0 0', '0 1 0', '2 2 2', '3 3 3', '4 4 4', '3 0 1 2', '3 3 4 5'].join('\n')],
+  ['gltf', fixture([{mesh: 0}], [0,0,0, 1,0,0, 0,1,0, 2,2,2, 3,3,3, 4,4,4]).gltf],
+]) {
+  test(ext + ' 开启边线时不绘制共线三角形的伪轮廓', async () => {
+    const vm = new ViewerMainModel(new THREE.Scene());
+    vm.SetMainObject(await convert(await read(data, ext)));
+    vm.SetEdgeSettings(new EdgeSettings(true, new RGBColor(0,0,0), 1));
+    const positions = [];
+    vm.EnumerateEdges(edge => positions.push(...edge.geometry.attributes.position.array));
+    assert.equal(positions.length, 18);
+    assert.equal(Math.max(...positions), 1);
+  });
+}
+
+test('索引网格形变到共线时隐藏伪轮廓，恢复姿态后仍有三条边', () => {
+  const vm = new ViewerMainModel(new THREE.Scene());
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute([0,0,0, 1,0,0, 2,1,0], 3));
+  geometry.setIndex([0,1,2]);
+  geometry.morphAttributes.position = [new THREE.Float32BufferAttribute([0,0,0, 1,0,0, 2,0,0], 3)];
+  const mesh = new THREE.Mesh(geometry);
+  mesh.morphTargetInfluences[0] = 1;
+  const collapsed = vm.GetEdgeGeometry(mesh);
+  assert.equal(collapsed.attributes.position.count, 0);
+  mesh.morphTargetInfluences[0] = 0;
+  assert.equal(vm.GetEdgeGeometry(mesh, {geometry: collapsed}).attributes.position.count, 6);
+  assert.equal(geometry.index.count, 3);
 });
 
 test('父节点隐藏的构件不遮挡拾取、不扩大取景范围、没有可见边线', async () => {

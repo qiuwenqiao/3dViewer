@@ -49,7 +49,7 @@ const FORMAT_GROUPS = [
   {id: 'gltf', label: 'glTF / GLB', exts: ['.glb', '.gltf']},
   {id: 'obj', label: 'OBJ', exts: ['.obj']},
   {id: 'fbx', label: 'FBX', exts: ['.fbx']},
-  {id: 'stl', label: 'STL', exts: ['.stl']},
+  {id: 'stl', label: 'STL', exts: ['.stl', '.stla', '.stlb']},
   {id: '3mf', label: '3MF', exts: ['.3mf']},
   {id: 'ifc', label: 'IFC', exts: ['.ifc']},
   {id: 'dae', label: 'DAE', exts: ['.dae']},

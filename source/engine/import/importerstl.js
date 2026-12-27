@@ -6,6 +6,7 @@ import { BinaryReader } from '../io/binaryreader.js';
 import { ArrayBufferToUtf8String } from '../io/bufferutils.js';
 import { RGBColor } from '../model/color.js';
 import { Mesh } from '../model/mesh.js';
+import { GetTriangleArea } from '../model/quantities.js';
 import { Triangle } from '../model/triangle.js';
 import { ImporterBase } from './importerbase.js';
 import { ColorToMaterialConverter, NameFromLine, ParametersFromLine, ReadLines, TriangulatePolygon } from './importerutils.js';
@@ -20,17 +21,6 @@ function CreateStlVertex (x, y, z)
         throw new Error ('Invalid STL vertex.');
     }
     return new Coord3D (x, y, z);
-}
-
-//////////////////////////////////////////////////////////////////////////
-//Desc:  判断三角面的两个顶点是否完全重合，避免按固定容差丢弃小尺寸模型的短边。
-//Params: [IN] a、b、c 三角面的三个顶点
-//Result: 任意两点完全重合时返回 true
-function HasRepeatedVertex (a, b, c)
-{
-    return (a.x === b.x && a.y === b.y && a.z === b.z) ||
-        (b.x === c.x && b.y === c.y && b.z === c.z) ||
-        (c.x === a.x && c.y === a.y && c.z === a.z);
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -82,9 +72,13 @@ export class ImporterStl extends ImporterBase
         super ();
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  识别 STL 文件和显式标记文本或二进制的扩展名，实际编码仍按内容判断。
+    //Params: [IN] extension 不含点的小写扩展名
+    //Result: 可交由本导入器处理时返回 true
     CanImportExtension (extension)
     {
-        return extension === 'stl';
+        return extension === 'stl' || extension === 'stla' || extension === 'stlb';
     }
 
     GetUpDirection ()
@@ -201,17 +195,22 @@ export class ImporterStl extends ImporterBase
             this.facetVertices = null;
             if (points.length < 3) {
                 this.SetError ('Incomplete STL facet.');
-            } else if (points.length === 3 && HasRepeatedVertex (...points)) {
+            } else if (points.length === 3 && GetTriangleArea (...points) === 0) {
                 return;
             } else if (!IsDuplicateFacet (seen, points)) {
-                // 有些文本文件把整块多边形写入一个 facet。按轮廓剖分，不能只取前三个顶点。
-                const start = this.mesh.VertexCount ();
-                for (const point of points) this.mesh.AddVertex (point);
                 if (points.length === 3) {
+                    const start = this.mesh.VertexCount ();
+                    for (const point of points) this.mesh.AddVertex (point);
                     this.mesh.AddTriangle (new Triangle (start, start + 1, start + 2));
                 } else {
+                    // 文本 facet 也可能是多边形。只写入有效三角面引用的顶点，避免孤立点扩大取景范围。
+                    const indices = [];
                     for (const [a, b, c] of TriangulatePolygon (points)) {
-                        this.mesh.AddTriangle (new Triangle (start + a, start + b, start + c));
+                        if (GetTriangleArea (points[a], points[b], points[c]) === 0) continue;
+                        for (const i of [a, b, c]) {
+                            indices[i] ??= this.mesh.AddVertex (points[i]);
+                        }
+                        this.mesh.AddTriangle (new Triangle (indices[a], indices[b], indices[c]));
                     }
                 }
             }
@@ -270,7 +269,7 @@ export class ImporterStl extends ImporterBase
             const c = ReadVertex (reader);
             const attribute = reader.ReadUnsignedInteger16 ();
             // 消耗整条记录后再跳过退化面，既不留下孤立顶点，也不让后续面色错位。
-            if (HasRepeatedVertex (a, b, c) || IsDuplicateFacet (seen, [a, b, c], attribute)) continue;
+            if (GetTriangleArea (a, b, c) === 0 || IsDuplicateFacet (seen, [a, b, c], attribute)) continue;
             const triangle = new Triangle (this.mesh.AddVertex (a), this.mesh.AddVertex (b), this.mesh.AddVertex (c));
             const highBit = attribute & 0x8000;
             if (color && highBit) {

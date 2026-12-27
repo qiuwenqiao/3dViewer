@@ -30,6 +30,24 @@ test.beforeEach(async ({page}) => {
   await page.waitForFunction(() => Boolean(window.modelViewer));
 });
 
+for (const extension of ['STLA', 'stlb']) {
+  test(extension + ' 从本地打开后按 STL 保留三角面与尺寸', async ({page}) => {
+    const summary = await page.evaluate(async ext => {
+      const data = new ArrayBuffer(134);
+      const view = new DataView(data);
+      view.setUint32(80, 1, true);
+      [0,0,0, 4,0,0, 0,3,0].forEach((v, i) => view.setFloat32(96 + i * 4, v, true));
+      const text = ['solid A', 'facet normal 0 0 1', 'outer loop', 'vertex 0 0 0',
+        'vertex 4 0 0', 'vertex 0 3 0', 'endloop', 'endfacet', 'endsolid A'].join('\n');
+      await window.modelViewer.openFile(new File([ext === 'STLA' ? text : data], 'part.' + ext));
+      return window.modelViewerTest.getModelSummary();
+    }, extension);
+    expect(summary.triangleCount).toBe(1);
+    expect(summary.sceneBox.size[0]).toBe(4);
+    expect(Math.max(...summary.sceneBox.size.slice(1))).toBeCloseTo(3, 6);
+  });
+}
+
 test('薄片 STL 的宽幅正交视口不受桌面画布边距和边框影响', async ({page}) => {
   await page.setViewportSize({width: 1280, height: 512});
   const projection = await page.evaluate(async () => {
