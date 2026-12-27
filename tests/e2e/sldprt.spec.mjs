@@ -413,7 +413,7 @@ for (const ext of ['sldprt', 'sldasm']) {
     // 在 YZ 平面上画直径 4 毫米的整圆，并添加一条超出实体边界的直线。
     const curves = Buffer.concat([
       // 旧版分组只占 38 字节。两种文档标志下都可能保存当前可见的线段。
-      words(0xfffeff, 1, 3, ext === 'sldprt' ? 0 : 1, 12 << 16),
+      words(0xfffeff, 1, 3, ext === 'sldprt' ? 0 : 1, 15 << 16),
       words(56, 9, 15, 15), Buffer.alloc(22),
       // 旧版标签在字宽数组后直接结束，后续尺寸引用有四个 UTF-16 字段。
       words(174, 18), Buffer.alloc(40), utf16('Plane1'), Buffer.from([1, 0]), words(6), Buffer.alloc(24),
@@ -426,6 +426,10 @@ for (const ext of ['sldprt', 'sldasm']) {
       // 隐藏尺寸的延长线不应计入外框，结束标记后的可见草图仍要保留。
       words(80, 4), Buffer.from(new Float64Array([0, 0, 0, 0, 0, -1]).buffer), Buffer.alloc(1),
       words(56, 30), Buffer.alloc(28),
+      // XY 平面上的可见尺寸，侧视时只应隐藏该尺寸，不影响下面的草图。
+      words(66, 29, 200, 1, 1), Buffer.alloc(16), words(1, 0), utf16(''), utf16('; <1>'), utf16(''), utf16('objID1'),
+      words(80, 4), Buffer.from(new Float64Array([0, 0, 0, 0, .001, 0]).buffer), Buffer.alloc(1),
+      words(56, 30), Buffer.from(new Float64Array([0, 0, 1]).buffer), words(1),
       words(78, 12, 0xff0000, 1), Buffer.from([128, 191]), words(0xffffffff, 0, 0x0afffeff), Buffer.from('CONTINUOUS', 'utf16le'),
       words(128, 2),
       Buffer.from(new Float64Array([0, .002, 0, 0, .002, 0, 0, 0, 0, 1, 0, 0]).buffer), words(0),
@@ -443,7 +447,16 @@ for (const ext of ['sldprt', 'sldasm']) {
       return window.modelViewerTest.getModelSummary();
     }, {ext, bytes: [...raw]});
     expect(summary.triangleCount).toBe(ext === 'sldprt' ? 3 : 6);
-    expect(summary.lineCount).toBe(2);
+    expect(summary.lineCount).toBe(3);
+    const segments = await page.evaluate(() => {
+      const probe = window.modelViewerTest;
+      return [[1, 0, 0], [0, 0, -1], [1, 0, 0]].map(right => {
+        probe.setOrthographicView({center: [0, 0, 0], up: [0, 1, 0], right, unit: 1, size: [256, 256]});
+        return probe.getVisibleSegmentCount();
+      });
+    });
+    // 整圆离散为 120 段，另有 1 条普通直线和 1 条随视角显隐的尺寸线。
+    expect(segments).toEqual([122, 121, 122]);
     expect(summary.materials.map(m => m.color)).toEqual(expect.arrayContaining([[0, 0, 255], [255, 0, 0]]));
     expect(summary.sceneBox.min[2]).toBeCloseTo(-20);
     expect(summary.sceneBox.min[1]).toBeCloseTo(-2);
@@ -788,6 +801,19 @@ test('SLDASM 还原独立面缓存的逐面外观、透明度与装饰螺纹', a
   const threadTri = allTris.find(t => t.threadV !== null);
   expect(threadTri).toBeTruthy();
   expect(Math.max(...threadTri.threadV)).toBeCloseTo(8, 3);
+
+  // 组件默认外观设为半透明时，面和实体各自保留原色，同时应能透过它们看到内部构件。
+  const transparent = Buffer.from(dl);
+  const at = transparent.indexOf(visualRecord([202, 209, 238]));
+  expect(at).toBeGreaterThan(0);
+  visualRecord([202, 209, 238], '', 0.5).copy(transparent, at);
+  const translucent = await readAssemblyMeshes(page, Buffer.concat([
+    words(1, 0x4000000), block('Contents/DisplayLists', transparent),
+    block('FaceTessellations/Directory', dir), block('FaceTessellations/000-000-001', cache),
+  ]));
+  expect(translucent.flat().map(t => t.rgba)).toEqual(expect.arrayContaining([
+    [220, 40, 40, 128], [40, 180, 60, 128], [128, 128, 255, 64],
+  ]));
 });
 
 test('SLDASM 跨组件与子装配保留内联面外观引用及组件级透明覆盖', async ({page}) => {

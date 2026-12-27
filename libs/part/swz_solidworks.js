@@ -196,6 +196,16 @@ export class PartMesh {
         return v1;
     }
     /**
+     * 每条尺寸线的标注平面单位法向量，普通草图用零向量，没有标注时整表为空。
+     * @returns {Float32Array}
+     */
+    get line_normals() {
+        const ret = wasm.__wbg_get_partmesh_line_normals(this.__wbg_ptr);
+        var v1 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
+    }
+    /**
      * 曲线可与三角面共存，首条折线从独立的顶点区间开始。
      * @returns {number}
      */
@@ -307,6 +317,15 @@ export class PartMesh {
         const ptr0 = passArray32ToWasm0(arg0, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
         wasm.__wbg_set_partmesh_line_ends(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
+     * 每条尺寸线的标注平面单位法向量，普通草图用零向量，没有标注时整表为空。
+     * @param {Float32Array} arg0
+     */
+    set line_normals(arg0) {
+        const ptr0 = passArrayF32ToWasm0(arg0, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.__wbg_set_partmesh_line_normals(this.__wbg_ptr, ptr0, len0);
     }
     /**
      * 曲线可与三角面共存，首条折线从独立的顶点区间开始。

@@ -49,6 +49,9 @@ pub struct PartMesh {
     /// 每条曲线的 COLORREF，未指定线色时沿用查看器默认线材质。
     #[cfg(feature = "solidworks")]
     pub line_colors: Vec<u32>,
+    /// 每条尺寸线的标注平面单位法向量，普通草图用零向量，没有标注时整表为空。
+    #[cfg(feature = "solidworks")]
+    pub line_normals: Vec<f32>,
     /// 每条折线结束顶点下标（右开）。
     pub line_ends: Vec<u32>,
     /// 连续同色三角形闭区间 [first0, last0, first1, last1, ...]，对应 Online3DViewer brep_faces。
@@ -391,12 +394,21 @@ fn display_groups(
         if mesh.state.is_some() || mesh.triangle_count() == 0 {
             continue;
         }
+        let component = colors.get(group).copied().flatten();
         let fallback_color = overrides
             .get(group)
             .copied()
             .flatten()
-            .or_else(|| face_colors.get(&mesh.id).copied())
-            .or_else(|| colors.get(group).copied().flatten())
+            .or_else(|| {
+                let mut face = face_colors.get(&mesh.id).copied()?;
+                // 装配中的面色和实体色可以只改变色相，不能让半透明外壳遮住内部构件。
+                // 已指定透明度的面保留自身外观，装配级显式覆盖仍优先于整个零件。
+                if face.a.get() == 1. && let Some(color) = component {
+                    face.a = color.a;
+                }
+                Some(face)
+            })
+            .or(component)
             .or_else(|| palette.resolve_mesh(mesh));
         let face_thread = threads.remove(&mesh.id);
         if let Some(sldprt::FaceThread::Split(split)) = face_thread {

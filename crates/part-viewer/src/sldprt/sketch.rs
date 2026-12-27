@@ -144,6 +144,7 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh) {
     let mut curves = Vec::new();
     let mut color = u32::MAX;
     let mut hidden_dimension = false;
+    let mut dimension_start = None;
     for _ in 0..count {
         let Some(kind) = rest.get(4..).and_then(length) else {
             return;
@@ -161,9 +162,21 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh) {
             12 => color = length(&record[8..]).map_or(u32::MAX, |n| n as u32),
             // 单引用尺寸的状态 2 保留编辑用引线，但当前视图不显示。
             // 只限制该尺寸内部的命令，不能丢弃同组的基准面和后续草图。
-            29 => hidden_dimension = length(&record[16..]) == Some(1) && length(&record[36..]) == Some(2),
-            30 => hidden_dimension = false,
-            2 | 4 | 5 | 6 if !hidden_dimension => curves.push((kind, &record[8..], color)),
+            29 => {
+                hidden_dimension = length(&record[16..]) == Some(1)
+                    && record.get(36..).and_then(length) == Some(2);
+                dimension_start = Some(curves.len());
+            }
+            30 => {
+                // 标注结束记录才给出平面方向。尺寸线、圆弧及引线按同一平面一起显隐。
+                if let (Some(start), Some(n)) = (dimension_start.take(), point(&record[8..]).and_then(|p| p.unit())) {
+                    for (_, _, _, normal) in &mut curves[start..] {
+                        *normal = Some(n);
+                    }
+                }
+                hidden_dimension = false;
+            }
+            2 | 4 | 5 | 6 if !hidden_dimension => curves.push((kind, &record[8..], color, None)),
             _ => {}
         }
     }
@@ -173,7 +186,7 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh) {
 
     let mut points = Vec::new();
     mesh.line_start = (mesh.positions.len() / 3) as u32;
-    for (kind, payload, color) in curves {
+    for (kind, payload, color, normal) in curves {
         points.clear();
         if kind == 2 {
             if arc(payload, &mut points).is_none() {
@@ -203,6 +216,12 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh) {
         for p in &points {
             mesh.positions
                 .extend([p.x, p.y, p.z].map(|v| (v * 1000.) as f32));
+        }
+        if let Some(n) = normal {
+            mesh.line_normals.resize(mesh.line_ends.len() * 3, 0.);
+            mesh.line_normals.extend([n.x as f32, n.y as f32, n.z as f32]);
+        } else if !mesh.line_normals.is_empty() {
+            mesh.line_normals.extend([0.; 3]);
         }
         mesh.line_colors.push(color);
         mesh.line_ends.push((mesh.positions.len() / 3) as u32);

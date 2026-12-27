@@ -2176,22 +2176,30 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 	}
 
 	//////////////////////////////////////////////////////////////////////////
-	//Desc:  展开线段端点，保留各端点的颜色及透明度。
+	//Desc:  根据当前正交相机方向隐藏侧向投影为一条直线的尺寸标注。
+	//Params: [IN] renderer 当前渲染器
+	//        [IN] scene 当前场景
+	//        [IN] camera 当前视角的相机
+	//        [IN/OUT] geometry 共用同一标注平面的线段几何
+	//Note:  相机或装配实例旋转后重新计算相机空间法线，恢复正视时须重置绘制范围。
+	function UpdateDimensionRange (renderer, scene, camera, geometry)
+	{
+		const modelView = new THREE.Matrix4 ().multiplyMatrices (camera.matrixWorldInverse, this.matrixWorld);
+		const normal = this.userData.planeNormal.clone ().applyNormalMatrix (new THREE.Matrix3 ().getNormalMatrix (modelView));
+		const edgeOn = camera.isOrthographicCamera && Math.abs (normal.z) < 1e-6;
+		geometry.setDrawRange (0, edgeOn ? 0 : Infinity);
+	}
+
+	//////////////////////////////////////////////////////////////////////////
+	//Desc:  展开同一显示方向的线段端点，保留各端点的颜色及透明度。
 	//Params: [IN] meshInstance 模型实例
 	//        [IN] materialHandler 材质缓存
-	//Result: 线段对象，无线段时为 null
-	function CreateThreeLineMesh (meshInstance, materialHandler)
+	//        [IN/OUT] lineIndices 本组非空的折线下标，按材质排序
+	//Result: 线段对象
+	function CreateThreeLineMesh (meshInstance, materialHandler, lineIndices)
 	{
 		let mesh = meshInstance.mesh;
-		let lineCount = mesh.LineCount ();
-		if (lineCount === 0) {
-			return null;
-		}
-
-		let lineIndices = [];
-		for (let i = 0; i < lineCount; i++) {
-			lineIndices.push (i);
-		}
+		const planeNormal = mesh.GetLine (lineIndices[0]).planeNormal;
 		lineIndices.sort ((a, b) => {
 			let aLine = mesh.GetLine (a);
 			let bLine = mesh.GetLine (b);
@@ -2259,6 +2267,10 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 			geometryType : MaterialGeometryType.Line,
 			hasTangents : false
 		};
+		if (planeNormal) {
+			threeLine.userData.planeNormal = new THREE.Vector3 ().fromArray (planeNormal);
+			threeLine.onBeforeRender = UpdateDimensionRange;
+		}
 		return threeLine;
 	}
 
@@ -2367,8 +2379,17 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 			}
 		}
 
-		let lineMesh = CreateThreeLineMesh (meshInstance, materialHandler);
-		if (lineMesh !== null) {
+		// 普通草图始终合批，标注按平面法向分组，以便转动相机时独立显隐。
+		const lineGroups = new Map ();
+		for (let i = 0; i < meshInstance.mesh.LineCount (); i++) {
+			const key = meshInstance.mesh.GetLine (i).planeNormal?.join (',') ?? '';
+			if (!lineGroups.has (key)) {
+				lineGroups.set (key, []);
+			}
+			lineGroups.get (key).push (i);
+		}
+		for (const indices of lineGroups.values ()) {
+			const lineMesh = CreateThreeLineMesh (meshInstance, materialHandler, indices);
 			threeObject.add (lineMesh);
 			if (lineMesh.userData.variantMaterialGroups !== null) {
 				variantTargets.push (lineMesh);

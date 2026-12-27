@@ -91,6 +91,19 @@ export function createViewerTestProbe(website) {
       return {focus: [x, y, z], depths, renderOrders, textures: viewer.renderer.info.memory.textures};
     },
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  汇总当前视角主模型中可见折线的实际绘制区间，透明合成的末次绘制不含这些线段。
+    //Result: 参与绘制的直线段数，未加载或没有可见线段时为零
+    getVisibleSegmentCount() {
+      let count = 0;
+      getRootObject()?.traverseVisible(object => {
+        if (!object.isLineSegments) return;
+        const {attributes, drawRange} = object.geometry;
+        count += Math.min(attributes.position.count - drawRange.start, drawRange.count) / 2;
+      });
+      return count;
+    },
+
     getModelSummary() {
       const model = website.model;
       const viewer = website.viewer;

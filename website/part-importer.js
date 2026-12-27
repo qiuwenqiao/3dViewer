@@ -79,6 +79,7 @@
                 index: {array: data.indices},
                 lineStart: data.lineStart,
                 lineColors: data.lineColors,
+                lineNormals: data.lineNormals,
                 lineEnds: data.lineEnds,
                 threadRanges: data.threadRanges,
                 threadV: data.threadV,
@@ -121,6 +122,10 @@
                     const rgb = source.lineColors?.[index];
                     if (rgb <= 0xffffff) {
                         line.SetMaterial(colorToMaterial.GetMaterialIndex(rgb & 255, (rgb >> 8) & 255, rgb >> 16));
+                    }
+                    if (source.lineNormals?.length) {
+                        const normal = source.lineNormals.subarray(index * 3, index * 3 + 3);
+                        if (normal.some(value => value !== 0)) line.planeNormal = Array.from(normal);
                     }
                     mesh.AddLine(line);
                     start = end;

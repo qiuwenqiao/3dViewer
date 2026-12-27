@@ -1,8 +1,14 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  表示共享网格顶点的折线及其材质、顶点色与标注方向。
 export class Line
 {
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  初始化折线，普通线条不受标注平面的朝向限制。
+    //Params: [IN] vertices 顺序连接的网格顶点下标
     constructor (vertices)
     {
         this.vertices = vertices;
+        this.planeNormal = null;
         this.vertexColors = null;
         this.mat = null;
         this.variantMaterials = null;
@@ -54,9 +60,15 @@ export class Line
         return this.vertices.length - 1;
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  复制折线以及随视角显隐的标注方向。
+    //Result: 使用相同网格顶点下标的独立折线
     Clone ()
     {
         let cloned = new Line ([...this.vertices]);
+        if (this.planeNormal !== null) {
+            cloned.planeNormal = [...this.planeNormal];
+        }
         if (this.vertexColors !== null) {
             cloned.SetVertexColors ([...this.vertexColors]);
         }
