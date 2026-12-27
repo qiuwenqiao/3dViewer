@@ -240,6 +240,40 @@ function compoundPart(splitStream = true) {
   return file;
 }
 
+test('SLDPRT 旧版 OLE 目录连续红节点仍能读取，目录环和乱序仍拒绝', async ({page}) => {
+  const file = Buffer.concat([compoundPart(), Buffer.alloc(512)]);
+  // 追加第二个目录扇区，在 DisplayLists__ZLB 左侧挂入两个连续的红色兄弟树节点。
+  file.writeUInt32LE(10, 512 + 4);
+  file.writeUInt32LE(0xfffffffe, 512 + 40);
+  file.writeUInt32LE(3, 1024 + 2 * 128 + 68);
+  for (const [at, name, left] of [[1408, 'BB', 4], [5632, 'A', 0xffffffff]]) {
+    Buffer.from(name, 'utf16le').copy(file, at);
+    file.writeUInt16LE(2 * (name.length + 1), at + 64);
+    file[at + 66] = 1;
+    words(left, 0xffffffff, 0xffffffff).copy(file, at + 68);
+  }
+  expect(await readFaces(page, file)).toEqual([[192, 0, 0, 255], [192, 0, 0, 255], [48, 80, 128, 102]]);
+  file.writeUInt32LE(3, 5632 + 68);
+  expect(await readFaces(page, file)).toBeNull();
+  file.writeUInt32LE(0xffffffff, 5632 + 68);
+  Buffer.from('CCC', 'utf16le').copy(file, 5632);
+  file.writeUInt16LE(8, 5632 + 64);
+  expect(await readFaces(page, file)).toBeNull();
+});
+
+test('SLDPRT 旧版单实体面没有独立外观表时继承文档色', async ({page}) => {
+  const dl = inflateRawSync(displayPart(Buffer.alloc(0)).subarray(8 + 26 + 'Contents/DisplayLists'.length));
+  const face = dl.indexOf('uoTempFaceTessData_c') + 20;
+  const header = dl.subarray(0, face);
+  header.writeUInt16LE(1, face - 28);
+  // 旧版显示列表在轮廓通道和空 UV 表后直接结束，未写入 uoBodyPropInfo_c。
+  const data = Buffer.concat([header, triFaceTable(),
+    Buffer.alloc(104), words(4, 8, 1, 1, 0), Buffer.alloc(36),
+    words(8, 100, 2, 0, 1, 12, 100, 2, 0, 12, 100, 2, 0, 0, 0)]);
+  const file = Buffer.concat([words(1, 0x4000000), block('Contents/DisplayLists', data)]);
+  expect(await readFaces(page, file)).toEqual([[48, 80, 128, 102]]);
+});
+
 test('SLDPRT 旧版 OLE 零件跨 ZLB 分段的面和后续面均保留', async ({page}) => {
   expect(await readFaces(page, compoundPart())).toEqual([[192, 0, 0, 255], [192, 0, 0, 255], [48, 80, 128, 102]]);
 });
@@ -358,6 +392,64 @@ function assemblyFile(storage) {
   return Buffer.concat([words(1, 0x4000000), block('Contents/DisplayLists', Buffer.concat(entries)), ...chunks]);
 }
 
+test('SLDPRT 空显示列表区分无几何与文件损坏', async ({page}) => {
+  const data = Buffer.concat([words(0xfffeff, 1, 3, 1, 0), words(1, 1),
+    Buffer.from([4, 0, 255, 255, 1, 0, 16, 0]), Buffer.from('moAmbientLight_c')]);
+  await page.goto('/3d/website/index.html');
+  for (const corrupt of [false, true]) {
+    const bytes = Buffer.concat([words(1, 0x4000000), block('Contents/DisplayLists', data, Buffer.alloc(0), corrupt)]);
+    await expect(page.evaluate(async content => {
+      const file = new File([new Uint8Array(content)], 'empty.sldprt');
+      await window.modelViewer.openFile(file, file.name);
+    }, [...bytes])).rejects.toThrow(corrupt ? '无法解析该零件' : '没有可显示的三维零件或草图');
+  }
+});
+
+for (const ext of ['sldprt', 'sldasm']) {
+  test(ext.toUpperCase() + ' 可见草图与已有三角面共存且只绘制一次', async ({page}) => {
+    const file = ext === 'sldprt' ? displayPart(Buffer.alloc(0)) : assemblyFile('separate');
+    const start = 8 + 26 + 'Contents/DisplayLists'.length;
+    const end = start + file.readUInt32LE(8 + 14);
+    // 在 YZ 平面上画直径 4 毫米的整圆，并添加一条超出实体边界的直线。
+    const curves = Buffer.concat([
+      // 旧版分组只占 38 字节。两种文档标志下都可能保存当前可见的线段。
+      words(0xfffeff, 1, 3, ext === 'sldprt' ? 0 : 1, 12 << 16),
+      words(56, 9, 15, 15), Buffer.alloc(22),
+      // 旧版标签在字宽数组后直接结束，后续尺寸引用有四个 UTF-16 字段。
+      words(174, 18), Buffer.alloc(40), utf16('Plane1'), Buffer.from([1, 0]), words(6), Buffer.alloc(24),
+      words(66, 29, 200, 1, 1), Buffer.alloc(16), words(2, 0), utf16(''), utf16('; <1>'), utf16(''), utf16('objID1'),
+      words(24, 27),
+      // 带旋转矩阵的尺寸文字与普通平面标签的字符串起点不同。
+      words(156, 18), Buffer.alloc(28), Buffer.from([1]), Buffer.alloc(117), utf16('1'),
+      Buffer.from([1, 0]), words(1), Buffer.alloc(16),
+      words(104, 28), Buffer.alloc(76),
+      // 隐藏尺寸的延长线不应计入外框，结束标记后的可见草图仍要保留。
+      words(80, 4), Buffer.from(new Float64Array([0, 0, 0, 0, 0, -1]).buffer), Buffer.alloc(1),
+      words(56, 30), Buffer.alloc(28),
+      words(78, 12, 0xff0000, 1), Buffer.from([128, 191]), words(0xffffffff, 0, 0x0afffeff), Buffer.from('CONTINUOUS', 'utf16le'),
+      words(128, 2),
+      Buffer.from(new Float64Array([0, .002, 0, 0, .002, 0, 0, 0, 0, 1, 0, 0]).buffer), words(0),
+      words(78, 12, 0x0000ff, 1), Buffer.from([128, 191]), words(0xffffffff, 0, 0x0afffeff), Buffer.from('CONTINUOUS', 'utf16le'),
+      words(96, 5, 2), Buffer.from(new Float64Array([0, 0, 0, 0, 0, -.02]).buffer), words(0),
+      words(1, 1), Buffer.from([4, 0, 255, 255, 1, 0, 16, 0]), Buffer.from('moAmbientLight_c'),
+    ]);
+    const raw = Buffer.concat([file.subarray(0, 8),
+      block('Contents/DisplayLists', Buffer.concat([curves, inflateRawSync(file.subarray(start, end))])),
+      file.subarray(end)]);
+    await page.goto('/3d/website/index.html');
+    const summary = await page.evaluate(async ({ext, bytes}) => {
+      const model = new File([new Uint8Array(bytes)], 'test.' + ext);
+      await window.modelViewer.openFile(model, model.name);
+      return window.modelViewerTest.getModelSummary();
+    }, {ext, bytes: [...raw]});
+    expect(summary.triangleCount).toBe(ext === 'sldprt' ? 3 : 6);
+    expect(summary.lineCount).toBe(2);
+    expect(summary.materials.map(m => m.color)).toEqual(expect.arrayContaining([[0, 0, 255], [255, 0, 0]]));
+    expect(summary.sceneBox.min[2]).toBeCloseTo(-20);
+    expect(summary.sceneBox.min[1]).toBeCloseTo(-2);
+  });
+}
+
 for (const storage of ['inline', 'separate', 'external']) {
   test('SLDASM 复用同配置网格并按绝对位姿放置嵌套实例 ' + storage, async ({page}) => {
     await page.goto('/3d/website/index.html');
@@ -420,7 +512,8 @@ function assemblyWithReference(state) {
   const start = 8 + 26 + 'Contents/DisplayLists'.length;
   const display = inflateRawSync(base.subarray(start, start + base.readUInt32LE(8 + 14)));
   const suppressed = state === '压缩组件';
-  const virtual = state === '空虚拟件' || state === '虚拟件缓存丢失';
+  const inline = state === '内联空虚拟件' || state === '内联虚拟件网格丢失';
+  const virtual = inline || state === '空虚拟件' || state === '虚拟件缓存丢失';
   const name = virtual ? 'unused^sub' : 'attached';
   const path = 'old-1@root/' + name + '-1@old';
   const record = Buffer.concat([
@@ -429,19 +522,26 @@ function assemblyWithReference(state) {
     text('Default'), Buffer.alloc(12), text(name), text('C:\\cad\\' + name + '.SLDPRT'),
     words(0, 0, 6), Buffer.from(new Float64Array([1000]).buffer),
     words(1, Number(suppressed), 1, suppressed ? 0xffffffff : 0, suppressed ? 1 : 33, 0, 0, 32, 0xffffffff, Number(virtual)),
+    ...(inline ? [text(''), text(''), text(name), words(0, 0, 0),
+      Buffer.from([45, 128, Number(state === '内联虚拟件网格丢失'), 0]), words(1, 0xffffffff, 0)] : []),
   ]);
+  // 首个空零件声明类，首个有实体的零件复用该类并声明实体类。
+  const body = display.indexOf('uoTempBodyTessData_c') - 6;
+  const table = inline ? Buffer.concat([display.subarray(0, body),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempPartTessData_c'),
+    Buffer.from([0, 0, 45, 128, 1, 0]), display.subarray(body)]) : display;
   const directory = Buffer.concat([
     words(2, 1, 1, 1), text(path), words(102, 0, 0, 0, 0, 12, 34),
     ...(state === '空虚拟件' ? [text(''), words(0xffffffff, 0)] : [text('000-000-001'), words(0, 0)]),
   ]);
   return Buffer.concat([
-    words(1, 0x4000000), block('Contents/DisplayLists', Buffer.concat([display, record])),
+    words(1, 0x4000000), block('Contents/DisplayLists', Buffer.concat([table, record])),
     base.subarray(start + base.readUInt32LE(8 + 14)),
-    ...(virtual ? [block('FaceTessellations/Directory', directory)] : []),
+    ...(virtual && !inline ? [block('FaceTessellations/Directory', directory)] : []),
   ]);
 }
 
-for (const state of ['压缩组件', '空虚拟件', '虚拟件缓存丢失', '缺失外部件']) {
+for (const state of ['压缩组件', '空虚拟件', '虚拟件缓存丢失', '内联空虚拟件', '内联虚拟件网格丢失', '缺失外部件']) {
   test('SLDASM 缺网格告警区分组件状态 ' + state, async ({page}) => {
     await page.goto('/3d/website/index.html');
     await page.waitForFunction(() => Boolean(window.modelViewer && window.modelViewerTest));
@@ -451,7 +551,7 @@ for (const state of ['压缩组件', '空虚拟件', '虚拟件缓存丢失', '�
       const warning = document.getElementById('part_warning');
       return {meshInstanceCount, triangleCount, message: warning.textContent, hidden: warning.hidden};
     }, [...assemblyWithReference(state)]);
-    const missing = state === '缺失外部件' || state === '虚拟件缓存丢失';
+    const missing = state === '缺失外部件' || state === '虚拟件缓存丢失' || state === '内联虚拟件网格丢失';
     expect(result).toEqual({
       meshInstanceCount: 2, triangleCount: 6, hidden: !missing,
       message: missing ? '有 1 个组件缺少可用网格，请核对装配引用。' : '',
@@ -732,6 +832,21 @@ test('SLDASM 跨组件与子装配保留内联面外观引用及组件级透明�
   expect(redCount).toBe(3);
   const translucentWhite = meshes.flat().filter(t => t.rgba[0] === 255 && t.rgba[1] === 255 && t.rgba[2] === 255 && Math.abs(t.rgba[3] - 89) <= 2).length;
   expect(translucentWhite).toBe(1);
+});
+
+test('SLDPRT 双显示状态的内联渲染外观可用零尾部衔接', async ({page}) => {
+  const dl = Buffer.concat([
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('moVisualProperties_c'), visualRecord([153, 153, 153]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempBodyTessData_c'), Buffer.from([1, 0]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempFaceTessData_c'),
+    triFaceTable(), Buffer.alloc(196), words(2, 1), Buffer.from([51, 128]),
+    visualRecord([192, 192, 255]), Buffer.alloc(12), words(2), Buffer.from([51, 128]),
+    visualRecord([51, 51, 51], 'texture'),
+    Buffer.from([255, 255, 1, 0, 16, 0]), Buffer.from('uoBodyPropInfo_c'), Buffer.from([0, 0]),
+  ]);
+  const states = Buffer.concat([Buffer.from('visStateKeyData_c'), words(5, 1, 1, 0, 2, 1)]);
+  const file = Buffer.concat([words(1, 0x4000000), block('Contents/DisplayLists', dl), block('ThirdPtyStore/VisualStates', states)]);
+  expect(await readFaces(page, file)).toEqual([[51, 51, 51, 255]]);
 });
 
 test('SLDPRT 识别带 p2m 材质路径的渲染外观色与无单状态时的双状态一致继承面', async ({page}) => {

@@ -1,0 +1,210 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  从 SolidWorks 当前显示列表读取已变换到文档坐标的可见草图和基准面边框。
+
+use super::{Vector3, length, tag};
+use crate::PartMesh;
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  读取一组三维坐标，圆弧法向量也采用相同的小端双精度布局。
+//Params: [IN] data 从第一个分量开始的记录
+//Result: 三个分量，截断或非有限值返回 None。
+fn point(data: &[u8]) -> Option<Vector3> {
+    let mut values = data
+        .get(..24)?
+        .chunks_exact(8)
+        .map(|p| f64::from_le_bytes(p.try_into().unwrap()));
+    let v = Vector3::new(values.next()?, values.next()?, values.next()?);
+    v.is_finite().then_some(v)
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  按起终点、圆心及有向法线离散圆弧。
+//Params: [IN] data 四组三维坐标，长度单位为米
+//        [OUT] points 当前曲线上的有序顶点
+//Result: 几何有效时返回 Some，半径或法线无效时返回 None。
+fn arc(data: &[u8], points: &mut Vec<Vector3>) -> Option<()> {
+    let start = point(data)?;
+    let end = point(&data[24..])?;
+    let center = point(&data[48..])?;
+    let normal = point(&data[72..])?.unit()?;
+    let u = start - center;
+    let v = normal.cross(u);
+    let last = end - center;
+    if u.norm() <= f64::EPSILON || (v.norm() - u.norm()).abs() > u.norm() * 1e-6 {
+        return None;
+    }
+    // 重合端点表示整圆。其余圆弧沿法线的正向扫过，不能总取较短的一段。
+    let mut sweep = last.dot(v).atan2(last.dot(u));
+    if (end - start).norm() < u.norm() * 1e-9 {
+        sweep = std::f64::consts::TAU;
+    } else if sweep < 0. {
+        sweep += std::f64::consts::TAU;
+    }
+    let steps = (sweep.to_degrees() / 3.).ceil().max(2.) as usize;
+    for i in 0..steps {
+        let (s, c) = (sweep * i as f64 / steps as f64).sin_cos();
+        points.push(center + u.scale(c) + v.scale(s));
+    }
+    points.push(end);
+    Some(())
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  按显示命令的序列化布局定位下一条记录。
+//Params: [IN] data 当前命令及后续内容
+//        [IN] kind 显示命令类型
+//Result: 含头的实际字节数，未知类型、截断或布局不符时返回 None。
+//Note:  头部长度包括未写入文件的内存字段。文字宽度表按字符数保存，旧版没有末尾比例。
+fn record_size(data: &[u8], kind: usize) -> Option<usize> {
+    let size = length(data)?;
+    match (kind, size) {
+        (1, 56) => Some(40),
+        (2, 128) => Some(108),
+        (4, 80) => Some(57),
+        (5 | 6, _) => size.checked_sub(32),
+        (9, 56 | 60) => Some(size - 18),
+        (10, _) => size.checked_sub(38),
+        (12, _) => size.checked_sub(28),
+        (18, _) => {
+            // 平面名直接跟在文字位置后，尺寸文字和符号还可能带有 3×3 方向矩阵。
+            let offset = if data.get(48..51)? == [255, 254, 255] {
+                48
+            } else {
+                match data[36] {
+                    0 => 82,
+                    1 => 154,
+                    _ => return None,
+                }
+            };
+            let text = data.get(offset..)?.strip_prefix(&[255, 254, 255])?;
+            let chars = usize::from(*text.first()?);
+            let tail = match size.checked_sub(10 * chars)? {
+                114 => 10,
+                138 => 14,
+                146 => 22,
+                _ => return None,
+            };
+            Some(offset + tail + 6 * chars)
+        }
+        (19, 146 | 164) if *data.get(36)? <= 1 => {
+            let base = if size == 146 { 108 } else { 114 };
+            Some(base + 72 * usize::from(data[36]))
+        }
+        // 表格、标注起止和焊缝说明本身不产生线段，标注线仍由普通曲线命令绘制。
+        (23, 134) => Some(94),
+        (25 | 26, 28) => Some(12),
+        (27, 24) => Some(8),
+        (28, 104) => Some(84),
+        (29, _) => {
+            // 尺寸引用有单对象、双对象两种布局。后者还可能包含一组变长的对象编号。
+            let extra = match length(data.get(16..)?)? {
+                1 if data.get(44..47)? == [255, 254, 255] => 16,
+                2 if size == 48 && data.get(48..52)? == [255, 254, 255, 0] => 44,
+                2 if data.get(40..44)? == [255, 254, 255, 0] => 64,
+                2 if data.get(48..52)? == [255, 254, 255, 0] => {
+                    64 + 4 * tag(data.get(90..)?)? as usize
+                }
+                _ => return None,
+            };
+            size.checked_add(extra)
+        }
+        (30, 56) => Some(36),
+        (31, _) => size.checked_sub(54),
+        _ => None,
+    }
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  只提取显示列表中实际绘制的曲线，避免将隐藏的建模草图带入预览。
+//Params: [IN] data 完整显示列表
+//        [IN/OUT] mesh 文档网格，曲线顶点追加在三角面顶点之后
+//Note:  先核对命令数量和灯光段边界。未知记录不能按字节搜索下一条，否则可能把标注内容当成坐标。
+pub(crate) fn append(data: &[u8], mesh: &mut PartMesh) {
+    const LIGHT: &[u8] = b"\xff\xff\x01\x00\x10\x00moAmbientLight_c";
+    const GROUP: &[u8] = &[255, 254, 255, 0, 1, 0, 0, 0, 3, 0, 0, 0];
+    let Some(end) = data.windows(LIGHT.len()).position(|w| w == LIGHT) else {
+        return;
+    };
+    // 灯光表之前的两字节是本文件的光源数量，各模板并不固定。
+    let Some(prefix) = end
+        .checked_sub(2)
+        .and_then(|at| data[..at].strip_suffix(&[1, 0, 0, 0, 1, 0, 0, 0]))
+    else {
+        return;
+    };
+    // 同一组命令可带 0 或 1 两种文档标志，均由后面的计数和结束边界确认。
+    let Some(start) = prefix.windows(18).rposition(|w| {
+        w.starts_with(GROUP) && w[12] <= 1 && w[13..] == [0; 5]
+    }) else {
+        return;
+    };
+    let group = &prefix[start + 18..];
+    let Some(count) = tag(group) else { return };
+    let mut rest = &group[2..];
+    let mut curves = Vec::new();
+    let mut color = u32::MAX;
+    let mut hidden_dimension = false;
+    for _ in 0..count {
+        let Some(kind) = rest.get(4..).and_then(length) else {
+            return;
+        };
+        let Some(size) = record_size(rest, kind).filter(|&n| n >= 8) else {
+            return;
+        };
+        let Some((record, tail)) = rest.split_at_checked(size) else {
+            return;
+        };
+        rest = tail;
+        match kind {
+            // 组切换后不沿用上一张草图的线色。一条线型命令可供多段折线共用。
+            9 => color = u32::MAX,
+            12 => color = length(&record[8..]).map_or(u32::MAX, |n| n as u32),
+            // 单引用尺寸的状态 2 保留编辑用引线，但当前视图不显示。
+            // 只限制该尺寸内部的命令，不能丢弃同组的基准面和后续草图。
+            29 => hidden_dimension = length(&record[16..]) == Some(1) && length(&record[36..]) == Some(2),
+            30 => hidden_dimension = false,
+            2 | 4 | 5 | 6 if !hidden_dimension => curves.push((kind, &record[8..], color)),
+            _ => {}
+        }
+    }
+    if !rest.is_empty() {
+        return;
+    }
+
+    let mut points = Vec::new();
+    mesh.line_start = (mesh.positions.len() / 3) as u32;
+    for (kind, payload, color) in curves {
+        points.clear();
+        if kind == 2 {
+            if arc(payload, &mut points).is_none() {
+                continue;
+            }
+        } else {
+            let coords = match kind {
+                4 => &payload[..48],
+                5 if payload.len() >= 8 => &payload[4..payload.len() - 4],
+                6 if payload.len() >= 8 => &payload[8..],
+                _ => continue,
+            };
+            if kind != 4
+                && (coords.len() % 24 != 0
+                    || length(&payload[(kind - 5) * 4..]) != Some(coords.len() / 24))
+            {
+                continue;
+            }
+            points.extend(coords.chunks_exact(24).filter_map(point));
+            if points.len() < 2 || points.len() != coords.len() / 24 {
+                continue;
+            }
+        }
+        if points.iter().any(|p| p.norm() * 1000. > f32::MAX as f64) {
+            continue;
+        }
+        for p in &points {
+            mesh.positions
+                .extend([p.x, p.y, p.z].map(|v| (v * 1000.) as f32));
+        }
+        mesh.line_colors.push(color);
+        mesh.line_ends.push((mesh.positions.len() / 3) as u32);
+    }
+}

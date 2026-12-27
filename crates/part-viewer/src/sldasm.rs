@@ -32,7 +32,7 @@ impl Assembly {
     //Result: 首次读取时返回局部网格，已取出或下标无效时为空
     pub fn take_mesh(&mut self, index: usize) -> Option<PartMesh> {
         let mesh = self.meshes.get_mut(index)?;
-        (!mesh.indices.is_empty()).then(|| std::mem::take(mesh))
+        (!mesh.indices.is_empty() || !mesh.line_ends.is_empty()).then(|| std::mem::take(mesh))
     }
 }
 
@@ -81,7 +81,7 @@ fn string(data: &[u8]) -> Option<(String, &[u8])> {
 //Desc:  在二进制记录中查找带长度前缀的字符串。
 //Params: [IN] data 显示列表或面目录
 //Result: 字符串起点、内容及剩余字节
-fn strings(data: &[u8]) -> impl Iterator<Item = (usize, String, &[u8])> {
+pub(super) fn strings(data: &[u8]) -> impl Iterator<Item = (usize, String, &[u8])> {
     data.windows(3)
         .enumerate()
         .filter(|(_, w)| *w == [255, 254, 255])
@@ -125,12 +125,30 @@ fn component_state(bounds: &[u8], fields: &[u8]) -> ComponentState {
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  从首个实体表前的零件引用读取当前存档实际分配的零件类标记。
+//Params: [IN] data 内联装配显示列表
+//Result: 已声明的零件类标记，首个实体前没有复用记录时返回 None。
+fn inline_part_class(data: &[u8]) -> Option<u16> {
+    const PART: &[u8] = b"uoTempPartTessData_c";
+    const BODY: &[u8] = b"\xff\xff\x01\x00\x14\x00uoTempBodyTessData_c";
+    let body = data.windows(BODY.len()).position(|w| w == BODY)?;
+    let prefix = data.get(..body.checked_sub(4)?)?;
+    if !prefix.windows(PART.len()).any(|w| w == PART) {
+        return None;
+    }
+    let header = data.get(body - 4..body)?;
+    let class = u16::from_le_bytes([header[0], header[1]]);
+    ((0x8001..=0xfffe).contains(&class) && header[2..] != [0, 0]).then_some(class)
+}
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  读取实例的世界变换与引用，子装配的显示记录已经包含父级变换。
 //Params: [IN] offset 原始记录位置
 //        [IN] path 带所属装配名的实例路径
 //        [IN] data 路径后面的字段
+//        [IN] inline_class 内联零件类标记，独立面缓存或类号不明确时为空
 //Result: 有效的装配实例记录，其他字符串返回空
-fn record(offset: usize, path: String, data: &[u8]) -> Option<Record> {
+fn record(offset: usize, path: String, data: &[u8], inline_class: Option<u16>) -> Option<Record> {
     if !path.split('/').all(|segment| {
         segment
             .rsplit_once('@')
@@ -188,6 +206,20 @@ fn record(offset: usize, path: String, data: &[u8]) -> Option<Record> {
             && source.to_ascii_lowercase().ends_with(".sldprt")
         {
             state = component_state(&data[size..], fields);
+            // 内联虚拟件没有面缓存目录。空范围、虚拟标志和本实例的零实体表必须同时成立。
+            // 声明了实体却没有面片的组件仍走缺件告警。
+            if state == ComponentState::VirtualWithoutBounds
+                && let Some(class) = inline_class
+                && let Some(tail) = fields.get(60..)
+                && let Some((_, tail)) = string(tail)
+                && let Some((_, tail)) = string(tail)
+                && let Some((_, tail)) = string(tail)
+                && let Some(table) = tail.get(12..)
+                && table.starts_with(&class.to_le_bytes())
+                && table[2..].starts_with(&[0, 0, 1, 0, 0, 0, 255, 255, 255, 255])
+            {
+                state = ComponentState::EmptyVirtual;
+            }
             config = name;
             file = source;
             break;
@@ -379,8 +411,13 @@ pub(super) fn assemble(
         ir.model.tessellations = full.model.tessellations;
     }
     let data = &display.data;
+    let inline_class = if streams.contains_key("FaceTessellations/Directory") {
+        None
+    } else {
+        inline_part_class(data)
+    };
     let mut records: Vec<_> = strings(data)
-        .filter_map(|(a, s, d)| record(a, s, d))
+        .filter_map(|(a, s, d)| record(a, s, d, inline_class))
         .collect();
     let mut meshes: Vec<_> = records.iter().map(|_| PartMesh::default()).collect();
     let mut tails: Vec<_> = records.iter().map(|r| r.offset).collect();
@@ -424,7 +461,7 @@ pub(super) fn assemble(
         display_groups(&ir, &display, &indices, &colors, &overrides, None, &mut meshes);
     }
     let stubs = if streams.contains_key("FaceTessellations/Directory") {
-        sldprt::stub_face_visuals(data, display.state)
+        sldprt::stub_face_visuals(&display)
     } else {
         HashMap::new()
     };
@@ -478,6 +515,18 @@ pub(super) fn assemble(
             matrix: r.matrix.clone(),
             mesh,
         });
+    }
+    // 顶层显示列表中的可见曲线已经位于装配坐标系，不能随共享零件重复变换。
+    let mut sketch = PartMesh::default();
+    sldprt::sketch::append(data, &mut sketch);
+    if !sketch.line_ends.is_empty() {
+        instances.insert(0, Instance {
+            name: "草图与参考几何".into(),
+            file: String::new(),
+            matrix: vec![1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.],
+            mesh: Some(meshes.len()),
+        });
+        meshes.push(sketch);
     }
     Ok(Assembly { meshes, instances })
 }
@@ -624,10 +673,12 @@ mod tests {
         // uoBodyPropInfo_c: class=14 (0x800e), obj=15
         dl.extend_from_slice(b"\xff\xff\x01\x00\x10\x00uoBodyPropInfo_c");
         dl.extend_from_slice(&[0, 0]);
+        let default_start = dl.len();
         // comp-0 末尾默认外观 (id=16): 浅灰 CAD1EE
         dl.extend_from_slice(&[1, 0, 0, 0, 255, 255, 255, 255, 1, 0x80]);
         dl.extend_from_slice(&make_visual([0xca, 0xd1, 0xee], "", 0.0, None));
 
+        let default_end = dl.len();
         // 中间插入一个空 MirrorComponent 记录（含空 uoTempPartTessData_c body_count=0）和一个子装配记录
         // obj=17 (asm), obj=18 (empty part), obj=19 (subasm)
         dl.extend_from_slice(&[5, 0x80]);
@@ -655,6 +706,7 @@ mod tests {
         dl.extend_from_slice(&[7, 0x80, 1, 0, 9, 0x80, 1, 0, 11, 0x80]);
         dl.extend_from_slice(&make_face_table());
         dl.extend_from_slice(&[0u8; 196]);
+        let reference = dl.len() + 8;
         dl.extend_from_slice(&[1, 0, 0, 0, 255, 255, 255, 255, 24, 0]); // ref 0x0018!
         dl.extend_from_slice(&[14, 0x80, 0, 0]);
         dl.extend_from_slice(&[1, 0, 0, 0, 255, 255, 255, 255, 1, 0x80]);
@@ -675,6 +727,22 @@ mod tests {
                 m.color_values
             );
         }
+
+        // 双状态各有一个实体属性和组件外观，多出的两个对象使后续红色外观由 24 变为 26。
+        let mut pair = vec![2, 0, 0, 0, 14, 0x80, 0, 0];
+        pair.extend_from_slice(&[2, 0, 0, 0, 1, 0, 0, 0, 1, 0x80]);
+        pair.extend_from_slice(&make_visual([128, 128, 128], "", 0.0, None));
+        pair.extend_from_slice(&[0, 0, 0, 0, 2, 0, 0, 0, 1, 0x80]);
+        pair.extend_from_slice(&make_visual([255, 255, 255], "", 0.0, None));
+        dl[reference] = 26;
+        dl.splice(default_start..default_end, pair);
+        let raw = wrap_native(&[("Contents/DisplayLists", &dl)]);
+        let asm = decode_assembly(&raw).unwrap();
+        crate::preview::tests::check_assembly(&raw, &asm);
+        let wing = asm.instances.iter().find(|i| i.name.contains("wing2-1")).unwrap();
+        let colors = &asm.meshes[wing.mesh.unwrap()].color_values;
+        assert!(colors.chunks_exact(4).any(|c| c[0] > 0.65 && c[1] < 0.15 && c[2] < 0.15),
+            "跨双状态组件的复用面应保持红色，实际 {colors:?}");
     }
 
     //////////////////////////////////////////////////////////////////////////
@@ -706,6 +774,7 @@ mod tests {
         dl.extend_from_slice(&make_record_header("cover-1@top", "C:\\cad\\cover.SLDPRT", None));
         dl.extend_from_slice(&[5, 0x80, 1, 0, 7, 0x80, 1, 0, 9, 0x80]);
         dl.extend_from_slice(&[1, 0, 0, 0, 255, 255, 255, 255, 1, 0x80]);
+        let cover_slot = dl.len() - 10;
         dl.extend_from_slice(&make_visual([0x80, 0x80, 0xff], "", 0.75, None));
         dl.extend_from_slice(&[13, 0x80, 0, 0]);
         dl.extend_from_slice(&[1, 0, 0, 0, 255, 255, 255, 255, 1, 0x80]);
@@ -788,6 +857,38 @@ mod tests {
         let bolt = by_name("bolt-1");
         assert_eq!(bolt.thread_ranges.len(), 4, "bolt-1 应恢复装饰螺纹");
         assert!((bolt.thread_v[1] - 8.0).abs() < 1e-3, "bolt-1 螺纹应为 8 圈");
+
+        // 根装配的状态为 1，cover 实例选中它自身的状态 2，不能把根状态号套到子零件。
+        let mut states = b"visStateKeyData_c".to_vec();
+        for value in [5u32, 1, 1, 0, 1, 1] {
+            states.extend_from_slice(&value.to_le_bytes());
+        }
+        states.extend_from_slice(&[255, 255, 255, 255, 0, 35, 0, 0, 0, 11, 128]);
+        push_utf16(&mut states, "cover-1");
+        states.extend_from_slice(&[0, 0, 255, 255, 255, 255]);
+        states.extend_from_slice(b"visStateDisplayStateAttribute_c");
+        states.extend_from_slice(&1u32.to_le_bytes());
+        push_utf16(&mut states, "Tinted");
+        states.extend_from_slice(&2u32.to_le_bytes());
+        let mut pair = Vec::new();
+        push_utf16(&mut pair, "Tinted");
+        pair.extend_from_slice(&dl[cover_slot - 10..cover_slot]);
+        pair.extend_from_slice(&[2, 0, 0, 0, 1, 0, 0, 0, 1, 128]);
+        pair.extend_from_slice(&make_visual([255, 255, 255], "", 0.0, None));
+        pair.extend_from_slice(&[2, 0, 0, 0, 1, 128]);
+        dl.splice(cover_slot - 10..cover_slot + 10, pair);
+        let raw = wrap_native(&[
+            ("Contents/DisplayLists", &dl),
+            ("ThirdPtyStore/VisualStates", &states),
+            ("FaceTessellations/Directory", &dir),
+            ("FaceTessellations/000-000-001", &cache),
+        ]);
+        let asm = decode_assembly(&raw).unwrap();
+        crate::preview::tests::check_assembly(&raw, &asm);
+        let cover = asm.instances.iter().find(|i| i.name.contains("cover-1")).unwrap();
+        let values = &asm.meshes[cover.mesh.unwrap()].color_values;
+        assert!(values.chunks_exact(4).any(|c| (c[3] - 0.25).abs() < 0.03),
+            "组件应使用自身状态 2 的半透明外观，实际 {values:?}");
     }
 
     //////////////////////////////////////////////////////////////////////////

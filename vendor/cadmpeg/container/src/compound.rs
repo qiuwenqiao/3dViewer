@@ -36,6 +36,8 @@ static NEXT_COMPOUND_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(1);
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompoundDeviation {
+    /// 兄弟树的链接与名称顺序有效，但相邻节点同时标为红色。
+    AdjacentRedNodes,
     /// The final DIFAT sector links to FREESECT instead of ENDOFCHAIN. Admitted
     /// only when the chain walked exactly the header DIFAT count, that count is
     /// the number of DIFAT sectors the declared FAT count requires, and the
@@ -54,6 +56,7 @@ impl CompoundDeviation {
     #[must_use]
     pub const fn description(self) -> &'static str {
         match self {
+            Self::AdjacentRedNodes => "CFB sibling tree contains adjacent red nodes",
             Self::DifatChainEndsWithFreeSector => {
                 "CFB DIFAT chain ended with FREESECT instead of ENDOFCHAIN"
             }
@@ -71,7 +74,7 @@ impl CompoundDeviation {
     #[must_use]
     pub const fn stream(self) -> Option<CompoundStreamId> {
         match self {
-            Self::DifatChainEndsWithFreeSector => None,
+            Self::DifatChainEndsWithFreeSector | Self::AdjacentRedNodes => None,
             Self::StreamChainUnterminated(id) | Self::StreamChainBroken(id) => Some(id),
         }
     }
@@ -606,9 +609,21 @@ impl<'a> CompoundSnapshot<'a> {
     /// cannot be followed, in directory traversal order after the DIFAT. A
     /// codec must report each one through its loss vocabulary.
     pub fn deviations(&self) -> impl Iterator<Item = CompoundDeviation> + '_ {
+        // 旧版 SolidWorks 文件可带有不满足红黑树平衡规则的颜色标志。
+        // 完整遍历已经验证了根、链接、环、名称顺序和所有权。保留非规范记录，
+        // 使只读解码器可以报告偏差，要求规范目录的调用方仍会拒绝该文件。
+        let directory = &self.parsed.directory;
+        let adjacent_red = directory.iter().filter_map(DirectorySlot::live).any(|entry| {
+            entry.color == DirectoryColor::Red && [entry.left, entry.right].iter().any(|&id| {
+                directory.get(cadmpeg_core::decode::index_from_u32(id))
+                    .and_then(DirectorySlot::live)
+                    .is_some_and(|child| child.color == DirectoryColor::Red)
+            })
+        });
         self.parsed
             .difat_deviation
             .into_iter()
+            .chain(adjacent_red.then_some(CompoundDeviation::AdjacentRedNodes))
             .chain(stream_deviations(&self.entries))
     }
 
@@ -2106,7 +2121,7 @@ fn validate_sibling_tree(
         return malformed("CFB sibling-tree root is not black");
     }
     let mut seen = BTreeSet::new();
-    visit_sibling_tree(ctx, directory, root, None, None, false, &mut seen)
+    visit_sibling_tree(ctx, directory, root, None, None, &mut seen)
 }
 
 fn visit_sibling_tree(
@@ -2115,7 +2130,6 @@ fn visit_sibling_tree(
     id: u32,
     lower: Option<&str>,
     upper: Option<&str>,
-    parent_red: bool,
     seen: &mut BTreeSet<u32>,
 ) -> Result<(), CodecError> {
     if id == NO_STREAM {
@@ -2136,17 +2150,12 @@ fn visit_sibling_tree(
     {
         return malformed("CFB sibling tree violates directory-name ordering");
     }
-    let red = entry.color == DirectoryColor::Red;
-    if red && parent_red {
-        return malformed("CFB sibling tree contains adjacent red nodes");
-    }
     visit_sibling_tree(
         ctx,
         directory,
         entry.left,
         lower,
         Some(entry.name.as_str()),
-        red,
         seen,
     )?;
     visit_sibling_tree(
@@ -2155,7 +2164,6 @@ fn visit_sibling_tree(
         entry.right,
         Some(entry.name.as_str()),
         upper,
-        red,
         seen,
     )
 }

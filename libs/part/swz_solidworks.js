@@ -176,6 +176,34 @@ export class PartMesh {
         return v1;
     }
     /**
+     * 每条曲线的 COLORREF，未指定线色时沿用查看器默认线材质。
+     * @returns {Uint32Array}
+     */
+    get line_colors() {
+        const ret = wasm.__wbg_get_partmesh_line_colors(this.__wbg_ptr);
+        var v1 = getArrayU32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
+    }
+    /**
+     * 每条折线结束顶点下标（右开）。
+     * @returns {Uint32Array}
+     */
+    get line_ends() {
+        const ret = wasm.__wbg_get_partmesh_line_ends(this.__wbg_ptr);
+        var v1 = getArrayU32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
+    }
+    /**
+     * 曲线可与三角面共存，首条折线从独立的顶点区间开始。
+     * @returns {number}
+     */
+    get line_start() {
+        const ret = wasm.__wbg_get_partmesh_line_start(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
      * @returns {Float32Array}
      */
     get normals() {
@@ -261,6 +289,31 @@ export class PartMesh {
         const ptr0 = passArray32ToWasm0(arg0, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
         wasm.__wbg_set_partmesh_indices(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
+     * 每条曲线的 COLORREF，未指定线色时沿用查看器默认线材质。
+     * @param {Uint32Array} arg0
+     */
+    set line_colors(arg0) {
+        const ptr0 = passArray32ToWasm0(arg0, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.__wbg_set_partmesh_line_colors(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
+     * 每条折线结束顶点下标（右开）。
+     * @param {Uint32Array} arg0
+     */
+    set line_ends(arg0) {
+        const ptr0 = passArray32ToWasm0(arg0, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.__wbg_set_partmesh_line_ends(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
+     * 曲线可与三角面共存，首条折线从独立的顶点区间开始。
+     * @param {number} arg0
+     */
+    set line_start(arg0) {
+        wasm.__wbg_set_partmesh_line_start(this.__wbg_ptr, arg0);
     }
     /**
      * @param {Float32Array} arg0

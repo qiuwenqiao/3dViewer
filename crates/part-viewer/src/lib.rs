@@ -43,8 +43,13 @@ pub struct PartMesh {
     pub positions: Vec<f32>,
     pub normals: Vec<f32>,
     pub indices: Vec<u32>,
-    /// 独立草图的折线结束顶点下标（右开），与三角网格互斥。
-    #[cfg(feature = "inventor")]
+    /// 曲线可与三角面共存，首条折线从独立的顶点区间开始。
+    #[cfg(feature = "solidworks")]
+    pub line_start: u32,
+    /// 每条曲线的 COLORREF，未指定线色时沿用查看器默认线材质。
+    #[cfg(feature = "solidworks")]
+    pub line_colors: Vec<u32>,
+    /// 每条折线结束顶点下标（右开）。
     pub line_ends: Vec<u32>,
     /// 连续同色三角形闭区间 [first0, last0, first1, last1, ...]，对应 Online3DViewer brep_faces。
     pub color_ranges: Vec<u32>,
@@ -969,7 +974,7 @@ fn apply_sldprt_visual_transparency(ir: &mut CadIr, source: AppearanceInput, dis
 //Desc:  为 Online3DViewer 解码单个零件，优先使用原软件保存的显示网格。
 //Params: [IN] extension 小写扩展名，不含点号
 //        [IN] bytes 原文件字节
-//Result: 成功返回网格与颜色区间，不支持、文件损坏或没有三角形时返回错误。
+//Result: 成功返回网格与颜色区间或独立草图，不支持、文件损坏或没有可显示几何时返回错误。
 #[wasm_bindgen]
 pub fn decode(extension: &str, bytes: &[u8]) -> Result<PartMesh, String> {
     match extension {
@@ -1068,7 +1073,19 @@ fn finish_sldprt(source: AppearanceInput, mut display: sldprt::Display, part: De
                 && loss.code.namespace() == "sldprt"
                 && loss.code.local_code() == "geometry.mesh-body-not-transferred")
         });
-    finish_mesh(result, incomplete)
+    if result.indices.is_empty() && ir.geometry.bodies.is_empty() && ir.geometry.faces.is_empty() {
+        sldprt::sketch::append(&display.data, &mut result);
+        if !result.line_ends.is_empty() {
+            return Ok(result);
+        }
+        if !display.data.is_empty() && ir.model.tessellations.is_empty() {
+            return Err("文件中没有可显示的三维零件或草图。".into());
+        }
+    }
+    // 正常面网格的法线只对应三角面顶点，在添加额外的折线顶点之前检查。
+    let mut result = finish_mesh(result, incomplete)?;
+    sldprt::sketch::append(&display.data, &mut result);
+    Ok(result)
 }
 
 //////////////////////////////////////////////////////////////////////////

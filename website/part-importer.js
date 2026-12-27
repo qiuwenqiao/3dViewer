@@ -77,6 +77,8 @@
                 name: this.name,
                 attributes,
                 index: {array: data.indices},
+                lineStart: data.lineStart,
+                lineColors: data.lineColors,
                 lineEnds: data.lineEnds,
                 threadRanges: data.threadRanges,
                 threadV: data.threadV,
@@ -109,16 +111,20 @@
         //Desc:  按草图曲线分组连接顶点，或用轴向纹理坐标在螺杆圆柱面表示装饰螺纹。
         //Params: [IN] source 网格、折线端点、颜色和螺纹分面区间
         //        [IN/OUT] colorToMaterial 普通面材质缓存
-        //Result: 独立草图的线框或带材质的零件网格
+        //Result: 保留可见折线和三角面材质的网格
         ImportMesh (source, colorToMaterial) {
             const mesh = super.ImportMesh(source, colorToMaterial);
             if (source.lineEnds?.length) {
-                let start = 0;
-                for (const end of source.lineEnds) {
-                    mesh.AddLine(new OV.Engine.Line(Array.from({length: end - start}, (_, i) => start + i)));
+                let start = source.lineStart ?? 0;
+                for (const [index, end] of source.lineEnds.entries()) {
+                    const line = new OV.Engine.Line(Array.from({length: end - start}, (_, i) => start + i));
+                    const rgb = source.lineColors?.[index];
+                    if (rgb <= 0xffffff) {
+                        line.SetMaterial(colorToMaterial.GetMaterialIndex(rgb & 255, (rgb >> 8) & 255, rgb >> 16));
+                    }
+                    mesh.AddLine(line);
                     start = end;
                 }
-                return mesh;
             }
             const {threadRanges, threadV} = source;
             if (!threadRanges?.length) {

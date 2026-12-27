@@ -45,7 +45,7 @@ export class PartMesh {
         return v1;
     }
     /**
-     * 独立草图的折线结束顶点下标（右开），与三角网格互斥。
+     * 每条折线结束顶点下标（右开）。
      * @returns {Uint32Array}
      */
     get line_ends() {
@@ -142,7 +142,7 @@ export class PartMesh {
         wasm.__wbg_set_partmesh_indices(this.__wbg_ptr, ptr0, len0);
     }
     /**
-     * 独立草图的折线结束顶点下标（右开），与三角网格互斥。
+     * 每条折线结束顶点下标（右开）。
      * @param {Uint32Array} arg0
      */
     set line_ends(arg0) {

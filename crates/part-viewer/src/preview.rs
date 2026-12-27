@@ -99,7 +99,7 @@ impl Attributes {
         {
             self.configs.push((id, sldprt::thread_pitch(data, id)));
         } else if path == "ThirdPtyStore/VisualStates" {
-            sldprt::read_states(data, &mut self.states);
+            sldprt::read_states(data, &mut self.states, &mut self.display);
         } else if path.starts_with("FaceTessellations/") && data.len() <= self.remaining {
             self.remaining -= data.len();
             self.streams.insert(path.to_owned(), data.to_vec());

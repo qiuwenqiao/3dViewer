@@ -28,12 +28,13 @@ async function decodeFile(parser, extension, content) {
 //Result: 包含三角面或独立草图折线、外观和告警信息的网格
 function readMesh(mesh, buffers) {
     const {positions, normals, indices, color_ranges: colorRanges, color_values: colorValues, solid, warning} = mesh;
-    const {thread_ranges: threadRanges, thread_v: threadV, line_ends: lineEnds} = mesh;
+    const {thread_ranges: threadRanges, thread_v: threadV, line_start: lineStart, line_ends: lineEnds, line_colors: lineColors} = mesh;
     mesh.free();
     buffers.push(positions.buffer, normals.buffer, indices.buffer, colorRanges.buffer, colorValues.buffer,
         threadRanges.buffer, threadV.buffer);
     if (lineEnds) buffers.push(lineEnds.buffer);
-    return {positions, normals, indices, colorRanges, colorValues, threadRanges, threadV, solid, warning, lineEnds};
+    if (lineColors) buffers.push(lineColors.buffer);
+    return {positions, normals, indices, colorRanges, colorValues, threadRanges, threadV, solid, warning, lineStart, lineEnds, lineColors};
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -118,7 +119,7 @@ self.onmessage = async ({data}) => {
     } catch (error) {
         console.error(error);
         // 只透传固定的空零件提示，原文件中的字段仍只输出到控制台。
-        if (data.extension === 'ipt' && error === '文件中没有可显示的三维零件或草图。') {
+        if (error === '文件中没有可显示的三维零件或草图。') {
             self.postMessage({error});
             return;
         }
