@@ -25,14 +25,15 @@ async function decodeFile(parser, extension, content) {
 //Desc:  将 WASM 局部网格转为可转交给主线程的数组。
 //Params: [IN] mesh 工作线程拥有的网格，读取后释放
 //        [OUT] buffers 本次导入要转移的缓冲区
-//Result: 包含几何、外观和告警信息的网格
+//Result: 包含三角面或独立草图折线、外观和告警信息的网格
 function readMesh(mesh, buffers) {
     const {positions, normals, indices, color_ranges: colorRanges, color_values: colorValues, solid, warning} = mesh;
-    const {thread_ranges: threadRanges, thread_v: threadV} = mesh;
+    const {thread_ranges: threadRanges, thread_v: threadV, line_ends: lineEnds} = mesh;
     mesh.free();
     buffers.push(positions.buffer, normals.buffer, indices.buffer, colorRanges.buffer, colorValues.buffer,
         threadRanges.buffer, threadV.buffer);
-    return {positions, normals, indices, colorRanges, colorValues, threadRanges, threadV, solid, warning};
+    if (lineEnds) buffers.push(lineEnds.buffer);
+    return {positions, normals, indices, colorRanges, colorValues, threadRanges, threadV, solid, warning, lineEnds};
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -99,8 +100,8 @@ self.onmessage = async ({data}) => {
     try {
         // Worker 只加载当前主文件需要的解码器，授权密钥也由同一实例创建和消费。
         const name = data.extension === 'ipt' ? 'swz_inventor' : 'swz_solidworks';
-        const parser = await import('../libs/part/' + name + '.js?v=7');
-        const response = await fetch(new URL('../libs/part/' + name + '_bg.wasm.gz?v=7', import.meta.url));
+        const parser = await import('../libs/part/' + name + '.js?v=8');
+        const response = await fetch(new URL('../libs/part/' + name + '_bg.wasm.gz?v=8', import.meta.url));
         if (!response.ok) {
             throw new Error('零件解析器加载失败，HTTP ' + response.status);
         }
@@ -116,7 +117,11 @@ self.onmessage = async ({data}) => {
         self.postMessage(result, buffers);
     } catch (error) {
         console.error(error);
-        // 避免把零件中的字段作为 HTML 显示，原文件中的字段只输出到控制台。
+        // 只透传固定的空零件提示，原文件中的字段仍只输出到控制台。
+        if (data.extension === 'ipt' && error === '文件中没有可显示的三维零件或草图。') {
+            self.postMessage({error});
+            return;
+        }
         self.postMessage({error: error instanceof AuthorizationError ? error.message
             : '无法解析该零件，请检查文件版本和内容。'});
     }

@@ -45,6 +45,16 @@ export class PartMesh {
         return v1;
     }
     /**
+     * 独立草图的折线结束顶点下标（右开），与三角网格互斥。
+     * @returns {Uint32Array}
+     */
+    get line_ends() {
+        const ret = wasm.__wbg_get_partmesh_line_ends(this.__wbg_ptr);
+        var v1 = getArrayU32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
+    }
+    /**
      * @returns {Float32Array}
      */
     get normals() {
@@ -130,6 +140,15 @@ export class PartMesh {
         const ptr0 = passArray32ToWasm0(arg0, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
         wasm.__wbg_set_partmesh_indices(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
+     * 独立草图的折线结束顶点下标（右开），与三角网格互斥。
+     * @param {Uint32Array} arg0
+     */
+    set line_ends(arg0) {
+        const ptr0 = passArray32ToWasm0(arg0, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.__wbg_set_partmesh_line_ends(this.__wbg_ptr, ptr0, len0);
     }
     /**
      * @param {Float32Array} arg0

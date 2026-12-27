@@ -49,13 +49,17 @@ pub(super) struct Appearance {
     pub segmented: bool,
 }
 
-// 只有 SolidWorks 使用额外的显示列表，IPT 外观已包含在解码结果中。
 #[cfg(not(feature = "solidworks"))]
-type Attributes = ();
+#[derive(Default)]
+struct Attributes {
+    sketch: cadmpeg_codec_inventor::SketchPreview,
+}
 
 #[cfg(feature = "solidworks")]
 #[derive(Default)]
 struct Attributes {
+    #[cfg(feature = "inventor")]
+    sketch: cadmpeg_codec_inventor::SketchPreview,
     alpha: Appearance,
     display: sldprt::Display,
     streams: HashMap<String, Vec<u8>>,
@@ -123,11 +127,13 @@ fn parse(
     )?;
     let (decoded, format, attrs) = match extension {
         #[cfg(feature = "inventor")]
-        "ipt" => (
-            InventorCodec::preview(&ctx, file, identity)?,
-            InventorCodec::FORMAT,
-            Default::default(),
-        ),
+        "ipt" => {
+            let snapshot = cadmpeg_container::compound::CompoundSnapshot::from_input(&ctx, file)?;
+            let (decoded, sketch) = InventorCodec::preview(
+                &ctx, snapshot, cadmpeg_core::decode::View::over_retained(identity),
+            )?;
+            (decoded, InventorCodec::FORMAT, Attributes { sketch, ..Default::default() })
+        }
         #[cfg(feature = "solidworks")]
         "sldprt" | "sldasm" => {
             let mut attrs = Attributes::default();
@@ -191,8 +197,8 @@ pub(super) fn part(extension: &str, drawing: cad_input::Drawing) -> Result<PartM
     match extension {
         #[cfg(feature = "inventor")]
         "ipt" => {
-            let (part, _) = open(extension, drawing)?;
-            finish_inventor(part)
+            let (part, attrs) = open(extension, drawing)?;
+            finish_inventor(part, attrs.sketch)
         }
         #[cfg(feature = "solidworks")]
         "sldprt" => {

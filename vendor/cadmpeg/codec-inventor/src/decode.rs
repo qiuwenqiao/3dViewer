@@ -66,6 +66,22 @@ pub(crate) fn decode_container<'a>(
     root: View<'a>,
     container: &InventorContainer<'a>,
 ) -> Result<Decoded, CodecError> {
+    decode_with_sketch(ctx, root, container, None)
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  使用同一次容器读取结果解析实体和可选的独立草图。
+//Params: [IN] ctx 解码预算
+//        [IN] root 文件或受控输入标识
+//        [IN] container 已完成分段校验的文档
+//        [OUT] preview 仅查看器请求独立草图，普通解码传 None
+//Result: 原始几何与解码报告，读取或校验失败时返回错误。
+pub(crate) fn decode_with_sketch<'a>(
+    ctx: &DecodeContext<'a>,
+    root: View<'a>,
+    container: &InventorContainer<'a>,
+    preview: Option<&mut crate::SketchPreview>,
+) -> Result<Decoded, CodecError> {
     // One predicate, read once from the parsed declarations: it decides the
     // admission in `primary` and the dialect-unverified loss below, and neither
     // recomputes the other.
@@ -1088,6 +1104,13 @@ pub(crate) fn decode_container<'a>(
     let geometry_transferred = !(ir.geometry.surfaces.is_empty()
         && ir.geometry.points.is_empty()
         && ir.geometry.faces.is_empty());
+    if active_geometry && !geometry_transferred && document_kind == DocumentKind::Part
+        && ir.geometry.bodies.is_empty() && ir.model.tessellations.is_empty()
+    {
+        if let Some(output) = preview {
+            *output = crate::preview::read(ctx, &container.rse, &design_inventory, &sketch_inventory)?;
+        }
+    }
     let body_ids = ir
         .geometry
         .bodies

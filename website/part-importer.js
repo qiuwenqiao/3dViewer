@@ -2,7 +2,7 @@
 //Desc:  为 Online3DViewer 注册 Inventor 和 SolidWorks 零件导入器。
 
 {
-    const workerUrl = new URL('part-worker.js?v=7', document.currentScript.src);
+    const workerUrl = new URL('part-worker.js?v=8', document.currentScript.src);
 
     class PartImporter extends OV.Engine.ImporterOcct {
         //////////////////////////////////////////////////////////////////////////
@@ -77,6 +77,7 @@
                 name: this.name,
                 attributes,
                 index: {array: data.indices},
+                lineEnds: data.lineEnds,
                 threadRanges: data.threadRanges,
                 threadV: data.threadV,
                 brep_faces: brepFaces
@@ -105,12 +106,20 @@
         }
 
         //////////////////////////////////////////////////////////////////////////
-        //Desc:  用文件提供的轴向纹理坐标表示装饰螺纹，保留螺杆本身的圆柱面用于量测。
-        //Params: [IN] source 网格、颜色和螺纹分面区间
+        //Desc:  按草图曲线分组连接顶点，或用轴向纹理坐标在螺杆圆柱面表示装饰螺纹。
+        //Params: [IN] source 网格、折线端点、颜色和螺纹分面区间
         //        [IN/OUT] colorToMaterial 普通面材质缓存
-        //Result: 仅在有螺纹标记的面上使用重复纹理的网格
+        //Result: 独立草图的线框或带材质的零件网格
         ImportMesh (source, colorToMaterial) {
             const mesh = super.ImportMesh(source, colorToMaterial);
+            if (source.lineEnds?.length) {
+                let start = 0;
+                for (const end of source.lineEnds) {
+                    mesh.AddLine(new OV.Engine.Line(Array.from({length: end - start}, (_, i) => start + i)));
+                    start = end;
+                }
+                return mesh;
+            }
             const {threadRanges, threadV} = source;
             if (!threadRanges?.length) {
                 return mesh;

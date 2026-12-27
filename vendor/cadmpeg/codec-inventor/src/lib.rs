@@ -35,6 +35,8 @@ mod materials;
 mod native;
 mod pmdc;
 mod presentation;
+mod preview;
+pub use preview::SketchPreview;
 mod property_set;
 mod protein;
 mod reader;
@@ -65,12 +67,21 @@ fn issue_detail(error: CodecError) -> Result<String, CodecError> {
 pub struct InventorCodec;
 
 impl InventorCodec {
-    /// 只读几何预览。按扇区打开需要的流，使用已验证的密文标识区分来源。
-    pub fn preview(ctx: &DecodeContext<'_>, source: &dyn cadmpeg_container::compound::RangeInput,
-                   identity: &[u8]) -> Result<Decoded, CodecError> {
-        let snapshot = cadmpeg_container::compound::CompoundSnapshot::from_input(ctx, source)?;
+    //////////////////////////////////////////////////////////////////////////
+    ///Desc:  读取零件几何，仅在没有模型时提取独立草图，避免显示实体的构造历史。
+    //Params: [IN] ctx 解码预算
+    //        [IN] snapshot 明文或范围输入的容器索引
+    //        [IN] root 明文原件或已验证的密文标识
+    //Result: 几何解码结果及草图，容器或记录损坏时返回错误。
+    pub fn preview<'a>(
+        ctx: &DecodeContext<'a>,
+        snapshot: cadmpeg_container::compound::CompoundSnapshot<'a>,
+        root: View<'a>,
+    ) -> Result<(Decoded, SketchPreview), CodecError> {
         let container = container::InventorContainer::from_snapshot(ctx, snapshot)?;
-        decode::decode_container(ctx, View::over_retained(identity), &container)
+        let mut sketch = SketchPreview::default();
+        let decoded = decode::decode_with_sketch(ctx, root, &container, Some(&mut sketch))?;
+        Ok((decoded, sketch))
     }
 }
 

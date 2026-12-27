@@ -20,13 +20,17 @@ use cadmpeg_ir::ids::{AppearanceId, BodyId, FaceId, ProductDefinitionId};
 use cadmpeg_ir::report::Severity;
 use cadmpeg_ir::tessellation::{ColorAddressing, Meshed, Tessellation, TessellationId};
 use cadmpeg_ir::topology::{Color, Sense};
-use cadmpeg_ir::{CadIr, Codec, DecodeFailure, DecodeResult};
+#[cfg(feature = "solidworks")]
+use cadmpeg_ir::Codec;
+use cadmpeg_ir::{CadIr, DecodeFailure, DecodeResult};
 use cadmpeg_tessellate::{Options, Tessellator};
 use wasm_bindgen::prelude::*;
 
 #[cfg(not(any(feature = "solidworks", feature = "inventor")))]
 compile_error!("请指定零件解析器 solidworks 或 inventor");
 
+#[cfg(feature = "inventor")]
+mod inventor;
 mod preview;
 #[cfg(feature = "solidworks")]
 mod sldasm;
@@ -39,6 +43,9 @@ pub struct PartMesh {
     pub positions: Vec<f32>,
     pub normals: Vec<f32>,
     pub indices: Vec<u32>,
+    /// 独立草图的折线结束顶点下标（右开），与三角网格互斥。
+    #[cfg(feature = "inventor")]
+    pub line_ends: Vec<u32>,
     /// 连续同色三角形闭区间 [first0, last0, first1, last1, ...]，对应 Online3DViewer brep_faces。
     pub color_ranges: Vec<u32>,
     /// 与 color_ranges 一一对应的 RGBA 浮点颜色 [r, g, b, a, ...]，分量范围 0.0..=1.0。
@@ -284,6 +291,7 @@ fn push_color_range(result: &mut PartMesh, first: u32, last: u32, color: Option<
 //Params: [IN] codec 对应文件格式的解析器
 //        [IN] bytes 原文件字节
 //Result: 成功返回模型与解析报告，失败返回格式或资源错误。
+#[cfg(feature = "solidworks")]
 fn read_part(codec: &dyn Codec, bytes: &[u8]) -> Result<DecodeResult, DecodeFailure> {
     let arena = DecodeArena::new();
     let demand = DecodeDemand::at(DecodeDepth::Geometry).with_native(NativeDemand::None);
@@ -581,11 +589,41 @@ fn normalize_spheres(ir: &mut CadIr) {
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  对没有显示网格的零件逐面三角化，记录无法还原的面并保留面/体颜色。
-//Params: [IN] ir 含实体边界和曲面的零件模型
+//Params: [IN/OUT] ir 预览模型，IPT 失败面会重新构造参数边界
 //        [IN] solidworks 是否校正 SolidWorks 解析曲面的边界和细分
 //Result: 返回预览网格和缺面提示，所有面均失败时返回空网格。
-fn mesh_faces(ir: &CadIr, solidworks: bool) -> PartMesh {
+fn mesh_faces(ir: &mut CadIr, solidworks: bool) -> PartMesh {
     let mut result = PartMesh::default();
+    let mut uncertain = 0;
+    let missing = append_faces(ir, solidworks, 0..ir.geometry.faces.len(), &mut result, &mut uncertain);
+    #[cfg(feature = "inventor")]
+    let missing = if !solidworks && !missing.is_empty() {
+        inventor::restore_surfaces(ir, &missing);
+        append_faces(ir, false, missing, &mut result, &mut uncertain)
+    } else {
+        missing
+    };
+    if !missing.is_empty() {
+        result.warning = format!("有 {} 个面无法显示，模型不完整。", missing.len());
+    }
+    if uncertain != 0 {
+        result.warning.push_str(&format!("有 {uncertain} 个面的预览精度未确认。"));
+    }
+    result
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  追加成功三角化的面，让重算的面与首轮共用同一套精度和退化检查。
+//Params: [IN] ir 当前预览模型
+//        [IN] solidworks 是否应用 SolidWorks 边界修正
+//        [IN] faces 待处理的面下标
+//        [IN/OUT] result 已生成的网格及颜色区间
+//        [IN/OUT] uncertain 累计未达预览精度的面数
+//Result: 未能生成有效三角形的面下标。
+fn append_faces(
+    ir: &CadIr, solidworks: bool, faces: impl IntoIterator<Item = usize>,
+    result: &mut PartMesh, uncertain: &mut usize,
+) -> Vec<usize> {
     let palette = ColorPalette::from_ir(ir);
     let options = Options::default();
     let mut builder = Tessellator::new(ir, options);
@@ -597,11 +635,11 @@ fn mesh_faces(ir: &CadIr, solidworks: bool) -> PartMesh {
     }
     #[cfg(feature = "solidworks")]
     let index = std::cell::OnceCell::new();
-    let mut uncertain = 0;
-    let mut missing = 0;
-    for face in &ir.geometry.faces {
+    let mut missing = Vec::new();
+    for i in faces {
+        let face = &ir.geometry.faces[i];
         let Ok(mut mesh) = builder.face(&face.id) else {
-            missing += 1;
+            missing.push(i);
             continue;
         };
         #[cfg(feature = "solidworks")]
@@ -634,11 +672,11 @@ fn mesh_faces(ir: &CadIr, solidworks: bool) -> PartMesh {
             true
         });
         if mesh.triangles.is_empty() {
-            missing += 1;
+            missing.push(i);
             continue;
         }
         if mesh.refinement_exhausted || mesh.deviation > options.chord {
-            uncertain += 1;
+            *uncertain += 1;
         }
         for (i, slot) in indices.iter_mut().enumerate() {
             if *slot == u32::MAX {
@@ -656,17 +694,9 @@ fn mesh_faces(ir: &CadIr, solidworks: bool) -> PartMesh {
         }
         let tri_end = (result.indices.len() / 3) as u32;
         let color = palette.resolve_face(&face.id);
-        push_color_range(&mut result, tri_start, tri_end - 1, color);
+        push_color_range(result, tri_start, tri_end - 1, color);
     }
-    if missing != 0 {
-        result.warning = format!("有 {missing} 个面无法显示，模型不完整。");
-    }
-    if uncertain != 0 {
-        result
-            .warning
-            .push_str(&format!("有 {uncertain} 个面的预览精度未确认。"));
-    }
-    result
+    missing
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -945,8 +975,8 @@ pub fn decode(extension: &str, bytes: &[u8]) -> Result<PartMesh, String> {
     match extension {
         #[cfg(feature = "inventor")]
         "ipt" => {
-            let part = read_part(&InventorCodec, bytes).map_err(|e| format!("零件解析失败，{e}"))?;
-            finish_inventor(part)
+            let (part, sketch) = inventor::read(bytes).map_err(|e| format!("零件解析失败，{e}"))?;
+            finish_inventor(part, sketch)
         }
         #[cfg(feature = "solidworks")]
         "sldprt" => {
@@ -981,10 +1011,14 @@ pub fn decode_encrypted(
 //////////////////////////////////////////////////////////////////////////
 //Desc:  读取 Inventor 自带的三角网格与外观，缺少显示网格时再细分曲面。
 //Params: [IN] part 本地或受控输入解码得到的零件
-//Result: 返回可显示的网格，缺少几何时返回错误。
+//        [IN] sketch 无实体时读取的独立草图
+//Result: 返回网格或草图折线，缺少可显示几何时返回错误。
 #[cfg(feature = "inventor")]
-fn finish_inventor(part: DecodeResult) -> Result<PartMesh, String> {
+fn finish_inventor(part: DecodeResult, sketch: cadmpeg_codec_inventor::SketchPreview) -> Result<PartMesh, String> {
     let (mut ir, report, _) = part.into_parts();
+    if ir.geometry.faces.is_empty() && ir.model.tessellations.is_empty() && ir.geometry.bodies.is_empty() {
+        return inventor::sketch_mesh(sketch);
+    }
     let mut result = PartMesh::default();
     let palette = ColorPalette::from_ir(&ir);
     for mesh in &ir.model.tessellations {
@@ -994,7 +1028,7 @@ fn finish_inventor(part: DecodeResult) -> Result<PartMesh, String> {
     }
     if result.indices.is_empty() {
         normalize_spheres(&mut ir);
-        result = mesh_faces(&ir, false);
+        result = mesh_faces(&mut ir, false);
     }
     finish_mesh(result, report.losses.iter().any(|loss| loss.severity >= Severity::Error))
 }
@@ -1017,7 +1051,7 @@ fn finish_sldprt(source: AppearanceInput, mut display: sldprt::Display, part: De
     if result.indices.is_empty() {
         sldprt::restore_boundaries(&mut ir);
         normalize_spheres(&mut ir);
-        result = mesh_faces(&ir, true);
+        result = mesh_faces(&mut ir, true);
     }
     result.solid = !ir.geometry.bodies.is_empty()
         && ir.geometry.bodies.iter().all(|body| body.kind == cadmpeg_ir::topology::BodyKind::Solid);

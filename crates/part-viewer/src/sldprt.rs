@@ -2450,7 +2450,7 @@ mod tests {
         super::restore_boundaries(&mut ir);
         let g = &mut ir.geometry;
         g.faces = vec![g.faces[2].clone(), g.faces[8].clone()];
-        let mesh = crate::mesh_faces(&ir, true);
+        let mesh = crate::mesh_faces(&mut ir, true);
         assert_eq!(mesh.warning, "");
         assert!(!mesh.indices.is_empty());
         let normal = |i: u32| {
@@ -2488,7 +2488,7 @@ mod tests {
                     )
             })
         });
-        let mesh = crate::mesh_faces(&ir, true);
+        let mesh = crate::mesh_faces(&mut ir, true);
         assert!(!mesh.indices.is_empty());
         assert_eq!(mesh.warning, "");
     }
@@ -2505,7 +2505,7 @@ mod tests {
         g.faces = vec![g.faces[19].clone()];
         let wall = super::Tessellator::new(&ir, super::Options::default())
             .face(&ir.geometry.faces[0].id).unwrap();
-        let mesh = crate::mesh_faces(&ir, true);
+        let mesh = crate::mesh_faces(&mut ir, true);
         assert_eq!(mesh.warning, "");
         assert!(!mesh.indices.is_empty());
         for p in wall.coedges.iter().flat_map(|e| &e.points) {
@@ -2523,7 +2523,7 @@ mod tests {
         // 夹具第 64 个面是两条二次样条之间的窄条，其中一侧还有一个凹口。
         let g = &mut ir.geometry;
         g.faces = vec![g.faces[63].clone()];
-        let mesh = crate::mesh_faces(&ir, true);
+        let mesh = crate::mesh_faces(&mut ir, true);
         let normal = |i: u32| {
             let j = 3 * i as usize;
             let n = &mesh.normals[j..j + 3];
@@ -2561,7 +2561,7 @@ mod tests {
         let expected = wall.coedges.iter().flat_map(|e| e.uv.windows(2))
             .map(|p| 5.0 * (p[1][0] - p[0][0]) * (p[0][1] + p[1][1]) / 2.0)
             .sum::<f64>().abs();
-        let mesh = crate::mesh_faces(&ir, true);
+        let mesh = crate::mesh_faces(&mut ir, true);
         let point = |i: u32| {
             let j = 3 * i as usize;
             let p = &mesh.positions[j..j + 3];
@@ -2614,7 +2614,7 @@ mod tests {
             matches!(&s.geometry,super::SurfaceGeometry::Solved(super::SolvedSurfaceGeometry::Cylinder(c))
                 if (c.radius().get()-9.5).abs()<1e-6)));
         assert_eq!(g.faces.len(), 1);
-        let mesh = crate::mesh_faces(&ir, true);
+        let mesh = crate::mesh_faces(&mut ir, true);
         let point = |i: u32| {
             let j = 3 * i as usize;
             let p = &mesh.positions[j..j + 3];
