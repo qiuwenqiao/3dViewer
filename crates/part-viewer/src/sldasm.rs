@@ -39,9 +39,10 @@ impl Assembly {
 #[derive(PartialEq)]
 enum ComponentState {
     Active,
+    VisibleWithBounds,
     Suppressed,
     VirtualWithoutBounds,
-    EmptyVirtual,
+    EmptyPart,
 }
 
 struct Record {
@@ -102,6 +103,19 @@ fn component_state(bounds: &[u8], fields: &[u8]) -> ComponentState {
     let Some(range) = bounds.get(1..81) else {
         return ComponentState::Active;
     };
+    let field = |at: usize| {
+        fields
+            .get(at..at + 4)
+            .map(|v| u32::from_le_bytes(v.try_into().unwrap()))
+    };
+    // 另存的展开视图可能仍带有压缩配置的装配树。显示记录自身须同时有
+    // 有效包围球、可见标志、未压缩标志和活动配置，才能确认当前实例参与显示。
+    let radius = f64::from_le_bytes(range[72..80].try_into().unwrap());
+    if radius.is_finite() && radius > 0. && field(20) == Some(1) && field(24) == Some(0)
+        && field(32).is_some_and(|id| id != u32::MAX)
+    {
+        return ComponentState::VisibleWithBounds;
+    }
     if !range
         .chunks_exact(8)
         .zip([0., 0., 0., -1., -1., -1., 1., 1., 1., -2.])
@@ -109,14 +123,21 @@ fn component_state(bounds: &[u8], fields: &[u8]) -> ComponentState {
     {
         return ComponentState::Active;
     }
-    let field = |at: usize| {
-        fields
-            .get(at..at + 4)
-            .map(|v| u32::from_le_bytes(v.try_into().unwrap()))
-    };
     // 另存后子装配的旧实例名可能已不在当前树里。压缩记录同时没有活动配置。
     if field(24) == Some(1) && field(32) == Some(u32::MAX) {
         ComponentState::Suppressed
+    } else if field(24) == Some(0) && field(36) == Some(33) && field(56) == Some(0)
+        && let Some((_, tail)) = fields.get(60..).and_then(string)
+        && let Some((_, tail)) = string(tail)
+        && let Some((_, tail)) = string(tail)
+        && let Some((_, tail)) = string(tail)
+        && tail.get(46..).is_some_and(|table| {
+            table.starts_with(b"\xff\xff\x01\x00\x14\x00uoTempPartTessData_c\0\0\x01\0\0\0\xff\xff\xff\xff")
+        })
+    {
+        // 仅供装配约束使用的草图也有外部零件路径。配置名后的内联零件表
+        // 明确声明零实体，才可排除缺件；声明非零或没有表时仍需查找原件。
+        ComponentState::EmptyPart
     } else if field(56) == Some(1) {
         ComponentState::VirtualWithoutBounds
     } else {
@@ -218,7 +239,7 @@ fn record(offset: usize, path: String, data: &[u8], inline_class: Option<u16>) -
                 && table.starts_with(&class.to_le_bytes())
                 && table[2..].starts_with(&[0, 0, 1, 0, 0, 0, 255, 255, 255, 255])
             {
-                state = ComponentState::EmptyVirtual;
+                state = ComponentState::EmptyPart;
             }
             config = name;
             file = source;
@@ -240,14 +261,15 @@ fn record(offset: usize, path: String, data: &[u8], inline_class: Option<u16>) -
 //////////////////////////////////////////////////////////////////////////
 //Desc:  按实例路径逐层检查装配树，继承父组件的隐藏和压缩状态。
 //Params: [IN] ir 已解码的装配树
-//        [IN] path 显示列表中的完整路径
+//        [IN] record 当前显示列表中的实例路径和状态
 //Result: 隐藏状态和已确认的原型，另存后名称变化时保留显示记录
-fn component<'a>(ir: &'a CadIr, path: &str) -> (bool, Option<&'a ProductDefinitionId>) {
+fn component<'a>(ir: &'a CadIr, record: &Record) -> (bool, Option<&'a ProductDefinitionId>) {
     let model = &ir.model;
     let Some(mut def) = model.product_definitions.iter().find(|d| d.is_root()) else {
         return (false, None);
     };
-    for segment in path.split('/') {
+    let mut segments = record.path.split('/').peekable();
+    while let Some(segment) = segments.next() {
         let name = segment.rsplit_once('@').unwrap().0;
         let Some(o) = model
             .occurrences
@@ -256,7 +278,9 @@ fn component<'a>(ir: &'a CadIr, path: &str) -> (bool, Option<&'a ProductDefiniti
         else {
             return (false, None);
         };
-        if o.suppressed == Some(true) || o.visible == Some(false) {
+        // 只能用当前零件的显示记录核实叶节点，不能借此改变父装配的隐藏状态。
+        let displayed = segments.peek().is_none() && record.state == ComponentState::VisibleWithBounds;
+        if !displayed && (o.suppressed == Some(true) || o.visible == Some(false)) {
             return (true, None);
         }
         let Some(next) = model
@@ -316,7 +340,7 @@ fn separate(
         {
             // 目录明确给出空文件名和无效块号，且没有指向共享网格的别名。
             // 目录缺失或有文件名却读不到缓存时，不能把组件当成空件。
-            records[i].state = ComponentState::EmptyVirtual;
+            records[i].state = ComponentState::EmptyPart;
         }
     }
     for (file, mut ids) in chunks {
@@ -466,7 +490,7 @@ pub(super) fn assemble(
         HashMap::new()
     };
     separate(&mut records, &streams, &colors, &overrides, &stubs, &mut meshes)?;
-    let components: Vec<_> = records.iter().map(|r| component(&ir, &r.path)).collect();
+    let components: Vec<_> = records.iter().map(|r| component(&ir, r)).collect();
     let mut definitions = HashMap::new();
     let mut stored = HashMap::new();
     let mut sources = HashMap::new();
@@ -499,7 +523,7 @@ pub(super) fn assemble(
         };
         if components[i].0
             || r.state == ComponentState::Suppressed
-            || (mesh.is_none() && (r.file.is_empty() || r.state == ComponentState::EmptyVirtual))
+            || (mesh.is_none() && (r.file.is_empty() || r.state == ComponentState::EmptyPart))
         {
             continue;
         }

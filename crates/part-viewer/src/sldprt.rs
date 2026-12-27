@@ -1045,13 +1045,15 @@ fn state_appearance(
     // 两个状态共用对象表，未选中的内联定义也要占用序号。
     let second = if tag(first).is_some_and(|v| v >= 0x8000) {
         // 部分内联渲染外观以零结束，第二状态仍用相同的外观类标记。
-        // 同时核对类号和完整的材质记录，防止把前一个外观里的数值 2 当成状态号。
+        // 第二状态可继承或复用，故还需识别带两个零字段的完整渲染尾标。
+        // 仅凭连续的零和数值 2 无法区分材质内部字段与状态号。
         first.windows(8).enumerate().find_map(|(i, w)| {
             let tail = &first[i + 8..];
             if w == [255, 255, 255, 255, 2, 0, 0, 0]
                 || (w == [0, 0, 0, 0, 2, 0, 0, 0]
-                    && tag(tail) == tag(first)
-                    && visual(&tail[2..]).is_some())
+                    && ((tag(tail) == tag(first) && visual(&tail[2..]).is_some())
+                        || (first[..i].ends_with(&[255, 255, 255, 255, 0, 0, 0, 0])
+                            && tag(tail).is_some_and(|id| id == 0 || objects.contains_key(&usize::from(id))))))
             {
                 Some(tail)
             } else {
@@ -1602,12 +1604,17 @@ pub(super) fn face_colors<'a>(
         .and_then(|p| tag(&bytes[p..]))
         .map(usize::from)
         .unwrap_or(spans.len());
-    // 旧版单实体只在轮廓表后保存 UV 通道，没有 uoBodyPropInfo 或逐面状态表。
+    // 旧版单实体在轮廓表后保存通道，没有 uoBodyPropInfo 或逐面状态表。
+    // 一种布局在偏移 104 开始，另一种在偏移 136 写入空 UV 和两个空三维通道。
     // 由显示网格的边界确认版本后沿用文档色，不借用其他配置的 B-rep 颜色。
     let legacy_body = use_part && body_end == spans.len()
         && !bytes[marker..].windows(16).any(|w| w == b"uoBodyPropInfo_c")
         && bytes.get(spans[0].1 + 104..).is_some_and(|tail| {
             tail.starts_with(&[4, 0, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0])
+                || tail.get(32..88).is_some_and(|channels| {
+                    channels.chunks_exact(4).filter_map(length)
+                        .eq([1, 8, 100, 2, 0, 1, 12, 100, 2, 0, 12, 100, 2, 0])
+                })
         });
     let mut property_class = None;
     let mut part_tag: Option<u16> = None;
@@ -2740,6 +2747,53 @@ mod tests {
             v.extend_from_slice(&0u32.to_le_bytes());
         }
         v
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  第二状态继承时，第一状态指定的金色仍可用于当前面和后续复用面。
+    #[test]
+    fn rendered_face_with_inherited_second_state() {
+        use super::{Appearance, Color, appearance, state_appearance};
+        let mut pair = vec![2, 0, 0, 0, 1, 0, 0, 0, 52, 128];
+        pair.extend(make_visual([252, 188, 72], "", "", 0., None));
+        // 渲染材质尾部的 -1 与状态编号之间还有两个零字段。
+        pair.extend([255; 4]);
+        pair.extend([0; 8]);
+        pair.extend([2, 0, 0, 0, 0, 0]);
+        let mut objects = std::collections::HashMap::new();
+        let mut next = 94;
+        let gold = Color::from_rgba8(252, 188, 72, 255);
+        let first = state_appearance(&pair, Some(1), &mut next, &mut objects);
+        assert!(matches!(first, Appearance::Explicit(v) if v.color == gold));
+        let reused = appearance(&[94, 0], &mut next, &mut objects);
+        assert!(matches!(reused, Appearance::Explicit(v) if v.color == gold));
+        let second = state_appearance(&pair, Some(2), &mut next, &mut objects);
+        assert!(matches!(second, Appearance::Inherit));
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  旧版带空纹理坐标和两个空附加通道的单实体，所有面应沿用文档蓝色。
+    #[test]
+    fn legacy_empty_channels_keep_part_color() {
+        let mut dl = b"\xff\xff\x01\x00\x14\x00moVisualProperties_c".to_vec();
+        dl.extend(make_visual([128, 128, 255], "Steel", "Steel", 0., None));
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempBodyTessData_c\x02\0");
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempFaceTessData_c");
+        for z in [0., 0.01] {
+            if z > 0. {
+                dl.extend_from_slice(&[5, 128]);
+            }
+            dl.extend(make_face_table(&[[0., 0., z], [0.01, 0., z], [0., 0.01, z]]));
+            dl.extend([0; 136]);
+            dl.extend([1u32, 8, 100, 2, 0, 1, 12, 100, 2, 0, 12, 100, 2, 0]
+                .into_iter().flat_map(u32::to_le_bytes));
+            dl.extend([0; 6]);
+        }
+        let raw = super::display_block(&dl);
+        let mesh = decode("sldprt", &raw).unwrap();
+        assert_eq!(mesh.indices.len(), 6);
+        assert_eq!(mesh.color_ranges, [0, 1]);
+        assert_eq!(mesh.color_values, [128. / 255., 128. / 255., 1., 1.]);
     }
 
     fn make_face_table(verts: &[[f32; 3]]) -> Vec<u8> {

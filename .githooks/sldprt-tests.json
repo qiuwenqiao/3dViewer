@@ -1,5 +1,12 @@
 {
   "rust": [
+    "sldprt::sketch::tests::dimension_preserves_physical_cap_height",
+    "sldprt::tests::legacy_empty_channels_keep_part_color",
+    "sldprt::tests::rendered_face_with_inherited_second_state",
+    "sldprt::sketch::tests::compact_view_keeps_plane_name",
+    "sldprt::sketch::tests::legacy_group_keeps_line_and_arrow",
+    "sldprt::sketch::tests::ellipse_respects_axes_and_start",
+    "sldprt::sketch::tests::diameter_child_curves_keep_dimension_normal",
     "sldasm::tests::component_post_bounds_override_beats_part_face_color",
     "sldasm::tests::component_post_bounds_override_preserves_transparency",
     "sldasm::tests::inline_assembly_tracks_cross_component_appearance_refs_and_empty_parts",
@@ -30,6 +37,7 @@
     "tests::merges_adjacent_same_color_ranges"
   ],
   "playwright": [
+    "SLDASM 另存的展开视图保留活动实体并排除隐藏实例",
     "SLDPRT 双显示状态的内联渲染外观可用零尾部衔接",
     "SLDPRT 空显示列表区分无几何与文件损坏",
     "SLDPRT 旧版单实体面没有独立外观表时继承文档色",
@@ -45,6 +53,8 @@
     "SLDASM 缺网格告警区分组件状态 虚拟件缓存丢失",
     "SLDASM 缺网格告警区分组件状态 内联空虚拟件",
     "SLDASM 缺网格告警区分组件状态 内联虚拟件网格丢失",
+    "SLDASM 缺网格告警区分组件状态 内联无实体零件",
+    "SLDASM 缺网格告警区分组件状态 内联零件网格丢失",
     "SLDASM 缺网格告警区分组件状态 缺失外部件",
     "SLDASM 外部零件随主文件打开，缺失时明确拒绝空装配",
     "SLDASM 复用同配置网格并按绝对位姿放置嵌套实例 inline",

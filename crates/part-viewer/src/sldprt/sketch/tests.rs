@@ -1,0 +1,199 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  用最小显示列表验证多版草图、基准面名称、尺寸引用和符号的可见几何。
+
+use super::*;
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  用正视、半比例的紧凑视图包装命令，保留真实的计数和灯光边界。
+//Params: [IN] records 按文件顺序排列的顶层命令，不包括符号的子命令
+//Result: 将指定显示列表追加到空网格后的解析结果
+fn read(records: &[Vec<u8>]) -> PartMesh {
+    let mut data = vec![0u8; 68];
+    data[25..33].copy_from_slice(&1f64.to_le_bytes());
+    data[59..67].copy_from_slice(&0.5f64.to_le_bytes());
+    data.extend_from_slice(b"\xff\xfe\xff\0\x01\0\0\0\x03\0\0\0\x01\0\0\0\0\0");
+    data.extend_from_slice(&(records.len() as u16).to_le_bytes());
+    data.extend(records.concat());
+    data.extend_from_slice(b"\x01\0\0\0\x01\0\0\0\x04\0\xff\xff\x01\0\x10\0moAmbientLight_c");
+    let mut mesh = PartMesh::default();
+    append(&data, &mut mesh);
+    mesh
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  构造带独立存档长度的命令头。
+//Params: [IN] size 原文件声明的长度
+//        [IN] kind 命令编号
+//        [IN] bytes 流中实际占用的字节数
+//Result: 填好头部、其余字段为零的命令
+fn record(size: u32, kind: u32, bytes: usize) -> Vec<u8> {
+    let mut result = vec![0; bytes];
+    result[..4].copy_from_slice(&size.to_le_bytes());
+    result[4..8].copy_from_slice(&kind.to_le_bytes());
+    result
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  紧凑视图省略旋转，名称应沿正 X 排列，并保留按保存比例换算的字宽。
+#[test]
+fn compact_view_keeps_plane_name() {
+    let mut font = record(126, 10, 40);
+    font[8..16].copy_from_slice(&0.003f64.to_le_bytes());
+    font.extend_from_slice(b"\xff\xfe\xff\x0e");
+    font.extend("Century Gothic".encode_utf16().flat_map(u16::to_le_bytes));
+    font.extend([0; 16]);
+    // 名称在不同版本中有无额外的单精度比例字段。
+    for (size, extra) in [(124, 0), (140, 4), (84, 0)] {
+        let mut name = record(size, 18, 48);
+        name.extend_from_slice(b"\xff\xfe\xff\x01X\0\x01\0\x01\0\0\0");
+        name.extend(0.002f32.to_le_bytes());
+        if extra != 0 {
+            name.extend((-1f32).to_le_bytes());
+        }
+        let mut face = font.clone();
+        if size == 84 {
+            face[0] = 102;
+        }
+        let mesh = read(&[face, name.clone()]);
+        if size == 140 {
+            // 多行注释以文档坐标给出行距和物理字高，保存缩放不能放大字框。
+            let mut note = record(40, 29, 40);
+            note[12] = 2;
+            note[16] = 1;
+            note[24] = 1;
+            let text = read(&[note, font.clone(), name.clone(), record(56, 30, 36)]);
+            assert_eq!(&text.labels[0].frame[3..], &[2., 0., 0., 0., 3., 0.]);
+        }
+        assert_eq!(mesh.labels.len(), 1);
+        assert_eq!(mesh.labels[0].text, "X");
+        assert_eq!(mesh.labels[0].color, u32::MAX);
+        for id in [33, 34] {
+            let mut group = record(60, 9, 42);
+            group[8..16].fill(255);
+            group[20] = 2;
+            group[30] = id;
+            let axis = read(&[group, font.clone(), name.clone(), record(80, 4, 57)]);
+            assert_eq!(axis.line_colors, [0]);
+            assert_eq!(axis.labels[0].color, 0);
+        }
+        // 老版的字宽已在文档坐标中；新版基准面名称按纸面大小换算。
+        let expected = if size == 84 { [2., 0., 0., 0., 3., 0.] } else { [4., 0., 0., 0., 6., 0.] };
+        assert_eq!(&mesh.labels[0].frame[3..], &expected);
+    }
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  物理字高应换算为字框高度，字符宽度和旋转基向量保持原值。
+#[test]
+fn dimension_preserves_physical_cap_height() {
+    let mut font = record(126, 10, 40);
+    font[8..16].copy_from_slice(&0.003f64.to_le_bytes());
+    font.extend_from_slice(b"\xff\xfe\xff\x0e");
+    font.extend("Century Gothic".encode_utf16().flat_map(u16::to_le_bytes));
+    font.extend([0; 16]);
+    // 毫米制尺寸的 3 mm 是字形高度，渲染字框还要为字体留出降部。
+    let mut number = record(156, 18, 82);
+    number[32] = 1;
+    number.extend_from_slice(b"\xff\xfe\xff\x016\0\x01\0\x01\0\0\0");
+    number.extend(0.002f32.to_le_bytes());
+    number.extend([0; 12]);
+    let mesh = read(&[font.clone(), number]);
+    assert_eq!(&mesh.labels[0].frame[3..], &[4., 0., 0., 0., 8., 0.]);
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  旧版分组、灰色线型和参考点后的直线与实心箭头必须同时保留。
+#[test]
+fn legacy_group_keeps_line_and_arrow() {
+    let mut style = record(54, 12, 24);
+    style[8..12].copy_from_slice(&0x808080u32.to_le_bytes());
+    style.extend_from_slice(b"\xff\xfe\xff\x0a");
+    style.extend("CONTINUOUS".encode_utf16().flat_map(u16::to_le_bytes));
+    let mut line = record(64, 4, 57);
+    line[32..40].copy_from_slice(&0.01f64.to_le_bytes());
+    let mut arrow = record(92, 6, 88);
+    arrow[8] = 1;
+    arrow[12] = 3;
+    arrow[40..48].copy_from_slice(&0.001f64.to_le_bytes());
+    arrow[72..80].copy_from_slice(&0.002f64.to_le_bytes());
+    let mesh = read(&[record(36, 9, 36), style, record(40, 1, 40), line, arrow]);
+    assert_eq!(mesh.line_ends, [2, 5]);
+    assert_eq!(mesh.line_styles, [0, 2]);
+    assert_eq!(mesh.line_colors, [0x808080; 2]);
+    assert_eq!(mesh.positions[3], 10.);
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  非圆形椭圆的两个半径不可互换，旋转后首尾仍应在保存的起点闭合。
+#[test]
+fn ellipse_respects_axes_and_start() {
+    let mut curve = record(160, 3, 8);
+    curve.extend([
+        0.002f64, 0., 0., 0.002, 0., 0., 0., 0., 0.,
+        0., 1., 0., 1., 0., 0., 0.005, 0.002,
+    ].into_iter().flat_map(f64::to_le_bytes));
+    let mesh = read(&[curve]);
+    assert_eq!(mesh.line_ends.len(), 1);
+    let pts = &mesh.positions;
+    assert!((pts[0] - 2.).abs() < 1e-5 && pts[1].abs() < 1e-5);
+    assert_eq!(&pts[..3], &pts[pts.len() - 3..]);
+    assert_eq!(pts.chunks_exact(3).map(|p| p[1]).fold(0., f32::max), 5.);
+    assert_eq!(pts.chunks_exact(3).map(|p| p[0]).fold(0., f32::max), 2.);
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  含双编号引用和直径符号的标注应同时读出符号圆、斜线和后续引线。
+#[test]
+fn diameter_child_curves_keep_dimension_normal() {
+    let mut refs = record(48, 29, 56);
+    refs[8] = 202;
+    refs[12] = 1;
+    refs[16] = 1;
+    refs[24] = 2;
+    refs[44] = 3;
+    refs[52..].copy_from_slice(b"\xff\xfe\xff\0");
+    let mut diameter = record(370, 19, 86);
+    diameter.extend_from_slice(b"\xff\xfe\xff\x03M\0O\0D\0\xff\xfe\xff\x04D\0I\0A\0M\0\x02\0\0\0");
+    let mut circle = record(128, 101, 108);
+    circle[8..16].copy_from_slice(&0.002f64.to_le_bytes());
+    circle[32..40].copy_from_slice(&0.002f64.to_le_bytes());
+    circle[96..104].copy_from_slice(&1f64.to_le_bytes());
+    diameter.extend(circle);
+    let mut line = record(80, 4, 57);
+    line[40..48].copy_from_slice(&0.005f64.to_le_bytes());
+    diameter.extend(&line);
+    let mut end = record(56, 30, 36);
+    end[24..32].copy_from_slice(&1f64.to_le_bytes());
+    // 两个引用各有一组编号，第一组的字符串长度决定第二组编号的位置。
+    let mut pair = record(242, 29, 52);
+    pair[8] = 200;
+    pair[12] = 1;
+    pair[16] = 2;
+    pair[24] = 2;
+    pair[36] = 2;
+    pair[44] = 3;
+    pair[48] = 1;
+    pair.extend_from_slice(b"\xff\xfe\xff\0\xff\xfe\xff\0\xff\xfe\xff\x01X\0\xff\xfe\xff\0");
+    pair.extend(0u32.to_le_bytes());
+    pair.extend(2u32.to_le_bytes());
+    pair.resize(318, 0);
+    // 第一组没有编号时，连续两个空串分别位于 44 和 48，不能把第二个当成旧版起点。
+    let mut unnumbered = pair.clone();
+    unnumbered[24] = 0;
+    unnumbered.drain(28..36);
+    let mut single = refs.clone();
+    single[0] = 66;
+    single[36] = 2;
+    single.resize(90, 0);
+    let mut short = record(40, 29, 40);
+    short[12] = 2;
+    short[16] = 1;
+    short[24] = 1;
+    for reference in [refs, pair, unnumbered, short, single] {
+        let mesh = read(&[reference, diameter.clone(), line.clone(), end.clone()]);
+        assert_eq!(mesh.line_ends, [121, 123, 125]);
+        assert_eq!(mesh.positions[0], 2.);
+        assert_eq!(mesh.positions[122 * 3 + 1], 5.);
+        assert_eq!(mesh.line_normals, [0., 0., 1.].repeat(3));
+    }
+}

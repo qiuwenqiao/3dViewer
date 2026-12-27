@@ -4,6 +4,9 @@
 use super::{Vector3, length, read_utf16, tag};
 use crate::{PartLabel, PartMesh};
 
+#[cfg(test)]
+mod tests;
+
 //////////////////////////////////////////////////////////////////////////
 //Desc:  读取一组三维坐标，圆弧法向量也采用相同的小端双精度布局。
 //Params: [IN] data 从第一个分量开始的记录
@@ -59,6 +62,40 @@ fn arc(data: &[u8], chain: bool, points: &mut Vec<Vector3>) -> Option<()> {
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  按椭圆的两条有向主轴和起终点离散可见草图。
+//Params: [IN] data 起点、终点、中心、两条单位轴向量及对应的米制半径
+//        [OUT] points 沿参数递增方向排列的顶点
+//Result: 有效曲线返回 Some，轴或半径无效时返回 None。
+fn ellipse(data: &[u8], points: &mut Vec<Vector3>) -> Option<()> {
+    let start = point(data)?;
+    let end = point(&data[24..])?;
+    let center = point(&data[48..])?;
+    let u = point(&data[72..])?.unit()?;
+    let v = point(&data[96..])?.unit()?;
+    let a = f64::from_le_bytes(data.get(120..128)?.try_into().ok()?);
+    let b = f64::from_le_bytes(data.get(128..136)?.try_into().ok()?);
+    if !a.is_finite() || !b.is_finite() || a <= 0. || b <= 0. || u.dot(v).abs() > 1e-6 {
+        return None;
+    }
+    // 椭圆的参数角不同于极角，投影到两条轴后要分别除以半径。
+    let angle = |r: Vector3| (r.dot(v) / b).atan2(r.dot(u) / a);
+    let first = angle(start - center);
+    let sweep = if (end - start).norm() < a.max(b) * 1e-9 {
+        std::f64::consts::TAU
+    } else {
+        (angle(end - center) - first).rem_euclid(std::f64::consts::TAU)
+    };
+    let steps = (sweep.to_degrees() / 3.).ceil().max(2.) as usize;
+    points.push(start);
+    for i in 1..steps {
+        let (s, c) = (first + sweep * i as f64 / steps as f64).sin_cos();
+        points.push(center + u.scale(a * c) + v.scale(b * s));
+    }
+    points.push(end);
+    Some(())
+}
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  区分紧跟位置的基准面名称、带角度的尺寸文字和带独立坐标系的尺寸文字。
 //Params: [IN] data 从文字命令头开始的数据
 //Result: UTF-16 字符串的位置，截断或布局不符时返回 None。
@@ -76,24 +113,26 @@ fn text_offset(data: &[u8]) -> Option<usize> {
 //////////////////////////////////////////////////////////////////////////
 //Desc:  从显示列表字体命令读取字高，点数按每英寸 72 点换算。
 //Params: [IN] record 完整字体命令
-//Result: 字体名称及米制字高，无效时返回 None。
-fn font(record: &[u8]) -> Option<(String, f64)> {
+//Result: 字体名称、米制字高及是否直接指定物理字高，无效时返回 None。
+fn font(record: &[u8]) -> Option<(String, f64, bool)> {
     let (name, _) = read_utf16(record.get(40..)?)?;
     let mut height = f64::from_le_bytes(record[8..16].try_into().ok()?);
-    if height == -1. {
+    let physical = height != -1.;
+    if !physical {
         height = length(&record[16..])? as f64 * 0.0254 / 72.;
     }
-    (height.is_finite() && height > 0.).then_some((name, height))
+    (height.is_finite() && height > 0.).then_some((name, height, physical))
 }
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  还原一行文字的起点和两个有向边，保留保存视角下的翻转和倾斜。
 //Params: [IN] record 文字命令
-//        [IN] style 当前字体及米制字高
+//        [IN] style 当前字体、米制字高和物理字高标志
 //        [IN] view 保存视图的变换矩阵，文件不含视图时为空
 //        [IN] color 当前线色，未指定时采用默认标注色
+//        [IN] note 是否为按文档物理尺寸排版的注释
 //Result: 可绘制的文字及其文档坐标，位置、字宽或方向无效时返回 None。
-fn label(record: &[u8], style: &(String, f64), view: &[u8], color: u32) -> Option<PartLabel> {
+fn label(record: &[u8], style: &(String, f64, bool), view: &[u8], color: u32, note: bool) -> Option<PartLabel> {
     let offset = text_offset(record)?;
     let (text, used) = read_utf16(record.get(offset..)?)?;
     let widths = record.get(offset + used + 2..)?;
@@ -109,7 +148,7 @@ fn label(record: &[u8], style: &(String, f64), view: &[u8], color: u32) -> Optio
     let origin = point(&record[8..])?;
     let (x, y) = match offset {
         // 视图矩阵的前两列是屏幕右向和上向，不能直接采用基准面的边线方向。
-        48 => {
+        48 if view.len() != 67 => {
             let a = point(view)?;
             let b = point(&view[24..])?;
             let c = point(&view[48..])?;
@@ -127,20 +166,78 @@ fn label(record: &[u8], style: &(String, f64), view: &[u8], color: u32) -> Optio
     // 保存模型时缩小了视图，标注仍使用原来的纸面字号。只放大字宽和字高，
     // 起点已经是文档坐标。放大的视图不能反过来缩小模型中的标注。
     let mut scale = 1.;
-    if let Some(bytes) = view.get(130..138) {
+    if let Some(bytes) = view.last_chunk::<9>().map(|tail| &tail[..8]) {
         let zoom = f64::from_le_bytes(bytes.try_into().ok()?);
-        if zoom > 0. && zoom < 1. {
+        // 多行注释的行距由各行起点确定。按保存倍率放大字框会让相邻行重叠。
+        // 旧版文字的宽度表已按文档尺寸保存，不能再乘以纸面缩放。
+        let legacy = length(record)?.checked_sub(10 * count) == Some(74);
+        if !note && !legacy && zoom > 0. && zoom < 1. {
             scale = 1. / zoom;
         }
     }
     let right = (x.scale(cos) + y.scale(sin)).scale(width * scale);
-    let up = (y.scale(cos) - x.scale(sin)).scale(style.1 * scale);
+    // 尺寸直接指定的物理字高是大写字高。CreateThreeLabel 的字形占字框的
+    // 3/4，换算到完整字框后，保留文件逐字指定的宽度。点数本身表示字框高度。
+    let height = if offset != 48 && style.2 { style.1 * 4. / 3. } else { style.1 };
+    let up = (y.scale(cos) - x.scale(sin)).scale(height * scale);
     let frame: Vec<_> = [origin, right, up].into_iter()
         .flat_map(|v| [v.x, v.y, v.z]).map(|v| (v * 1000.) as f32).collect();
     frame.iter().all(|v| v.is_finite()).then(|| PartLabel {
         text, font: style.0.clone(), color, frame, baseline: (0.22 / scale) as f32,
         pivot: Vec::new(), table: false,
     })
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  定位尺寸引用中跟在对象编号之后的状态字。
+//Params: [IN] data 从尺寸引用命令头开始的数据
+//Result: 状态字偏移，编号数组越界时返回 None。
+fn reference_state(data: &[u8]) -> Option<usize> {
+    let ids = length(data.get(24..)?)?;
+    36usize.checked_add(ids.checked_mul(4)?).filter(|&at| at <= data.len())
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  按引用对象和可变长度字符串还原尺寸命令的实际长度。
+//Params: [IN] data 尺寸命令及剩余显示列表
+//        [IN] size 文件声明的内存长度
+//Result: 从命令头到下一条命令的字节数，未知布局或字段不完整时返回 None。
+fn dimension_size(data: &[u8], size: usize) -> Option<usize> {
+    let count = length(data.get(16..)?)?;
+    let empty = [255, 254, 255, 0];
+    let extra = match count {
+        1 if size == 40 && length(data.get(12..)?)? == 2 => 0,
+        2 if size == 48 && data.get(48..52)? == empty => 44,
+        2 if data.get(40..44)? == empty => 64,
+        // 无编号的新布局从 44 开始，第二个空串也落在 48，不能当作旧布局。
+        2 if data.get(48..52)? == empty && data.get(44..47)? != &empty[..3] => 64 + 4 * tag(data.get(90..)?)? as usize,
+        1 | 2 => {
+            let state = reference_state(data)?;
+            let strings = data.get(state + 8..)?;
+            let ids = state - 36;
+            strings.strip_prefix(&[255, 254, 255])?;
+            if count == 1 {
+                match length(&data[state + 4..])? {
+                    0 if size == 48 && strings.starts_with(&empty) => ids,
+                    0 => 16 + ids,
+                    1 => 20 + ids,
+                    _ => return None,
+                }
+            } else {
+                // 第一组的四个字符串可变长，不能按固定偏移读取第二组编号数。
+                let mut rest = strings;
+                for _ in 0..4 {
+                    let (_, used) = read_utf16(rest)?;
+                    rest = &rest[used..];
+                }
+                let second = length(rest.get(4..)?)?.checked_mul(4)?;
+                rest.get(8..)?.get(..second)?;
+                60 + ids + second
+            }
+        }
+        _ => return None,
+    };
+    size.checked_add(extra)
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -152,20 +249,27 @@ fn label(record: &[u8], style: &(String, f64), view: &[u8], color: u32) -> Optio
 fn record_size(data: &[u8], kind: usize) -> Option<usize> {
     let size = length(data)?;
     match (kind, size) {
-        (1, 56) => Some(40),
+        // 旧版头部的内存长度不同，流中坐标仍为双精度。
+        (1, 40 | 56) => Some(40),
         (2, 128) => Some(108),
-        (4, 80) => Some(57),
+        (3, 160) => Some(144),
+        (4, 64 | 80) => Some(57),
+        (6, 92 | 140) => Some(size - 4),
         (5 | 6, _) => size.checked_sub(32),
+        (9, 36) => Some(36),
         (9, 56 | 60) => Some(size - 18),
+        // 同一声明长度也用于新版短字体名，按 UTF-16 字符数区分。
+        (10, 102) if data.get(40..44)? == [255, 254, 255, 14] => Some(88),
         (10, _) => size.checked_sub(38),
+        (12, 54) => Some(48),
         (12, _) => size.checked_sub(28),
         (18, _) => {
             let offset = text_offset(data)?;
             let text = data.get(offset..)?.strip_prefix(&[255, 254, 255])?;
             let chars = usize::from(*text.first()?);
             let tail = match size.checked_sub(10 * chars)? {
-                114 => 10,
-                138 => 14,
+                74 | 114 => 10,
+                130 | 138 => 14,
                 146 => 22,
                 _ => return None,
             };
@@ -175,24 +279,25 @@ fn record_size(data: &[u8], kind: usize) -> Option<usize> {
             let base = if size == 146 { 108 } else { 114 };
             Some(base + 72 * usize::from(data[36]))
         }
+        (19, 370) if *data.get(36)? <= 1 => {
+            // 直径符号的圆和斜线属于符号内部，不占顶层命令数量。
+            let base = 86 + 72 * usize::from(data[36]);
+            let children = data.get(base..)?.strip_prefix(
+                b"\xff\xfe\xff\x03M\0O\0D\0\xff\xfe\xff\x04D\0I\0A\0M\0\x02\0\0\0"
+            )?;
+            if length(children)? != 128 || length(&children[4..])? != 101
+                || length(children.get(108..)?)? != 80 || length(&children[112..])? != 4
+            {
+                return None;
+            }
+            Some(base + 26 + 108 + 57)
+        }
         // 表格和标注的范围记录与绘制线段的曲线命令分开存储。
         (23, 134) => Some(94),
         (25 | 26, 28) => Some(12),
         (27, 24) => Some(8),
         (28, 104) => Some(84),
-        (29, _) => {
-            // 尺寸引用有单对象、双对象两种布局。后者还可能包含一组变长的对象编号。
-            let extra = match length(data.get(16..)?)? {
-                1 if data.get(44..47)? == [255, 254, 255] => 16,
-                2 if size == 48 && data.get(48..52)? == [255, 254, 255, 0] => 44,
-                2 if data.get(40..44)? == [255, 254, 255, 0] => 64,
-                2 if data.get(48..52)? == [255, 254, 255, 0] => {
-                    64 + 4 * tag(data.get(90..)?)? as usize
-                }
-                _ => return None,
-            };
-            size.checked_add(extra)
-        }
+        (29, _) => dimension_size(data, size),
         (30, 56) => Some(36),
         (31, _) => size.checked_sub(54),
         _ => None,
@@ -226,14 +331,25 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh) {
     let group = &prefix[start + 18..];
     let Some(count) = tag(group) else { return };
     let mut rest = &group[2..];
-    // 命令组之前依次是 13 个双精度变换值、两字节标志、四个双精度取景参数和一字节标志。
-    let view = start.checked_sub(104 + 2 + 32 + 1).map_or(&[][..], |at| &prefix[at..start]);
+    // 单位旋转可省去九个矩阵元素。完整矩阵的最后一个元素也可能为零，
+    // 完整视图可以直接从流首开始，也可以带矩阵标志。仅在两者均不成立时
+    // 才检查紧凑标志和单位比例。两种布局的取景参数在相同尾部。
+    let saved = &prefix[..start];
+    let full_view = saved.len() == 139 || saved.last_chunk::<140>().is_some_and(|v| v[0] == 1);
+    let view = if !full_view
+        && saved.last_chunk::<68>().is_some_and(|v| v[0] == 0 && v[25..33] == 1f64.to_le_bytes())
+    {
+        &saved[start - 67..]
+    } else {
+        saved.last_chunk::<139>().map_or(&[][..], |v| &v[..])
+    };
     let mut labels = Vec::new();
     let mut style = None;
     let mut chain = false;
     let mut curves = Vec::new();
     let mut color = u32::MAX;
     let mut hidden_dimension = false;
+    let mut note = false;
     let mut dimension_start = None;
     let mut label_start = 0;
     let mut table_start = None;
@@ -251,25 +367,34 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh) {
         match kind {
             // 组切换后不沿用上一张草图的线色。一条线型命令可供多段折线共用。
             9 => {
-                color = u32::MAX;
+                // 装配和零件的基准轴组未另发线型时，轴线和名称均使用黑色。
+                color = if record[8..16] == [255; 8] && length(&record[20..]) == Some(2)
+                    && matches!(length(&record[30..]), Some(33 | 34))
+                {
+                    0
+                } else {
+                    u32::MAX
+                };
                 style = None;
                 chain = false;
             }
             10 => style = font(record),
             18 if !hidden_dimension => {
-                if let Some(text) = style.as_ref().and_then(|f| label(record, f, view, color)) {
+                if let Some(text) = style.as_ref().and_then(|f| label(record, f, view, color, note)) {
                     labels.push(text);
                 }
             }
             12 => {
                 color = length(&record[8..]).map_or(u32::MAX, |n| n as u32);
-                chain = record.get(26..).and_then(read_utf16).is_some_and(|(name, _)| name == "CHAIN");
+                let offset = if length(record) == Some(54) { 24 } else { 26 };
+                chain = record.get(offset..).and_then(read_utf16).is_some_and(|(name, _)| name == "CHAIN");
             }
             // 单引用尺寸的状态 2 保留编辑用引线，但当前视图不显示。
             // 只限制该尺寸内部的命令，不能丢弃同组的基准面和后续草图。
             29 => {
+                note = length(&record[12..]) == Some(2);
                 hidden_dimension = length(&record[16..]) == Some(1)
-                    && record.get(36..).and_then(length) == Some(2);
+                    && reference_state(record).and_then(|at| length(&record[at..])) == Some(2);
                 dimension_start = Some(curves.len());
                 label_start = labels.len();
             }
@@ -305,8 +430,15 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh) {
                     }
                 }
                 hidden_dimension = false;
+                note = false;
             }
-            2 | 4 | 5 | 6 if !hidden_dimension => {
+            19 if !hidden_dimension && length(record) == Some(370) => {
+                // 子命令与引线共用颜色和尺寸结束记录中的法向量。
+                let children = &record[size - 108 - 57..];
+                curves.push((2, &children[8..108], color, None, 0));
+                curves.push((4, &children[116..], color, None, 0));
+            }
+            2..=6 if !hidden_dimension => {
                 // 同为多段线命令，只有带填充标志的三顶点图元表示实心箭头。
                 let filled = kind == 6 && length(&record[8..]) == Some(1)
                     && record.get(12..).and_then(length) == Some(3);
@@ -327,6 +459,10 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh) {
         points.clear();
         if kind == 2 {
             if arc(payload, line_style == 1, &mut points).is_none() {
+                continue;
+            }
+        } else if kind == 3 {
+            if ellipse(payload, &mut points).is_none() {
                 continue;
             }
         } else {

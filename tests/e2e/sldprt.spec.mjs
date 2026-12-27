@@ -334,15 +334,21 @@ for (const [name, lower, upper] of [
 //////////////////////////////////////////////////////////////////////////
 //Desc:  构造同配置的两个实例，一个嵌套在子装配中，另一个旋转平移并复用首件。
 //Params: [IN] storage 面网格位于显示列表、独立缓存或外部零件
-//Result: 包含两条绝对位姿记录的装配文件
-function assemblyFile(storage) {
+//        [IN] exploded 是否模拟另存前的展开显示记录与压缩装配树并存
+//Result: 含共享原型及绝对位姿的装配文件
+function assemblyFile(storage, exploded = false) {
   const text = value => Buffer.concat([words(0xfffeff + value.length * 0x1000000), Buffer.from(value, 'utf16le')]);
   const paths = ['sub-1@root/pin-1@sub', 'pin-2@root'];
   if (storage === 'inline') paths.push('pin-3@root');
+  if (exploded) paths[1] = 'pin-2@original';
   const entries = paths.map((name, i) => Buffer.concat([
     text(name), Buffer.from([i ? 1 : 0]),
     Buffer.from(new Float64Array(i ? [0, 1, 0, -1, 0, 0, 0, 0, 1, 2, 0, 0, 1] : [0, 0, 0.01, 1]).buffer),
-    Buffer.alloc(83), text('Default'), Buffer.alloc(12), text('pin'), text(storage === 'inline' && !i ? 'D:\\old\\pin.SLDPRT' : 'C:\\cad\\pin.SLDPRT'),
+    exploded && i ? Buffer.concat([Buffer.alloc(73), Buffer.from(new Float64Array([1]).buffer), Buffer.alloc(2)])
+      : Buffer.alloc(83),
+    text('Default'), Buffer.alloc(12), text('pin'), text(storage === 'inline' && !i ? 'D:\\old\\pin.SLDPRT' : 'C:\\cad\\pin.SLDPRT'),
+    // 有实体范围的隐藏实例和活动实例只在显示标志上不同。
+    exploded && i ? words(0, 0, 6, 0, 0, i === 2 ? 0 : 1, 0, 1, 0) : Buffer.alloc(0),
   ]));
   const data = inflateRawSync(displayPart(Buffer.alloc(0)).subarray(8 + 26 + 'Contents/DisplayLists'.length));
   const chunks = [];
@@ -362,7 +368,7 @@ function assemblyFile(storage) {
         </swModel>
         <swModel id="2" swName="root" swConfigurationName="Default" swFileRef="3">
           <swReference id="4" swName="sub" swReferenceNumber="1" swModelRef="5" swTransform="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"/>
-          <swReference id="7" swName="pin" swReferenceNumber="2" swModelRef="8" swTransform="0 1 0 0 -1 0 0 0 0 0 1 0 2 0 0 1"/>
+          <swReference id="7" swName="pin" swReferenceNumber="2" ${exploded ? 'swHidden="YES" swSuppressed="YES"' : ''} swModelRef="8" swTransform="0 1 0 0 -1 0 0 0 0 0 1 0 2 0 0 1"/>
           <swReference id="10" swName="pin" swReferenceNumber="3" swModelRef="8" swHidden="YES" swTransform="0 1 0 0 -1 0 0 0 0 0 1 0 2 0 0 1"/>
         </swModel>
       </swModelList>
@@ -537,6 +543,18 @@ for (const storage of ['inline', 'separate', 'external']) {
   });
 }
 
+test('SLDASM 另存的展开视图保留活动实体并排除隐藏实例', async ({page}) => {
+  await page.goto('/3d/website/index.html');
+  const summary = await page.evaluate(async bytes => {
+    const file = new File([new Uint8Array(bytes)], 'root.SLDASM');
+    await window.modelViewer.openFile(file, file.name);
+    return window.modelViewerTest.getModelSummary();
+  }, [...assemblyFile('inline', true)]);
+  expect(summary.meshInstanceCount).toBe(2);
+  expect(summary.triangleCount).toBe(6);
+  expect(summary.sceneBox.max[0]).toBeCloseTo(2000);
+});
+
 test('SLDASM 外部零件随主文件打开，缺失时明确拒绝空装配', async ({page}) => {
   await page.goto('/3d/website/index.html');
   await page.waitForFunction(() => Boolean(window.modelViewer && window.modelViewerTest));
@@ -567,6 +585,7 @@ function assemblyWithReference(state) {
   const start = 8 + 26 + 'Contents/DisplayLists'.length;
   const display = inflateRawSync(base.subarray(start, start + base.readUInt32LE(8 + 14)));
   const suppressed = state === '压缩组件';
+  const partTable = state === '内联无实体零件' || state === '内联零件网格丢失';
   const inline = state === '内联空虚拟件' || state === '内联虚拟件网格丢失';
   const virtual = inline || state === '空虚拟件' || state === '虚拟件缓存丢失';
   const name = virtual ? 'unused^sub' : 'attached';
@@ -577,6 +596,10 @@ function assemblyWithReference(state) {
     text('Default'), Buffer.alloc(12), text(name), text('C:\\cad\\' + name + '.SLDPRT'),
     words(0, 0, 6), Buffer.from(new Float64Array([1000]).buffer),
     words(1, Number(suppressed), 1, suppressed ? 0xffffffff : 0, suppressed ? 1 : 33, 0, 0, 32, 0xffffffff, Number(virtual)),
+    // 草图零件没有实体，仍有外部路径和配置名。声明了实体但网格缺失时应继续告警。
+    ...(partTable ? [text(''), text(''), text(name), text('Default'), words(0, 0, 0, 1, 0, 0, 0, 0, 1, 4, 0),
+      Buffer.from([0, 0, 255, 255, 1, 0, 20, 0]), Buffer.from('uoTempPartTessData_c'),
+      Buffer.from([Number(state === '内联零件网格丢失'), 0]), words(1, 0xffffffff, 0)] : []),
     ...(inline ? [text(''), text(''), text(name), words(0, 0, 0),
       Buffer.from([45, 128, Number(state === '内联虚拟件网格丢失'), 0]), words(1, 0xffffffff, 0)] : []),
   ]);
@@ -596,7 +619,7 @@ function assemblyWithReference(state) {
   ]);
 }
 
-for (const state of ['压缩组件', '空虚拟件', '虚拟件缓存丢失', '内联空虚拟件', '内联虚拟件网格丢失', '缺失外部件']) {
+for (const state of ['压缩组件', '空虚拟件', '虚拟件缓存丢失', '内联空虚拟件', '内联虚拟件网格丢失', '内联无实体零件', '内联零件网格丢失', '缺失外部件']) {
   test('SLDASM 缺网格告警区分组件状态 ' + state, async ({page}) => {
     await page.goto('/3d/website/index.html');
     await page.waitForFunction(() => Boolean(window.modelViewer && window.modelViewerTest));
@@ -606,7 +629,7 @@ for (const state of ['压缩组件', '空虚拟件', '虚拟件缓存丢失', '�
       const warning = document.getElementById('part_warning');
       return {meshInstanceCount, triangleCount, message: warning.textContent, hidden: warning.hidden};
     }, [...assemblyWithReference(state)]);
-    const missing = state === '缺失外部件' || state === '虚拟件缓存丢失' || state === '内联虚拟件网格丢失';
+    const missing = state === '缺失外部件' || state === '虚拟件缓存丢失' || state.endsWith('网格丢失');
     expect(result).toEqual({
       meshInstanceCount: 2, triangleCount: 6, hidden: !missing,
       message: missing ? '有 1 个组件缺少可用网格，请核对装配引用。' : '',
