@@ -73,6 +73,7 @@ import {
 import * as fflate from 'three/examples/jsm/libs/fflate.module.js';
 import { NURBSCurve } from 'three/examples/jsm/curves/NURBSCurve.js';
 import * as NURBSUtils from 'three/examples/jsm/curves/NURBSUtils.js';
+import { BinaryView, ReadBytes, TextLines } from '../io/rangeinput.js';
 import { ParseFbx6Ascii, ParseFbx6Binary } from './fbx6upgrade.js';
 
 let fbxTree;
@@ -171,20 +172,38 @@ class FBXLoader extends Loader {
 
 		if ( isFbxFormatBinary( FBXBuffer ) ) {
 
-			const version = new DataView( FBXBuffer ).getUint32( 23, true );
+			const version = BinaryView( FBXBuffer ).getUint32( 23, true );
 			fbxTree = version < 7000 ? ParseFbx6Binary( FBXBuffer ) : new BinaryParser().parse( FBXBuffer );
 
 		} else {
 
-			const FBXText = convertArrayBufferToString( FBXBuffer );
+			// 受控文本只探测版本，再由对应解析器从头逐行或逐标记读取。
+			let FBXText = '', known = false;
+			if ( FBXBuffer.readAt ) {
 
-			if ( ! isFbxFormatASCII( FBXText ) ) {
+				for ( const line of TextLines( FBXBuffer ) ) {
+
+					known ||= isFbxFormatASCII( line );
+					if ( /FBXVersion: (\d+)/.test( line ) ) FBXText = line;
+					if ( known && FBXText ) break;
+
+				}
+
+			} else {
+
+				FBXText = convertArrayBufferToString( FBXBuffer );
+				known = isFbxFormatASCII( FBXText );
+
+			}
+
+			if ( ! known ) {
 
 				throw new Error( 'THREE.FBXLoader: Unknown format.' );
 
 			}
 
-			fbxTree = getFbxVersion( FBXText ) < 7000 ? ParseFbx6Ascii( FBXText ) : new TextParser().parse( FBXText );
+			const source = FBXBuffer.readAt ? FBXBuffer : FBXText;
+			fbxTree = getFbxVersion( FBXText ) < 7000 ? ParseFbx6Ascii( source ) : new TextParser().parse( source );
 
 		}
 
@@ -3508,7 +3527,7 @@ class TextParser {
 
 	//////////////////////////////////////////////////////////////////////////
 	//Desc:  按缩进解析 ASCII FBX，连续的贴图分片由同一属性消费。
-	//Params: [IN] text 完整文件文本
+	//Params: [IN] text 本地文本或受控文件读取句柄
 	//Result: 解析生成的 FBX 节点树
 	parse( text ) {
 
@@ -3519,11 +3538,9 @@ class TextParser {
 		this.currentProp = [];
 		this.currentPropName = '';
 
-		const split = text.split( /[\r\n]+/ );
+		const lines = text.readAt ? TextLines( text ) : text.split( /[\r\n]+/ ).values();
 
-		for ( let i = 0; i < split.length; i ++ ) {
-
-			const line = split[ i ];
+		for ( const line of lines ) {
 
 			const matchComment = line.match( /^[\s\t]*;/ );
 			const matchEmpty = line.match( /^[\s\t]*$/ );
@@ -3548,7 +3565,7 @@ class TextParser {
 					let part;
 					do {
 
-						part = split[ ++ i ]?.trim().match( /^"([^"]*)",?$/ );
+						part = lines.next().value?.trim().match( /^"([^"]*)",?$/ );
 						if ( ! part ) throw new Error( 'FBX 内嵌贴图分片无效' );
 						parts.push( part[ 1 ] );
 
@@ -4159,7 +4176,8 @@ class BinaryReader {
 
 	constructor( buffer, littleEndian ) {
 
-		this.dv = new DataView( buffer );
+		this.source = buffer;
+		this.dv = BinaryView( buffer );
 		this.offset = 0;
 		this.littleEndian = ( littleEndian !== undefined ) ? littleEndian : true;
 		this._textDecoder = new TextDecoder();
@@ -4174,7 +4192,7 @@ class BinaryReader {
 
 	size() {
 
-		return this.dv.buffer.byteLength;
+		return this.source.byteLength;
 
 	}
 
@@ -4373,7 +4391,7 @@ class BinaryReader {
 
 	getArrayBuffer( size ) {
 
-		const value = this.dv.buffer.slice( this.offset, this.offset + size );
+		const value = this.source.readAt ? ReadBytes( this.source, this.offset, size ).buffer : this.source.slice( this.offset, this.offset + size );
 		this.offset += size;
 		return value;
 
@@ -4382,12 +4400,12 @@ class BinaryReader {
 	getString( size ) {
 
 		const start = this.offset;
-		let a = new Uint8Array( this.dv.buffer, start, size );
+		let a = ReadBytes( this.source, start, size );
 
 		this.skip( size );
 
 		const nullByte = a.indexOf( 0 );
-		if ( nullByte >= 0 ) a = new Uint8Array( this.dv.buffer, start, nullByte );
+		if ( nullByte >= 0 ) a = a.subarray( 0, nullByte );
 
 		return this._textDecoder.decode( a );
 
@@ -4658,7 +4676,7 @@ function convertArrayBufferToString( buffer, from, to ) {
 	if ( from === undefined ) from = 0;
 	if ( to === undefined ) to = buffer.byteLength;
 
-	return new TextDecoder().decode( new Uint8Array( buffer, from, to ) );
+	return new TextDecoder().decode( ReadBytes( buffer, from, to ) );
 
 }
 

@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Pattern seeds, runs, and omissions.
+
+use std::collections::BTreeMap;
+
+use crate::feature::maps::BodyOperand;
+use crate::feature::operation::{PatternLaw, Seed};
+use cadmpeg_ir::design::construction::{kinds, Construction, PlaneValue};
+use cadmpeg_ir::design::dimension::Dimension;
+use cadmpeg_ir::design::names::InstanceIndex;
+use cadmpeg_ir::design::ops::{
+    body as new,
+    shared::{LinearLayout, LinearRun, MirrorLayout, PatternLayout, PatternRun, RunSides, Spacing},
+};
+use cadmpeg_ir::math::Vector3;
+use cadmpeg_ir::scalar::Length;
+use cadmpeg_ir::units::UnitVector3;
+use cadmpeg_ir::units::{FinitePoint3, NonzeroVector3};
+
+use super::super::{selections, swept, Projected};
+
+fn plane(origin: FinitePoint3, normal: NonzeroVector3) -> Projected<Construction<kinds::Plane>> {
+    let normal = swept::direction(normal)?
+        .resolved
+        .ok_or("the mirror normal is absent")?;
+    let n = normal.as_raw();
+    let basis = if n.x.abs() <= n.y.abs() && n.x.abs() <= n.z.abs() {
+        Vector3::new(1.0, 0.0, 0.0)
+    } else if n.y.abs() <= n.z.abs() {
+        Vector3::new(0.0, 1.0, 0.0)
+    } else {
+        Vector3::new(0.0, 0.0, 1.0)
+    };
+    Ok(Construction {
+        resolved: Some(PlaneValue {
+            origin,
+            normal,
+            x_axis: UnitVector3::normalized(n.cross(basis))
+                .ok_or("the mirror frame is degenerate")?,
+        }),
+        inputs: Vec::new(),
+        after: Vec::new(),
+        solution: None,
+        mode: None,
+        resolved_in: BTreeMap::default(),
+    })
+}
+
+fn run(
+    spacing: cadmpeg_ir::scalar::PositiveLength,
+    count: u32,
+    symmetric: bool,
+) -> Projected<PatternRun<Length>> {
+    if symmetric {
+        return Err("the alternating symmetric pattern indices have no equivalent v11 run");
+    }
+    Ok(PatternRun {
+        spacing: Spacing::Pitch {
+            count: Some(Dimension::Literal(count)),
+            pitch: Some(Dimension::Literal(
+                Length::new(spacing.get()).ok_or("the pattern pitch is invalid")?,
+            )),
+        },
+        sides: Some(RunSides::One),
+        seed: None,
+        increments: Vec::new(),
+    })
+}
+
+pub(in crate::design_v11::operations) fn from_record(
+    seeds: &[Seed],
+    law: &PatternLaw,
+) -> Projected<new::Pattern> {
+    let seeds = if seeds.iter().all(|seed| matches!(seed, Seed::Feature(_))) {
+        new::PatternSeeds::Features {
+            features: selections::selection(
+                seeds
+                    .iter()
+                    .map(|seed| match seed {
+                        Seed::Feature(id) => Ok(selections::picked(
+                            cadmpeg_ir::design::selection::PickTarget::FeatureResult(id.clone()),
+                        )),
+                        Seed::Bodies(_) => Err("the pattern mixes seed kinds"),
+                    })
+                    .collect::<Projected<_>>()?,
+            )?,
+            method: None,
+        }
+    } else if let [Seed::Bodies(bodies)] = seeds {
+        new::PatternSeeds::Bodies {
+            bodies: selections::set(selections::state_body(Some(bodies))?)?,
+            join: None,
+        }
+    } else {
+        return Err("the pattern mixes seed kinds or has untyped seeds");
+    };
+    let mut overrides = Vec::new();
+    let layout = match law {
+        PatternLaw::Linear {
+            direction,
+            spacing,
+            count,
+            second,
+            omitted,
+            symmetric,
+        } => {
+            for index in omitted {
+                overrides.push(new::InstanceOverride {
+                    index: InstanceIndex(
+                        index
+                            .iter()
+                            .map(|value| {
+                                i32::try_from(*value)
+                                    .map_err(|_| "the pattern index is outside the v11 range")
+                            })
+                            .collect::<Projected<_>>()?,
+                    ),
+                    change: new::InstanceChange::Skipped,
+                });
+            }
+            PatternLayout::Linear(LinearLayout {
+                first: LinearRun {
+                    direction: swept::direction(
+                        direction.ok_or("the pattern direction is absent")?,
+                    )?,
+                    run: run(*spacing, *count, *symmetric)?,
+                },
+                second: second
+                    .as_ref()
+                    .map(|value| -> Projected<_> {
+                        Ok(LinearRun {
+                            direction: swept::direction(value.direction)?,
+                            run: run(value.spacing, value.count, value.symmetric)?,
+                        })
+                    })
+                    .transpose()?,
+                seed_only: second.as_ref().map(|_| Dimension::Literal(false)),
+            })
+        }
+        PatternLaw::Mirror { origin, normal } => PatternLayout::Mirror(MirrorLayout {
+            plane: plane(*origin, *normal)?,
+            stitch_tolerance: None,
+        }),
+    };
+    Ok(new::Pattern {
+        seeds,
+        layout,
+        instances: new::PatternInstances::Implicit(overrides),
+        native_options: BTreeMap::default(),
+        source_settings: BTreeMap::default(),
+    })
+}
+
+/// Bodies mirrored across a plane. The record does not say whether the source
+/// stays, so the pattern states no join. `named` is the plane's own record,
+/// where it has one.
+pub(in crate::design_v11::operations) fn mirrored_bodies(
+    source: &BodyOperand,
+    origin: FinitePoint3,
+    normal: UnitVector3,
+    named: Option<&str>,
+) -> Projected<new::Pattern> {
+    let mut plane = plane(origin, NonzeroVector3::from(normal))?;
+    if let Some(named) = named {
+        plane
+            .inputs
+            .push(swept::reference(selections::selection(vec![
+                selections::named(named, None)?,
+            ])?));
+    }
+    Ok(new::Pattern {
+        seeds: new::PatternSeeds::Bodies {
+            bodies: selections::set(selections::state_body(Some(source))?)?,
+            join: None,
+        },
+        layout: PatternLayout::Mirror(MirrorLayout {
+            plane,
+            stitch_tolerance: None,
+        }),
+        instances: new::PatternInstances::Implicit(Vec::new()),
+        native_options: BTreeMap::default(),
+        source_settings: BTreeMap::default(),
+    })
+}

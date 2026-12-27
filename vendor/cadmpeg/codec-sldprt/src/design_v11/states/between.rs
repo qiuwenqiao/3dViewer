@@ -1,0 +1,1667 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The stored states between features of a `SolidWorks` partition (§5.4).
+//!
+//! Feature records name persistent PMARK IDs. The linked main line supplies
+//! their regeneration order and the deltas to replay from the partition.
+
+mod hole_start;
+mod join;
+mod name_order;
+mod resolved;
+
+#[cfg(test)]
+mod tests;
+
+use std::borrow::Cow;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+
+use cadmpeg_core::decode::{DecodeArena, DecodeCheckpoint, DecodeContext, DecodeTrace};
+use cadmpeg_core::CodecError;
+use cadmpeg_ir::annotations::{AnnotationBuilder, Annotations, FieldName};
+use cadmpeg_ir::design::configuration::DesignConfiguration;
+use cadmpeg_ir::design::evaluation::{
+    ChainBack, Evaluation, EvaluationStatus, HeldState, StateBase,
+};
+use cadmpeg_ir::design::feature::{Feature, FeatureOperation};
+use cadmpeg_ir::design::ids::EvaluationId;
+use cadmpeg_ir::design::ids::{ConfigurationId, FeatureId};
+use cadmpeg_ir::design::names::{NameEntry, NativeName, NativeNameValue, TopoName};
+use cadmpeg_ir::design::ops::sketch::{Planar, Sketch, SketchEntity};
+use cadmpeg_ir::design::refs::{EntityRef, Evaluated, Member, Position};
+use cadmpeg_ir::document::{CadIr, Topology};
+use cadmpeg_ir::ids::{BodyId, FaceId, Identity, ProductDefinitionId};
+use cadmpeg_ir::report::loss::LossNote;
+use cadmpeg_parasolid::deltas::replay::{
+    Delta, MainLine, Replay, ReplayError, TransmitError, Written,
+};
+use cadmpeg_parasolid::records::deltas::{EventContent, Metadata};
+use cadmpeg_parasolid::records::PrimaryRecords;
+use cadmpeg_parasolid::xt::emitted::replay_solves::{ReplaySolves, StateBaseline};
+
+use super::{
+    admit_state, resolved_stateless, stateless, take_state, topology_ids, topology_len, Reach,
+    Scope,
+};
+use crate::brep::attrib::NativeIdentity;
+use crate::container::{contains_ascii_case_insensitive, ContainerScan, Section};
+use crate::design_v11::names::{Names, Persistent};
+use crate::loss::SldprtLossCode;
+use crate::records::{FeatureHistory, FeatureInputLane};
+use crate::resolved_features::hops::face_list_prefix;
+use crate::rollback::{StoredMarks, StoredSite};
+
+use self::hole_start::CurrentFaces;
+use self::join::{FeatureIndex, Joined, Prefix};
+
+pub(in crate::design_v11) struct Sources<'a> {
+    pub(in crate::design_v11) scan: &'a ContainerScan<'a>,
+    pub(in crate::design_v11) histories: &'a [FeatureHistory],
+    pub(in crate::design_v11) lanes: &'a [FeatureInputLane],
+    pub(in crate::design_v11) marks: &'a StoredMarks<'a>,
+    pub(in crate::design_v11) solves: &'a ReplaySolves,
+}
+
+pub(in crate::design_v11) struct Latest<'a> {
+    pub(in crate::design_v11) joins: Joins<'a>,
+    pub(in crate::design_v11) at: &'a Position,
+    pub(in crate::design_v11) names: &'a BTreeMap<EntityRef, NameEntry>,
+    pub(in crate::design_v11) evaluations: &'a mut [Evaluation],
+}
+
+#[derive(Default)]
+pub(in crate::design_v11) struct Between {
+    pub(in crate::design_v11) evaluations: Vec<Evaluation>,
+    pub(in crate::design_v11) records: usize,
+    pub(in crate::design_v11) annotations: Annotations,
+    /// The operations whose picks resolve in the state before them.
+    pub(in crate::design_v11) resolved: Vec<Resolved>,
+    /// Generated-identity blend edge picks whose geometry is unavailable in
+    /// the resolved input state, by feature.
+    pub(in crate::design_v11) blend_unavailable: Vec<BlendUnavailable>,
+    /// Hole starts whose input state carries the start list on at least one
+    /// face. The later pass names a start only from the faces the current
+    /// body still holds on the placement sketch's plane.
+    pub(in crate::design_v11) hole_start_carriers: Vec<HoleStartCarriers>,
+}
+
+pub(in crate::design_v11) struct HoleStartCarriers {
+    feature: FeatureId,
+    faces: Vec<FaceId>,
+    at: Evaluated,
+}
+
+pub(in crate::design_v11) struct Resolved {
+    pub(in crate::design_v11) feature: FeatureId,
+    pub(in crate::design_v11) operation: FeatureOperation,
+    /// The state the picks resolve in.
+    at: Evaluated,
+    derived: Vec<FieldName>,
+}
+
+pub(in crate::design_v11) struct BlendUnavailable {
+    pub(in crate::design_v11) feature: FeatureId,
+    at: Evaluated,
+    pub(in crate::design_v11) reasons: Vec<&'static str>,
+}
+
+/// Operations, blend edges, and hole starts read from one stored state.
+type ResolvedFromState = (Vec<Resolved>, Vec<BlendUnavailable>, Vec<HoleStartCarriers>);
+
+impl Between {
+    /// Keep the resolved picks that read a state of the configuration `active`
+    /// alone, and mark what the decoder derived of them. `others` are the
+    /// states of the part beside those between features.
+    fn settle(&mut self, active: Option<&ConfigurationId>, others: &[Evaluation]) {
+        let elsewhere = others
+            .iter()
+            .chain(&self.evaluations)
+            .filter(|evaluation| evaluation.configuration.as_ref() != active)
+            .filter(|evaluation| evaluation.content.is_some())
+            .map(|evaluation| &evaluation.of)
+            .collect::<HashSet<_>>();
+        self.resolved
+            .retain(|resolved| !elsewhere.contains(&resolved.at));
+        self.blend_unavailable
+            .retain(|entry| !elsewhere.contains(&entry.at));
+        self.hole_start_carriers
+            .retain(|entry| !elsewhere.contains(&entry.at));
+        let mut annotations = AnnotationBuilder::resume(std::mem::take(&mut self.annotations));
+        for resolved in &self.resolved {
+            for field in &resolved.derived {
+                annotations.derived_field(&resolved.feature, field.clone());
+            }
+        }
+        self.annotations = annotations.build();
+    }
+}
+
+/// The current geometry's faces, the stored lists they carry, and the timeline
+/// position of the feature that made each of them.
+pub(in crate::design_v11) fn current_faces<'a>(
+    identities: &'a [NativeIdentity<FaceId>],
+    makers: &'a HashMap<&'a FaceId, usize>,
+    geometry: &'a Topology,
+) -> CurrentFaces<'a> {
+    CurrentFaces {
+        identities,
+        makers,
+        faces: &geometry.faces,
+        surfaces: &geometry.surfaces,
+        shells: &geometry.shells,
+        regions: &geometry.regions,
+    }
+}
+
+/// Name a hole start from the input-state faces the current body still holds
+/// on the placement sketch's plane, or from the faces of one body of the
+/// current geometry when that state supplies none of them.
+pub(in crate::design_v11) fn apply_plane_starts(
+    features: &mut [Feature],
+    starts: &[HoleStartCarriers],
+    current: &CurrentFaces<'_>,
+    sketches: &[Sketch],
+    entities: &[SketchEntity<Planar>],
+) -> Vec<LossNote> {
+    let carriers = starts
+        .iter()
+        .map(|start| hole_start::StateCarriers {
+            feature: &start.feature,
+            faces: &start.faces,
+        })
+        .collect::<Vec<_>>();
+    hole_start::apply_plane_starts(features, &carriers, current, sketches, entities)
+}
+
+/// Emit a named loss when any fillet or chamfer edge selected by generated
+/// identity still carries no source curve or midpoint geometry.
+pub(in crate::design_v11) fn blend_edge_geometry_losses(
+    features: &[Feature],
+    unavailable: &[BlendUnavailable],
+) -> Option<LossNote> {
+    use cadmpeg_ir::design::ops::dressup::FilletSet;
+    use cadmpeg_ir::design::selection::{MemberOrder, PickTarget, Picks};
+
+    fn missing_edges<O: MemberOrder>(picks: &Picks<O>) -> usize {
+        let Picks::Named(members) = picks else {
+            return 0;
+        };
+        members
+            .as_slice()
+            .iter()
+            .filter(|pick| {
+                matches!(pick.target, PickTarget::Entity(_))
+                    && !pick
+                        .witness
+                        .as_ref()
+                        .is_some_and(resolved::has_source_geometry)
+            })
+            .count()
+    }
+
+    let by_feature = unavailable
+        .iter()
+        .map(|entry| (&entry.feature, entry.reasons.as_slice()))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut total_edges = 0usize;
+    let mut entries = Vec::new();
+    for feature in features {
+        let missing: usize = match &feature.definition.operation {
+            FeatureOperation::Fillet(fillet) => fillet
+                .sets
+                .iter()
+                .filter_map(|set| match set {
+                    FilletSet::Edges { edges, .. } => Some(missing_edges(&edges.picks)),
+                    _ => None,
+                })
+                .sum(),
+            FeatureOperation::Chamfer(chamfer) => chamfer
+                .sets
+                .iter()
+                .map(|set| missing_edges(&set.edges.picks))
+                .sum(),
+            _ => 0,
+        };
+        if missing == 0 {
+            continue;
+        }
+        total_edges += missing;
+        let mut reasons = Vec::new();
+        for &reason in by_feature.get(&feature.id).copied().unwrap_or(&[]) {
+            if !reasons.contains(&reason) {
+                reasons.push(reason);
+            }
+        }
+        if reasons.is_empty() {
+            reasons.push("the input state before the feature is not stated");
+        }
+        let edge_word = if missing == 1 { "edge" } else { "edges" };
+        entries.push(format!(
+            "{} ({missing} {edge_word}: {})",
+            feature.id.as_str(),
+            reasons.join(", ")
+        ));
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    let shown = entries
+        .iter()
+        .take(crate::loss::NAMED_INSTANCES_PER_NOTE)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("; ");
+    let more = match entries
+        .len()
+        .checked_sub(crate::loss::NAMED_INSTANCES_PER_NOTE)
+    {
+        Some(rest) if rest > 0 => format!("; and {rest} more"),
+        _ => String::new(),
+    };
+    let edge_word = if total_edges == 1 { "edge" } else { "edges" };
+    let feature_word = if entries.len() == 1 {
+        "feature"
+    } else {
+        "features"
+    };
+    Some(SldprtLossCode::DesignBlendEdgeGeometryUnavailable.note(format!(
+        "{total_edges} blend {edge_word} selected by generated identity have no available source geometry across {} {feature_word}: {shown}{more}.",
+        entries.len()
+    )))
+}
+
+struct Active<'a> {
+    section: Section<'a>,
+    stored: &'a StoredSite<'a>,
+}
+
+pub(in crate::design_v11) struct Joins<'a> {
+    active: Option<Active<'a>>,
+    sites: BTreeMap<String, Joined>,
+}
+
+impl Joins<'_> {
+    pub(in crate::design_v11) fn earlier(&self, feature: &FeatureId) -> bool {
+        self.active
+            .as_ref()
+            .and_then(|active| self.sites.get(&active.section.site_key()))
+            .is_some_and(|joined| joined.states.values().any(|id| id == feature))
+    }
+
+    pub(in crate::design_v11) fn orders(&self) -> impl Iterator<Item = &[FeatureId]> {
+        let active = self.active.as_ref().map(|site| site.section.site_key());
+        let first = active.as_ref().and_then(|key| self.sites.get(key));
+        first
+            .into_iter()
+            .chain(
+                self.sites
+                    .iter()
+                    .filter(move |(key, _)| Some(*key) != active.as_ref())
+                    .map(|(_, join)| join),
+            )
+            .map(|join| join.order.as_slice())
+    }
+}
+
+pub(in crate::design_v11) fn joins<'a>(
+    sources: &Sources<'a>,
+    features: &[cadmpeg_ir::design::feature::Feature],
+) -> Joins<'a> {
+    let features = FeatureIndex::new(features, sources.histories);
+    let section =
+        crate::container::select_active_parasolid_site(sources.scan).map(|site| site.section);
+    let active = section.and_then(|section| {
+        let stored = sources.marks.get(&section.site_key())?;
+        Some(Active { section, stored })
+    });
+    let sites = sources
+        .marks
+        .iter()
+        .filter_map(|(key, stored)| Some((key.clone(), joined(&features, stored, sources.lanes)?)))
+        .collect();
+    Joins { active, sites }
+}
+
+fn joined(
+    features: &FeatureIndex<'_>,
+    stored: &StoredSite<'_>,
+    lanes: &[FeatureInputLane],
+) -> Option<Joined> {
+    let chain = stored.chain.as_ref()?;
+    let marks = stored.marks.as_ref().ok()?;
+    let lane = lanes
+        .iter()
+        .find(|lane| Some(&lane.id) == marks.lane.as_ref())?;
+    Some(features.join(chain, &marks.records, lane))
+}
+
+pub(in crate::design_v11) fn states(
+    ctx: &DecodeContext<'_>,
+    ir: &CadIr,
+    scope: &Scope<'_>,
+    latest: Latest<'_>,
+    names: &Names<'_>,
+    sources: &Sources<'_>,
+    losses: &mut Vec<LossNote>,
+) -> Result<Between, CodecError> {
+    let reader = Reader {
+        ctx,
+        workers: cadmpeg_core::parallelism().min(MAX_STATE_WORKERS),
+        names,
+        definition: scope.definition,
+        features: scope.features,
+        solves: sources.solves,
+    };
+    let mut between = Between::default();
+    let mut output = Output {
+        between: &mut between,
+        losses,
+    };
+    let index = |configuration| -> Result<FeatureIndex<'_>, CodecError> {
+        let flags = scope
+            .features
+            .iter()
+            .map(|feature| resolved_stateless(scope.resolver, feature, configuration))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(FeatureIndex::new(scope.features, sources.histories).with_stateless(flags))
+    };
+    let active_index = index(scope.active)?;
+    let active = latest.joins.active.and_then(|active| {
+        let joined = joined(&active_index, active.stored, sources.lanes)?;
+        Some((active, joined))
+    });
+    if let Some((Active { section, stored }, joined)) = active {
+        let has_current = !scope.current.is_empty();
+        let end = End {
+            configuration: scope.active,
+            base: if has_current {
+                StateBase::Current(latest.at.clone())
+            } else {
+                StateBase::Empty
+            },
+            status: EvaluationStatus::Current,
+            held: if has_current {
+                Held::Current {
+                    geometry: &ir.geometry,
+                    names: latest.names,
+                    bodies: scope.current,
+                }
+            } else {
+                Held::Empty
+            },
+        };
+        let site = Site {
+            section,
+            qualifier: qualified(section, scope.current),
+        };
+        let unread = reader.site(&site, stored, &end, joined, &mut output)?;
+        output.losses.extend(unread.note(end.configuration));
+    }
+
+    let timeline = name_order::Timeline::new(scope.features);
+    for evaluation in latest.evaluations.iter_mut() {
+        let (Some(configuration), Some(content)) = (&evaluation.configuration, &evaluation.content)
+        else {
+            continue;
+        };
+        let Some(configuration) = scope
+            .configurations
+            .iter()
+            .find(|record| &record.id == configuration)
+        else {
+            continue;
+        };
+        let (section, has_unjoined_history) =
+            configuration_site(sources, configuration, &content.delta.records);
+        let Some(section) = section else {
+            if has_unjoined_history {
+                output.losses.push(configuration_unread(
+                    configuration,
+                    "its partition site could not be uniquely identified",
+                ));
+            }
+            continue;
+        };
+        let key = section.site_key();
+        let Some(stored) = sources.marks.get(&key) else {
+            continue;
+        };
+        let configuration_index = index(Some(&configuration.id))?;
+        let Some(mut joined) = joined(&configuration_index, stored, sources.lanes) else {
+            if has_earlier_marks(stored) {
+                output.losses.push(configuration_unread(
+                    configuration,
+                    "its saved marks cannot be joined to feature records",
+                ));
+            }
+            continue;
+        };
+        if let Ok(marks) = &stored.marks {
+            if marks.inferred && (!joined.states.is_empty() || joined.tip.is_some()) {
+                output
+                    .losses
+                    .push(crate::rollback::mark_class_inferred(&marks.configuration));
+            }
+        }
+        if let Some(feature) = joined.tip.take() {
+            evaluation.of = Evaluated::State(Position::After(Member::Feature(feature)));
+        } else if let Evaluated::State(Position::After(Member::Feature(feature))) = &evaluation.of {
+            // The configuration's inferred tip and an earlier explicit mark
+            // cannot occupy the same evaluation key.
+            joined.states.retain(|_, earlier| {
+                if earlier == feature {
+                    joined.unread.feature(
+                        "their mark conflicts with the unjoined configuration tip",
+                        earlier,
+                    );
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        let end = End {
+            configuration: Some(&configuration.id),
+            base: StateBase::Evaluation(evaluation.id.clone()),
+            status: evaluation.status,
+            held: Held::Evaluation {
+                records: &content.delta.records,
+                names: &content.delta.names,
+            },
+        };
+        let site = Site {
+            section,
+            qualifier: Some(section.site_key()),
+        };
+        let start = output.between.evaluations.len();
+        let unread = reader.site(&site, stored, &end, joined, &mut output)?;
+        output.losses.extend(unread.note(end.configuration));
+        output
+            .losses
+            .extend(timeline.project(evaluation, &mut output.between.evaluations[start..]));
+    }
+    between.settle(scope.active, latest.evaluations);
+    between.records += between
+        .evaluations
+        .iter()
+        .filter_map(|evaluation| evaluation.content.as_ref())
+        .map(|content| content.delta.names.len())
+        .sum::<usize>();
+    Ok(between)
+}
+
+fn configuration_site<'a>(
+    sources: &Sources<'a>,
+    configuration: &DesignConfiguration,
+    records: &Topology,
+) -> (Option<Section<'a>>, bool) {
+    let index = sources
+        .histories
+        .iter()
+        .flat_map(|history| &history.configurations)
+        .find(|record| {
+            Some(record.id.as_str()) == configuration.native_ref.as_ref().map(Identity::as_str)
+        })
+        .and_then(crate::records::Configuration::partition_index)
+        .and_then(|index| usize::try_from(index).ok());
+    let partitions = || {
+        sources.scan.sections().filter_map(|section| {
+            let name = section
+                .name()
+                .filter(|name| crate::container::is_partition_section(name))?;
+            Some((
+                section,
+                index.is_some() && crate::container::configuration_index(name) == index,
+            ))
+        })
+    };
+    let mut matches = partitions().filter(|(section, indexed)| {
+        if records.bodies.is_empty() {
+            *indexed
+        } else {
+            let tail = format!("@{}", section.site_key());
+            records
+                .bodies
+                .iter()
+                .all(|body| body.id.as_str().ends_with(&tail))
+        }
+    });
+    let site = matches
+        .next()
+        .filter(|_| matches.next().is_none())
+        .map(|(section, _)| section);
+    let has_unjoined_history = site.is_none()
+        && partitions().any(|(section, indexed)| {
+            let key = section.site_key();
+            let tail = format!("@{key}");
+            ((records.bodies.is_empty() && indexed)
+                || records
+                    .bodies
+                    .iter()
+                    .any(|body| body.id.as_str().ends_with(&tail)))
+                && sources.marks.get(&key).is_some_and(has_earlier_marks)
+        });
+    (site, has_unjoined_history)
+}
+
+fn has_earlier_marks(stored: &StoredSite<'_>) -> bool {
+    stored.chain.as_ref().map_or_else(
+        || {
+            stored
+                .frame
+                .events()
+                .iter()
+                .any(|event| matches!(event.content(), EventContent::Metadata(Metadata::Pmark(_))))
+        },
+        |chain| chain.main.len() > 1,
+    )
+}
+
+fn configuration_unread(configuration: &DesignConfiguration, reason: &str) -> LossNote {
+    SldprtLossCode::HistoryStatesUnread.note(format!(
+        "Configuration {} ({:?}) stores states between features that could not be read ({}).",
+        configuration.id, configuration.name, reason,
+    ))
+}
+
+fn qualified(section: Section<'_>, bodies: &[BodyId]) -> Option<String> {
+    let site = section.site_key();
+    let tail = format!("@{site}");
+    (!bodies.is_empty() && bodies.iter().all(|body| body.as_str().ends_with(&tail))).then_some(site)
+}
+
+struct Site<'a> {
+    section: Section<'a>,
+    qualifier: Option<String>,
+}
+
+struct End<'a> {
+    configuration: Option<&'a ConfigurationId>,
+    base: StateBase,
+    status: EvaluationStatus,
+    held: Held<'a>,
+}
+
+enum Held<'a> {
+    Current {
+        geometry: &'a Topology,
+        names: &'a BTreeMap<EntityRef, NameEntry>,
+        bodies: &'a [BodyId],
+    },
+    Evaluation {
+        records: &'a Topology,
+        names: &'a BTreeMap<EntityRef, Option<NameEntry>>,
+    },
+    Empty,
+}
+
+impl Held<'_> {
+    fn state(&self, ctx: &DecodeContext<'_>) -> Result<HeldState, CodecError> {
+        Ok(match self {
+            Self::Current {
+                geometry,
+                names,
+                bodies,
+            } => HeldState {
+                records: Reach::new(ctx, geometry)?.state(bodies),
+                names: (*names).clone(),
+            },
+            Self::Evaluation { records, names } => HeldState {
+                records: (*records).clone(),
+                names: names
+                    .iter()
+                    .filter_map(|(entity, entry)| Some((entity.clone(), entry.clone()?)))
+                    .collect(),
+            },
+            Self::Empty => HeldState::default(),
+        })
+    }
+
+    /// The stored lists of the faces of the state. A stored evaluation keeps
+    /// the lists in the native names of the state's own name entries.
+    fn identities<'n>(&self, names: &Names<'n>) -> Cow<'n, [NativeIdentity<FaceId>]> {
+        match self {
+            Self::Current { .. } => Cow::Borrowed(names.identities()),
+            Self::Evaluation { names, .. } => Cow::Owned(face_identities(names)),
+            Self::Empty => Cow::Borrowed(&[]),
+        }
+    }
+
+    fn has_bodies(&self) -> bool {
+        match self {
+            Self::Current { bodies, .. } => !bodies.is_empty(),
+            Self::Evaluation { records, .. } => !records.bodies.is_empty(),
+            Self::Empty => false,
+        }
+    }
+}
+
+/// The stored lists of the faces a state keeps in its name entries: a face's
+/// native name is one `FACE_ID_2001` list, or the lists of the faces it
+/// merged, end to end, of which the decoder delimits those whose class states
+/// its own words.
+fn face_identities(names: &BTreeMap<EntityRef, Option<NameEntry>>) -> Vec<NativeIdentity<FaceId>> {
+    let mut identities = Vec::new();
+    for (entity, entry) in names {
+        let EntityRef::Face(face) = entity else {
+            continue;
+        };
+        let Some(NativeName {
+            value: NativeNameValue::Integers(values),
+            ..
+        }) = entry.as_ref().and_then(|entry| entry.native.as_ref())
+        else {
+            continue;
+        };
+        for list in face_list_prefix(values) {
+            let Some(values) = list
+                .iter()
+                .map(|value| u32::try_from(*value).ok())
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            identities.push(NativeIdentity {
+                target: face.clone(),
+                values,
+            });
+        }
+    }
+    identities
+}
+
+/// The lists of a state, given the lists of the state it rests on and those
+/// its own decode states: a face the decode states carries the decode's
+/// lists, and every other face the lists of the state it rests on.
+fn state_identities(
+    base: &[NativeIdentity<FaceId>],
+    state: Vec<NativeIdentity<FaceId>>,
+) -> Vec<NativeIdentity<FaceId>> {
+    let stated = state
+        .iter()
+        .map(|identity| &identity.target)
+        .collect::<HashSet<_>>();
+    let mut identities = base
+        .iter()
+        .filter(|identity| !stated.contains(&identity.target))
+        .cloned()
+        .collect::<Vec<_>>();
+    identities.extend(state);
+    identities
+}
+
+struct Output<'a> {
+    between: &'a mut Between,
+    losses: &'a mut Vec<LossNote>,
+}
+
+struct Reader<'a, 'c> {
+    ctx: &'a DecodeContext<'c>,
+    /// The threads that read the states between features.
+    workers: usize,
+    names: &'a Names<'a>,
+    definition: &'a ProductDefinitionId,
+    /// The timeline.
+    features: &'a [Feature],
+    solves: &'a ReplaySolves,
+}
+
+impl Reader<'_, '_> {
+    fn site(
+        &self,
+        site: &Site<'_>,
+        stored: &StoredSite<'_>,
+        end: &End<'_>,
+        mut joined: Joined,
+        output: &mut Output<'_>,
+    ) -> Result<Unread, CodecError> {
+        if joined.states.is_empty() {
+            return Ok(joined.unread);
+        }
+        let line = match MainLine::read(&stored.frame) {
+            Ok(line) => line,
+            Err(error) => {
+                joined.refuse(&format!("their main line does not read ({error})"));
+                return Ok(joined.unread);
+            }
+        };
+        let partition = site.section.ps_streams().iter().find(|stream| {
+            let description = &stream.header.description;
+            contains_ascii_case_insensitive(description, "partition")
+                && !contains_ascii_case_insensitive(description, "deltas")
+        });
+        let Some(partition) = partition else {
+            joined.refuse("the site stores no partition transmit");
+            return Ok(joined.unread);
+        };
+        let primary = match PrimaryRecords::read(&partition.payload) {
+            Ok(Some(primary)) => primary,
+            Ok(None) => {
+                joined.refuse("the partition transmit has no header");
+                return Ok(joined.unread);
+            }
+            Err(error @ CodecError::ResourceLimit(_)) => return Err(error),
+            Err(error) => {
+                joined.refuse(&format!("the partition transmit does not read ({error})"));
+                return Ok(joined.unread);
+            }
+        };
+        let empty = End {
+            configuration: end.configuration,
+            base: StateBase::Empty,
+            status: end.status,
+            held: Held::Empty,
+        };
+        let end = if primary.records().is_empty() && matches!(end.base, StateBase::Current(_)) {
+            &empty
+        } else {
+            end
+        };
+        let (names, solves) = (self.names, self.solves);
+        let baseline = Arc::new(StateBaseline::new(&primary, line.deltas()));
+        let read = |ctx: &DecodeContext<'_>, written: Written, mark: u32, prefix: &Prefix| {
+            read_state_written(
+                ctx,
+                names,
+                &solves.at_mark(&baseline, mark),
+                site,
+                written,
+                mark,
+                prefix,
+            )
+        };
+        self.replay_written(
+            end,
+            &line,
+            (&primary, partition.payload.len()),
+            &mut joined,
+            read,
+            output,
+        )?;
+        Ok(joined.unread)
+    }
+
+    #[cfg(test)]
+    fn replay(
+        &self,
+        end: &End<'_>,
+        line: &MainLine<'_>,
+        primary: &PrimaryRecords<'_>,
+        joined: &mut Joined,
+        read: impl Fn(&DecodeContext<'_>, PrimaryRecords<'_>, u32, &Prefix) -> ReadResult + Sync,
+        output: &mut Output<'_>,
+    ) -> Result<(), CodecError> {
+        self.replay_written(
+            end,
+            line,
+            (primary, 0),
+            joined,
+            |ctx, written, mark, prefix| Ok(read(ctx, written.records()?, mark, prefix)),
+            output,
+        )
+    }
+
+    fn state_concurrency(&self, primary_bytes: usize) -> (usize, usize, usize) {
+        if self.workers <= 1 {
+            return (self.workers, 1, 1);
+        }
+        if primary_bytes > HEAVY_PRIMARY_PARTITION_BYTES {
+            let workers = self.workers.min(HEAVY_STATE_WORKERS);
+            let capacity = (workers + LOOKAHEAD_STATES)
+                .min(HEAVY_PENDING_STATES)
+                .min(MAX_PENDING_STATES);
+            (workers, capacity, HEAVY_DONE_STATES_CAP)
+        } else {
+            let capacity = (self.workers + LOOKAHEAD_STATES)
+                .min(MEDIUM_PENDING_STATES)
+                .min(MAX_PENDING_STATES);
+            (self.workers, capacity, MEDIUM_DONE_STATES_CAP)
+        }
+    }
+
+    fn replay_written(
+        &self,
+        end: &End<'_>,
+        line: &MainLine<'_>,
+        (primary, primary_bytes): (&PrimaryRecords<'_>, usize),
+        joined: &mut Joined,
+        read: impl Fn(&DecodeContext<'_>, Written, u32, &Prefix) -> Result<ReadResult, TransmitError>
+            + Sync,
+        output: &mut Output<'_>,
+    ) -> Result<(), CodecError> {
+        let scout = match line.replay(primary) {
+            Ok(scout) => scout,
+            Err(error) => {
+                joined.refuse(&format!("the replay refuses ({error})"));
+                return Ok(());
+            }
+        };
+        let initial_empty = scout.state().is_empty();
+        let (workers, capacity, done_cap) = self.state_concurrency(primary_bytes);
+        if workers <= 1 {
+            return self.replay_from(
+                (end, line, primary),
+                (Some(scout), None, initial_empty),
+                joined,
+                &read,
+                output,
+            );
+        }
+        let queue = Queue::default();
+        let prefix = joined.prefix.clone();
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| queue.work(Some(self.solves), &read, &prefix));
+            }
+            let _closing = Closing(&queue);
+            let ahead = Ahead {
+                queue: &queue,
+                scout: Some(scout),
+                deltas: line.deltas(),
+                next: 0,
+                step_error: None,
+                pending: joined.states.keys().copied().collect(),
+                changed: end.held.has_bodies() == initial_empty,
+                capacity,
+                done_cap,
+                issued: BTreeSet::new(),
+            };
+            self.replay_from(
+                (end, line, primary),
+                (None, Some(ahead), initial_empty),
+                joined,
+                &read,
+                output,
+            )
+        })
+    }
+
+    fn replay_from<'a, 'r>(
+        &self,
+        (end, line, primary): (&End<'_>, &'a MainLine<'r>, &'r PrimaryRecords<'r>),
+        (mut replay, mut ahead, initial_empty): (
+            Option<Replay<'a, 'r>>,
+            Option<Ahead<'_, 'a, 'r>>,
+            bool,
+        ),
+        joined: &mut Joined,
+        read: &(impl Fn(&DecodeContext<'_>, Written, u32, &Prefix) -> Result<ReadResult, TransmitError>
+              + Sync),
+        output: &mut Output<'_>,
+    ) -> Result<(), CodecError> {
+        let mut changed = end.held.has_bodies() == initial_empty;
+        let mut depth = u64::from(matches!(end.base, StateBase::Evaluation(_)));
+        let mut chain = None;
+        let mut identities = Cow::Borrowed(&[][..]);
+        let mut generated = None;
+        for (index, delta) in line.deltas().iter().enumerate() {
+            if joined.states.is_empty() {
+                break;
+            }
+            if let Some(replay) = &mut replay {
+                if let Err(error) = replay.step() {
+                    joined.refuse(&format!("the replay refuses ({error})"));
+                    break;
+                }
+            } else if let Some(ahead) = &mut ahead {
+                if let Some(error) = ahead.step_past(self.ctx, index) {
+                    joined.refuse(&format!("the replay refuses ({error})"));
+                    break;
+                }
+            }
+            changed |= !delta.is_empty();
+            let mark = delta.target().identifier();
+            let Some(feature) = joined.states.remove(&mark) else {
+                continue;
+            };
+            let id = evaluation_id(end.configuration, &feature);
+            let (content, annotations) = if changed {
+                let state = if let Some(state) =
+                    ahead.as_mut().and_then(|ahead| ahead.take(self.ctx, index))
+                {
+                    Ok(state)
+                } else {
+                    let fallback = match &mut replay {
+                        Some(replay) => replay,
+                        None => {
+                            let mut built = match line.replay(primary) {
+                                Ok(built) => built,
+                                Err(error) => {
+                                    joined.refuse(&format!("the replay refuses ({error})"));
+                                    break;
+                                }
+                            };
+                            let mut step_err = None;
+                            for _ in 0..=index {
+                                if let Err(error) = built.step() {
+                                    step_err = Some(error);
+                                    break;
+                                }
+                            }
+                            if let Some(error) = step_err {
+                                joined.refuse(&format!("the replay refuses ({error})"));
+                                break;
+                            }
+                            replay.insert(built)
+                        }
+                    };
+                    write_and_read(self.ctx, read, fallback, mark, &joined.prefix)
+                };
+                let state = match state {
+                    Ok(state) => state,
+                    Err(error) => {
+                        joined.unread.feature(
+                            &format!("the replay writes no transmit of their state ({error})"),
+                            &feature,
+                        );
+                        continue;
+                    }
+                };
+                let state = match state? {
+                    Ok(state) => state,
+                    Err(reason) => {
+                        joined
+                            .unread
+                            .feature(&format!("their state does not decode ({reason})"), &feature);
+                        continue;
+                    }
+                };
+                admit_state(self.ctx, depth)?;
+                let chain = match &mut chain {
+                    Some(chain) => chain,
+                    None => {
+                        identities = end.held.identities(self.names);
+                        chain.insert(ChainBack::new(end.base.clone(), end.held.state(self.ctx)?))
+                    }
+                };
+                let content = chain.push(id.clone(), state.held);
+                identities = Cow::Owned(state_identities(&identities, state.faces));
+                annotate_losses(&id, mark, state.losses, output.losses)?;
+                changed = false;
+                generated = None;
+                (content, state.annotations)
+            } else {
+                admit_state(self.ctx, depth)?;
+                let chain = match &mut chain {
+                    Some(chain) => chain,
+                    None => {
+                        identities = end.held.identities(self.names);
+                        chain.insert(ChainBack::new(end.base.clone(), end.held.state(self.ctx)?))
+                    }
+                };
+                let generated = generated
+                    .get_or_insert_with(|| generated_names(&chain.state().names, &joined.prefix));
+                let cutoff = joined.prefix.cutoff(mark);
+                let mut clear = Vec::new();
+                while generated.first_key_value().is_some_and(|(rank, _)| {
+                    rank.zip(cutoff)
+                        .is_none_or(|(Reverse(rank), cutoff)| rank > cutoff)
+                }) {
+                    if let Some((_, entities)) = generated.pop_first() {
+                        clear.extend(entities);
+                    }
+                }
+                (chain.push_shared(id.clone(), clear), Annotations::default())
+            };
+
+            if let Some(chain) = &chain {
+                let (resolved, unavailable, start_carriers) =
+                    self.resolve_state(end, &feature, chain.state(), &identities)?;
+                output.between.resolved.extend(resolved);
+                output.between.blend_unavailable.extend(unavailable);
+                output.between.hole_start_carriers.extend(start_carriers);
+            }
+            let mut held = HashSet::new();
+            topology_ids(&content.delta.records, |record| {
+                held.insert(record.as_str().to_owned());
+            });
+            output
+                .between
+                .annotations
+                .append(annotations.in_delta(&id, |record| held.contains(record)))
+                .map_err(CodecError::from)?;
+            output.between.records +=
+                topology_len(&content.delta.records) + content.delta.removed.len();
+            output.between.evaluations.push(Evaluation {
+                id,
+                scope: self.definition.clone(),
+                configuration: end.configuration.cloned(),
+                of: Evaluated::State(Position::After(Member::Feature(feature))),
+                status: end.status,
+                content: Some(content),
+                native_ref: None,
+            });
+            depth += 1;
+        }
+        joined.refuse("the replay does not reach their mark");
+        Ok(())
+    }
+}
+
+impl Reader<'_, '_> {
+    #[cfg(test)]
+    fn resolved(
+        &self,
+        end: &End<'_>,
+        feature: &FeatureId,
+        state: &HeldState,
+        identities: &[NativeIdentity<FaceId>],
+    ) -> Vec<Resolved> {
+        self.resolve_state(end, feature, state, identities)
+            .unwrap()
+            .0
+    }
+
+    /// The features after `feature` up to and including the first that is not
+    /// stateless (§5.4), each where it reads `state`, the active
+    /// configuration's, and a pick of it resolves there. A stateless feature
+    /// in between, a suppressed one among them, reads the same state, whose
+    /// faces carry the stored lists `identities`.
+    fn resolve_state(
+        &self,
+        end: &End<'_>,
+        feature: &FeatureId,
+        state: &HeldState,
+        identities: &[NativeIdentity<FaceId>],
+    ) -> Result<ResolvedFromState, CodecError> {
+        if end.status != EvaluationStatus::Current || matches!(end.base, StateBase::Evaluation(_)) {
+            return Ok((Vec::new(), Vec::new(), Vec::new()));
+        }
+        let Some(index) = self.features.iter().position(|held| &held.id == feature) else {
+            return Ok((Vec::new(), Vec::new(), Vec::new()));
+        };
+        let mut found = Vec::new();
+        let mut unavailable = Vec::new();
+        let mut start_carriers = Vec::new();
+        let at = Evaluated::State(Position::After(Member::Feature(feature.clone())));
+        for next in self.features.iter().skip(index).skip(1) {
+            let resolution =
+                resolved::resolve_operation(&next.definition.operation, state, identities)
+                    .map_err(CodecError::ResourceLimit)?;
+            let recorded = {
+                let operation = resolution
+                    .resolved
+                    .as_ref()
+                    .map_or(&next.definition.operation, |(operation, _)| operation);
+                if let FeatureOperation::Hole(hole) = operation {
+                    hole_start::start_carriers(hole, identities, &state.records.faces)
+                } else {
+                    None
+                }
+            };
+            if let Some(faces) = recorded {
+                start_carriers.push(HoleStartCarriers {
+                    feature: next.id.clone(),
+                    faces,
+                    at: at.clone(),
+                });
+            }
+            if let Some((operation, derived)) = resolution.resolved {
+                found.push(Resolved {
+                    feature: next.id.clone(),
+                    operation,
+                    at: at.clone(),
+                    derived,
+                });
+            }
+            if !resolution.blend_unavailable.is_empty() {
+                unavailable.push(BlendUnavailable {
+                    feature: next.id.clone(),
+                    at: at.clone(),
+                    reasons: resolution.blend_unavailable,
+                });
+            }
+            if !super::stateless(next) {
+                break;
+            }
+        }
+        Ok((found, unavailable, start_carriers))
+    }
+}
+
+fn generated_names(
+    names: &BTreeMap<EntityRef, NameEntry>,
+    prefix: &Prefix,
+) -> BTreeMap<Option<Reverse<usize>>, Vec<EntityRef>> {
+    let mut generated = BTreeMap::<_, Vec<_>>::new();
+    for (entity, entry) in names {
+        if let Some(TopoName::Generated { feature, .. }) = &entry.name {
+            generated
+                .entry(prefix.rank(feature).map(Reverse))
+                .or_default()
+                .push(entity.clone());
+        }
+    }
+    generated
+}
+
+fn annotate_losses(
+    id: &EvaluationId,
+    mark: u32,
+    state_losses: Vec<LossNote>,
+    losses: &mut Vec<LossNote>,
+) -> Result<(), CodecError> {
+    for mut loss in state_losses {
+        let identity: &Identity = id.as_ref();
+        let key = identity.key();
+        cadmpeg_ir::unknown::part::rescope_give_up(&mut loss, |record| {
+            Ok(format!("{record}@state/{key}"))
+        })?;
+        loss.message = format!("Evaluation {id} (PMARK {mark}): {}", loss.message);
+        losses.push(loss);
+    }
+    Ok(())
+}
+
+fn evaluation_id(configuration: Option<&ConfigurationId>, feature: &FeatureId) -> EvaluationId {
+    let feature = Identity::from(feature.clone()).key();
+    let key = match configuration {
+        Some(configuration) => Identity::from(configuration.clone()).key().colon(feature),
+        None => cadmpeg_ir::identity_key!("state").colon(feature),
+    };
+    EvaluationId::from(Identity::compose(
+        &cadmpeg_ir::identity_namespace!("sldprt", "model", "evaluation"),
+        key,
+    ))
+}
+
+struct Read {
+    held: HeldState,
+    /// The stored lists of the faces of `held`.
+    faces: Vec<NativeIdentity<FaceId>>,
+    annotations: Annotations,
+    losses: Vec<LossNote>,
+}
+
+type ReadResult = Result<Result<Read, String>, CodecError>;
+
+fn read_state_written(
+    ctx: &DecodeContext<'_>,
+    names: &Names<'_>,
+    solves: &ReplaySolves,
+    site: &Site<'_>,
+    written: Written,
+    mark: u32,
+    prefix: &Prefix,
+) -> Result<ReadResult, TransmitError> {
+    let decoded = match crate::decode::replayed_states::decode_written_state(
+        ctx,
+        site.section,
+        site.qualifier.as_deref(),
+        written,
+        solves,
+    ) {
+        Ok(crate::decode::replayed_states::WrittenState::State(Ok(decoded))) => *decoded,
+        Ok(crate::decode::replayed_states::WrittenState::State(Err(reason))) => {
+            return Ok(Ok(Err(reason)))
+        }
+        Ok(crate::decode::replayed_states::WrittenState::Reframe) => {
+            return Err(TransmitError::Reframe)
+        }
+        Err(error) => return Ok(Err(error)),
+    };
+    let records = match take_state(ctx, decoded.geometry, &decoded.bodies) {
+        Ok(records) => records,
+        Err(error) => return Ok(Err(error)),
+    };
+    let names = names.state_entries(
+        Persistent {
+            faces: &decoded.faces,
+            wrapped: &[],
+            bodies: &decoded.body_identities,
+        },
+        &records,
+        &decoded.bodies,
+        |id| prefix.includes(mark, id),
+    );
+    Ok(Ok(Ok(Read {
+        held: HeldState { records, names },
+        faces: decoded.faces,
+        annotations: decoded.annotations,
+        losses: decoded.losses,
+    })))
+}
+
+/// Write the replayed state and read it on `ctx`.
+fn write_and_read(
+    ctx: &DecodeContext<'_>,
+    read: &(impl Fn(&DecodeContext<'_>, Written, u32, &Prefix) -> Result<ReadResult, TransmitError>
+          + Sync),
+    replay: &Replay<'_, '_>,
+    mark: u32,
+    prefix: &Prefix,
+) -> Result<ReadResult, TransmitError> {
+    let written = replay.write()?;
+    read(ctx, written, mark, prefix)
+}
+
+/// States a second replay writes ahead of the replay loop for worker
+/// threads to read. The second replay predicts the states the loop reads by
+/// assuming that each read succeeds; the loop reads any other state itself.
+/// Each read starts from the decode budget when its state was written and
+/// records its operations. The loop accepts them in replay order, or reads
+/// the state again where they do not apply, so the output and each resource
+/// refusal are those of the serial replay.
+struct Ahead<'q, 'a, 'r> {
+    queue: &'q Queue,
+    scout: Option<Replay<'a, 'r>>,
+    deltas: &'a [Delta<'r>],
+    /// The index of the next delta the scout applies.
+    next: usize,
+    /// First replay step error encountered by the scout, and the delta index at which it occurred.
+    step_error: Option<(usize, ReplayError)>,
+    /// The marks the loop has yet to reach.
+    pending: BTreeSet<u32>,
+    changed: bool,
+    /// The states queued or actively decoding that the workers may hold.
+    capacity: usize,
+    /// The maximum states written and not yet taken (queued, decoding, or done).
+    done_cap: usize,
+    /// The delta indices of the states written and not yet taken.
+    issued: BTreeSet<usize>,
+}
+
+/// Extra states the scout keeps pre-written ahead of the active workers.
+const LOOKAHEAD_STATES: usize = 2;
+/// Threads that read states at once. Each holds the decode of a whole
+/// state, so more threads add memory faster than they save time.
+// resource-cap: MAX_STATE_WORKERS = N
+const MAX_STATE_WORKERS: usize = 12;
+/// Count completed and queued states against the same memory bound.
+// resource-cap: MAX_PENDING_STATES = N
+const MAX_PENDING_STATES: usize = 16;
+/// Primary partitions larger than this threshold hold large decoded state graphs,
+/// so clamp worker/pending concurrency to bound peak RSS.
+const HEAVY_PRIMARY_PARTITION_BYTES: usize = 2 * 1024 * 1024;
+const HEAVY_STATE_WORKERS: usize = 10;
+const HEAVY_PENDING_STATES: usize = 10;
+const MEDIUM_PENDING_STATES: usize = 14;
+/// Maximum completed state outcomes buffered in `shared.done` for heavy parts.
+const HEAVY_DONE_STATES_CAP: usize = 16;
+/// Maximum completed state outcomes buffered in `shared.done` for medium parts.
+const MEDIUM_DONE_STATES_CAP: usize = 20;
+/// Cap approximate heap bytes of completed outcomes buffered in `shared.done` at 64 MiB.
+const DONE_RESULTS_BYTES_CAP: usize = 64 * 1024 * 1024;
+/// Cap queued written transmit buffers at 40 MiB across pending jobs.
+const PENDING_WRITTEN_BYTES_CAP: usize = 40 * 1024 * 1024;
+
+impl Ahead<'_, '_, '_> {
+    /// Step the scout by one delta and enqueue a job if the mark is pending
+    /// and changed. Returns `Some((index, error))` if `scout.step()` fails.
+    fn step_one(
+        &mut self,
+        ctx: &DecodeContext<'_>,
+        jobs: &mut Vec<Job>,
+    ) -> Option<(usize, ReplayError)> {
+        let Some(scout) = &mut self.scout else {
+            return None;
+        };
+        let Some(delta) = self.deltas.get(self.next) else {
+            self.scout = None;
+            return None;
+        };
+        if self.pending.is_empty() {
+            self.scout = None;
+            return None;
+        }
+        if let Err(error) = scout.step() {
+            let err_index = self.next;
+            self.step_error = Some((err_index, error));
+            self.scout = None;
+            return Some((err_index, error));
+        }
+        let index = self.next;
+        self.next += 1;
+        self.changed |= !delta.is_empty();
+        let mark = delta.target().identifier();
+        if !self.pending.remove(&mark) || !self.changed {
+            return None;
+        }
+        if let Ok(written) = scout.write() {
+            self.changed = false;
+            let written_bytes = written.byte_len();
+            self.issued.insert(index);
+            self.queue
+                .pending_bytes
+                .fetch_add(written_bytes, Ordering::Relaxed);
+            self.queue.in_flight.fetch_add(1, Ordering::Relaxed);
+            jobs.push(Job {
+                index,
+                mark,
+                written,
+                written_bytes,
+                checkpoint: ctx.checkpoint(),
+            });
+        }
+        None
+    }
+
+    fn flush_jobs(&self, jobs: Vec<Job>) {
+        if !jobs.is_empty() {
+            lock(&self.queue.shared).jobs.extend(jobs);
+            self.queue.work_signal.notify_all();
+        }
+    }
+
+    /// Advance the scout through delta `target` if it has not reached it yet,
+    /// returning the replay error if one occurred at `target`.
+    fn step_past(&mut self, ctx: &DecodeContext<'_>, target: usize) -> Option<ReplayError> {
+        if let Some((err_index, error)) = self.step_error {
+            if err_index == target {
+                return Some(error);
+            }
+            return None;
+        }
+        let mut jobs = Vec::new();
+        let mut target_error = None;
+        while self.next <= target && self.scout.is_some() {
+            if let Some((err_index, error)) = self.step_one(ctx, &mut jobs) {
+                if err_index == target {
+                    target_error = Some(error);
+                }
+                break;
+            }
+        }
+        self.flush_jobs(jobs);
+        target_error
+    }
+
+    /// The read of the state after delta `index`, when the scout wrote it and
+    /// its operations apply to `ctx`.
+    fn take(&mut self, ctx: &DecodeContext<'_>, index: usize) -> Option<ReadResult> {
+        self.issued = self.issued.split_off(&index);
+        let ready = {
+            let mut shared = lock(&self.queue.shared);
+            let mut dropped_bytes = 0usize;
+            let mut dropped_jobs = 0usize;
+            shared.jobs.retain(|job| {
+                let keep = job.index >= index;
+                if !keep {
+                    dropped_bytes += job.written_bytes;
+                    dropped_jobs += 1;
+                }
+                keep
+            });
+            if dropped_bytes > 0 {
+                self.queue
+                    .pending_bytes
+                    .fetch_sub(dropped_bytes, Ordering::Relaxed);
+            }
+            if dropped_jobs > 0 {
+                self.queue
+                    .in_flight
+                    .fetch_sub(dropped_jobs, Ordering::Relaxed);
+            }
+            let mut kept = shared.done.split_off(&index);
+            let mut dropped_done_bytes: usize = shared.done.values().map(|(_, bytes)| *bytes).sum();
+            let ready = if self.issued.contains(&index) {
+                kept.remove(&index).map(|(outcome, bytes)| {
+                    dropped_done_bytes += bytes;
+                    outcome
+                })
+            } else {
+                None
+            };
+            if dropped_done_bytes > 0 {
+                self.queue
+                    .done_bytes
+                    .fetch_sub(dropped_done_bytes, Ordering::Relaxed);
+            }
+            shared.done = kept;
+            ready
+        };
+        if !self.issued.remove(&index) {
+            self.issue(ctx);
+            return None;
+        }
+        let outcome = match ready {
+            Some(outcome) => outcome,
+            None => {
+                self.issue(ctx);
+                loop {
+                    let can_refill = self.scout.is_some() && self.issued.len() < self.done_cap;
+                    match self.queue.wait_or_refill(index, can_refill, self.capacity) {
+                        WaitStep::Done(outcome) => break *outcome,
+                        WaitStep::Refill => self.issue(ctx),
+                    }
+                }
+            }
+        };
+        self.issue(ctx);
+        let (result, trace) = outcome?;
+        ctx.accept_trace(&trace).then_some(result)
+    }
+
+    /// Write the states the loop is predicted to read while active/queued decodes stay below
+    /// `capacity`, buffered states stay below `done_cap`, and buffered bytes stay within caps.
+    fn issue(&mut self, ctx: &DecodeContext<'_>) {
+        if self.scout.is_none() {
+            return;
+        }
+        let mut jobs = Vec::new();
+        while self.queue.in_flight.load(Ordering::Relaxed) < self.capacity
+            && self.issued.len() < self.done_cap
+            && self.scout.is_some()
+            && (self.issued.is_empty()
+                || (self.queue.pending_bytes.load(Ordering::Relaxed) < PENDING_WRITTEN_BYTES_CAP
+                    && self.queue.done_bytes.load(Ordering::Relaxed) < DONE_RESULTS_BYTES_CAP))
+        {
+            if self.step_one(ctx, &mut jobs).is_some() {
+                break;
+            }
+        }
+        self.flush_jobs(jobs);
+    }
+}
+
+/// The value behind `mutex`, also after a thread panicked while it held it.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A state written for a worker to read.
+struct Job {
+    index: usize,
+    mark: u32,
+    written: Written,
+    written_bytes: usize,
+    checkpoint: DecodeCheckpoint,
+}
+
+/// A read, and the decode operations it recorded; `None` when the written
+/// state does not frame back, which the loop reports itself.
+type Outcome = Option<(ReadResult, DecodeTrace)>;
+
+enum WaitStep {
+    Done(Box<Outcome>),
+    Refill,
+}
+
+fn outcome_approx_bytes(outcome: &Outcome) -> usize {
+    let Some((Ok(Ok(read)), _)) = outcome else {
+        return 0;
+    };
+    topology_len(&read.held.records) * 256
+        + read.held.names.len() * 128
+        + read.annotations.provenance.len() * 128
+        + read.losses.len() * 128
+}
+
+/// The states written for the workers and the reads they finished.
+#[derive(Default)]
+struct Queue {
+    shared: Mutex<Shared>,
+    pending_bytes: AtomicUsize,
+    in_flight: AtomicUsize,
+    done_bytes: AtomicUsize,
+    work_signal: Condvar,
+    wait_signal: Condvar,
+}
+
+#[derive(Default)]
+struct Shared {
+    jobs: VecDeque<Job>,
+    done: BTreeMap<usize, (Outcome, usize)>,
+    /// The loop has ended; the workers stop.
+    closed: bool,
+    /// A worker stopped on a panic; the loop reads its states itself.
+    failed: bool,
+}
+
+impl Queue {
+    fn work(
+        &self,
+        solves: Option<&ReplaySolves>,
+        read: &(impl Fn(&DecodeContext<'_>, Written, u32, &Prefix) -> Result<ReadResult, TransmitError>
+              + Sync),
+        prefix: &Prefix,
+    ) {
+        let _failing = Failing(self);
+        loop {
+            let job = {
+                let mut shared = lock(&self.shared);
+                loop {
+                    if let Some(job) = shared.jobs.pop_front() {
+                        break Some(job);
+                    }
+                    if shared.closed {
+                        break None;
+                    }
+                    shared = self
+                        .work_signal
+                        .wait(shared)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            };
+            let Some(job) = job else {
+                return;
+            };
+            let Job {
+                index,
+                mark,
+                written,
+                written_bytes,
+                checkpoint,
+            } = job;
+            // Count pending bytes only while the job sits unpopped in the queue,
+            // so in-flight state decodes do not stall the scout behind the queue cap.
+            self.pending_bytes
+                .fetch_sub(written_bytes, Ordering::Relaxed);
+            let outcome = {
+                let _worker = solves.map(|solves| solves.reserve_state_workers(1));
+                let arena = DecodeArena::new();
+                let local = checkpoint.resume(&arena);
+                read(&local, written, mark, prefix)
+                    .ok()
+                    .map(|result| (result, local.take_trace()))
+            };
+            let approx_bytes = outcome_approx_bytes(&outcome);
+            {
+                let mut shared = lock(&self.shared);
+                if approx_bytes > 0 {
+                    self.done_bytes.fetch_add(approx_bytes, Ordering::Relaxed);
+                }
+                self.in_flight.fetch_sub(1, Ordering::Relaxed);
+                shared.done.insert(index, (outcome, approx_bytes));
+            }
+            self.wait_signal.notify_all();
+        }
+    }
+
+    /// Wait for the outcome of the read of the state after delta `index`, or
+    /// wake early to refill workers when `in_flight` drops below `capacity`.
+    fn wait_or_refill(&self, index: usize, can_refill: bool, capacity: usize) -> WaitStep {
+        let mut shared = lock(&self.shared);
+        loop {
+            if let Some((outcome, bytes)) = shared.done.remove(&index) {
+                if bytes > 0 {
+                    self.done_bytes.fetch_sub(bytes, Ordering::Relaxed);
+                }
+                return WaitStep::Done(Box::new(outcome));
+            }
+            if shared.failed {
+                return WaitStep::Done(Box::new(None));
+            }
+            if can_refill
+                && self.in_flight.load(Ordering::Relaxed) < capacity
+                && self.pending_bytes.load(Ordering::Relaxed) < PENDING_WRITTEN_BYTES_CAP
+                && self.done_bytes.load(Ordering::Relaxed) < DONE_RESULTS_BYTES_CAP
+            {
+                return WaitStep::Refill;
+            }
+            shared = self
+                .wait_signal
+                .wait(shared)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// Stops the workers when the replay loop ends.
+struct Closing<'q>(&'q Queue);
+
+impl Drop for Closing<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.shared).closed = true;
+        self.0.work_signal.notify_all();
+    }
+}
+
+/// Tells the loop that a worker panicked, so that it stops waiting for it.
+struct Failing<'q>(&'q Queue);
+
+impl Drop for Failing<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            lock(&self.0.shared).failed = true;
+            self.0.wait_signal.notify_all();
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Unread(BTreeMap<String, Vec<FeatureId>>);
+
+impl Joined {
+    fn refuse(&mut self, reason: &str) {
+        for feature in std::mem::take(&mut self.states).into_values() {
+            self.unread.feature(reason, &feature);
+        }
+    }
+}
+
+impl Unread {
+    fn feature(&mut self, reason: &str, feature: &FeatureId) {
+        self.0
+            .entry(reason.to_owned())
+            .or_default()
+            .push(feature.clone());
+    }
+
+    fn note(&self, configuration: Option<&ConfigurationId>) -> Option<LossNote> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let subject = configuration.map_or_else(
+            || "The part".to_owned(),
+            |configuration| format!("Configuration {configuration}"),
+        );
+        let parts = self
+            .0
+            .iter()
+            .map(|(reason, features)| {
+                let mut ids = features.iter().map(FeatureId::as_str).collect::<Vec<_>>();
+                ids.sort_unstable();
+                ids.dedup();
+                let ids = ids.join(", ");
+                format!("the states after {ids} ({reason})")
+            })
+            .collect::<Vec<_>>();
+        Some(SldprtLossCode::HistoryStatesUnread.note(format!(
+            "{subject} stores states between features that are not stated: {}.",
+            parts.join("; ")
+        )))
+    }
+}

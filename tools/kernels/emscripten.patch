@@ -1,0 +1,35 @@
+--- a/oc8/src/Visualization/TKService/Aspect/Aspect_VKeySet.cxx
++++ b/oc8/src/Visualization/TKService/Aspect/Aspect_VKeySet.cxx
+@@ -1,2 +1,3 @@
++#include <mutex>
+ // Copyright (c) 2016-2019 OPEN CASCADE SAS
+ //
+--- a/oc8/src/FoundationClasses/TKernel/NCollection/NCollection_IncAllocator.cxx
++++ b/oc8/src/FoundationClasses/TKernel/NCollection/NCollection_IncAllocator.cxx
+@@ -12,4 +12,5 @@
+ // commercial license or contractual agreement.
+ 
++#include <mutex>
+ #include <NCollection_IncAllocator.hxx>
+ 
+--- a/r9/src/lib/opennurbs/opennurbs_beam.cpp
++++ b/r9/src/lib/opennurbs/opennurbs_beam.cpp
+@@ -1,2 +1,3 @@
++#include <cmath>
+ #include "opennurbs.h"
+ 
+--- a/r9/src/lib/draco/src/draco/compression/point_cloud/algorithms/float_points_tree_encoder.h
++++ b/r9/src/lib/draco/src/draco/compression/point_cloud/algorithms/float_points_tree_encoder.h
+@@ -1,2 +1,3 @@
++#include <iterator>
+ // Copyright 2016 The Draco Authors.
+ //
+--- a/r9/src/bindings/bnd_post_gen.js
++++ b/r9/src/bindings/bnd_post_gen.js
+@@ -204,5 +204,5 @@
+   // emscripten's modularized output calls run() BEFORE the post-js code: the runtime is usually
+   // up already, and the module promise's consumers have not seen Module yet (they resume later)
+-  if (Module.calledRun) install();
++  if (Module.File3dm) install();
+   else if (typeof addOnPostRun === 'function') addOnPostRun(install);
+   else Module.postRun = [].concat(Module.postRun || [], [install]);

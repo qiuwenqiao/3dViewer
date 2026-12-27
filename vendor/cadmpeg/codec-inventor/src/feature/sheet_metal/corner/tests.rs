@@ -1,0 +1,487 @@
+// SPDX-License-Identifier: Apache-2.0
+use super::*;
+use crate::feature::PmDcFeaturePropertyKind as Kind;
+use crate::test_support::sheet_metal::{feature, list, property, reference};
+
+fn fixture() -> (PmDcFeature, PmDcFeature, Vec<PmDcFeatureProperty>) {
+    let mut plate_slots = [0; 17];
+    for (slot, value) in [(0, 4), (6, 9), (9, 1), (12, 3), (15, 5)] {
+        plate_slots[slot] = value;
+    }
+    let sheet = |definition| Kind::SheetMetal { definition };
+    let refs = |family, values: &[u32]| Kind::References {
+        family,
+        items: list(values),
+    };
+    let properties = vec![
+        property(
+            1,
+            &sheet(SheetMetalProperty::Corner {
+                control: reference(10),
+                gap: reference(20),
+                size: reference(21),
+                relief_form: reference(12),
+                corner_form: reference(13),
+                secondary_form: reference(14),
+                jacobi_radius: reference(22),
+                value: 321,
+                option: reference(11),
+            }),
+        ),
+        property(2, &refs(PmDcFeatureReferenceFamily::FeatureDimensions, &[])),
+        property(
+            3,
+            &refs(
+                PmDcFeatureReferenceFamily::SheetMetalAttachmentSelections,
+                &[6],
+            ),
+        ),
+        property(
+            4,
+            &Kind::ProfileSelection {
+                entity_link: reference(0),
+                value: 0,
+            },
+        ),
+        property(5, &refs(PmDcFeatureReferenceFamily::ObjectCollection, &[])),
+        property(
+            6,
+            &sheet(SheetMetalProperty::EdgeSelection {
+                edges: reference(7),
+            }),
+        ),
+        property(7, &refs(PmDcFeatureReferenceFamily::EdgeCollection, &[8])),
+        property(
+            8,
+            &Kind::EdgeItem {
+                index_references: crate::pmdc::PmDcU32List::new(
+                    2,
+                    Some(crate::pmdc::PmDcListMetadata::U32([3, 0])),
+                    vec![31, 32],
+                )
+                .expect("synthetic corner operands"),
+                index_reference_value: -1,
+                value: 0,
+            },
+        ),
+        property(
+            10,
+            &Kind::Boolean {
+                name: String::new(),
+                name_value: 0,
+                value: false,
+            },
+        ),
+        property(9, &Kind::SurfaceBody { body: reference(0) }),
+        property(
+            11,
+            &Kind::Boolean {
+                name: String::new(),
+                name_value: 0,
+                value: true,
+            },
+        ),
+        property(
+            12,
+            &sheet(SheetMetalProperty::Enumeration {
+                type_value: 501,
+                value: 7,
+            }),
+        ),
+        property(
+            13,
+            &sheet(SheetMetalProperty::Enumeration {
+                type_value: 8,
+                value: 9,
+            }),
+        ),
+        property(
+            14,
+            &sheet(SheetMetalProperty::Enumeration {
+                type_value: 304,
+                value: 11,
+            }),
+        ),
+    ];
+    (
+        feature(80, &[1, 0, 2, 3, 4, 0, 5]),
+        feature(70, &plate_slots),
+        properties,
+    )
+}
+
+fn decode(
+    source: &PmDcFeature,
+    plate: &PmDcFeature,
+    properties: &[PmDcFeatureProperty],
+) -> Option<Operands> {
+    read(
+        source,
+        plate,
+        |r| {
+            properties
+                .iter()
+                .find(|p| p.identity.record_ordinal + 1 == r.index())
+        },
+        |r| match r.index() {
+            20 => Length::new(2.5),
+            21 => Length::new(4.5),
+            22 => Length::new(6.5),
+            _ => None,
+        },
+    )
+}
+
+#[test]
+fn corner_retains_exact_lengths_control_domains_and_selector_order() {
+    let (source, plate, properties) = fixture();
+    let values = decode(&source, &plate, &properties).expect("synthetic corner operands");
+    assert_eq!(values.gap.get(), 2.5);
+    assert_eq!(values.size.get(), 4.5);
+    assert_eq!(values.jacobi_radius.get(), 6.5);
+    assert_eq!(values.relief_form, (501, 7));
+    assert_eq!(values.secondary_form, (304, 11));
+    assert_eq!(values.corner_form, (8, 9));
+    assert!(!values.control);
+    assert!(values.option);
+    assert_eq!(values.raw_value, 321);
+    assert_eq!(values.selection_sources, [31, 32]);
+}
+
+#[test]
+fn corner_accepts_the_six_slot_form_with_its_shared_result_body() {
+    let (_, plate, mut properties) = fixture();
+    let source = feature(80, &[1, 9, 2, 3, 4, 0]);
+    assert!(decode(&source, &plate, &properties).is_some());
+    assert!(result_shared(&source, &plate));
+    for body in [0, 4, 5] {
+        let source = feature(80, &[1, body, 2, 3, 4, 0]);
+        assert!(decode(&source, &plate, &properties).is_none());
+        assert!(!result_shared(&source, &plate));
+    }
+    *properties
+        .iter_mut()
+        .find(|p| p.identity.record_ordinal == 8)
+        .expect("synthetic body property") = property(
+        9,
+        &Kind::References {
+            family: PmDcFeatureReferenceFamily::ObjectCollection,
+            items: list(&[]),
+        },
+    );
+    assert!(decode(&source, &plate, &properties).is_none());
+}
+
+#[test]
+fn corner_requires_the_exact_shared_operands_and_null_slots() {
+    let (_, plate, properties) = fixture();
+    for (slot, replacement) in [(0, 4), (1, 1), (2, 5), (3, 5), (4, 5), (5, 1), (6, 4)] {
+        let mut slots = [1, 0, 2, 3, 4, 0, 5];
+        slots[slot] = replacement;
+        assert!(decode(&feature(80, &slots), &plate, &properties).is_none());
+    }
+}
+
+#[test]
+fn missing_dimensions_and_ambiguous_edge_selectors_stay_native() {
+    let (source, plate, mut properties) = fixture();
+    assert!(read(
+        &source,
+        &plate,
+        |r| properties
+            .iter()
+            .find(|p| p.identity.record_ordinal + 1 == r.index()),
+        |_| None
+    )
+    .is_none());
+    properties.retain(|p| p.identity.record_ordinal != 7);
+    assert!(decode(&source, &plate, &properties).is_none());
+}
+
+#[test]
+fn unchanged_corner_requires_one_edge_complete_names_and_the_exact_control_branch() {
+    use crate::feature::edge_selection::{EdgeInventory, SourceNames};
+    let (source, plate, properties) = fixture();
+    let mut operands = decode(&source, &plate, &properties).expect("corner graph");
+    operands.selection_sources.truncate(1);
+    operands.corner_form = (8, 3);
+    operands.relief_form = (501, 100);
+    operands.secondary_form = (501, 303);
+    operands.raw_value = 0;
+    let mut names = EdgeInventory {
+        generated_sources: Some(std::collections::HashMap::default()),
+        generated_sources_complete: true,
+        ..Default::default()
+    };
+    assert!(unchanged(&operands, 81, &names));
+    names.generated_sources_complete = false;
+    assert!(!unchanged(&operands, 81, &names));
+    names.generated_sources_complete = true;
+    names
+        .generated_sources
+        .as_mut()
+        .expect("source inventory")
+        .insert(81, SourceNames::default());
+    assert!(!unchanged(&operands, 81, &names));
+    names
+        .generated_sources
+        .as_mut()
+        .expect("source inventory")
+        .clear();
+    operands.selection_sources.push(32);
+    assert!(!unchanged(&operands, 81, &names));
+    operands.selection_sources.truncate(1);
+    operands.corner_form = (8, 5);
+    assert!(!unchanged(&operands, 81, &names));
+    operands.corner_form = (8, 3);
+    operands.option = false;
+    assert!(!unchanged(&operands, 81, &names));
+    operands.option = true;
+    operands.raw_value = 1;
+    assert!(!unchanged(&operands, 81, &names));
+}
+
+#[test]
+fn unplaced_suppressed_and_flat_pattern_features_cannot_supply_an_unchanged_proof() {
+    let (source, ..) = fixture();
+    let mut node = Node::feature(&source.identity, source.id(), 0, None).expect("node");
+    node.placed = true;
+    assert!(active_main(&node));
+    node.placed = false;
+    assert!(!active_main(&node));
+    node.placed = true;
+    node.suppressed = Some(true);
+    assert!(!active_main(&node));
+    node.suppressed = Some(false);
+    node.flat_pattern = true;
+    assert!(!active_main(&node));
+}
+
+#[test]
+fn independent_result_collections_retain_operands_but_do_not_supply_the_shared_result_proof() {
+    let (source, plate, mut properties) = fixture();
+    assert!(result_shared(&source, &plate));
+    properties.push(property(
+        15,
+        &Kind::References {
+            family: PmDcFeatureReferenceFamily::ObjectCollection,
+            items: list(&[]),
+        },
+    ));
+    let source = feature(80, &[1, 0, 2, 3, 4, 0, 15]);
+    assert!(decode(&source, &plate, &properties).is_some());
+    assert!(!result_shared(&source, &plate));
+}
+
+#[test]
+fn an_unchanged_corner_bend_selects_one_generated_or_stored_edge() {
+    use crate::feature::operation::operands::{GeneratedEdge, InputEdge};
+    use cadmpeg_core::text::NonBlankString;
+    use cadmpeg_ir::design::ids::FeatureId;
+    use cadmpeg_ir::ids::{HistoricalEdgeId, IdentityKey};
+    let native = "inventor:pmdc:feature-property#fixture-10".to_owned();
+    let named = |name: &str| GeneratedEdge {
+        feature: FeatureId::compose(
+            &cadmpeg_ir::identity_namespace!("test", "design", "feature"),
+            IdentityKey::try_new("base").expect("key"),
+        ),
+        local_id: NonBlankString::new(name).expect("name"),
+    };
+    let generated = |edges| EdgeRead::Generated {
+        edges,
+        native: native.clone(),
+    };
+    let stored = |selector: u32| InputEdge {
+        id: HistoricalEdgeId::mint(format!("inventor:input-edge#fixture-{selector}"))
+            .expect("edge"),
+        selector,
+        sample: crate::test_support::records::sample(),
+    };
+    let historical = |edges| EdgeRead::Historical {
+        edges,
+        native: native.clone(),
+    };
+    assert!(single_edge(&generated(vec![named("a")])));
+    assert!(!single_edge(&generated(vec![named("a"), named("b")])));
+    assert!(single_edge(&historical(vec![stored(61)])));
+    assert!(!single_edge(&historical(vec![stored(61), stored(62)])));
+    assert!(!single_edge(&EdgeRead::Native(native.clone())));
+}
+
+/// The feature ids of native corners at `records`, and what their projection
+/// adds and charges. Each corner has its own flange over one plate and bend.
+fn project_native(records: &[u32]) -> (Vec<String>, usize, Operations, Vec<LossNote>) {
+    use super::projection::tests::{flange_of, label};
+    use crate::design::ParameterValue;
+    use crate::feature::{node::Node, PLATE_CLASS_ID};
+
+    let (corner, plate, properties) = fixture();
+    let slots = |source: &PmDcFeature| {
+        let references = source.properties.references();
+        references.iter().map(|r| r.index()).collect::<Vec<_>>()
+    };
+    let corners: Vec<_> = records
+        .iter()
+        .map(|record| feature(*record, &slots(&corner)))
+        .collect();
+    let mut features = vec![feature(100, &slots(&plate)), feature(200, &[])];
+    features.extend(corners.iter().cloned());
+    let mut labels = vec![
+        label(501, 100, PLATE_CLASS_ID, &[]),
+        label(502, 200, super::super::BEND_CLASS, &[]),
+    ];
+    let mut flanges = Vec::new();
+    for &record in records {
+        let flange = record + 100;
+        labels.push(label(
+            record + 300,
+            flange,
+            PLATE_CLASS_ID,
+            &[51, 101, 201, record + 1],
+        ));
+        labels.push(label(record + 400, record, super::super::CORNER_CLASS, &[]));
+        flanges.push(flange_of(flange, [100, 200, record]));
+    }
+    let parameters = [20, 21, 22].map(|index| {
+        crate::feature::fillet::tests::parameter(
+            index - 1,
+            ParameterValue::Length(Length::new(2.5).expect("length")),
+        )
+    });
+    let index = ProjectionIndex {
+        sketches: [(("fixture", 50), None)].into_iter().collect(),
+        properties: properties
+            .iter()
+            .map(|property| {
+                (
+                    ("fixture", property.identity.record_ordinal),
+                    Some(property),
+                )
+            })
+            .collect(),
+        parameters: parameters
+            .iter()
+            .map(|(raw, _)| (("fixture", raw.identity.record_ordinal), Some(raw)))
+            .collect(),
+        parameter_values: parameters
+            .iter()
+            .map(|(_, value)| (value.native_ref.as_str(), value.value().expect("value")))
+            .collect(),
+        ..ProjectionIndex::default()
+    };
+    let inventory = FeatureInventory {
+        features,
+        labels,
+        sheet_metal_flanges: flanges,
+        ..FeatureInventory::default()
+    };
+    let mut items: Vec<_> = corners
+        .iter()
+        .map(|corner| HistoryItem {
+            record: corner.identity.record_ordinal,
+            node: Node::feature(&corner.identity, corner.id(), 0, None).expect("node"),
+            label: None,
+            result: None,
+            neutral: false,
+        })
+        .collect();
+    let mut losses = Vec::new();
+    let mut operations = Operations::new();
+    let mut options = BTreeMap::new();
+    let added = project(
+        &mut items,
+        &mut operations,
+        &index,
+        &inventory,
+        &mut losses,
+        &mut options,
+    )
+    .expect("projection");
+    assert_eq!(options.len(), records.len());
+    for facts in options.values() {
+        assert!(facts.contains_key(&cadmpeg_ir::codec_name!("inventor:corner_owning_flange")));
+        assert!(facts.contains_key(&cadmpeg_ir::codec_name!("inventor:corner_gap_mm")));
+        let encoded = cadmpeg_core::serde_erase::json::to_value(facts).expect("options");
+        assert_eq!(encoded["inventor:corner_gap_mm"]["value"]["value"], "2.5");
+        assert_eq!(
+            encoded["inventor:corner_relief_form"]["value"]["value"],
+            "501:7"
+        );
+        assert!(facts.contains_key(&cadmpeg_ir::codec_name!("inventor:corner_bend")));
+    }
+    let ids = items
+        .iter()
+        .map(|item| item.node.id.as_str().to_owned())
+        .collect();
+    (ids, added, operations, losses)
+}
+
+/// The read controls of a corner that stays native have no statement, so the
+/// projection reports them.
+#[test]
+fn a_native_corner_reports_its_read_controls() {
+    let (ids, added, operations, losses) = project_native(&[300]);
+    assert_eq!(added, 0);
+    assert!(operations.is_empty());
+    assert_eq!(losses.len(), 1);
+    assert_eq!(
+        losses[0].code.local_code(),
+        "feature.design-operation-native"
+    );
+    assert!(losses[0].message.contains(&ids[0]));
+}
+
+#[test]
+fn native_corners_report_in_record_order() {
+    let records: Vec<_> = (300..308).collect();
+    let (ids, _, _, losses) = project_native(&records);
+    let expected: Vec<_> = ids
+        .iter()
+        .map(|id| format!("Feature {id} has unstated native operation parameters."))
+        .collect();
+    let reported: Vec<_> = losses.into_iter().map(|loss| loss.message).collect();
+    assert_eq!(reported, expected);
+}
+
+#[test]
+fn seam_has_the_sheet_metal_operation_family() {
+    assert_eq!(
+        Operation::CornerSeam {
+            edges: crate::feature::operation::operands::EdgeRead::Native("synthetic".into())
+        }
+        .family(),
+        Some(cadmpeg_ir::design::feature::OperationFamily::SheetMetal)
+    );
+}
+
+#[test]
+fn seam_controls_use_the_separate_feature_slots() {
+    use cadmpeg_ir::design::dimension::Dimension;
+    use cadmpeg_ir::design::options::NativeOption;
+    let (_, _, properties) = fixture();
+    let mut slots = [0; 20];
+    slots[0] = 13;
+    slots[1] = 10;
+    slots[13] = 12;
+    let source = feature(80, &slots);
+    let operation = Operation::CornerSeam {
+        edges: EdgeRead::Native("synthetic".into()),
+    };
+    let controls = crate::feature::source_options::controls(&operation, &source, |ordinal| {
+        properties
+            .iter()
+            .find(|property| property.identity.record_ordinal == ordinal)
+    });
+    assert!(matches!(
+        controls.get(&cadmpeg_ir::codec_name!("inventor:seam_option")),
+        Some(NativeOption::Integer(Dimension::Literal(9)))
+    ));
+    assert!(matches!(
+        controls.get(&cadmpeg_ir::codec_name!("inventor:relief_shape")),
+        Some(NativeOption::Integer(Dimension::Literal(7)))
+    ));
+    assert!(matches!(
+        controls.get(&cadmpeg_ir::codec_name!("inventor:overlap_side")),
+        Some(NativeOption::Bool(Dimension::Literal(false)))
+    ));
+}

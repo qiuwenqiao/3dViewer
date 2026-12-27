@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Input selections for feature operands.
+
+use cadmpeg_core::text::NonBlankString;
+use cadmpeg_ir::design::ids::SketchEntityId;
+use cadmpeg_ir::design::names::{NativeName, NativeNameValue};
+use cadmpeg_ir::design::selection::{
+    Anchor, BoundaryUse, MemberOrder, Members, NativeOwner, OrderedSelection, PickTarget, Picked,
+    Picks, Selection, SetSelection, SketchRegion, Witness,
+};
+
+use super::Projected;
+
+use cadmpeg_ir::design::regions;
+
+use crate::feature::edge_selection::geometry::EdgeGeometry;
+use crate::feature::maps::{BodyDecision, BodyOperand, ProfileRead, RegionRead};
+use crate::feature::operation::operands::{EdgeRead, FaceRead};
+use crate::sketch::read::{ReadEntity, ReadSketch};
+
+/// The sketches read from the part and their entities, and the arrangements
+/// built from them so far. Without a cache, each use builds its own.
+#[derive(Clone, Copy, Default)]
+pub(super) struct SketchData<'a> {
+    pub(super) sketches: &'a [ReadSketch],
+    pub(super) entities: &'a [ReadEntity],
+    pub(super) arrangements: Option<&'a regions::Arrangements>,
+}
+
+impl SketchData<'_> {
+    fn arrangement(
+        self,
+        sketch: &cadmpeg_ir::design::ids::SketchId,
+    ) -> Projected<std::rc::Rc<regions::Arrangement>> {
+        match self.arrangements {
+            Some(cache) => cache.get(self.entities, sketch),
+            None => regions::Arrangement::new(self.entities, sketch).map(std::rc::Rc::new),
+        }
+    }
+}
+
+pub(super) fn picked(target: PickTarget) -> Picked {
+    Picked {
+        target,
+        context: None,
+        native: None,
+        domain: None,
+        witness: None,
+        resolved: None,
+        resolution: None,
+    }
+}
+
+pub(super) fn named(text: &str, within: Option<NativeOwner>) -> Projected<Picked> {
+    let mut pick = picked(PickTarget::Native { within });
+    pick.native = Some(NativeName {
+        codec: cadmpeg_ir::codec_id!("inventor"),
+        value: NativeNameValue::Text(
+            NonBlankString::new(text).ok_or("a native selection is blank")?,
+        ),
+    });
+    Ok(pick)
+}
+
+pub(super) fn selection<O: MemberOrder>(items: Vec<Picked>) -> Projected<Selection<O>> {
+    Ok(Selection {
+        at: Anchor::Input,
+        picks: Picks::Named(Members::new(items)?),
+        native: None,
+    })
+}
+
+pub(super) fn native<O: MemberOrder>(text: &str) -> Projected<Selection<O>> {
+    Ok(Selection {
+        at: Anchor::Input,
+        picks: Picks::Unread,
+        native: Some(
+            vec![text.to_owned()]
+                .try_into()
+                .map_err(|_| "a native selection is blank")?,
+        ),
+    })
+}
+
+pub(super) fn set(selection: OrderedSelection) -> Projected<SetSelection> {
+    Ok(Selection {
+        at: selection.at,
+        picks: match selection.picks {
+            Picks::Named(members) => Picks::Named(Members::new(members.into_vec())?),
+            Picks::Unread => Picks::Unread,
+            Picks::Rule { .. } => return Err("the selection has a rule"),
+        },
+        native: selection.native,
+    })
+}
+
+/// The pick of a face or edge of the input state. The state keys it by the
+/// source index of its stored selector, within the owning feature's segment.
+pub(super) fn source_pick(selector: u32) -> Picked {
+    let mut pick = picked(PickTarget::Native { within: None });
+    pick.native = Some(NativeName {
+        codec: cadmpeg_ir::codec_id!("inventor"),
+        value: NativeNameValue::Integers(vec![i64::from(selector)]),
+    });
+    pick
+}
+
+/// The witness of an edge of the input state: its interior point, the carrier
+/// tangent there, and its two end points.
+pub(in crate::design_v11) fn edge_witness(sample: &EdgeGeometry) -> Witness {
+    Witness {
+        point: Some(sample.interior),
+        direction: Some(sample.tangent),
+        endpoints: Some([sample.start, sample.end]),
+        ..Witness::default()
+    }
+}
+
+/// `picks` under the native record that groups them.
+pub(super) fn grouped<O: MemberOrder>(picks: Vec<Picked>, group: &str) -> Projected<Selection<O>> {
+    let mut value = selection(picks)?;
+    value.native = Some(
+        vec![group.to_owned()]
+            .try_into()
+            .map_err(|_| "a native group is blank")?,
+    );
+    Ok(value)
+}
+
+pub(super) fn faces(value: &FaceRead) -> Projected<SetSelection> {
+    match value {
+        FaceRead::Empty => selection(Vec::new()),
+        FaceRead::Native(text) => native(text),
+        FaceRead::Historical {
+            faces,
+            unresolved,
+            native: group,
+            ..
+        } => {
+            let mut picks = faces
+                .iter()
+                .map(|face| source_pick(face.selector))
+                .collect::<Vec<_>>();
+            for name in unresolved {
+                picks.push(named(name, None)?);
+            }
+            grouped(picks, group)
+        }
+    }
+}
+
+pub(super) fn edges(value: &EdgeRead) -> Projected<OrderedSelection> {
+    match value {
+        EdgeRead::Native(text) => native(text),
+        EdgeRead::Generated {
+            edges,
+            native: group,
+        } => grouped(
+            edges
+                .iter()
+                .map(|edge| {
+                    named(
+                        edge.local_id.as_str(),
+                        Some(NativeOwner::Feature(edge.feature.clone())),
+                    )
+                })
+                .collect::<Projected<_>>()?,
+            group,
+        ),
+        EdgeRead::Historical {
+            edges,
+            native: group,
+            ..
+        } => grouped(
+            edges
+                .iter()
+                .map(|edge| {
+                    let mut pick = source_pick(edge.selector);
+                    pick.witness = Some(edge_witness(&edge.sample));
+                    pick
+                })
+                .collect(),
+            group,
+        ),
+    }
+}
+
+pub(super) fn absent() -> OrderedSelection {
+    Selection {
+        at: Anchor::Input,
+        picks: Picks::Unread,
+        native: None,
+    }
+}
+
+pub(super) fn state_body(operand: Option<&BodyOperand>) -> Projected<OrderedSelection> {
+    let Some(operand) = operand else {
+        return Ok(absent());
+    };
+    match &operand.decision {
+        BodyDecision::Unread { native: text } => native(text),
+        BodyDecision::Named { native, .. } => selection(vec![named(native, None)?]),
+        BodyDecision::Set { names } => selection(
+            names
+                .iter()
+                .map(|name| named(name, None))
+                .collect::<Projected<_>>()?,
+        ),
+        BodyDecision::Local { native, names } => grouped(
+            names
+                .iter()
+                .map(|name| named(name, None))
+                .collect::<Projected<_>>()?,
+            native,
+        ),
+    }
+}
+
+pub(super) fn path_read(path: &crate::feature::operation::PathRead) -> Projected<OrderedSelection> {
+    match path {
+        crate::feature::operation::PathRead::Native(text) => native(text),
+        crate::feature::operation::PathRead::Curves { curves, .. } => selection(
+            curves
+                .iter()
+                .map(|id| picked(PickTarget::SketchEntity(id.clone())))
+                .collect(),
+        ),
+        crate::feature::operation::PathRead::Wire { native, edges } => grouped(
+            edges
+                .iter()
+                .map(|edge| {
+                    let mut pick = picked(PickTarget::Native { within: None });
+                    pick.native = Some(NativeName {
+                        codec: cadmpeg_ir::codec_id!("inventor"),
+                        value: NativeNameValue::Integers(vec![edge.name]),
+                    });
+                    pick.witness = Some(edge_witness(&edge.geometry));
+                    pick
+                })
+                .collect(),
+            native,
+        ),
+    }
+}
+
+fn boundary_of(ids: &[SketchEntityId]) -> Vec<BoundaryUse> {
+    ids.iter()
+        .map(|entity| BoundaryUse::whole(entity.clone()))
+        .collect()
+}
+
+pub(super) fn state_profile(
+    read: Option<&ProfileRead>,
+    data: SketchData<'_>,
+) -> Projected<OrderedSelection> {
+    let Some(read) = read else {
+        return Ok(absent());
+    };
+    match read {
+        ProfileRead::Native(text) => native(text),
+        ProfileRead::Selection { sketch, names } => selection(
+            names
+                .iter()
+                .map(|text| named(text, Some(NativeOwner::Sketch(sketch.clone()))))
+                .collect::<Projected<_>>()?,
+        ),
+        ProfileRead::Entities { entities, .. } => selection(
+            entities
+                .iter()
+                .map(|id| picked(PickTarget::SketchEntity(id.clone())))
+                .collect(),
+        ),
+        ProfileRead::Regions { sketch, regions } => {
+            let mut arrangement = None;
+            let mut picks = Vec::new();
+            for region in regions {
+                picks.push(match region {
+                    RegionRead::Loops { outer, holes, .. } => picked(PickTarget::SketchRegion {
+                        sketch: sketch.clone(),
+                        region: SketchRegion {
+                            outer: boundary_of(outer),
+                            holes: holes.iter().map(|ring| boundary_of(ring)).collect(),
+                        },
+                    }),
+                    RegionRead::Trimmed { outer, holes } => {
+                        let built = match &arrangement {
+                            Some(built) => built,
+                            None => arrangement.insert(data.arrangement(sketch)?),
+                        };
+                        picked(PickTarget::SketchRegion {
+                            sketch: sketch.clone(),
+                            region: built.region(outer, holes)?,
+                        })
+                    }
+                });
+            }
+            selection(picks)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -209,7 +209,7 @@ export class Importer
     //Params: [IN] mainFile 主文件与匹配的导入器
     //        [IN] settings 材质等导入选项
     //        [IN] callbacks 成功和失败回调
-    ImportLoadedMainFile (mainFile, settings, callbacks)
+    async ImportLoadedMainFile (mainFile, settings, callbacks)
     {
         if (mainFile === null || mainFile.file === null || mainFile.file.content === null) {
             let error = new ImportError (ImportErrorCode.FailedToLoadFile);
@@ -226,6 +226,22 @@ export class Importer
         this.usedFiles.push (mainFile.file.name);
 
         let importer = mainFile.importer;
+        let input = null;
+        let content = mainFile.file.content;
+        try {
+            input = await this.openInput?.(importer, this.fileList.GetFiles ());
+            if (input) {
+                content = input.read (content, true);
+            }
+        } catch (cause) {
+            input?.close ();
+            // 文件已在本地，授权失败应向宿主传递原因，不能误报远程文件或跨域错误。
+            let error = new ImportError (ImportErrorCode.ImportFailed);
+            error.mainFile = mainFile.file.name;
+            error.message = cause.message || '模型预览授权无效或密文损坏';
+            callbacks.onImportError (error);
+            return;
+        }
         let fileAccessor = new ImporterFileAccessor ((fileName) => {
             let fileBuffer = null;
             let file = this.fileList.FindFileByPath (fileName);
@@ -239,16 +255,17 @@ export class Importer
             return fileBuffer;
         });
 
-        importer.Import (mainFile.file.name, mainFile.file.extension, mainFile.file.content, {
+        importer.Import (mainFile.file.name, mainFile.file.extension, content, {
             getDefaultLineMaterialColor : () => {
                 return settings.defaultLineColor;
             },
             getDefaultMaterialColor : () => {
                 return settings.defaultColor;
             },
-            getFileBuffer : (filePath) => {
+            getFileBuffer : (filePath, ranged = true) => {
                 const path = importer instanceof ImporterGltf ? DecodeFileUri (filePath) : filePath;
-                return fileAccessor.GetFileBuffer (ResolveFilePath (path, mainFile.file.path));
+                const buffer = fileAccessor.GetFileBuffer (ResolveFilePath (path, mainFile.file.path));
+                return input ? input.read (buffer, ranged) : buffer;
             },
             onSuccess : () => {
                 this.model = importer.GetModel ();
@@ -267,6 +284,7 @@ export class Importer
                 callbacks.onImportError (error);
             },
             onComplete : () => {
+                input?.close ();
                 importer.Clear ();
             }
         });

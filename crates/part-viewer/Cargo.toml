@@ -8,6 +8,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+cad-input = { path = "../../../RustSwz/cad-input" }
 cadmpeg-container = "=0.7.10"
 cadmpeg-core = "=0.7.10"
 cadmpeg-ir = "=0.7.10"

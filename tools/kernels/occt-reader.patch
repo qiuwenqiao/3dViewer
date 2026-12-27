@@ -1,0 +1,219 @@
+--- a/oi/occt-import-js/src/importer-brep.cpp
++++ b/oi/occt-import-js/src/importer-brep.cpp
+@@ -137,10 +137,10 @@
+ 
+ }
+ 
+-Importer::Result ImporterBrep::LoadFile (const std::vector<std::uint8_t>& fileContent, const ImportParams& params)
++Importer::Result ImporterBrep::LoadFile (const std::string& filePath, const ImportParams& params)
+ {
+-    VectorBuffer inputBuffer (fileContent);
+-    std::istream inputStream (&inputBuffer);
++    std::ifstream inputStream (filePath, std::ios::binary);
++    if (!inputStream) return Importer::Result::FileNotFound;
+ 
+     BRep_Builder builder;
+     BRepTools::Read (shape, inputStream, builder);
+--- a/oi/occt-import-js/src/importer-brep.hpp
++++ b/oi/occt-import-js/src/importer-brep.hpp
+@@ -9,7 +9,7 @@
+ public:
+     ImporterBrep ();
+ 
+-    virtual Result LoadFile (const std::vector<std::uint8_t>& fileContent, const ImportParams& params) override;
++    virtual Result LoadFile (const std::string& filePath, const ImportParams& params) override;
+     virtual NodePtr GetRootNode () const override;
+ 
+ private:
+--- a/oi/occt-import-js/src/importer-iges.cpp
++++ b/oi/occt-import-js/src/importer-iges.cpp
+@@ -10,31 +10,20 @@
+ 
+ }
+ 
+-bool ImporterIges::TransferToDocument (const std::vector<std::uint8_t>& fileContent)
++bool ImporterIges::TransferToDocument (const std::string& filePath)
+ {
+-    // IGESCAFControl_Reader::ReadStream is not implemented, so the stream
+-    // should be written to a temporary file to import the content from
+-    std::string dummyFileName = "temp.igs";
+-    std::ofstream dummyFile;
+-    dummyFile.open (dummyFileName, std::ios::binary);
+-    dummyFile.write ((char*) fileContent.data (), fileContent.size ());
+-    dummyFile.close ();
+-
+     IGESCAFControl_Reader igesCafReader;
+     igesCafReader.SetColorMode (true);
+     igesCafReader.SetNameMode (true);
+ 
+-    IFSelect_ReturnStatus readStatus = igesCafReader.ReadFile (dummyFileName.c_str ());
++    IFSelect_ReturnStatus readStatus = igesCafReader.ReadFile (filePath.c_str ());
+     if (readStatus != IFSelect_RetDone) {
+-        std::remove (dummyFileName.c_str ());
+         return false;
+     }
+ 
+     if (!igesCafReader.Transfer (document)) {
+-        std::remove (dummyFileName.c_str ());
+         return false;
+     }
+ 
+-    std::remove (dummyFileName.c_str ());
+     return true;
+ }
+--- a/oi/occt-import-js/src/importer-iges.hpp
++++ b/oi/occt-import-js/src/importer-iges.hpp
+@@ -8,5 +8,5 @@
+     ImporterIges ();
+ 
+ private:
+-    virtual bool TransferToDocument (const std::vector<std::uint8_t>& fileContent) override;
++    virtual bool TransferToDocument (const std::string& filePath) override;
+ };
+--- a/oi/occt-import-js/src/importer-step.cpp
++++ b/oi/occt-import-js/src/importer-step.cpp
+@@ -10,7 +10,7 @@
+ 
+ }
+ 
+-bool ImporterStep::TransferToDocument (const std::vector<std::uint8_t>& fileContent)
++bool ImporterStep::TransferToDocument (const std::string& filePath)
+ {
+     STEPCAFControl_Reader stepCafReader;
+     stepCafReader.SetColorMode (true);
+@@ -18,8 +18,8 @@
+ 
+     STEPControl_Reader& stepReader = stepCafReader.ChangeReader ();
+     std::string dummyFileName = "stp";
+-    VectorBuffer inputBuffer (fileContent);
+-    std::istream inputStream (&inputBuffer);
++    std::ifstream inputStream (filePath, std::ios::binary);
++    if (!inputStream) return false;
+     IFSelect_ReturnStatus readStatus = stepReader.ReadStream (dummyFileName.c_str (), inputStream);
+     if (readStatus != IFSelect_RetDone) {
+         return false;
+--- a/oi/occt-import-js/src/importer-step.hpp
++++ b/oi/occt-import-js/src/importer-step.hpp
+@@ -8,5 +8,5 @@
+     ImporterStep ();
+ 
+ private:
+-    virtual bool TransferToDocument (const std::vector<std::uint8_t>& fileContent) override;
++    virtual bool TransferToDocument (const std::string& filePath) override;
+ };
+--- a/oi/occt-import-js/src/importer-utils.cpp
++++ b/oi/occt-import-js/src/importer-utils.cpp
+@@ -10,11 +10,6 @@
+ #include <BRepBndLib.hxx>
+ #include <BRepMesh_IncrementalMesh.hxx>
+ #include <UnitsMethods.hxx>
+-
+-VectorBuffer::VectorBuffer (const std::vector<uint8_t>& v)
+-{
+-    setg ((char*) v.data (), (char*) v.data (), (char*) (v.data () + v.size ()));
+-}
+ 
+ OcctFace::OcctFace (const TopoDS_Face& face) :
+     Face (),
+--- a/oi/occt-import-js/src/importer-utils.hpp
++++ b/oi/occt-import-js/src/importer-utils.hpp
+@@ -10,12 +10,6 @@
+ 
+ #include <vector>
+ #include <fstream>
+-
+-class VectorBuffer : public std::streambuf
+-{
+-public:
+-    VectorBuffer (const std::vector<uint8_t>& v);
+-};
+ 
+ class OcctFace : public Face
+ {
+--- a/oi/occt-import-js/src/importer-xcaf.cpp
++++ b/oi/occt-import-js/src/importer-xcaf.cpp
+@@ -367,14 +367,14 @@
+ 
+ }
+ 
+-Importer::Result ImporterXcaf::LoadFile (const std::vector<std::uint8_t>& fileContent, const ImportParams& params)
++Importer::Result ImporterXcaf::LoadFile (const std::string& filePath, const ImportParams& params)
+ {
+     document = new TDocStd_Document ("XmlXCAF");
+ 
+     UnitsMethods_LengthUnit lengthUnit = LinearUnitToLengthUnit (params.linearUnit);
+     XCAFDoc_DocumentTool::SetLengthUnit (document, 1.0, lengthUnit);
+ 
+-    if (!TransferToDocument (fileContent)) {
++    if (!TransferToDocument (filePath)) {
+         return Importer::Result::ImportFailed;
+     }
+ 
+@@ -382,7 +382,7 @@
+     shapeTool = XCAFDoc_DocumentTool::ShapeTool (mainLabel);
+     colorTool = XCAFDoc_DocumentTool::ColorTool (mainLabel);
+ 
+-    TDF_LabelSequence labels;
++    NCollection_Sequence<TDF_Label> labels;
+     shapeTool->GetFreeShapes (labels);
+     if (labels.IsEmpty ()) {
+         return Importer::Result::ImportFailed;
+--- a/oi/occt-import-js/src/importer-xcaf.hpp
++++ b/oi/occt-import-js/src/importer-xcaf.hpp
+@@ -11,11 +11,11 @@
+ public:
+     ImporterXcaf ();
+ 
+-    virtual Result LoadFile (const std::vector<std::uint8_t>& fileContent, const ImportParams& params) override;
++    virtual Result LoadFile (const std::string& filePath, const ImportParams& params) override;
+     virtual NodePtr GetRootNode () const override;
+ 
+ protected:
+-    virtual bool TransferToDocument (const std::vector<std::uint8_t>& fileContent) = 0;
++    virtual bool TransferToDocument (const std::string& filePath) = 0;
+ 
+     Handle (TDocStd_Document) document;
+     Handle (XCAFDoc_ShapeTool) shapeTool;
+--- a/oi/occt-import-js/src/importer.cpp
++++ b/oi/occt-import-js/src/importer.cpp
+@@ -66,16 +66,3 @@
+ {
+ 
+ }
+-
+-Importer::Result Importer::LoadFile (const std::string& filePath, const ImportParams& params)
+-{
+-    std::ifstream inputStream (filePath, std::ios::binary);
+-    if (!inputStream.is_open ()) {
+-        return Importer::Result::FileNotFound;
+-    }
+-
+-    std::vector<std::uint8_t> fileContent (std::istreambuf_iterator<char> (inputStream), {});
+-    Importer::Result result = LoadFile (fileContent, params);
+-    inputStream.close ();
+-    return result;
+-}
+--- a/oi/occt-import-js/src/importer.hpp
++++ b/oi/occt-import-js/src/importer.hpp
+@@ -98,8 +98,6 @@
+     Importer ();
+     virtual ~Importer ();
+ 
+-    Result LoadFile (const std::string& filePath, const ImportParams& params);
+-
+-    virtual Result LoadFile (const std::vector<std::uint8_t>& fileContent, const ImportParams& params) = 0;
++    virtual Result LoadFile (const std::string& filePath, const ImportParams& params) = 0;
+     virtual NodePtr GetRootNode () const = 0;
+ };
+--- a/oi/occt-import-js/src/js-interface.cpp
++++ b/oi/occt-import-js/src/js-interface.cpp
+@@ -149,8 +149,7 @@
+ {
+     emscripten::val resultObj (emscripten::val::object ());
+ 
+-    const std::vector<uint8_t>& bufferArr = emscripten::vecFromJSArray<std::uint8_t> (buffer);
+-    Importer::Result importResult = importer->LoadFile (bufferArr, params);
++    Importer::Result importResult = importer->LoadFile (buffer.as<std::string> (), params);
+     resultObj.set ("success", importResult == Importer::Result::Success);
+     if (importResult != Importer::Result::Success) {
+         return resultObj;

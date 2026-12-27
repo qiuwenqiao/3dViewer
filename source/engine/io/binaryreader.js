@@ -1,9 +1,13 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  按游标读取本地二进制或受控文件的字段。
+import { BinaryView, ReadBytes } from './rangeinput.js';
+
 export class BinaryReader
 {
     constructor (arrayBuffer, isLittleEndian)
     {
         this.arrayBuffer = arrayBuffer;
-        this.dataView = new DataView (arrayBuffer);
+        this.dataView = BinaryView (arrayBuffer);
         this.isLittleEndian = isLittleEndian;
         this.position = 0;
     }
@@ -35,13 +39,9 @@ export class BinaryReader
 
     ReadArrayBuffer (byteLength)
     {
-        let originalBufferView = new Uint8Array (this.arrayBuffer);
-        let arrayBuffer = new ArrayBuffer (byteLength);
-        let bufferView = new Uint8Array (arrayBuffer);
-        let subArray = originalBufferView.subarray (this.position, this.position + byteLength);
-        bufferView.set (subArray, 0);
+        const bytes = ReadBytes (this.arrayBuffer, this.position, byteLength);
         this.position += byteLength;
-        return arrayBuffer;
+        return this.arrayBuffer.readAt ? bytes.buffer : bytes.slice ().buffer;
     }
 
     ReadBoolean8 ()

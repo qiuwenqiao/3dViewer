@@ -1,5 +1,6 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  将 FBX 6.x（ASCII 与二进制）节点树升级为 FBXTreeParser 可直接消费的 FBX 7.x 结构。
+import { BinaryView, ReadBytes, TextChunks } from '../io/rangeinput.js';
 import { unzipSync } from 'fflate';
 
 //////////////////////////////////////////////////////////////////////////
@@ -66,7 +67,7 @@ function ReadBinaryProp (dv, state)
         case 'R': {
             const len = dv.getUint32 (state.offset, true);
             state.offset += 4;
-            const slice = new Uint8Array (dv.buffer, dv.byteOffset + state.offset, len);
+            const slice = ReadBytes (state.buffer, state.offset, len);
             state.offset += len;
             return type === 'S' ? state.decoder.decode (slice) : slice.slice ().buffer;
         }
@@ -83,11 +84,11 @@ function ReadBinaryProp (dv, state)
             const elemSize = { b : 1, c : 1, i : 4, f : 4, d : 8, l : 8 }[type];
             let raw;
             if (enc === 1) {
-                raw = unzipSync (new Uint8Array (dv.buffer, dv.byteOffset + state.offset, compLen));
+                raw = unzipSync (ReadBytes (state.buffer, state.offset, compLen));
                 state.offset += compLen;
             } else {
                 const byteLen = arrLen * elemSize;
-                raw = new Uint8Array (dv.buffer, dv.byteOffset + state.offset, byteLen);
+                raw = ReadBytes (state.buffer, state.offset, byteLen);
                 state.offset += byteLen;
             }
             const sub = new DataView (raw.buffer, raw.byteOffset, raw.byteLength);
@@ -112,8 +113,8 @@ function ReadBinaryProp (dv, state)
 //Result: 顶层节点列表
 function ReadBinary6Nodes (buffer)
 {
-    const dv = new DataView (buffer);
-    const state = { offset : 27, decoder : new TextDecoder () };
+    const dv = BinaryView (buffer);
+    const state = { buffer, offset : 27, decoder : new TextDecoder () };
     const endLimit = buffer.byteLength - 13;
 
     function readNode ()
@@ -124,7 +125,7 @@ function ReadBinary6Nodes (buffer)
         const propListLen = dv.getUint32 (state.offset + 8, true);
         const nameLen = dv.getUint8 (state.offset + 12);
         state.offset += 13;
-        const name = state.decoder.decode (new Uint8Array (buffer, state.offset, nameLen));
+        const name = state.decoder.decode (ReadBytes (buffer, state.offset, nameLen));
         state.offset += nameLen;
         if (endOffset === 0) return null;
         const propEnd = state.offset + propListLen;
@@ -157,14 +158,28 @@ function ReadBinary6Nodes (buffer)
 function ReadAscii6Nodes (text)
 {
     let pos = 0;
-    const len = text.length;
+    const chunks = text.readAt ? TextChunks (text) : null;
+    if (chunks) text = '';
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  保留当前词法单元跨段的部分，耗尽当前片段后再向输入取数。
+    //Result: 游标处有可读字符时为真。
+    function available ()
+    {
+        if (pos < text.length) return true;
+        if (!chunks) return false;
+        const next = chunks.next ();
+        if (next.done) return false;
+        text += next.value;
+        return pos < text.length;
+    }
 
     function skipWS ()
     {
-        while (pos < len) {
+        while (available ()) {
             const ch = text.charCodeAt (pos);
             if (ch === 59) { // ';' 注释到行尾
-                while (pos < len && text.charCodeAt (pos) !== 10) ++pos;
+                while (available () && text.charCodeAt (pos) !== 10) ++pos;
             } else if (ch <= 32) {
                 ++pos;
             } else {
@@ -176,7 +191,7 @@ function ReadAscii6Nodes (text)
     function readIdent ()
     {
         const start = pos;
-        while (pos < len) {
+        while (available ()) {
             const ch = text.charCodeAt (pos);
             if ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch === 95) ++pos;
             else break;
@@ -187,18 +202,18 @@ function ReadAscii6Nodes (text)
     function readValue ()
     {
         skipWS ();
-        if (pos >= len) return undefined;
+        if (!available ()) return undefined;
         const ch = text.charCodeAt (pos);
         if (ch === 34) { // '"'
             ++pos;
             const start = pos;
-            while (pos < len && text.charCodeAt (pos) !== 34) ++pos;
+            while (available () && text.charCodeAt (pos) !== 34) ++pos;
             const value = text.slice (start, pos);
-            if (pos < len) ++pos;
+            if (available ()) ++pos;
             return value;
         }
         const start = pos;
-        while (pos < len) {
+        while (available ()) {
             const c = text.charCodeAt (pos);
             if (c === 44 || c === 123 || c === 125 || c === 59 || c <= 32) break;
             ++pos;
@@ -216,7 +231,7 @@ function ReadAscii6Nodes (text)
         const nodes = [];
         while (true) {
             skipWS ();
-            if (pos >= len) break;
+            if (!available ()) break;
             if (text.charCodeAt (pos) === 125) { // '}'
                 if (stopAtClose) ++pos;
                 break;
@@ -233,7 +248,7 @@ function ReadAscii6Nodes (text)
             let children = [];
             while (true) {
                 skipWS ();
-                if (pos >= len) break;
+                if (!available ()) break;
                 const ch = text.charCodeAt (pos);
                 if (ch === 123) { // '{'
                     ++pos;
@@ -242,6 +257,10 @@ function ReadAscii6Nodes (text)
                 }
                 if (ch === 125) break;
                 // 若下一个非空白标识符后紧跟冒号，说明当前属性行已结束，进入下一个兄弟节点。
+                if (chunks && pos >= 16384) {
+                    text = text.slice (pos);
+                    pos = 0;
+                }
                 const saved = pos;
                 const maybeName = readIdent ();
                 if (maybeName) {
@@ -256,11 +275,11 @@ function ReadAscii6Nodes (text)
                 if (val === undefined) break;
                 props.push (val);
                 skipWS ();
-                if (pos < len && text.charCodeAt (pos) === 44) { // ','
+                if (available () && text.charCodeAt (pos) === 44) { // ','
                     ++pos;
                     continue;
                 }
-                if (pos < len && text.charCodeAt (pos) === 123) {
+                if (available () && text.charCodeAt (pos) === 123) {
                     ++pos;
                     children = parseList (true);
                 }

@@ -2,7 +2,6 @@
 //Desc:  在浏览器工作线程中读取 Inventor 和 SolidWorks 零件，输出毫米制三角网格与面颜色。
 
 use std::collections::{HashMap, HashSet};
-use std::io::Cursor;
 
 use cadmpeg_codec_inventor::InventorCodec;
 use cadmpeg_codec_sldprt::SldprtCodec;
@@ -22,6 +21,7 @@ use cadmpeg_ir::{CadIr, Codec, DecodeFailure, DecodeResult};
 use cadmpeg_tessellate::{Options, Tessellator};
 use wasm_bindgen::prelude::*;
 
+mod preview;
 mod sldasm;
 mod sldprt;
 
@@ -276,12 +276,11 @@ fn push_color_range(result: &mut PartMesh, first: u32, last: u32, color: Option<
 //Params: [IN] codec 对应文件格式的解析器
 //        [IN] bytes 原文件字节
 //Result: 成功返回模型与解析报告，失败返回格式或资源错误。
-//Note:  预览无需建模历史、回写记录和内容摘要。
 fn read_part(codec: &dyn Codec, bytes: &[u8]) -> Result<DecodeResult, DecodeFailure> {
     let arena = DecodeArena::new();
     let demand = DecodeDemand::at(DecodeDepth::Geometry).with_native(NativeDemand::None);
     let policy = DecodePolicy::default();
-    let (ctx, root) = DecodeContext::read_root(&mut Cursor::new(bytes), &arena, &policy, demand)?;
+    let (ctx, root) = DecodeContext::from_root_bytes_at(bytes, &arena, &policy, demand)?;
     let result = codec.decode_with_context(&ctx, root, &Default::default(), ContentDigest::Omit);
     ctx.finish_session()?;
     result
@@ -767,7 +766,7 @@ fn extract_sldprt_alphas(
         let demand = DecodeDemand::at(DecodeDepth::Geometry).with_native(NativeDemand::None);
         let policy = DecodePolicy::default();
         if let Ok((ctx, root)) =
-            DecodeContext::read_root(&mut Cursor::new(bytes), &arena, &policy, demand)
+            DecodeContext::from_root_bytes_at(bytes, &arena, &policy, demand)
             && let Ok(cfb) = CompoundSnapshot::new(&ctx, root)
         {
             for entry in cfb.entries() {
@@ -834,15 +833,26 @@ fn extract_sldprt_alphas(
     Ok((by_name_rgb, by_rgb))
 }
 
+enum AppearanceInput<'a> {
+    Local(&'a [u8]),
+    Parsed(preview::Appearance),
+}
+
 //////////////////////////////////////////////////////////////////////////
 //Desc:  为没有独立显示面外观的网格补充透明度。
 //Params: [IN/OUT] ir 已解析的零件
-//        [IN] bytes 原始零件内容
+//        [IN] source 本地文件或按流提取的透明度
 //        [IN/OUT] display 供面外观解析的完整显示列表及图形体目录核对结果
 //Result: 是否需要重新解码跨段网格，分段损坏时返回错误。
-fn apply_sldprt_visual_transparency(ir: &mut CadIr, bytes: &[u8], display: &mut sldprt::Display) -> Result<bool, String> {
-    let mut segmented = false;
-    let (by_name_rgb, by_rgb) = extract_sldprt_alphas(bytes, display, &mut segmented)?;
+fn apply_sldprt_visual_transparency(ir: &mut CadIr, source: AppearanceInput, display: &mut sldprt::Display) -> Result<bool, String> {
+    let (by_name_rgb, by_rgb, segmented) = match source {
+        AppearanceInput::Local(bytes) => {
+            let mut segmented = false;
+            let (names, colors) = extract_sldprt_alphas(bytes, display, &mut segmented)?;
+            (names, colors, segmented)
+        }
+        AppearanceInput::Parsed(data) => (data.names, data.colors, data.segmented),
+    };
     if by_rgb.values().all(|&a| a == 255) {
         return Ok(segmented);
     }
@@ -903,16 +913,41 @@ pub fn decode(extension: &str, bytes: &[u8]) -> Result<PartMesh, String> {
         "sldprt" => &SldprtCodec,
         _ => return Err("不支持的零件格式".into()),
     };
-    let (input, mut display) = if extension == "sldprt" && !bytes.starts_with(&[0xd0, 0xcf]) {
+    let (input, display) = if extension == "sldprt" && !bytes.starts_with(&[0xd0, 0xcf]) {
         sldprt::prepare(bytes)
     } else {
         (std::borrow::Cow::Borrowed(bytes), sldprt::Display::default())
     };
     let part = read_part(codec, &input).map_err(|e| format!("零件解析失败，{e}"))?;
+    finish_part(extension, AppearanceInput::Local(bytes), display, part)
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  按容器请求的文件区间读取受控零件。
+//Params: [IN] extension 零件扩展名，[IN] data 密文，[IN] key 本次授权的临时密钥
+//        [IN] grant 文件授权信封
+//Result: 返回可渲染的网格，授权或解析失败时拒绝打开。
+#[wasm_bindgen]
+pub fn decode_encrypted(
+    extension: &str,
+    data: cad_input::Uint8Array,
+    key: cad_input::PreviewKey,
+    grant: &[u8],
+) -> Result<PartMesh, JsValue> {
+    let file = key.unlock(data, grant, 256 << 20)?;
+    preview::part(extension, file).map_err(Into::into)
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  按零件类型恢复显示属性并生成网格。
+//Params: [IN] extension 零件扩展名，[IN] source SolidWorks 外观数据，Inventor 不需要
+//        [IN] display 显示列表，[IN] part 已解析的几何和报告
+//Result: 成功返回网格及告警，几何无效时返回错误。
+fn finish_part(extension: &str, source: AppearanceInput, mut display: sldprt::Display, part: DecodeResult) -> Result<PartMesh, String> {
     let (mut ir, report, _) = part.into_parts();
-    if extension == "sldprt" && apply_sldprt_visual_transparency(&mut ir, bytes, &mut display)? {
+    if extension == "sldprt" && apply_sldprt_visual_transparency(&mut ir, source, &mut display)? {
         // OLE 读取器只交付首段中的完整面，必须以整条流重新建表，不能追加分段网格。
-        let (full, _, _) = read_part(codec, &sldprt::display_block(&display.data))
+        let (full, _, _) = read_part(&SldprtCodec, &sldprt::display_block(&display.data))
             .map_err(|e| format!("零件显示列表解析失败，{e}"))?.into_parts();
         ir.model.tessellations = full.model.tessellations;
     }

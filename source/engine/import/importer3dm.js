@@ -14,7 +14,7 @@ import { LoadExternalLibrary, UpdateMaterialTransparency } from './importerutils
 import { TextureMap } from '../model/material.js';
 import { Mesh } from '../model/mesh.js';
 import { Line } from '../model/line.js';
-import { ArrayToCoord3D } from '../geometry/coord3d.js';
+import { Coord3D } from '../geometry/coord3d.js';
 import { Loc } from '../core/localization.js';
 
 export class Importer3dm extends ImporterBase
@@ -47,33 +47,45 @@ export class Importer3dm extends ImporterBase
         this.instanceIdToDefinition = new Map ();
     }
 
-    ImportContent (fileContent, onFinish)
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  初始化 Rhino 内核，读入失败时也通知导入器释放文件授权。
+    //Params: [IN] fileContent 模型字节或受控句柄，[IN] onFinish 导入结束回调
+    async ImportContent (fileContent, onFinish)
     {
-        if (this.rhino === null) {
-            LoadExternalLibrary ('rhino3dm').then (() => {
-                rhino3dm ().then ((rhino) => {
-                    this.rhino = rhino;
-                    this.ImportRhinoContent (fileContent);
-                    onFinish ();
+        try {
+            if (this.rhino === null) {
+                await LoadExternalLibrary ('rhino3dm');
+                this.rhino = await rhino3dm ({
+                    locateFile : (path, prefix) => prefix + path + '?v=9.2.0-1'
                 });
-            }).catch (() => {
-                this.SetError (Loc ('Failed to load rhino3dm.'));
-                onFinish ();
-            });
-        } else {
+            }
             this.ImportRhinoContent (fileContent);
+        } catch (error) {
+            this.SetError (error.message || Loc ('Failed to load rhino3dm.'));
+        } finally {
             onFinish ();
         }
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  让 openNURBS 直接通过虚拟文件读取模型，明文文件兼容原有入口。
+    //Params: [IN] fileContent 模型字节或受控句柄
     ImportRhinoContent (fileContent)
     {
-        let rhinoDoc = this.rhino.File3dm.fromByteArray (fileContent);
+        const rhinoDoc = fileContent.readAt
+            ? this.rhino.withModelFile (fileContent, '3dm', path => this.rhino.File3dm.read (path))
+            : this.rhino.File3dm.fromByteArray (fileContent);
         if (rhinoDoc === null) {
             this.SetError (Loc ('Failed to read Rhino file.'));
             return;
         }
-        this.ImportRhinoDocument (rhinoDoc);
+        try {
+            this.ImportRhinoDocument (rhinoDoc);
+        } finally {
+            this.instanceIdToObject.clear ();
+            this.instanceIdToDefinition.clear ();
+            rhinoDoc.delete ();
+        }
         if (IsModelEmpty (this.model)) {
             this.SetError (Loc ('The model doesn\'t contain any 3D meshes. Try to save the model while you are in shaded view in Rhino.'));
         }
@@ -88,15 +100,13 @@ export class Importer3dm extends ImporterBase
 
     InitRhinoInstances (rhinoDoc)
     {
-        let rhinoObjects = rhinoDoc.objects ();
-        for (let i = 0; i < rhinoObjects.count; i++) {
-            let rhinoObject = rhinoObjects.get (i);
-            let rhinoAttributes = rhinoObject.attributes ();
+        for (const rhinoObject of rhinoDoc.objects) {
+            let rhinoAttributes = rhinoObject.attributes;
             if (rhinoAttributes.isInstanceDefinitionObject) {
-                this.instanceIdToObject.set (rhinoAttributes.id, rhinoObject);
+                this.instanceIdToObject.set (rhinoAttributes.objectId, rhinoObject);
             }
         }
-        let rhinoInstanceDefinitions = rhinoDoc.instanceDefinitions ();
+        let rhinoInstanceDefinitions = rhinoDoc.instanceDefinitions;
         for (let i = 0; i < rhinoInstanceDefinitions.count; i++) {
             let rhinoInstanceDefinition = rhinoInstanceDefinitions.get (i);
             this.instanceIdToDefinition.set (rhinoInstanceDefinition.id, rhinoInstanceDefinition);
@@ -105,12 +115,11 @@ export class Importer3dm extends ImporterBase
 
     ImportRhinoUserStrings (rhinoDoc)
     {
-        let docStrings = rhinoDoc.strings ();
+        let docStrings = rhinoDoc.strings;
         if (docStrings.count > 0) {
             let propertyGroup = new PropertyGroup (Loc ('Document user texts'));
             for (let i = 0; i < docStrings.count; i++) {
-                let docString = docStrings.get (i);
-                propertyGroup.AddProperty (new Property (PropertyType.Text, docString[0], docString[1]));
+                propertyGroup.AddProperty (new Property (PropertyType.Text, docStrings.getKey (i), docStrings.getValue (i)));
             }
             this.model.AddPropertyGroup (propertyGroup);
         }
@@ -118,17 +127,15 @@ export class Importer3dm extends ImporterBase
 
     ImportRhinoGeometry (rhinoDoc)
     {
-        let rhinoObjects = rhinoDoc.objects ();
-        for (let i = 0; i < rhinoObjects.count; i++) {
-            let rhinoObject = rhinoObjects.get (i);
+        for (const rhinoObject of rhinoDoc.objects) {
             this.ImportRhinoGeometryObject (rhinoDoc, rhinoObject, []);
         }
     }
 
     ImportRhinoGeometryObject (rhinoDoc, rhinoObject, rhinoInstanceReferences)
     {
-        let rhinoGeometry = rhinoObject.geometry ();
-        let rhinoAttributes = rhinoObject.attributes ();
+        let rhinoGeometry = rhinoObject.geometry;
+        let rhinoAttributes = rhinoObject.attributes;
 
         let objectType = rhinoGeometry.objectType;
         if (rhinoAttributes.isInstanceDefinitionObject && rhinoInstanceReferences.length === 0) {
@@ -145,7 +152,7 @@ export class Importer3dm extends ImporterBase
             }
         } else if (objectType === this.rhino.ObjectType.Brep) {
             let rhinoMesh = new this.rhino.Mesh ();
-            let faces = rhinoGeometry.faces ();
+            let faces = rhinoGeometry.faces;
             for (let i = 0; i < faces.count; i++) {
                 let face = faces.get (i);
                 let mesh = face.getMesh (this.rhino.MeshType.Any);
@@ -161,7 +168,7 @@ export class Importer3dm extends ImporterBase
             rhinoMesh.delete ();
         } else if (objectType === this.rhino.ObjectType.SubD) {
             rhinoGeometry.subdivide (3);
-            let rhinoMesh = this.rhino.Mesh.createFromSubDControlNet (rhinoGeometry, true);
+            let rhinoMesh = this.rhino.Mesh.createFromSubDControlNetWithTextureCoordinates (rhinoGeometry);
             if (rhinoMesh !== null) {
                 this.ImportRhinoGeometryAsMesh (rhinoDoc, rhinoMesh, rhinoObject, rhinoInstanceReferences);
                 rhinoMesh.delete ();
@@ -190,7 +197,7 @@ export class Importer3dm extends ImporterBase
     {
         function GetSegmentedCurveLine (curveGeometry)
         {
-            let domainLength = curveGeometry.domain[1] - curveGeometry.domain[0];
+            let domainLength = curveGeometry.domain.T1 - curveGeometry.domain.T0;
             let segmentCount = Math.max (parseInt (domainLength / 0.2, 10), 1);
             let segmentLength = domainLength / segmentCount;
             let vertices = [];
@@ -198,8 +205,8 @@ export class Importer3dm extends ImporterBase
                 if (i === segmentCount && curveGeometry.isClosed) {
                     vertices.push (vertices[0]);
                 } else {
-                    let position = rhinoGeometry.pointAt (curveGeometry.domain[0] + i * segmentLength);
-                    vertices.push (mesh.AddVertex (ArrayToCoord3D (position)));
+                    let position = rhinoGeometry.pointAt (curveGeometry.domain.T0 + i * segmentLength);
+                    vertices.push (mesh.AddVertex (new Coord3D (position.X, position.Y, position.Z)));
                 }
             }
             return new Line (vertices);
@@ -213,8 +220,9 @@ export class Importer3dm extends ImporterBase
         } else if (rhinoGeometry.objectType === this.rhino.ObjectType.Curve) {
             mesh = new Mesh ();
             if (rhinoGeometry instanceof this.rhino.LineCurve) {
-                let fromVertex = mesh.AddVertex (ArrayToCoord3D (rhinoGeometry.line.from));
-                let toVertex = mesh.AddVertex (ArrayToCoord3D (rhinoGeometry.line.to));
+                const {From, To} = rhinoGeometry.line;
+                let fromVertex = mesh.AddVertex (new Coord3D (From.X, From.Y, From.Z));
+                let toVertex = mesh.AddVertex (new Coord3D (To.X, To.Y, To.Z));
                 let line = new Line ([fromVertex, toVertex]);
                 line.SetMaterial (materialIndex);
                 mesh.AddLine (line);
@@ -235,7 +243,7 @@ export class Importer3dm extends ImporterBase
             return null;
         }
 
-        let rhinoAttributes = rhinoObject.attributes ();
+        let rhinoAttributes = rhinoObject.attributes;
         mesh.SetName (rhinoAttributes.name);
 
         let userStrings = rhinoAttributes.getUserStrings ();
@@ -252,8 +260,8 @@ export class Importer3dm extends ImporterBase
             let matrix = new Matrix ().CreateIdentity ();
             for (let i = rhinoInstanceReferences.length - 1; i >= 0; i--) {
                 let rhinoInstanceReference = rhinoInstanceReferences[i];
-                let rhinoInstanceReferenceGeometry = rhinoInstanceReference.geometry ();
-                let rhinoInstanceReferenceMatrix = rhinoInstanceReferenceGeometry.xform.toFloatArray (false);
+                let rhinoInstanceReferenceGeometry = rhinoInstanceReference.geometry;
+                let rhinoInstanceReferenceMatrix = this.rhino.Transform.toFloatArray (rhinoInstanceReferenceGeometry.xform, false);
                 let transformationMatrix = new Matrix (rhinoInstanceReferenceMatrix);
                 matrix = matrix.MultiplyMatrix (transformationMatrix);
             }
@@ -267,22 +275,22 @@ export class Importer3dm extends ImporterBase
     {
         function GetRhinoMaterial (rhino, rhinoObject, rhinoInstanceReferences)
         {
-            let rhinoAttributes = rhinoObject.attributes ();
+            let rhinoAttributes = rhinoObject.attributes;
             if (rhinoAttributes.materialSource === rhino.ObjectMaterialSource.MaterialFromObject) {
                 let materialIndex = rhinoAttributes.materialIndex;
                 if (materialIndex > -1) {
-                    return rhinoDoc.materials ().get (materialIndex);
+                    return rhinoDoc.materials.findIndex (materialIndex);
                 }
             } else if (rhinoAttributes.materialSource === rhino.ObjectMaterialSource.MaterialFromLayer) {
                 let layerIndex = rhinoAttributes.layerIndex;
                 if (layerIndex > -1) {
-                    let layer = rhinoDoc.layers ().get (layerIndex);
+                    let layer = rhinoDoc.layers.findIndex (layerIndex);
                     let layerMaterialIndex = layer.renderMaterialIndex;
                     if (layerMaterialIndex > -1) {
-                        return rhinoDoc.materials ().get (layerMaterialIndex);
+                        return rhinoDoc.materials.findIndex (layerMaterialIndex);
                     } else {
                         // use layer color only in case of curves
-                        let rhinoGeometry = rhinoObject.geometry ();
+                        let rhinoGeometry = rhinoObject.geometry;
                         if (rhinoGeometry.objectType === rhino.ObjectType.Curve) {
                             let material = new rhino.Material ();
                             material.name = layer.name;
@@ -322,8 +330,8 @@ export class Importer3dm extends ImporterBase
             }
 
             let material = null;
-            let physicallyBased = rhinoMaterial.physicallyBased ();
-            if (physicallyBased.supported) {
+            if (rhinoMaterial.isPhysicallyBased) {
+                const physicallyBased = rhinoMaterial.physicallyBased;
                 material = new PhysicalMaterial ();
                 material.metalness = physicallyBased.metallic ? 1.0 : 0.0;
                 material.roughness = physicallyBased.roughness;

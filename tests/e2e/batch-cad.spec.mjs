@@ -24,11 +24,16 @@ async function faceColors(model) {
 }
 
 test('new900 STEP 006 机体和头部继承黄色，头部前片保留局部红色', async ({page}) => {
-  const parts = await faceColors(await loadSample(page, 'new900/006.stp'));
+  const model = await loadSample(page, 'new900/006.stp');
+  const parts = await faceColors(model);
+  const front = (await measure(model)).find(p => p.name === 'head_front');
+  expect(front.size.map(n => Number(n.toFixed(3)))).toEqual([60, 119.942, 119.974]);
+  expect(front.area).toBeCloseTo(44779.276, 2);
   expect(parts).toHaveLength(11);
   for (const {name, counts} of parts) {
     if (name === 'head_front') {
-      expect(counts).toEqual({'255,255,0,255': 3243, '255,0,0,255': 2963});
+      // OCCT 8.0.2 对继承黄色的曲面多剖分 10 个三角形，局部红色区域的划分不变。
+      expect(counts).toEqual({'255,255,0,255': 3253, '255,0,0,255': 2963});
     } else {
       expect(Object.keys(counts)).toEqual(['255,255,0,255']);
     }

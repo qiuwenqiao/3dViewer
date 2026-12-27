@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Custom-property projection tests.
+
+use super::custom_property_attributes;
+use crate::history::tests::feature;
+use crate::records::FeatureHistory;
+use cadmpeg_ir::attributes::AttributeValue;
+use std::collections::BTreeMap;
+
+#[test]
+fn custom_properties_are_document_attributes_not_model_features() {
+    let mut property = feature("property # µ%", None, 0);
+    property.xml_tag = "CustomProperty".into();
+    property.name = "PartNumber".into();
+    property.text = Some("A-123".into());
+    let history = FeatureHistory {
+        id: "history".into(),
+        part_name: None,
+        properties: BTreeMap::new(),
+        content: Vec::new(),
+        configurations: Vec::new(),
+        features: vec![property],
+    };
+
+    let attributes = custom_property_attributes(std::slice::from_ref(&history))
+        .expect("custom-property projection");
+    assert_eq!(attributes.len(), 1);
+    assert_eq!(
+        attributes[0].id.as_str(),
+        "sldprt:history:custom-property#property%20%23%20µ%25"
+    );
+    assert_eq!(attributes[0].name, "PartNumber");
+    assert_eq!(
+        attributes[0].values,
+        vec![Some(AttributeValue::String("A-123".into()))]
+    );
+}

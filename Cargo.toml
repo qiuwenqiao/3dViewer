@@ -5,3 +5,8 @@ resolver = "3"
 [profile.release]
 opt-level = 2
 strip = "debuginfo"
+# 保持原版解码器和依赖版本，在容器入口提供按范围读取的预览路径。
+[patch.crates-io]
+cadmpeg-container = { path = "vendor/cadmpeg/container" }
+cadmpeg-codec-sldprt = { path = "vendor/cadmpeg/codec-sldprt" }
+cadmpeg-codec-inventor = { path = "vendor/cadmpeg/codec-inventor" }

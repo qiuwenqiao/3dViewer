@@ -3,7 +3,7 @@
 import { Coord3D } from '../geometry/coord3d.js';
 import { Direction } from '../geometry/geometry.js';
 import { BinaryReader } from '../io/binaryreader.js';
-import { ArrayBufferToUtf8String } from '../io/bufferutils.js';
+import { BinaryView, PlyTokens } from '../io/rangeinput.js';
 import { RGBColor, IntegerToHexString } from '../model/color.js';
 import { PhongMaterial } from '../model/material.js';
 import { Mesh } from '../model/mesh.js';
@@ -190,22 +190,22 @@ export class ImporterPly extends ImporterBase
     GetHeaderContent (fileContent)
     {
         let headerContent = '';
-        let bufferView = new Uint8Array (fileContent);
+        const bufferView = BinaryView (fileContent);
         let bufferIndex = 0;
         for (bufferIndex = 0; bufferIndex < fileContent.byteLength; bufferIndex++) {
-            headerContent += String.fromCharCode (bufferView[bufferIndex]);
+            headerContent += String.fromCharCode (bufferView.getUint8 (bufferIndex));
             if (headerContent.endsWith ('end_header')) {
                 break;
             }
         }
         bufferIndex += 1;
         while (bufferIndex < fileContent.byteLength) {
-            let char = String.fromCharCode (bufferView[bufferIndex]);
+            let char = String.fromCharCode (bufferView.getUint8 (bufferIndex));
             headerContent += char;
             bufferIndex += 1;
             if (char === '\r') {
                 // 纯 CR 文件的二进制正文也可能以 0x0A 开头，须先核对前面各行的换行方式。
-                if (bufferView[bufferIndex] === 10 && headerContent.includes ('\n')) {
+                if (bufferIndex < fileContent.byteLength && bufferView.getUint8 (bufferIndex) === 10 && headerContent.includes ('\n')) {
                     headerContent += '\n';
                 }
                 break;
@@ -254,8 +254,7 @@ export class ImporterPly extends ImporterBase
         let tokens = null;
         let reader = null;
         if (header.format === 'ascii') {
-            const text = ArrayBufferToUtf8String (new Uint8Array (fileContent, headerLength));
-            tokens = text.matchAll (/^[ \t]*comment\b[^\r\n]*|\S+/gm);
+            tokens = PlyTokens (fileContent, headerLength);
         } else {
             reader = new BinaryReader (fileContent, header.format === 'binary_little_endian');
             reader.Skip (headerLength);

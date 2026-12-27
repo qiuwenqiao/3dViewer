@@ -28,7 +28,7 @@ use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
 const BLOCK: &[u8] = &[0x14, 0, 6, 0, 8, 0];
 const DISPLAY: &[u8] = b"Contents/DisplayLists";
 const STATES: &[u8] = b"ThirdPtyStore/VisualStates";
-const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
+pub(super) const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
 pub(super) const FACE: &[u8] = b"uoTempFaceTessData_c";
 const VISUAL: &[u8] = b"moVisualProperties_c";
 const ZLB: &[u8] = &[
@@ -514,7 +514,7 @@ fn folder_record(data: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
 //Params: [IN] bytes 配置记录
 //        [IN] index 配置序号，用于排除同一流中引用的其他规格
 //Result: 找不到匹配的编号螺纹规格时返回 None。
-fn thread_pitch(bytes: &[u8], index: usize) -> Option<f32> {
+pub(super) fn thread_pitch(bytes: &[u8], index: usize) -> Option<f32> {
     for (pos, header) in bytes.windows(6).enumerate() {
         if !header.starts_with(&[255, 254, 255]) || header[4..] != [b'#', 0] {
             continue;
@@ -710,16 +710,7 @@ pub(super) fn prepare_sections<'a>(
         } else if let Some(id) = config {
             configs.push((id, thread_pitch(&decoded, id)));
         } else if path == STATES {
-            const KEY: &[u8] = b"visStateKeyData_c";
-            if let Some(k) = decoded.windows(KEY.len()).position(|w| w == KEY)
-                && let Some(fields) = decoded.get(k + KEY.len() + 8..)
-                && let Some(count) = length(fields)
-                && count <= (fields.len() - 4) / 12
-            {
-                for row in fields[4..].chunks_exact(12).take(count) {
-                    states.insert(length(row).unwrap(), length(&row[4..]).unwrap());
-                }
-            }
+            read_states(&decoded, &mut states);
         }
         cursor = at + 26 + prefix + compressed;
     }
@@ -730,6 +721,22 @@ pub(super) fn prepare_sections<'a>(
         display.state = states.values().next().copied();
     }
     (input, display)
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  读取配置编号与显示状态的对应关系。
+//Params: [IN] decoded 已解压的外观状态记录，[IN/OUT] states 配置到状态的映射
+pub(super) fn read_states(decoded: &[u8], states: &mut HashMap<usize, usize>) {
+    const KEY: &[u8] = b"visStateKeyData_c";
+    if let Some(k) = decoded.windows(KEY.len()).position(|w| w == KEY)
+        && let Some(fields) = decoded.get(k + KEY.len() + 8..)
+        && let Some(count) = length(fields)
+        && count <= (fields.len() - 4) / 12
+    {
+        for row in fields[4..].chunks_exact(12).take(count) {
+            states.insert(length(row).unwrap(), length(&row[4..]).unwrap());
+        }
+    }
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -2742,6 +2749,7 @@ mod tests {
             ("Contents/DisplayLists", &dl),
             ("ImportedComp/Finger pad \u{6307}\u{8179} L5325.SLDPRT", b"dummy-imported-part"),
         ]);
+        assert!(crate::preview::tests::accepts(&valid));
         let mesh = decode("sldprt", &valid).expect("含 UTF-8 中文成员名的原生容器应正常解码");
         assert_eq!(mesh.indices.len(), 3);
 
@@ -2750,6 +2758,7 @@ mod tests {
         let needle: Vec<u8> = "\u{6307}\u{8179}".as_bytes().iter().map(|b| b.rotate_left(4)).collect();
         let last = tampered.windows(needle.len()).rposition(|w| w == needle.as_slice()).unwrap();
         tampered[last] ^= 0x10;
+        assert!(!crate::preview::tests::accepts(&tampered));
         assert!(decode("sldprt", &tampered).is_err(), "本地头与中央目录名不一致时不得放行");
     }
 

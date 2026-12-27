@@ -328,13 +328,27 @@ fn separate(
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  在工作线程内按目录和成员边界读取受控装配。
+//Params: [IN] data 装配密文，[IN] key 本次授权的临时密钥，[IN] grant 文件授权信封
+//Result: 成功返回装配场景，授权或解析失败时返回错误。
+#[wasm_bindgen]
+pub fn decode_assembly_encrypted(
+    data: cad_input::Uint8Array,
+    key: cad_input::PreviewKey,
+    grant: &[u8],
+) -> Result<Assembly, JsValue> {
+    let file = key.unlock(data, grant, 256 << 20)?;
+    preview::assembly(file).map_err(Into::into)
+}
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  从装配显示列表构造实例与局部网格，保留未内嵌的外部零件引用。
 //Params: [IN] bytes SLDASM 原件
 //Result: 装配场景，无法读取文件或确认网格归属时返回错误
 #[wasm_bindgen]
 pub fn decode_assembly(bytes: &[u8]) -> Result<Assembly, String> {
     let mut streams = HashMap::new();
-    let (input, mut display) = if bytes.starts_with(&[0xd0, 0xcf]) {
+    let (input, display) = if bytes.starts_with(&[0xd0, 0xcf]) {
         (
             std::borrow::Cow::Borrowed(bytes),
             sldprt::Display::default(),
@@ -342,10 +356,23 @@ pub fn decode_assembly(bytes: &[u8]) -> Result<Assembly, String> {
     } else {
         sldprt::prepare_sections(bytes, Some(&mut streams))
     };
-    let (mut ir, _, _) = read_part(&SldprtCodec, &input)
-        .map_err(|e| format!("装配解析失败，{e}"))?
-        .into_parts();
-    if apply_sldprt_visual_transparency(&mut ir, bytes, &mut display)? {
+    let part = read_part(&SldprtCodec, &input).map_err(|e| format!("装配解析失败，{e}"))?;
+    assemble(part, AppearanceInput::Local(bytes), display, streams)
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  将已解码的装配模型、显示列表及独立面片组合成场景。
+//Params: [IN] part 装配几何和报告，[IN] source 外观输入
+//        [IN] display 显示配置和面表，[IN] streams 按名称关联的面片
+//Result: 装配场景，显示列表损坏或实例关联失败时返回错误。
+pub(super) fn assemble(
+    part: DecodeResult,
+    source: AppearanceInput,
+    mut display: sldprt::Display,
+    streams: HashMap<String, Vec<u8>>,
+) -> Result<Assembly, String> {
+    let (mut ir, _, _) = part.into_parts();
+    if apply_sldprt_visual_transparency(&mut ir, source, &mut display)? {
         let (full, _, _) = read_part(&SldprtCodec, &sldprt::display_block(&display.data))
             .map_err(|e| format!("装配显示列表解析失败，{e}"))?
             .into_parts();
@@ -635,6 +662,7 @@ mod tests {
 
         let raw = wrap_native(&[("Contents/DisplayLists", &dl)]);
         let asm = decode_assembly(&raw).expect("内联装配应正常解码");
+        crate::preview::tests::check_assembly(&raw, &asm);
         let by_name = |needle: &str| {
             let inst = asm.instances.iter().find(|i| i.name.contains(needle)).unwrap();
             &asm.meshes[inst.mesh.unwrap()]
@@ -740,6 +768,7 @@ mod tests {
             ("FaceTessellations/000-000-001", &cache),
         ]);
         let asm = decode_assembly(&raw).expect("独立面缓存装配应正常解码");
+        crate::preview::tests::check_assembly(&raw, &asm);
         let by_name = |needle: &str| {
             let inst = asm.instances.iter().find(|i| i.name.contains(needle)).unwrap();
             &asm.meshes[inst.mesh.unwrap()]
@@ -786,6 +815,7 @@ mod tests {
 
         let raw = wrap_native(&[("Contents/DisplayLists", &dl)]);
         let asm = decode_assembly(&raw).expect("带组件透明覆盖的装配应正常解码");
+        crate::preview::tests::check_assembly(&raw, &asm);
         let m = &asm.meshes[asm.instances[0].mesh.unwrap()];
         assert!(
             m.color_values.chunks_exact(4).any(|c| c[0] > 0.95 && (c[3] - 0.35).abs() < 0.03),
@@ -844,6 +874,7 @@ mod tests {
             ("FaceTessellations/000-000-001", &cache),
         ]);
         let asm = decode_assembly(&raw).expect("带装配级颜色覆盖的独立缓存装配应正常解码");
+        crate::preview::tests::check_assembly(&raw, &asm);
         let m = &asm.meshes[asm.instances[0].mesh.unwrap()];
         let is_silver = m.color_values.chunks_exact(4).all(|c| {
             (c[0] - 188.0 / 255.0).abs() < 0.02

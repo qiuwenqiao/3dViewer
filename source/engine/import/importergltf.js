@@ -8,6 +8,7 @@ import { Matrix } from '../geometry/matrix.js';
 import { ArrayToQuaternion } from '../geometry/quaternion.js';
 import { Transformation } from '../geometry/transformation.js';
 import { BinaryReader } from '../io/binaryreader.js';
+import { ReadJson } from '../io/modeljson.js';
 import { ArrayBufferToUtf8String, Base64DataURIToArrayBuffer, GetFileExtensionFromMimeType } from '../io/bufferutils.js';
 import { RGBColor, ColorComponentFromFloat, RGBColorFromFloatComponents, LinearToSRGB } from '../model/color.js';
 import { Line } from '../model/line.js';
@@ -174,6 +175,19 @@ function GetGltfVertexColor (color, componentType)
     );
     let alpha = color.length > 3 ? NormalizeComponent (color[3], componentType) : 1.0;
     return { rgb, alpha };
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  按逻辑范围读取 GLB 块或外部缓冲，先验证边界再向底层请求数据。
+//Params: [IN] source 普通字节或范围读取接口，[IN] offset 相对偏移，[IN] length 请求长度
+//Result: 返回请求的字节，越界时终止导入。
+function ReadRange (source, offset, length)
+{
+    if (!Number.isSafeInteger (offset) || !Number.isSafeInteger (length) ||
+        offset < 0 || length < 0 || length > source.byteLength - offset) {
+        throw new RangeError ('Invalid glTF buffer range.');
+    }
+    return source.readAt ? source.readAt (offset, length) : source.slice (offset, offset + length);
 }
 
 class GltfBufferReader
@@ -1096,7 +1110,7 @@ export class ImporterGltf extends ImporterBase
             if (base64Buffer !== null) {
                 buffer = base64Buffer.buffer;
             } else {
-                let fileBuffer = this.callbacks.getFileBuffer (gltfBuffer.uri);
+                let fileBuffer = this.callbacks.getFileBuffer (gltfBuffer.uri, true);
                 if (fileBuffer !== null) {
                     buffer = fileBuffer;
                 }
@@ -1116,10 +1130,9 @@ export class ImporterGltf extends ImporterBase
 
     ProcessGltf (fileContent, onFinish)
     {
-        let textContent = ArrayBufferToUtf8String (fileContent);
         let gltf = null;
         try {
-            gltf = JSON.parse (textContent);
+            gltf = ReadJson (fileContent);
         } catch {
             this.SetError (Loc ('Invalid glTF file.'));
             onFinish ();
@@ -1138,21 +1151,20 @@ export class ImporterGltf extends ImporterBase
 
     ProcessBinaryGltf (fileContent, onFinish)
     {
-        function ReadChunk (reader, maxEnd)
+        //////////////////////////////////////////////////////////////////////////
+        //Desc:  仅读取块头和首个 JSON 块，二进制块保留原文件中的范围。
+        //Params: [IN] offset 块头偏移，[IN] maxEnd GLB 声明的结束偏移
+        //Result: 返回块类型、内容范围及下一位置，超出声明范围时返回 null。
+        function ReadChunk (offset, maxEnd)
         {
-            if (reader.GetPosition () + 8 > maxEnd) {
+            const header = new BinaryReader (ReadRange (fileContent, offset, 8), true);
+            const length = header.ReadUnsignedInteger32 ();
+            const type = header.ReadUnsignedInteger32 ();
+            const start = offset + 8;
+            if (length > maxEnd - start) {
                 return null;
             }
-            let length = reader.ReadUnsignedInteger32 ();
-            let type = reader.ReadUnsignedInteger32 ();
-            if (reader.GetPosition () + length > maxEnd) {
-                return null;
-            }
-            let buffer = reader.ReadArrayBuffer (length);
-            return {
-                type : type,
-                buffer : buffer
-            };
+            return { type, start, length, end : start + length };
         }
 
         if (fileContent.byteLength < 12) {
@@ -1161,7 +1173,7 @@ export class ImporterGltf extends ImporterBase
             return;
         }
 
-        let reader = new BinaryReader (fileContent, true);
+        let reader = new BinaryReader (ReadRange (fileContent, 0, 12), true);
         let magic = reader.ReadUnsignedInteger32 ();
         if (magic !== GltfConstants.GLTF_STRING) {
             this.SetError (Loc ('Invalid glTF file.'));
@@ -1175,7 +1187,7 @@ export class ImporterGltf extends ImporterBase
             return;
         }
         let length = reader.ReadUnsignedInteger32 ();
-        if (length < 12 || length > reader.GetByteLength ()) {
+        if (length < 12 || length > fileContent.byteLength) {
             this.SetError (Loc ('Invalid glTF file.'));
             onFinish ();
             return;
@@ -1183,8 +1195,9 @@ export class ImporterGltf extends ImporterBase
 
         let gltfTextContent = null;
         let chunkIndex = 0;
-        while (reader.GetPosition () + 8 <= length) {
-            let chunk = ReadChunk (reader, length);
+        let offset = reader.GetPosition ();
+        while (offset + 8 <= length) {
+            let chunk = ReadChunk (offset, length);
             if (chunk === null) {
                 this.SetError (Loc ('Invalid glTF file.'));
                 onFinish ();
@@ -1196,11 +1209,19 @@ export class ImporterGltf extends ImporterBase
                     onFinish ();
                     return;
                 }
-                gltfTextContent = ArrayBufferToUtf8String (chunk.buffer);
+                gltfTextContent = ArrayBufferToUtf8String (ReadRange (fileContent, chunk.start, chunk.length));
             } else if (chunk.type === GltfConstants.BINARY_CHUNK_TYPE && this.bufferContents.length === 0) {
-                this.bufferContents.push (chunk.buffer);
+                if (fileContent.readAt) {
+                    this.bufferContents.push ({
+                        byteLength : chunk.length,
+                        readAt : (start, size) => ReadRange (fileContent, chunk.start + start, size)
+                    });
+                } else {
+                    this.bufferContents.push (fileContent.slice (chunk.start, chunk.end));
+                }
             }
             // Per GLB spec §4.4.2, unknown chunk types must be safely ignored.
+            offset = chunk.end;
             chunkIndex += 1;
         }
 
@@ -1247,7 +1268,9 @@ export class ImporterGltf extends ImporterBase
                 continue;
             }
             let srcOffset = ext.byteOffset || 0;
-            let srcBytes = new Uint8Array (srcBuffer, srcOffset, ext.byteLength);
+            let srcBytes = srcBuffer.readAt
+                ? new Uint8Array (ReadRange (srcBuffer, srcOffset, ext.byteLength))
+                : new Uint8Array (srcBuffer, srcOffset, ext.byteLength);
             let outBytes = new Uint8Array (ext.count * ext.byteStride);
             MeshoptDecoder.decodeGltfBuffer (
                 outBytes,
@@ -2851,8 +2874,13 @@ export class ImporterGltf extends ImporterBase
             return null;
         }
 
+        let offset = bufferView.byteOffset || 0;
+        if (buffer.readAt) {
+            buffer = ReadRange (buffer, offset, bufferView.byteLength);
+            offset = 0;
+        }
         let reader = new GltfBufferReader (buffer);
-        reader.SkipBytes (bufferView.byteOffset || 0);
+        reader.SkipBytes (offset);
         let byteStride = bufferView.byteStride;
         if (byteStride !== undefined && byteStride !== 0) {
             reader.SetByteStride (byteStride);

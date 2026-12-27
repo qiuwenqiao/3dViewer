@@ -2,12 +2,12 @@
 //Desc:  读取 OFF 模型的顶点、多边形和颜色。
 import { Coord3D } from '../geometry/coord3d.js';
 import { Direction } from '../geometry/geometry.js';
-import { ArrayBufferToUtf8String } from '../io/bufferutils.js';
+import { ReadModelLines } from '../io/rangeinput.js';
 import { RGBColor, ColorComponentFromFloat } from '../model/color.js';
 import { Mesh } from '../model/mesh.js';
 import { Triangle } from '../model/triangle.js';
 import { ImporterBase } from './importerbase.js';
-import { TriangulatePolygon, ColorToMaterialConverter, ParametersFromLine, ReadLines } from './importerutils.js';
+import { TriangulatePolygon, ColorToMaterialConverter, ParametersFromLine } from './importerutils.js';
 
 export class ImporterOff extends ImporterBase
 {
@@ -48,8 +48,7 @@ export class ImporterOff extends ImporterBase
 
     ImportContent (fileContent, onFinish)
     {
-        let textContent = ArrayBufferToUtf8String (fileContent);
-        ReadLines (textContent, (line) => {
+        ReadModelLines (fileContent, (line) => {
             if (!this.WasError ()) {
                 this.ProcessLine (line);
             }

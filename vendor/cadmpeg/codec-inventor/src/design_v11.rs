@@ -1,0 +1,445 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The v11 history of an Inventor part.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use cadmpeg_core::decode::DecodeContext;
+use cadmpeg_core::CodecError;
+use cadmpeg_ir::design::construction::Construction;
+use cadmpeg_ir::design::container::{Container, OrderedKind, Rollback, UnorderedKind};
+use cadmpeg_ir::design::dimension::Dimension;
+use cadmpeg_ir::design::evaluation::{CurrentState, EvaluationStatus};
+use cadmpeg_ir::design::feature::{Feature, FeatureDefinition, FeatureOperation, OperationFamily};
+use cadmpeg_ir::design::ids::ContainerId;
+use cadmpeg_ir::design::ops::datum::{Datum, DatumElement};
+use cadmpeg_ir::design::refs::{Member, Position};
+use cadmpeg_ir::design::scope::DesignScope;
+use cadmpeg_ir::native::native_record_id;
+use cadmpeg_ir::units::Tolerances;
+use cadmpeg_ir::CadIr;
+
+use crate::feature::node::{Node, NodeKind, Nodes};
+use crate::feature::operation::Operation;
+use crate::loss::InventorLossCode;
+
+/// Why a resolved plane or frame is left out.
+const AXES_REFUSED: &str =
+    "has axes that are not orthonormal within the angular tolerance of the document";
+
+pub(crate) mod assembly;
+pub(crate) mod evaluations;
+pub(crate) mod feature_options;
+mod loft;
+pub(crate) mod omissions;
+mod operations;
+pub(crate) mod outputs;
+mod parameters;
+pub(crate) mod sheet_metal;
+mod sketches;
+
+/// The native records the parameters of a part project from.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ParameterRecords<'a> {
+    pub(crate) parameters: &'a [crate::design::PmDcParameter],
+    pub(crate) tables: &'a [crate::design::scope::PmDcParameterTable],
+}
+
+/// Parameters, sketches, history nodes, and operations just read from the
+/// part's records.
+#[derive(Clone, Copy)]
+pub(crate) struct Reads<'a> {
+    pub(crate) parameters: &'a [crate::design::ReadParameter],
+    pub(crate) sketches: &'a crate::sketch::read::SketchReads,
+    /// The history nodes, and the operation records keyed by their record id.
+    pub(crate) nodes: Nodes<'a>,
+}
+
+impl Reads<'static> {
+    /// Nothing read. A test that builds nothing passes this.
+    pub(crate) const EMPTY: Self = Self {
+        parameters: &[],
+        sketches: &crate::sketch::read::SketchReads::EMPTY,
+        nodes: Nodes::EMPTY,
+    };
+}
+
+pub(crate) fn project(
+    ctx: &DecodeContext<'_>,
+    ir: &mut CadIr,
+    features: &crate::feature::FeatureInventory,
+    records: ParameterRecords<'_>,
+    reads: Reads<'_>,
+    losses: &mut Vec<cadmpeg_ir::report::loss::LossNote>,
+) -> Result<(), CodecError> {
+    let parameters = records.parameters;
+    let has_rules = !features.sheet_metal_styles.is_empty();
+    project_history(ctx, ir, reads, has_rules, losses)?;
+    parameters::project(ctx, ir, reads.parameters, records)?;
+    losses.extend(sketches::project(ctx, ir, reads)?);
+    finish(ctx, ir, features, parameters, reads, losses)
+}
+
+fn finish(
+    ctx: &DecodeContext<'_>,
+    ir: &mut CadIr,
+    features: &crate::feature::FeatureInventory,
+    parameters: &[crate::design::PmDcParameter],
+    reads: Reads<'_>,
+    losses: &mut Vec<cadmpeg_ir::report::loss::LossNote>,
+) -> Result<(), CodecError> {
+    sheet_metal::project(ctx, ir, features, parameters, reads.parameters, losses)?;
+    operations::project(
+        ctx,
+        ir,
+        operations::Records {
+            features: &features.features,
+            patterns: &features.pattern_features,
+            properties: &features.properties,
+        },
+        parameters,
+        reads,
+        losses,
+    )?;
+    loft::project(ctx, ir, features, parameters, reads.parameters, losses)?;
+    sheet_metal::attachments::project(ir, features, reads.nodes.operations)?;
+    losses.extend(sheet_metal::feature_reliefs(
+        ir,
+        features,
+        parameters,
+        reads.parameters,
+    ));
+    place_current_bodies(ir)
+}
+
+pub(crate) fn unproduced_bodies(ir: &CadIr) -> usize {
+    ir.design
+        .scopes
+        .iter()
+        .map(|scope| scope.unproduced.len())
+        .sum()
+}
+
+/// Whether a member before the rollback of `timeline` can change a state
+/// (§5.4), so that the member produces the timeline's current bodies (§5.5).
+pub(crate) fn timeline_produces(ir: &CadIr, timeline: &Container) -> Result<bool, CodecError> {
+    let Container::Ordered {
+        members, rollback, ..
+    } = timeline
+    else {
+        return Ok(false);
+    };
+    let end = match rollback {
+        None | Some(Rollback::End) => members.len(),
+        Some(Rollback::Before(member)) => members
+            .iter()
+            .position(|candidate| candidate == member)
+            .ok_or_else(|| CodecError::malformed("Inventor v11 rollback names no member"))?,
+    };
+    for member in &members[..end] {
+        let Member::Feature(id) = member else {
+            continue;
+        };
+        if !ir
+            .is_stateless(id, None)
+            .map_err(|error| CodecError::malformed(error.to_string()))?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Checks each part scope's states through the IR's checked state resolver:
+/// every current state and evaluation resolves, and the part owns every
+/// body of a current state's extent.
+pub(crate) fn validate_states(
+    ir: &CadIr,
+    limits: &cadmpeg_core::decode::ResourceLimits,
+) -> Vec<cadmpeg_ir::report::check::Finding> {
+    let mut findings = Vec::new();
+    let mut fail = |message: String, entity: Option<String>| {
+        findings.push(cadmpeg_ir::report::check::Finding {
+            check: cadmpeg_ir::report::check::Check::NativeLinks,
+            rule: cadmpeg_ir::rule_name!("inventor/design_v11.state-admission"),
+            severity: cadmpeg_ir::report::Severity::Error,
+            message,
+            entity,
+            related: Vec::new(),
+        });
+    };
+    for scope in &ir.design.scopes {
+        for current in &scope.current {
+            let state = match ir.resolved_current_state(&scope.definition, &current.at) {
+                Ok(state) => state,
+                Err(error) => {
+                    fail(
+                        format!("Inventor v11 current state does not resolve: {error}"),
+                        Some(scope.definition.as_str().to_owned()),
+                    );
+                    continue;
+                }
+            };
+            if state
+                .owners()
+                .values()
+                .any(|owner| owner != &scope.definition)
+            {
+                fail(
+                    "Inventor v11 current state holds a body the part does not own".into(),
+                    Some(scope.definition.as_str().to_owned()),
+                );
+            }
+        }
+        for evaluation in ir
+            .design
+            .evaluations
+            .iter()
+            .filter(|evaluation| evaluation.scope == scope.definition)
+        {
+            if let Err(error) = ir.resolved_evaluation_state(&evaluation.id, limits) {
+                fail(
+                    format!("Inventor v11 evaluation does not resolve: {error}"),
+                    Some(evaluation.id.as_str().to_owned()),
+                );
+            }
+        }
+    }
+    findings
+}
+
+fn project_history(
+    ctx: &DecodeContext<'_>,
+    ir: &mut CadIr,
+    reads: Reads<'_>,
+    has_rules: bool,
+    losses: &mut Vec<cadmpeg_ir::report::loss::LossNote>,
+) -> Result<(), CodecError> {
+    // A part without features, parameters, or sheet-metal rules has no
+    // design history, so it gets no scope or timeline.
+    if reads.nodes.nodes.is_empty() && reads.parameters.is_empty() && !has_rules {
+        return Ok(());
+    }
+    let Some(part) = ir
+        .model
+        .product_definitions
+        .iter()
+        .find(|definition| definition.is_root())
+    else {
+        return Ok(());
+    };
+    let definition = part.id.clone();
+    let owned_bodies = part.bodies.iter().collect::<BTreeSet<_>>();
+    let mut ordered = reads.nodes.nodes.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|node| (node.ordinal, &node.id));
+    let mut owned = ir
+        .geometry
+        .bodies
+        .iter()
+        .filter(|body| owned_bodies.contains(&body.id))
+        .map(|body| body.id.clone())
+        .collect::<Vec<_>>();
+    owned.sort();
+    let mut roots = Vec::new();
+    let mut current = Vec::new();
+    for (flat, key) in [(false, "root"), (true, "flat-pattern")] {
+        let history = ordered
+            .iter()
+            .copied()
+            .filter(|node| node.flat_pattern == flat && !unplaced_sketch(node))
+            .collect::<Vec<_>>();
+        if flat && history.is_empty() {
+            continue;
+        }
+        ctx.charge_entities(1, "project Inventor v11 timeline")?;
+        let id = ContainerId::mint(format!("inventor:document:timeline#{key}"))
+            .map_err(CodecError::malformed)?;
+        let members = history
+            .iter()
+            .map(|node| Member::Feature(node.id.clone()))
+            .collect::<Vec<_>>();
+        let before = history.iter().position(|node| node.below_end);
+        let rollback = before.map_or(Rollback::End, |index| {
+            Rollback::Before(members[index].clone())
+        });
+        if !flat {
+            let count = before.unwrap_or(members.len());
+            let at = count.checked_sub(1).map_or_else(
+                || Position::Start(id.clone()),
+                |index| Position::After(members[index].clone()),
+            );
+            current.push(CurrentState {
+                at,
+                bodies: Vec::new(),
+                poses: BTreeMap::default(),
+                status: EvaluationStatus::Current,
+                native_ref: None,
+            });
+        }
+        roots.push(id.clone());
+        ir.design.containers.push(Container::Ordered {
+            name: None,
+            id,
+            kind: OrderedKind::Timeline,
+            members,
+            folders: Vec::new(),
+            rollback: Some(rollback),
+            placement: None,
+        });
+    }
+    let unplaced = ordered
+        .iter()
+        .copied()
+        .filter(|node| unplaced_sketch(node))
+        .map(|node| Member::Feature(node.id.clone()))
+        .collect::<BTreeSet<_>>();
+    if !unplaced.is_empty() {
+        ctx.charge_entities(1, "project Inventor v11 unplaced sketch group")?;
+        let id = ContainerId::mint("inventor:document:group#unplaced-sketches")
+            .map_err(CodecError::malformed)?;
+        roots.push(id.clone());
+        ir.design.containers.push(Container::Unordered {
+            name: None,
+            id,
+            kind: UnorderedKind::Group,
+            members: unplaced,
+        });
+    }
+    for node in ordered {
+        ctx.charge_entities(1, "project Inventor v11 feature")?;
+        if matches!(&node.kind, NodeKind::WorkPlane(Some(plane)) if !plane.is_orthonormal(&ir.tolerances))
+        {
+            losses.push(InventorLossCode::FeatureWorkPlaneFrameNative.note(format!(
+                "Work plane {} {AXES_REFUSED}; it states no plane.",
+                node.id
+            )));
+        }
+        ir.design.features.push(Feature {
+            unstated: None,
+            id: node.id.clone(),
+            name: node.name.clone(),
+            suppressed: node.suppressed.map(Dimension::Literal),
+            definition: FeatureDefinition {
+                operation: node_operation(node, reads.nodes, &ir.tolerances)?,
+                assembly: None,
+                refine: None,
+                fuzzy_tolerance: None,
+            },
+            placement: None,
+            component: None,
+            driven_by: None,
+            native_ref: native_record_id(node.record.clone()),
+        });
+    }
+    ctx.charge_entities(1, "project Inventor v11 scope")?;
+    ir.design.features.sort_by(|a, b| a.id.cmp(&b.id));
+    ir.design.containers.sort_by(|a, b| a.id().cmp(b.id()));
+    let unproduced = owned.into_iter().collect();
+    ir.design.scopes.push(DesignScope {
+        definition,
+        roots,
+        active_configuration: None,
+        active_arrangements: BTreeSet::default(),
+        occurrences: BTreeMap::default(),
+        current,
+        unproduced,
+        unstated: None,
+    });
+    Ok(())
+}
+
+/// A sketch without a stored history position belongs to an unordered group.
+fn unplaced_sketch(node: &Node) -> bool {
+    matches!(node.kind, NodeKind::Sketch) && !node.placed
+}
+
+/// Moves each part scope's bodies from `unproduced` to its root current
+/// state when a member of the root timeline before its rollback can change a
+/// state (§5.5). Runs after the last operation stage, because the predicate
+/// reads the final operations.
+fn place_current_bodies(ir: &mut CadIr) -> Result<(), CodecError> {
+    for index in 0..ir.design.scopes.len() {
+        let Some(at) = ir.design.scopes[index]
+            .current
+            .first()
+            .map(|state| state.at.clone())
+        else {
+            continue;
+        };
+        let produces = match timeline_of(ir, &at) {
+            Some(timeline) => timeline_produces(ir, timeline)?,
+            None => false,
+        };
+        if produces {
+            let scope = &mut ir.design.scopes[index];
+            let bodies = std::mem::take(&mut scope.unproduced);
+            if let Some(state) = scope.current.first_mut() {
+                state.bodies = bodies.into_iter().collect();
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The ordered container that holds the position `at`.
+fn timeline_of<'ir>(ir: &'ir CadIr, at: &Position) -> Option<&'ir Container> {
+    match at {
+        Position::Start(id) => ir.design.containers.iter().find(|c| c.id() == id),
+        Position::After(member) => {
+            ir.design.containers.iter().find(
+                |c| matches!(c, Container::Ordered { members, .. } if members.contains(member)),
+            )
+        }
+    }
+}
+
+fn native(kind: &str) -> Result<FeatureOperation, CodecError> {
+    Ok(FeatureOperation::Native {
+        kind: cadmpeg_ir::design::names::CodecName::new(&cadmpeg_ir::codec_id!("inventor"), kind)
+            .ok_or_else(|| CodecError::malformed("Inventor v11 operation kind is blank"))?,
+        marker: None,
+        native_options: BTreeMap::default(),
+        source_settings: BTreeMap::default(),
+    })
+}
+
+/// The operation of a history node that its own record states: a work plane,
+/// or the native family of a record without read operands. A sketch takes its
+/// statement from the sketch read, and a feature with an operation record from
+/// that record.
+fn node_operation(
+    node: &Node,
+    nodes: Nodes<'_>,
+    tolerances: &Tolerances,
+) -> Result<FeatureOperation, CodecError> {
+    let recorded = node.operation(nodes.operations);
+    if let Some(family) = recorded.and_then(Operation::family) {
+        return Ok(FeatureOperation::unresolved(family));
+    }
+    match &node.kind {
+        NodeKind::Sketch => Ok(FeatureOperation::unresolved(OperationFamily::Sketch)),
+        NodeKind::WorkPlane(Some(plane)) if plane.is_orthonormal(tolerances) => {
+            Ok(FeatureOperation::Datum(Box::new(Datum {
+                element: DatumElement::Plane(Construction {
+                    inputs: Vec::new(),
+                    after: Vec::new(),
+                    solution: None,
+                    mode: None,
+                    resolved: Some(plane.clone()),
+                    resolved_in: BTreeMap::default(),
+                }),
+                link: None,
+                native_options: BTreeMap::default(),
+                source_settings: BTreeMap::default(),
+            })))
+        }
+        NodeKind::WorkPlane(_) => Ok(FeatureOperation::unresolved(OperationFamily::Datum)),
+        NodeKind::Feature(family) if family == crate::feature::face_draft::KIND => {
+            Ok(FeatureOperation::unresolved(OperationFamily::Draft))
+        }
+        NodeKind::Feature(family) => native(family),
+        NodeKind::FlatPattern => native(crate::design::scope::FLAT_PATTERN_KIND),
+    }
+}
+
+#[cfg(test)]
+mod tests;

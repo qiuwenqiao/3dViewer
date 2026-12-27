@@ -1,5 +1,6 @@
 //////////////////////////////////////////////////////////////////////////
-//Desc:  读取 IGES 固定列目录与参数，按可见性和拓扑关系准备 OCCT 的输入副本。
+//Desc:  按固定列读取 IGES 目录与参数，按可见性和拓扑关系修正 OCCT 输入。
+import { ReadBytes } from '../io/rangeinput.js';
 import { SRGBToLinear } from '../model/color.js';
 
 const Colors = [null, [0,0,0], [255,0,0], [0,255,0], [0,0,255], [255,255,0], [255,0,255], [0,255,255], [255,255,255]];
@@ -48,12 +49,12 @@ function Fields (text, separator, end)
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  解析全局段中的分隔符和单位。模型空间坐标与 OCCT 一样直接按单位转毫米。
-//Params: [IN] text 单字节解码的 IGES 文本
+//Params: [IN] buffer 原始字节或按需读取句柄
 //Result: 字段分隔符、终止符和每个长度单位的毫米数
-function Header (text)
+function Header (buffer)
 {
     let global = '';
-    for (const line of text.matchAll (/[^\r\n]+/g)) {
+    for (const line of Records (buffer)) {
         if (line[0][72] === 'D') break;
         if (line[0][72] === 'G') global += line[0].slice (0, 72);
     }
@@ -71,7 +72,7 @@ function Header (text)
 //Result: 每个文件长度单位对应的毫米数
 export function IgesUnitScale (buffer)
 {
-    return Header (new TextDecoder ('latin1').decode (buffer)).scale;
+    return Header (buffer).scale;
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -99,14 +100,58 @@ function IsWoundSurface (a)
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  将输入副本的两行目录类型改为空实体，保留其他实体的目录指针。
-//Params: [IN/OUT] input 仅供 OCCT 使用的字节副本
+//Desc:  分段扫描固定列记录，单字节解码保证跨段换行和目录偏移仍对应原件。
+//Params: [IN] buffer 原件或读取句柄
+//Result: 每次产出一行及起始字节偏移，不保留已处理的记录。
+function * Records (buffer)
+{
+    const decoder = new TextDecoder ('latin1');
+    let tail = '', start = 0;
+    for (let at = 0; at < buffer.byteLength;) {
+        const size = Math.min (at === 0 ? 80 : 16384, buffer.byteLength - at);
+        const data = ReadBytes (buffer, at, size);
+        const chunk = tail + decoder.decode (data);
+        if (buffer.readAt) data.fill (0);
+        at += size;
+        let pos = 0;
+        for (const match of chunk.matchAll (/[\r\n]/g)) {
+            if (pos < match.index) yield {0: chunk.slice (pos, match.index), index: start + pos};
+            pos = match.index + 1;
+        }
+        start += pos;
+        tail = chunk.slice (pos);
+        if (tail.length > 16384) throw new Error ('IGES 记录过长');
+    }
+    if (tail) yield {0: tail, index: start};
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  受控文件只复制目录修正，普通文件保留原有字节副本接口。
+//Params: [IN] input 原件、范围句柄或上一批修正
+//Result: 独立的网格批次输入。
+function CopyInput (input)
+{
+    if (input.readAt) return new Map ();
+    return input instanceof Map ? new Map (input) : new Uint8Array (input);
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  按固定偏移改写传给内核的单个字段字节。
+//Params: [IN/OUT] input 当前批次修正表或本地副本，[IN] at 原始偏移，[IN] value 新字节
+function SetByte (input, at, value)
+{
+    if (input instanceof Map) input.set (at, value);
+    else input[at] = value;
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  将两行目录类型改为空实体，保留其他实体的目录指针。
+//Params: [IN/OUT] input 仅供 OCCT 使用的字节副本或修正表
 //        [IN] entry 需要从当前网格批次中排除的实体
 function OmitEntity (input, entry)
 {
     for (const offset of entry.offsets) {
-        input.fill (32, offset, offset + 7);
-        input[offset + 7] = 48;
+        for (let i = 0; i < 8; ++i) SetByte (input, offset + i, i === 7 ? 48 : 32);
     }
 }
 
@@ -116,11 +161,11 @@ function OmitEntity (input, entry)
 //Result: 供网格和独立线点共用的目录、参数读取器、毫米比例和 OCCT 输入
 export function ReadIges (buffer)
 {
-    const text = new TextDecoder ('latin1').decode (buffer);
-    const {separator, end, scale} = Header (text);
+    const decoder = new TextDecoder ('latin1');
+    const {separator, end, scale} = Header (buffer);
     const entries = new Map (), params = [];
     let first = null;
-    for (const match of text.matchAll (/[^\r\n]+/g)) {
+    for (const match of Records (buffer)) {
         const line = match[0];
         if (line[72] === 'P') {
             params[Number (line.slice (73, 80))] = match.index;
@@ -153,7 +198,9 @@ export function ReadIges (buffer)
         for (let i = 0; i < entry.count; ++i) {
             const offset = params[entry.start + i];
             if (offset === undefined) return '';
-            raw += text.slice (offset, offset + 64);
+            const bytes = ReadBytes (buffer, offset, Math.min (64, buffer.byteLength - offset));
+            raw += decoder.decode (bytes);
+            if (buffer.readAt) bytes.fill (0);
         }
         return raw;
     }
@@ -167,7 +214,7 @@ export function ReadIges (buffer)
         return Fields (Raw (entry), separator, end);
     }
 
-    let input = buffer, wound = false;
+    let input = buffer.readAt ? new Map () : buffer, wound = false;
     const instances = [];
     for (const entry of entries.values ()) {
         // OCCT 会把隐藏的根面一起送入网格器。重合面会覆盖原色，无界平面还会放大弦高。
@@ -190,7 +237,7 @@ export function ReadIges (buffer)
             if (fields[2]?.trim () === '0H') {
                 const pos = fields[0].length + fields[1].length + 2 + fields[2].indexOf ('0H');
                 if (input === buffer) input = new Uint8Array (buffer);
-                for (const i of [pos, pos + 1]) input[params[entry.start + Math.floor (i / 64)] + i % 64] = 32;
+                for (const i of [pos, pos + 1]) SetByte (input, params[entry.start + Math.floor (i / 64)] + i % 64, 32);
             }
         } else if (entry.type === 408 && !entry.hidden && !(entry.dependency & 1)) {
             const a = Values (entry), definition = entries.get (a[1]);
@@ -212,7 +259,7 @@ export function ReadIges (buffer)
                 const start = raw.split (separator, 5).join (separator).length + 1;
                 if (input === buffer) input = new Uint8Array (buffer);
                 for (let i = start; i < raw.length && raw[i] !== separator && raw[i] !== end; ++i) {
-                    input[params[entry.start + Math.floor (i / 64)] + i % 64] = i === start ? 49 : 32;
+                    SetByte (input, params[entry.start + Math.floor (i / 64)] + i % 64, i === start ? 49 : 32);
                 }
             }
         } else if (entry.type === 510 && !wound) {
@@ -319,8 +366,8 @@ export function SplitIgesStrips (file)
     if (!indices.length) return null;
     const params = {linearDeflectionType: 'absolute_value', linearDeflection: deflection};
     if (indices.length === faces.length) return {params};
-    const buffer = new Uint8Array (file.input);
-    file.input = new Uint8Array (file.input);
+    const buffer = CopyInput (file.input);
+    file.input = CopyInput (file.input);
     const strips = new Set (indices);
     const fineSupports = new Set (indices.map (i => file.values (faces[i])[1]));
     for (const [i, face] of faces.entries ()) {

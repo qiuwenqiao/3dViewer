@@ -21,7 +21,7 @@ export class Exporter3dm extends ExporterBase
 	{
 		if (this.rhino === null) {
 			LoadExternalLibrary ('rhino3dm').then (() => {
-                rhino3dm ().then ((rhino) => {
+                rhino3dm ({ locateFile : (path, prefix) => prefix + path + '?v=9.2.0-1' }).then ((rhino) => {
                     this.rhino = rhino;
                     this.ExportRhinoContent (exporterModel, files, onFinish);
                 });
@@ -84,21 +84,21 @@ export class Exporter3dm extends ExporterBase
                 rhinoMaterial.diffuseColor = ColorToRhinoColor (material.color);
                 rhinoMaterial.transparency = 1.0 - material.opacity;
 
-                let rhinoMaterialIndex = rhinoDoc.materials ().count;
-                rhinoDoc.materials ().add (rhinoMaterial);
+                let rhinoMaterialIndex = rhinoDoc.materials.count;
+                rhinoDoc.materials.add (rhinoMaterial);
 
-                let rhinoMesh = new this.rhino.Mesh.createFromThreejsJSON (threeJson);
+                let rhinoMesh = this.rhino.Mesh.createFromThreejsJSON (threeJson);
                 let rhinoAttributes = new this.rhino.ObjectAttributes ();
                 rhinoAttributes.name = this.GetExportedMeshName (mesh.GetName ());
                 rhinoAttributes.materialSource = this.rhino.ObjectMaterialSource.MaterialFromObject;
                 rhinoAttributes.materialIndex = rhinoMaterialIndex;
-                rhinoDoc.objects ().add (rhinoMesh, rhinoAttributes);
+                rhinoDoc.objects.add (rhinoMesh, rhinoAttributes);
             }
         });
 
         let writeOptions = new this.rhino.File3dmWriteOptions ();
         writeOptions.version = 6;
-        let rhinoDocBuffer = rhinoDoc.toByteArrayOptions (writeOptions);
+        let rhinoDocBuffer = rhinoDoc.toByteArray (writeOptions);
         rhinoFile.SetBufferContent (rhinoDocBuffer);
 		onFinish ();
     }

@@ -1,0 +1,418 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Fillets, chamfers, shells, drafts, domes and wraps.
+//!
+//! The dimensions of the record are the sizes: the radius of a fillet, and
+//! the setbacks or the setback and the angle of a chamfer, told apart by
+//! their text. The edges and the faces are the vectors its lane stores.
+
+use std::collections::BTreeMap;
+
+use cadmpeg_ir::design::dimension::Dimension;
+use cadmpeg_ir::design::feature::FeatureOperation;
+use cadmpeg_ir::design::ops::dressup::{
+    Along, BlendControls, Chamfer, ChamferSet, ChamferSize, ConicShape, Dome, Draft, DraftAngle,
+    DraftSet, Emboss, EmbossEffect, EmbossMapping, Fillet, FilletProfile, FilletSection, FilletSet,
+    FilletSize, RoundSide, ShellFeature, StationAt, Stations, ValueStation,
+};
+use cadmpeg_ir::design::options::Thickness;
+use cadmpeg_ir::design::selection::{MemberOrder, OrderedSelection, Selection, SetSelection};
+use cadmpeg_ir::scalar::{Fraction, InteriorAngle, NonNegativeLength, PositiveLength, SlopeAngle};
+
+use super::super::read::selections::{Stored, StoredEdges};
+use super::sizes::{ANGLE, LENGTH, REAL};
+use super::{picks, Reader};
+use crate::history::project::modify::variable_fillet;
+use crate::resolved_features::drafts::DraftAnchor;
+use crate::resolved_features::projections::RadiusStation;
+
+fn controls() -> BlendControls {
+    BlendControls {
+        corner_style: None,
+        corners: Vec::new(),
+        limits: Vec::new(),
+        keep: None,
+        transitions: Vec::new(),
+        overflow: None,
+        keep_features: None,
+        round_corners: None,
+    }
+}
+
+pub(super) fn fillet(mut reader: Reader<'_>) -> FeatureOperation {
+    let context = reader.context;
+    let stored = context.read.edges(reader.record);
+    let faces = context.read.faces(reader.record);
+    let sets = match (&stored, &faces[..]) {
+        (None, [center, first, second]) if reader.record.parameters.is_empty() => {
+            vec![FilletSet::FullRound {
+                center: round(&mut reader, center),
+                first: RoundSide::Faces(round(&mut reader, first)),
+                second: RoundSide::Faces(round(&mut reader, second)),
+            }]
+        }
+        (Some(stored), _) if !stored.radii.is_empty() => variable_sets(&mut reader, stored),
+        (stored, _) => {
+            let edges = edges(&mut reader, stored.as_ref());
+            let (radius, ratio) = fillet_dimensions(&mut reader);
+            let size = radius_size(&mut reader, radius);
+            let profile = ratio.and_then(|name| conic_profile(&mut reader, name));
+            vec![edge_set(edges, size, profile)]
+        }
+    };
+    FeatureOperation::Fillet(Box::new(Fillet {
+        sets,
+        controls: controls(),
+        native_options: BTreeMap::new(),
+        source_settings: BTreeMap::new(),
+    }))
+}
+
+/// The face `stored` of a full round.
+fn round(reader: &mut Reader<'_>, stored: &Stored<'_>) -> SetSelection {
+    reader
+        .faces([stored])
+        .unwrap_or_else(|| reader.unread_picks("a face of a full round"))
+}
+
+fn edges<O: MemberOrder>(
+    reader: &mut Reader<'_>,
+    stored: Option<&StoredEdges<'_>>,
+) -> Selection<O> {
+    stored
+        .and_then(|stored| reader.edges(&stored.edges, &stored.native))
+        .unwrap_or_else(|| reader.unread_picks("the edges"))
+}
+
+fn edge_set(
+    edges: OrderedSelection,
+    size: Option<FilletSize>,
+    profile: Option<FilletProfile>,
+) -> FilletSet {
+    FilletSet::Edges {
+        edges,
+        section: FilletSection {
+            size,
+            profile,
+            weight: None,
+        },
+        spine: None,
+        hold: [None, None],
+    }
+}
+
+/// The size that a fillet of one radius states and the decoder does not read.
+const FILLET_RADIUS: &str = "the radius of a fillet";
+
+/// The size that a variable-radius fillet states and the decoder does not
+/// read: a radius and a place for each of its controls.
+const VARIABLE_FILLET_LAW: &str = "the radius at each control of a variable-radius fillet";
+
+/// Charge the size of `reader`'s fillet that the decoder does not read.
+fn unread_size(reader: &mut Reader<'_>) {
+    let operand = if variable_fillet(reader.record) {
+        VARIABLE_FILLET_LAW
+    } else {
+        FILLET_RADIUS
+    };
+    reader.unread(operand);
+}
+
+/// The radius of a fillet of one radius, from the dimension `name`.
+fn radius_size(reader: &mut Reader<'_>, name: Option<&str>) -> Option<FilletSize> {
+    let radius = name
+        .and_then(|name| reader.named_size(name, &LENGTH, PositiveLength::new))
+        .map(FilletSize::Radius);
+    if radius.is_none() {
+        unread_size(reader);
+    }
+    radius
+}
+
+/// The sets of a variable fillet, one for each group of edges that share
+/// their radii.
+fn variable_sets(reader: &mut Reader<'_>, stored: &StoredEdges<'_>) -> Vec<FilletSet> {
+    let sets = stored.radii.iter().map(|(group, radii)| {
+        let edges = group.iter().map(|&edge| &stored.edges[edge]);
+        let edges = reader
+            .edges(edges, &stored.native)
+            .unwrap_or_else(|| reader.unread_picks("the edges"));
+        let points = radii
+            .iter()
+            .map(|station| value_station(reader, station))
+            .collect::<Option<Vec<_>>>();
+        if points.is_none() {
+            unread_size(reader);
+        }
+        let chain_start = radii.first().and_then(|station| {
+            let vertex = station.vertex.as_ref()?;
+            let identity = serde_json::to_string(vertex).ok()?;
+            let name = format!("sldprt:feature-input:vertex-reference:{identity}");
+            let picked = picks::text(&name, None)?;
+            let named = picks::named(std::iter::once(Some(picked)))?;
+            Some(reader.selection(named))
+        });
+        let size = points.map(|points| {
+            FilletSize::Variable(Stations {
+                points,
+                law: None,
+                chain_start,
+            })
+        });
+        edge_set(edges, size, None)
+    });
+    sets.collect()
+}
+
+/// The dimension that states the radius of a fillet of one radius and the
+/// dimension that states the conic ratio of its section. The radius is `D1`
+/// among several dimensions, and the fillet's only dimension otherwise. A
+/// fillet that names no `D1` states its radius in its one dimension that is
+/// not the ratio. The ratio is never the radius: a radius keeps its length
+/// when its text is the radius display.
+fn fillet_dimensions<'a>(reader: &mut Reader<'a>) -> (Option<&'a str>, Option<&'a str>) {
+    let dimensions = reader.dimensions();
+    let mut radius = match dimensions[..] {
+        [name] => Some(name),
+        _ if variable_fillet(reader.record) => None,
+        _ => dimensions.iter().copied().find(|name| *name == "D1"),
+    };
+    if radius.is_none() {
+        let remaining = dimensions
+            .iter()
+            .copied()
+            .filter(|name| conic_rho(reader, name).is_none())
+            .collect::<Vec<_>>();
+        if let [name] = remaining[..] {
+            radius = Some(name);
+            reader.radius_from_remaining();
+        }
+    }
+    let ratio = dimensions
+        .iter()
+        .copied()
+        .find(|name| Some(*name) != radius && conic_rho(reader, name).is_some());
+    (radius, ratio)
+}
+
+/// The conic ratio that the dimension `name` states.
+fn conic_profile(reader: &mut Reader<'_>, name: &str) -> Option<FilletProfile> {
+    let number = conic_rho(reader, name)?;
+    let rho = reader.bind(name, &REAL, Fraction::new(number));
+    if let Some(Dimension::Parameter(parameter)) = &rho {
+        reader.out.conic_ratio.push(parameter.clone());
+    }
+    Some(FilletProfile::Conic(ConicShape::Rho { rho }))
+}
+
+fn conic_rho(reader: &Reader<'_>, name: &str) -> Option<f64> {
+    reader
+        .record
+        .parameters
+        .get(name)
+        .and_then(|text| crate::history::literals::conic_rho_number(text))
+}
+
+fn value_station(
+    reader: &mut Reader<'_>,
+    station: &RadiusStation,
+) -> Option<ValueStation<NonNegativeLength>> {
+    let radius = NonNegativeLength::from(station.radius);
+    Some(ValueStation {
+        at: StationAt::Parameter {
+            along: Along::Chain {},
+            fraction: Some(Dimension::Literal(Fraction::new(station.position)?)),
+        },
+        value: reader.bind(&station.dimension, &LENGTH, Some(radius)),
+    })
+}
+
+pub(super) fn shell(mut reader: Reader<'_>) -> FeatureOperation {
+    reader.unread("the side of a shell");
+    FeatureOperation::Shell(Box::new(ShellFeature {
+        bodies: None,
+        removed: reader.stored_faces("the faces a shell removes"),
+        thickness: Some(Thickness::OneSide {
+            value: reader.size(&LENGTH, PositiveLength::new, "the thickness of a shell"),
+            side: None,
+        }),
+        faces: Vec::new(),
+        join: None,
+        face_meeting: None,
+        native_options: BTreeMap::new(),
+        source_settings: BTreeMap::new(),
+    }))
+}
+
+/// A draft: its angle, and the drafted faces, the neutral plane or the
+/// parting element and the pull direction that its lane stores.
+pub(super) fn draft(mut reader: Reader<'_>) -> FeatureOperation {
+    let outward = reader.record.properties.get("Outward");
+    let unread_outward = outward.is_some_and(|value| {
+        let value = value.trim();
+        value != "0" && !value.eq_ignore_ascii_case("false")
+    });
+    if unread_outward {
+        reader.unread("the outward direction of a draft");
+    }
+    let context = reader.context;
+    let stored = context.read.objects.drafts.get(&reader.record.id);
+    if stored.is_some_and(|stored| stored.roles_assumed) {
+        reader.out.draft_roles.push(reader.feature.id.clone());
+    }
+    // A pull-normal alignment stores no face records. An empty path list
+    // would become a named selection and drop the unread loss.
+    let faces = stored
+        .filter(|stored| !stored.faces.is_empty())
+        .and_then(|stored| reader.faces(&context.read.paths(&stored.faces)))
+        .unwrap_or_else(|| reader.unread_picks("the faces of a draft"));
+    let mut neutral = None;
+    let mut parting = None;
+    match stored.and_then(|stored| stored.anchor.as_ref()) {
+        Some(DraftAnchor::NeutralPlane(path)) => {
+            let plane = reader.faces(&context.read.paths(std::slice::from_ref(path)));
+            neutral = plane.map(picks::coincident);
+        }
+        Some(DraftAnchor::PartingTool(paths)) => {
+            parting = reader.faces(&context.read.paths(paths));
+        }
+        None => {}
+    }
+    if neutral.is_none() && parting.is_none() {
+        reader.unread("the neutral plane or the parting element of a draft");
+    }
+    let pull = stored.map(|stored| {
+        let mut pull = reader.unread_construction("the pull reference of a draft");
+        pull.resolved = Some(stored.pull_direction);
+        pull
+    });
+    let angle = if unread_outward {
+        None
+    } else {
+        reader.size(&ANGLE, SlopeAngle::new, "the angle of a draft")
+    };
+    FeatureOperation::Draft(Box::new(Draft {
+        sets: vec![DraftSet {
+            faces: Some(faces),
+            fixed: None,
+            angle: angle.map(DraftAngle::One),
+        }],
+        pull,
+        neutral,
+        parting,
+        steps: None,
+        native_options: BTreeMap::new(),
+        source_settings: BTreeMap::new(),
+    }))
+}
+
+pub(super) fn dome(mut reader: Reader<'_>) -> FeatureOperation {
+    reader.unread("the side and the form of a dome");
+    FeatureOperation::Dome(Box::new(Dome {
+        faces: reader.stored_faces("the faces of a dome"),
+        height: reader.size(&LENGTH, NonNegativeLength::new, "the height of a dome"),
+        concave: None,
+        shape: None,
+        direction: None,
+        points: None,
+        native_options: BTreeMap::new(),
+        source_settings: BTreeMap::new(),
+    }))
+}
+
+pub(super) fn wrap(mut reader: Reader<'_>) -> FeatureOperation {
+    reader.unread("the effect and the depth of a wrap");
+    FeatureOperation::Emboss(Box::new(Emboss {
+        profile: reader.unread_picks("the sketch of a wrap"),
+        effect: EmbossEffect::Native(cadmpeg_core::nonblank_literal!("sldprt:wrap")),
+        face: Some(reader.stored_faces("the face of a wrap")),
+        mapping: Some(EmbossMapping::Wrap),
+        direction: None,
+        targets: None,
+        native_options: BTreeMap::new(),
+        source_settings: BTreeMap::new(),
+    }))
+}
+
+pub(super) fn chamfer(mut reader: Reader<'_>) -> FeatureOperation {
+    let stored = reader.context.read.chamfer_edges(reader.record);
+    if stored
+        .as_ref()
+        .is_some_and(|(_, record_edges)| *record_edges)
+    {
+        reader
+            .out
+            .chamfer_record_edges
+            .push(reader.feature.id.clone());
+    }
+    let edges = edges(&mut reader, stored.as_ref().map(|(stored, _)| stored));
+    let size = chamfer_size(&mut reader);
+    FeatureOperation::Chamfer(Box::new(Chamfer {
+        sets: vec![ChamferSet {
+            edges,
+            size,
+            reference: None,
+            flip: None,
+            measure: None,
+        }],
+        controls: controls(),
+        native_options: BTreeMap::new(),
+        source_settings: BTreeMap::new(),
+    }))
+}
+
+/// The size of a chamfer by the kinds of its dimensions: one length is the
+/// distance on both faces, a length and an angle a distance and an angle, two
+/// lengths the first and the second distance, `D<n>` with the lower `n`
+/// first, else in record order.
+fn chamfer_size(reader: &mut Reader<'_>) -> Option<ChamferSize> {
+    let dimensions = reader.dimensions();
+    let held = |kind| {
+        let names = dimensions.iter().copied();
+        names
+            .filter(|name| reader.holds(name, kind))
+            .collect::<Vec<_>>()
+    };
+    let (angles, lengths) = (held(&ANGLE), held(&LENGTH));
+    let size = match (&dimensions[..], &angles[..], &lengths[..]) {
+        ([name], [], _) => reader
+            .named_size(name, &LENGTH, PositiveLength::new)
+            .map(ChamferSize::Distance),
+        ([first, second], [angle], _) => {
+            let distance = if first == angle { second } else { first };
+            let distance = reader.named_size(distance, &LENGTH, PositiveLength::new);
+            let angle = reader.named_size(angle, &ANGLE, InteriorAngle::new);
+            (distance.is_some() && angle.is_some())
+                .then_some(ChamferSize::DistanceAngle { distance, angle })
+        }
+        ([_, _], [], [first, second]) => {
+            let (order, stored) = match [first, second].map(|name| numbered(name)) {
+                [Some(one), Some(other)] if one > other => ([second, first], false),
+                [Some(one), Some(other)] if one < other => ([first, second], false),
+                _ => ([first, second], true),
+            };
+            let [first, second] =
+                order.map(|name| reader.named_size(name, &LENGTH, PositiveLength::new));
+            let size = (first.is_some() && second.is_some())
+                .then_some(ChamferSize::Distances { first, second });
+            if stored && size.is_some() {
+                reader.out.chamfer_orders.push(reader.feature.id.clone());
+            }
+            size
+        }
+        _ => None,
+    };
+    reader.unread(match &size {
+        None => "the size of a chamfer",
+        Some(ChamferSize::Distance(_)) => return size,
+        Some(_) => "the reference face and the flip of a chamfer",
+    });
+    size
+}
+
+/// The number `n` of a dimension named `D<n>`.
+fn numbered(name: &str) -> Option<u32> {
+    name.strip_prefix('D')
+        .filter(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))?
+        .parse()
+        .ok()
+}

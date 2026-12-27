@@ -1,6 +1,7 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  按包关系读取 3MF 构建树，并将部件内的几何和表面属性写入查看器模型。
-import { unzipSync, strFromU8 } from 'fflate';
+import { ModelArchive } from '../io/modelarchive.js';
+import { strFromU8 } from 'fflate';
 import { Coord2D } from '../geometry/coord2d.js';
 import { Coord3D } from '../geometry/coord3d.js';
 import { Matrix } from '../geometry/matrix.js';
@@ -306,7 +307,7 @@ async function BooleanMesh (part, shape, model, active, readPart)
 //        [IN/OUT] model 接收装配、网格、材质与单位的模型
 export async function Load3mf (content, model)
 {
-    const zip = unzipSync (new Uint8Array (content));
+    const zip = ModelArchive (content);
     const names = new Map (Object.keys (zip).map (name => [name.toLowerCase (), name]));
     const parts = new Map ();
     const active = new Set ();

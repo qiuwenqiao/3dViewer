@@ -47,14 +47,14 @@ export class ImporterOcct extends ImporterBase
 
     //////////////////////////////////////////////////////////////////////////
     //Desc:  调用 OCCT 工作线程生成网格，补齐 STEP 样式及 IGES 独立线点。
-    //Params: [IN] fileContent 模型文件缓冲区
+    //Params: [IN] fileContent 本地模型字节或受控范围句柄
     //        [IN] onFinish 解析结束回调
     ImportContent (fileContent, onFinish)
     {
         CreateOcctWorker ().then ((worker) => {
             this.worker = worker;
             this.worker.addEventListener ('message', async (ev) => {
-                if (format === 'step' && ev.data.success) {
+                if (format === 'step' && !protectedInput && ev.data.success) {
                     await RestoreStepStyles (fileBuffer, ev.data, buffer => new Promise (resolve => {
                         worker.addEventListener ('message', event => resolve (event.data), { once: true });
                         worker.postMessage ({ format, buffer, params });
@@ -95,9 +95,10 @@ export class ImporterOcct extends ImporterBase
                 // 螺旋 B 样条可能满足弦高限制却在中段塌缩，需同时限制法向转角。
                 angularDeflection: format === 'step' ? 0.2 : 0.5
             };
-            let fileBuffer = new Uint8Array (fileContent);
+            const protectedInput = Boolean (fileContent.readAt);
+            let fileBuffer = protectedInput ? fileContent : new Uint8Array (fileContent);
             let iges = null, strips = null;
-            if (format === 'step') {
+            if (format === 'step' && !protectedInput) {
                 fileBuffer = PrepareStepGeometry (RefineStepSurfaces (fileBuffer), params);
             } else if (format === 'iges') {
                 iges = ReadIges (fileBuffer);
@@ -107,14 +108,16 @@ export class ImporterOcct extends ImporterBase
                 // 反复绕行的裁剪面在过密边界采样下会触发 OCCT 网格器长时间细分。
                 if (iges.wound) params.linearDeflection = 0.004;
             }
+            // 工作线程只接收密文和目录修正。授权句柄绑定当前 WASM，不能跨线程克隆。
             this.worker.postMessage ({
                 format : format,
-                buffer : fileBuffer,
+                ciphertext : protectedInput ? fileContent.ciphertext : null,
+                buffer : protectedInput && !iges ? null : fileBuffer,
                 params : params,
                 strips
             });
-        }).catch (() => {
-            this.SetError (Loc ('Failed to load occt-import-js.'));
+        }).catch ((error) => {
+            this.SetError (error.message || Loc ('Failed to load occt-import-js.'));
             onFinish ();
         });
     }

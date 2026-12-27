@@ -17,10 +17,10 @@ import { ImporterBase } from './importerbase.js';
 import * as THREE from 'three';
 import { TGALoader } from 'three/examples/jsm/loaders/TGALoader.js';
 import { FBXLoader } from './fbxloader.js';
-import { ColladaLoader } from 'three/examples/jsm/loaders/ColladaLoader.js';
-import { VRMLLoader } from 'three/examples/jsm/loaders/VRMLLoader.js';
+import { ColladaLoader } from './three/ColladaLoader.js';
+import { VRMLLoader } from './three/VRMLLoader.js';
 import { Load3mf } from './3mfloader.js';
-import { AMFLoader } from 'three/examples/jsm/loaders/AMFLoader.js';
+import { AMFLoader } from './three/AMFLoader.js';
 
 export class ImporterThreeBase extends ImporterBase
 {
@@ -80,7 +80,7 @@ export class ImporterThreeBase extends ImporterBase
             isAllLoadersDone = true;
         });
 
-        const mainFileUrl = CreateObjectUrl (fileContent);
+        const mainFileUrl = fileContent.readAt ? null : CreateObjectUrl (fileContent);
         loadingManager.setURLModifier ((url) => {
             if (url === mainFileUrl) {
                 return url;
@@ -104,6 +104,22 @@ export class ImporterThreeBase extends ImporterBase
             return;
         }
 
+        if (fileContent.readAt) {
+            // 避免 Blob 包含完整原件。加载管理器仍需等待解析器请求的所有外部纹理。
+            loadingManager.itemStart (this.name);
+            let object;
+            try {
+                object = threeLoader.parse (fileContent, '');
+            } finally {
+                loadingManager.itemEnd (this.name);
+            }
+            WaitWhile (() => {
+                if (!isAllLoadersDone) return true;
+                this.OnThreeObjectsLoaded (object, onFinish);
+                return false;
+            });
+            return;
+        }
         threeLoader.load (mainFileUrl,
             (object) => {
                 WaitWhile (() => {

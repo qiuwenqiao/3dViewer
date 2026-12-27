@@ -4,14 +4,14 @@
 import { Coord2D } from '../geometry/coord2d.js';
 import { Coord3D } from '../geometry/coord3d.js';
 import { Direction } from '../geometry/geometry.js';
-import { ArrayBufferToUtf8String } from '../io/bufferutils.js';
+import { ReadModelLines } from '../io/rangeinput.js';
 import { Line } from '../model/line.js';
 import { RGBColor, RGBColorFromFloatComponents } from '../model/color.js';
 import { PhongMaterial, TextureMap } from '../model/material.js';
 import { Mesh } from '../model/mesh.js';
 import { Triangle } from '../model/triangle.js';
 import { ImporterBase } from './importerbase.js';
-import { TriangulatePolygon, NameFromLine, ParametersFromLine, ReadLines, UpdateMaterialTransparency } from './importerutils.js';
+import { TriangulatePolygon, NameFromLine, ParametersFromLine, UpdateMaterialTransparency } from './importerutils.js';
 
 class ObjMeshConverter
 {
@@ -156,8 +156,7 @@ export class ImporterObj extends ImporterBase
     //        [IN] onFinish 解析完成回调
     ImportContent (fileContent, onFinish)
     {
-        let textContent = ArrayBufferToUtf8String (fileContent);
-        ReadLines (textContent, (line) => {
+        ReadModelLines (fileContent, (line) => {
             if (!this.WasError ()) {
                 this.ProcessLine (line);
             }
@@ -380,10 +379,9 @@ export class ImporterObj extends ImporterBase
                 return true;
             }
             let fileName = NameFromLine (line, keyword.length, '#');
-            let fileBuffer = this.callbacks.getFileBuffer (fileName);
+            let fileBuffer = this.callbacks.getFileBuffer (fileName, true);
             if (fileBuffer !== null) {
-                let textContent = ArrayBufferToUtf8String (fileBuffer);
-                ReadLines (textContent, (line) => {
+                ReadModelLines (fileBuffer, (line) => {
                     if (!this.WasError ()) {
                         this.ProcessLine (line, fileName);
                     }

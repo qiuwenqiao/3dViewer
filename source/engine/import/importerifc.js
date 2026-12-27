@@ -1,5 +1,6 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  将 IFC 构件网格、表面材质和属性集转换为查看器的米制模型。
+import { ReadBytes } from '../io/rangeinput.js';
 import { Vector3 } from 'three';
 import { Coord3D } from '../geometry/coord3d.js';
 import { Direction } from '../geometry/geometry.js';
@@ -91,8 +92,20 @@ export class ImporterIfc extends ImporterBase
     //Params: [IN] fileContent IFC 文件字节
     ImportIfcContent (fileContent)
     {
-        const bytes = new Uint8Array (fileContent);
-        let modelID = this.ifc.OpenModel (bytes, {
+        //////////////////////////////////////////////////////////////////////////
+        //Desc:  每次重开模型都从同一受控句柄按内核请求取数，文件尾返回空数组。
+        //Params: [IN] settings 当前几何精度和坐标设置
+        //Result: 成功时为内核模型编号，负值表示格式错误。
+        const open = settings => {
+            if (!fileContent.readAt) return this.ifc.OpenModel (new Uint8Array (fileContent), settings);
+            return this.ifc.OpenModelFromCallback ((offset, size) => {
+                if (offset >= fileContent.byteLength) return new Uint8Array ();
+                // 首次先交付 ISO-10303-21; 交换文件标识，随后按内核游标继续交付正文。
+                const limit = offset === 0 ? 13 : 16384;
+                return ReadBytes (fileContent, offset, Math.min (size, limit, fileContent.byteLength - offset));
+            }, settings);
+        };
+        let modelID = open ({
             COORDINATE_TO_ORIGIN : true,
             // 内核按含首尾重合点的采样数生成圆周，保留 64 个等分区间。
             CIRCLE_SEGMENTS : 65
@@ -119,7 +132,7 @@ export class ImporterIfc extends ImporterBase
             if (segments < 64 || tolerance !== 0.0001) {
                 this.ifc.CloseModel (modelID);
                 modelID = -1;
-                modelID = this.ifc.OpenModel (bytes, {
+                modelID = open ({
                     COORDINATE_TO_ORIGIN : true,
                     CIRCLE_SEGMENTS : Math.min (64, segments) + 1,
                     // 平面偏差按源文件单位计量。毫米模型中近共面的等厚切体会留下微米级薄片。

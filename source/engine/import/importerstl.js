@@ -3,13 +3,13 @@
 import { Coord3D } from '../geometry/coord3d.js';
 import { Direction } from '../geometry/geometry.js';
 import { BinaryReader } from '../io/binaryreader.js';
-import { ArrayBufferToUtf8String } from '../io/bufferutils.js';
+import { BinaryView, ReadBytes, ReadModelLines } from '../io/rangeinput.js';
 import { RGBColor } from '../model/color.js';
 import { Mesh } from '../model/mesh.js';
 import { GetTriangleArea } from '../model/quantities.js';
 import { Triangle } from '../model/triangle.js';
 import { ImporterBase } from './importerbase.js';
-import { ColorToMaterialConverter, NameFromLine, ParametersFromLine, ReadLines, TriangulatePolygon } from './importerutils.js';
+import { ColorToMaterialConverter, NameFromLine, ParametersFromLine, TriangulatePolygon } from './importerutils.js';
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  阻止非法坐标进入包围盒、法线和面积计算。
@@ -112,9 +112,8 @@ export class ImporterStl extends ImporterBase
         if (this.IsBinaryStlFile (fileContent)) {
             this.ProcessBinary (fileContent);
         } else {
-            let textContent = ArrayBufferToUtf8String (fileContent);
             const seen = new Set ();
-            ReadLines (textContent, (line) => {
+            ReadModelLines (fileContent, (line) => {
                 if (!this.WasError ()) {
                     this.ProcessLine (line, seen);
                 }
@@ -233,7 +232,7 @@ export class ImporterStl extends ImporterBase
         }
 
         // 两种扩展的红蓝通道及最高位含义相反，完整的 COLOR=RGBA 声明优先。
-        const header = new Uint8Array (fileContent, 0, 80);
+        const header = ReadBytes (fileContent, 0, 80);
         const text = String.fromCharCode (...header);
         const marker = text.indexOf ('COLOR=');
         const color = marker >= 0 && marker + 10 <= header.length ? header.subarray (marker + 6, marker + 10) : null;
@@ -242,7 +241,7 @@ export class ImporterStl extends ImporterBase
         const reflection = color && text.startsWith ('MATERIAL=', offset) && offset + 21 <= header.length
             ? header.subarray (offset + 9, offset + 21) : null;
         const diffuse = reflection || color;
-        const data = new DataView (fileContent);
+        const data = BinaryView (fileContent);
         const visCam = !color && HasVisCamColors (text, data);
         const materials = color || visCam ? new ColorToMaterialConverter (this.model) : null;
         const seen = new Set ();
@@ -264,10 +263,11 @@ export class ImporterStl extends ImporterBase
         for (let i = 0; i < triangleCount; i++) {
             // 跳过法线的三个 float32 分量，与文本 STL 一样按顶点绕序生成法线。
             reader.Skip (12);
-            const a = ReadVertex (reader);
-            const b = ReadVertex (reader);
-            const c = ReadVertex (reader);
-            const attribute = reader.ReadUnsignedInteger16 ();
+            const record = fileContent.readAt ? new BinaryReader (reader.ReadArrayBuffer (38), true) : reader;
+            const a = ReadVertex (record);
+            const b = ReadVertex (record);
+            const c = ReadVertex (record);
+            const attribute = record.ReadUnsignedInteger16 ();
             // 消耗整条记录后再跳过退化面，既不留下孤立顶点，也不让后续面色错位。
             if (GetTriangleArea (a, b, c) === 0 || IsDuplicateFacet (seen, [a, b, c], attribute)) continue;
             const triangle = new Triangle (this.mesh.AddVertex (a), this.mesh.AddVertex (b), this.mesh.AddVertex (c));

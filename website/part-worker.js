@@ -1,7 +1,27 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  按需加载零件解码模块，将可渲染的网格交给查看器主线程。
 
-import init, {decode, decode_assembly} from '../libs/part/swz_part_viewer.js?v=4';
+import init, {decode, decode_assembly, decode_encrypted, decode_assembly_encrypted, PreviewKey}
+    from '../libs/part/swz_part_viewer.js?v=6';
+import {protectedDrawing, requestGrant} from '../libs/phoenix/preview-key.js';
+
+class AuthorizationError extends Error {}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  在解析零件的同一 WASM 实例内消费文件授权，明文沿用原入口。
+//Params: [IN] extension 文件扩展名，[IN] content 当前文件字节
+//Result: 返回装配场景或单件网格，授权失败时终止导入。
+async function decodeFile(extension, content) {
+    const assembly = extension === 'sldasm';
+    if (!protectedDrawing(content)) {
+        return assembly ? decode_assembly(content) : decode(extension, content);
+    }
+    const {key, grant} = await requestGrant(content, PreviewKey).catch(cause => {
+        throw new AuthorizationError('零件或装配预览授权失败，请检查权限后重新打开。', {cause});
+    });
+    return assembly ? decode_assembly_encrypted(content, key, grant)
+        : decode_encrypted(extension, content, key, grant);
+}
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  将 WASM 局部网格转为可转交给主线程的数组。
@@ -23,43 +43,48 @@ function readMesh(mesh, buffers) {
 //        [OUT] buffers 网格缓冲区
 //Result: 局部网格、实例与未解析组件提示
 async function readAssembly(content, buffers) {
-    const scene = decode_assembly(content);
+    const scene = await decodeFile('sldasm', content);
     const meshes = [];
     const instances = [];
     const sources = new Map();
     let missing = 0;
-    for (let item = scene.next_instance(); item; item = scene.next_instance()) {
-        const {name, matrix, mesh, file} = item;
-        item.free();
-        const key = mesh ?? file;
-        if (!sources.has(key)) {
-            let part;
-            if (mesh !== undefined) {
-                part = scene.take_mesh(mesh);
-            } else {
-                const request = file.split(/[\\/]/).pop();
-                const bytes = await new Promise(resolve => {
-                    self.addEventListener('message', event => resolve(event.data.content), {once: true});
-                    self.postMessage({request});
-                });
-                if (bytes) {
-                    try {
-                        part = decode('sldprt', new Uint8Array(bytes));
-                    } catch (error) {
-                        console.warn('装配引用的零件解析失败', request, error);
+    try {
+        for (let item = scene.next_instance(); item; item = scene.next_instance()) {
+            const {name, matrix, mesh, file} = item;
+            item.free();
+            const key = mesh ?? file;
+            if (!sources.has(key)) {
+                let part;
+                if (mesh !== undefined) {
+                    part = scene.take_mesh(mesh);
+                } else {
+                    const request = file.split(/[\\/]/).pop();
+                    const bytes = await new Promise(resolve => {
+                        self.addEventListener('message', event => resolve(event.data.content), {once: true});
+                        self.postMessage({request});
+                    });
+                    if (bytes) {
+                        try {
+                            part = await decodeFile('sldprt', new Uint8Array(bytes));
+                        } catch (error) {
+                            // 受控引用失败不能按普通缺件继续显示其余装配。
+                            if (protectedDrawing(new Uint8Array(bytes))) throw error;
+                            console.warn('装配引用的零件解析失败', request, error);
+                        }
                     }
                 }
+                sources.set(key, part ? meshes.push(readMesh(part, buffers)) - 1 : null);
             }
-            sources.set(key, part ? meshes.push(readMesh(part, buffers)) - 1 : null);
+            const index = sources.get(key);
+            if (index === null) {
+                missing++;
+            } else {
+                instances.push({name, matrix, index});
+            }
         }
-        const index = sources.get(key);
-        if (index === null) {
-            missing++;
-        } else {
-            instances.push({name, matrix, index});
-        }
+    } finally {
+        scene.free();
     }
-    scene.free();
     if (!instances.length) {
         return {error: '装配体中没有可显示的三维网格，请检查零件引用或草图内容。'};
     }
@@ -74,7 +99,7 @@ async function readAssembly(content, buffers) {
 self.onmessage = async ({data}) => {
     self.onmessage = null;
     try {
-        const response = await fetch(new URL('../libs/part/swz_part_viewer_bg.wasm.gz?v=4', import.meta.url));
+        const response = await fetch(new URL('../libs/part/swz_part_viewer_bg.wasm.gz?v=6', import.meta.url));
         if (!response.ok) {
             throw new Error('零件解析器加载失败，HTTP ' + response.status);
         }
@@ -86,11 +111,12 @@ self.onmessage = async ({data}) => {
         const buffers = [];
         const content = new Uint8Array(data.content);
         const result = data.extension === 'sldasm' ? await readAssembly(content, buffers)
-            : readMesh(decode(data.extension, content), buffers);
+            : readMesh(await decodeFile(data.extension, content), buffers);
         self.postMessage(result, buffers);
     } catch (error) {
         console.error(error);
         // 避免把零件中的字段作为 HTML 显示，原文件中的字段只输出到控制台。
-        self.postMessage({error: '无法解析该零件，请检查文件版本和内容。'});
+        self.postMessage({error: error instanceof AuthorizationError ? error.message
+            : '无法解析该零件，请检查文件版本和内容。'});
     }
 };

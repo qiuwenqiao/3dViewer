@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: Apache-2.0
+//! What the readers of the operations read besides the feature, and the
+//! check of a profile against its stored loops.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+
+use cadmpeg_ir::design::dimension::Dimension;
+use cadmpeg_ir::design::feature::{Feature, FeatureOperation, OperationFamily};
+use cadmpeg_ir::design::ids::FeatureId;
+use cadmpeg_ir::design::ids::{SketchEntityId, SketchId};
+use cadmpeg_ir::design::ops::sketch::{Planar, SketchEntity};
+use cadmpeg_ir::design::selection::{OrderedSelection, PickTarget};
+use cadmpeg_ir::geometry::Surface;
+
+use super::names::Names;
+use super::parameters::Entries;
+use super::profile_check::{self, Difference, Unchecked};
+use super::read::Read;
+use super::sketch::{pick, selection, Stored};
+use crate::history::extrude_direction::Evidence;
+
+/// What the readers read besides the feature.
+pub(super) struct Context<'a> {
+    pub(super) read: &'a Read<'a>,
+    /// Whether Keywords describes this lane's configuration.
+    pub(super) compare_keywords: bool,
+    pub(super) sweep_paths: &'a HashMap<String, crate::design_read::SweepPath>,
+    pub(super) entries: &'a Entries<'a>,
+    pub(super) names: &'a Names<'a>,
+    /// The feature each member's native record became.
+    pub(super) features: &'a HashMap<String, FeatureId>,
+    /// The position of each feature in the timeline.
+    pub(super) order: HashMap<FeatureId, usize>,
+    /// Each feature that a record names, with the feature of that record.
+    pub(super) named: RefCell<Vec<(FeatureId, FeatureId)>>,
+    /// The sketch of each planar sketch feature.
+    pub(super) sketch_of: HashMap<FeatureId, SketchId>,
+    /// Sketch features that repeat a unique earlier sketch.
+    pub(super) sketch_aliases: HashMap<FeatureId, FeatureId>,
+    /// Spatial sketches and their restated entities.
+    pub(super) spatial: &'a [super::sketch::spatial::Restated],
+    /// The profile that each swept feature's decoded node names.
+    pub(super) stated_profiles: HashMap<String, crate::design_read::nodes::Profile>,
+    /// The entities of those sketches.
+    pub(super) entities: &'a [SketchEntity<Planar>],
+    /// Each curve left out for a curve it repeats, with that curve.
+    pub(super) merged: &'a [(SketchEntity<Planar>, SketchEntityId)],
+    /// The point records that are no position of a hole, each with its
+    /// helper kind ([`crate::design_read::sketches::Helper::no_position`]).
+    pub(super) helper_points: &'a HashMap<SketchEntityId, crate::design_read::sketches::Helper>,
+    /// The helper curves that no profile of a feature takes.
+    pub(super) helper_curves: &'a HashSet<SketchEntityId>,
+    /// What the decoder read of those sketches besides their records.
+    pub(super) stored: &'a HashMap<SketchId, Stored>,
+    pub(super) surfaces: &'a [Surface],
+    /// The faces of the stored solid.
+    pub(super) faces: &'a [cadmpeg_ir::topology::Face],
+    /// The last feature of the timeline that makes or changes a body: the
+    /// stored solid is its result.
+    pub(super) last_body: Option<FeatureId>,
+    /// What the solid says of an extrude's travel.
+    pub(super) solid: Evidence<'a>,
+    pub(super) outside_profile: &'a HashSet<SketchEntityId>,
+    /// The profile of each sketch, for a solid and for a sheet.
+    pub(super) profiles: RefCell<HashMap<(SketchId, bool), Profiled>>,
+}
+
+impl Context<'_> {
+    /// Records that the record of `other` names `feature`.
+    pub(super) fn name(&self, feature: &FeatureId, other: &FeatureId) {
+        let named = (feature.clone(), other.clone());
+        self.named.borrow_mut().push(named);
+    }
+
+    /// Whether `feature`, which the record of `other` names, precedes it in
+    /// the timeline.
+    pub(super) fn precedes(&self, feature: &FeatureId, other: &FeatureId) -> bool {
+        self.name(feature, other);
+        self.order.get(feature) < self.order.get(other)
+    }
+}
+
+/// Whether `feature` is an unsuppressed feature that makes or changes a body:
+/// no reference geometry, cosmetic thread, sketch picture or timeline
+/// marker.
+pub(super) fn changes_body(feature: &Feature, read: &Read<'_>) -> bool {
+    let other = match &feature.definition.operation {
+        FeatureOperation::Unresolved { family, .. } => matches!(
+            family,
+            OperationFamily::Curve
+                | OperationFamily::Datum
+                | OperationFamily::Sketch
+                | OperationFamily::SpatialSketch
+                | OperationFamily::Thread
+        ),
+        FeatureOperation::Curve(_)
+        | FeatureOperation::Datum(_)
+        | FeatureOperation::Sketch(_)
+        | FeatureOperation::SpatialSketch(_)
+        | FeatureOperation::Thread(_)
+        | FeatureOperation::Native {
+            marker: Some(_), ..
+        } => true,
+        _ => false,
+    };
+    !other
+        && !suppressed(feature)
+        && read
+            .record(feature)
+            .is_none_or(|record| record.input_class.as_deref() != Some("moSketchBitmap_c"))
+}
+
+pub(super) fn suppressed(feature: &Feature) -> bool {
+    matches!(feature.suppressed, Some(Dimension::Literal(true)))
+}
+
+type Profiled = Result<Profile, &'static str>;
+
+#[derive(Clone)]
+pub(super) struct Profile {
+    pub(super) picks: OrderedSelection,
+    pub(super) differences: Result<Vec<Difference>, Unchecked>,
+}
+
+/// The pick of the profile `sketch` of a solid or a sheet, and what the check
+/// of it finds.
+pub(super) fn profile(sketch: &SketchId, context: &Context<'_>, solid: bool) -> Profiled {
+    let mut profiles = context.profiles.borrow_mut();
+    profiles
+        .entry((sketch.clone(), solid))
+        .or_insert_with(|| check(sketch, context, solid))
+        .clone()
+}
+
+fn check(sketch: &SketchId, context: &Context<'_>, solid: bool) -> Profiled {
+    let stored = context.stored.get(sketch);
+    let loops = stored.map_or(&[][..], |stored| &stored.loops[..]);
+    let inspection = (|| {
+        let mut curves = profile_check::curves(sketch, context.entities)?;
+        curves.retain(|id, _| !context.helper_curves.contains(*id));
+        let differences = profile_check::check(sketch, loops, &curves)?;
+        if !solid || differences.is_empty() || context.outside_profile.is_empty() {
+            return Ok((differences, None));
+        }
+        let count = curves.len();
+        curves.retain(|id, _| !context.outside_profile.contains(id));
+        if curves.len() == count
+            || !profile_check::check(sketch, loops, &curves).is_ok_and(|after| after.is_empty())
+        {
+            return Ok((differences, None));
+        }
+        Ok((
+            differences,
+            profile_check::stored_regions(sketch, loops, &curves),
+        ))
+    })();
+    let (picks, differences) = match inspection {
+        Ok((_, Some(regions))) => (
+            regions
+                .into_iter()
+                .map(|region| {
+                    pick(PickTarget::SketchRegion {
+                        sketch: sketch.clone(),
+                        region,
+                    })
+                })
+                .collect(),
+            Ok(Vec::new()),
+        ),
+        other => (
+            vec![pick(PickTarget::Sketch(sketch.clone()))],
+            other.map(|(differences, _)| differences),
+        ),
+    };
+    Ok(Profile {
+        picks: selection(picks)?,
+        differences,
+    })
+}

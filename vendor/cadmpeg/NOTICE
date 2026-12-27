@@ -1,0 +1,8 @@
+cadmpeg 0.7.10
+https://github.com/cadmpeg/cadmpeg
+Apache License 2.0 (see LICENSE-APACHE)
+
+Sources from crates.io: cadmpeg-container, cadmpeg-codec-sldprt and
+cadmpeg-codec-inventor. Modified by the SWZ 3D viewer project to support
+range-based preview of protected files. Original package names and versions
+are retained for Cargo resolution. Modified source files carry a change notice.

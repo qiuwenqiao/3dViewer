@@ -108,6 +108,15 @@ function attachViewer(website) {
     importer.importers = importer.importers.map(item =>
         item instanceof OV.Engine.ImporterGltf ? new CadGltfImporter() : item);
     importer.AddImporter(new window.PartImporter());
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  零件在工作线程中自行授权，其余模型和伴随文件在本次导入期间打开。
+    //Params: [IN] parser 主文件导入器，[IN] files 本次模型文件列表
+    //Result: 返回读取和释放接口，零件从原始输入直接交给工作线程。
+    importer.openInput = async (parser, files) => {
+        if (parser instanceof window.PartImporter) return null;
+        const {openInput} = await import('./phoenix.js?v=8');
+        return openInput(files);
+    };
     let currentIncomplete = false;
     let pendingLoad = Promise.resolve();
 

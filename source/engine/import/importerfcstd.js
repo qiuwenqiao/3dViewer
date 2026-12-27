@@ -13,7 +13,7 @@ import { RGBAColor } from '../model/color.js';
 import { Property, PropertyGroup, PropertyType } from '../model/property.js';
 import { Loc } from '../core/localization.js';
 
-import * as fflate from 'fflate';
+import { ModelArchive } from '../io/modelarchive.js';
 
 const DocumentInitResult =
 {
@@ -179,8 +179,7 @@ class FreeCadDocument
 
     Init (fileContent)
     {
-        let fileContentBuffer = new Uint8Array (fileContent);
-        this.files = fflate.unzipSync (fileContentBuffer);
+        this.files = ModelArchive (fileContent);
         if (!this.LoadDocumentXml ()) {
             return DocumentInitResult.NoDocumentXml;
         }

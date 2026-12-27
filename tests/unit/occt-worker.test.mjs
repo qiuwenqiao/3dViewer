@@ -9,7 +9,7 @@ test('OCCT 解析异常通过工作线程返回一次失败通知', async () => 
   const messages = [];
   const context = {
     importScripts() {},
-    occtimportjs: async () => ({ReadFile() { throw new Error('invalid subfigure'); }}),
+    occtimportjs: async () => ({withModelFile: (_, __, parse) => parse("test.igs"), ReadFile() { throw new Error('invalid subfigure'); }}),
     postMessage: message => messages.push(message),
   };
   runInNewContext(readFileSync(new URL('../../libs/occt/occt-import-js-worker.js', import.meta.url), 'utf8'), context);
@@ -27,7 +27,7 @@ test('边界空节点不占面序号，细分批和普通批的每张面均有�
   const messages = [];
   const context = {
     importScripts() {},
-    occtimportjs: async () => ({ReadFile: () => batches.shift()}),
+    occtimportjs: async () => ({withModelFile: (_, __, parse) => parse("test.igs"), ReadFile: () => batches.shift()}),
     postMessage: message => messages.push(message),
   };
   runInNewContext(readFileSync(new URL('../../libs/occt/occt-import-js-worker.js', import.meta.url), 'utf8'), context);

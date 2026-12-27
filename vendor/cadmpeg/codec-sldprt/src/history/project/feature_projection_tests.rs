@@ -1,0 +1,769 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Native history identity and classification tests.
+
+use crate::classification::TreeNodeRole;
+use crate::history::classify::{
+    feature_tree_node_role, principal_plane_in_history, scene_role_is_assumed,
+};
+use crate::history::enrich_scene_classes;
+use crate::history::project::neutral_feature_id;
+use crate::history::tests::{feature, feature_input_lane};
+use crate::records::{Feature, FeatureContent, FeatureHistory, ObjectId};
+use crate::resolved_features::hole_profile::hole_sketch_construction;
+use std::collections::{BTreeMap, HashMap};
+
+#[test]
+fn feature_ids_preserve_native_key_escaping() {
+    for (native, expected) in [
+        ("sldprt:history:feature#1:2", "sldprt:model:feature#1:2"),
+        (
+            "sldprt:history:feature#two#percent% space",
+            "sldprt:model:feature#two%23percent%25%20space",
+        ),
+        ("custom-native-id", "sldprt:model:feature#custom-native-id"),
+    ] {
+        assert_eq!(
+            neutral_feature_id(native).unwrap(),
+            cadmpeg_ir::design::ids::FeatureId::mint(expected).unwrap()
+        );
+    }
+}
+#[test]
+fn scene_class_binds_only_its_explicit_source_identifier() {
+    let mut first = feature("first", Some("153"), 0);
+    first.kind = "localized light".into();
+    let mut second = feature("second", Some("155"), 1);
+    second.kind = first.kind.clone();
+    let mut singleton = feature("singleton", Some("200"), 2);
+    singleton.kind = "unrelated".into();
+    let mut histories = vec![FeatureHistory {
+        id: "history".into(),
+        part_name: None,
+        properties: BTreeMap::new(),
+        content: Vec::new(),
+        configurations: Vec::new(),
+        features: vec![first, second, singleton],
+    }];
+    let scene = HashMap::from([(153, "moDirectionLight_c".into())]);
+
+    enrich_scene_classes(&mut histories, &scene);
+
+    assert_eq!(
+        histories[0].features[0].input_class.as_deref(),
+        Some("moDirectionLight_c")
+    );
+    assert_eq!(histories[0].features[1].input_class, None);
+    assert_eq!(histories[0].features[2].input_class, None);
+}
+#[test]
+fn structurally_stable_feature_manager_nodes_use_source_identity() {
+    let roster = |node: &Feature| {
+        let mut roster = vec![node.clone()];
+        for (source, class) in [
+            ("7", "moDocsFolder_c"),
+            ("8", "moCommentsFolder_c"),
+            ("9", "moSolidBodyFolder_c"),
+            ("10", "moSurfaceBodyFolder_c"),
+        ] {
+            let mut sentinel = feature(
+                "sentinel",
+                Some(source),
+                u32::try_from(roster.len()).unwrap(),
+            );
+            sentinel.input_class = Some(class.into());
+            roster.push(sentinel);
+        }
+        roster
+    };
+    let cases = [
+        ("1", TreeNodeRole::Annotations),
+        ("5", TreeNodeRole::ModelOrigin),
+        ("6", TreeNodeRole::LightsAndCameras),
+        ("12", TreeNodeRole::AmbientLight),
+        ("13", TreeNodeRole::DirectionalLight),
+        ("14", TreeNodeRole::DirectionalLight),
+        ("15", TreeNodeRole::DirectionalLight),
+    ];
+
+    for (source_id, expected) in cases {
+        let mut node = feature("node", Some(source_id), 0);
+        node.kind = "任意本地化標籤".into();
+        if source_id == "5" {
+            node.xml_tag = "Sketch".into();
+        }
+        assert_eq!(
+            feature_tree_node_role(&node, &roster(&node)),
+            Some(expected)
+        );
+    }
+
+    let mut fourth_light = feature("fourth", Some("70"), 0);
+    fourth_light.kind = "本地化方向光".into();
+    let mut directional_roster = roster(&fourth_light);
+    let mut first_light = feature("light", Some("13"), 13);
+    first_light.kind = fourth_light.kind.clone();
+    directional_roster.push(first_light);
+    assert_eq!(
+        feature_tree_node_role(&fourth_light, &directional_roster),
+        Some(TreeNodeRole::DirectionalLight)
+    );
+
+    let mut additional_ambient = feature("additional ambient", Some("16"), 0);
+    additional_ambient.kind = "本地化环境光".into();
+    let mut ambient_roster = roster(&additional_ambient);
+    let mut reserved_ambient = feature("ambient", Some("12"), 12);
+    reserved_ambient.kind = additional_ambient.kind.clone();
+    ambient_roster.push(reserved_ambient);
+    assert_eq!(
+        feature_tree_node_role(&additional_ambient, &ambient_roster),
+        Some(TreeNodeRole::AmbientLight)
+    );
+
+    let legacy_roster = |node: &Feature| {
+        let mut roster = vec![node.clone()];
+        for (source, class) in [
+            ("6", "moOriginProfileFeature_c"),
+            ("9", "moSurfaceBodyFolder_c"),
+            ("10", "moSolidBodyFolder_c"),
+            ("12", "moDocsFolder_c"),
+            ("13", "moCommentsFolder_c"),
+        ] {
+            let mut sentinel = feature(
+                "sentinel",
+                Some(source),
+                u32::try_from(roster.len()).unwrap(),
+            );
+            sentinel.input_class = Some(class.into());
+            roster.push(sentinel);
+        }
+        roster
+    };
+    for (source, expected) in [
+        ("2", TreeNodeRole::LightsAndCameras),
+        ("7", TreeNodeRole::AmbientLight),
+        ("8", TreeNodeRole::DirectionalLight),
+    ] {
+        let node = feature("legacy", Some(source), 0);
+        assert_eq!(
+            feature_tree_node_role(&node, &legacy_roster(&node)),
+            Some(expected)
+        );
+    }
+    let legacy_lights = feature("legacy lights", Some("2"), 0);
+    let mut complete_legacy_roster = legacy_roster(&legacy_lights);
+    for (source, class) in [
+        ("1", "moDetailCabinet_c"),
+        ("3", "moRefPlane_c"),
+        ("4", "moRefPlane_c"),
+        ("5", "moRefPlane_c"),
+    ] {
+        let mut sentinel = feature(
+            "legacy frame",
+            Some(source),
+            u32::try_from(complete_legacy_roster.len()).unwrap(),
+        );
+        sentinel.input_class = Some(class.into());
+        complete_legacy_roster.push(sentinel);
+    }
+    for source in ["7", "8"] {
+        complete_legacy_roster.push(feature(
+            "legacy light",
+            Some(source),
+            u32::try_from(complete_legacy_roster.len()).unwrap(),
+        ));
+    }
+    assert_eq!(
+        feature_tree_node_role(&legacy_lights, &complete_legacy_roster),
+        Some(TreeNodeRole::LightsAndCameras)
+    );
+
+    let roster_from = |node: &Feature, classes: &[(&str, &str)], classless_sources: &[&str]| {
+        let mut features = vec![node.clone()];
+        for (source, class) in classes {
+            let mut sentinel = feature(
+                "sentinel",
+                Some(source),
+                u32::try_from(features.len()).unwrap(),
+            );
+            sentinel.input_class = Some((*class).into());
+            features.push(sentinel);
+        }
+        for source in classless_sources {
+            features.push(feature(
+                "reserved",
+                Some(source),
+                u32::try_from(features.len()).unwrap(),
+            ));
+        }
+        features
+    };
+    let default_frame = [
+        ("1", "moDetailCabinet_c"),
+        ("2", "moRefPlane_c"),
+        ("3", "moRefPlane_c"),
+        ("4", "moRefPlane_c"),
+        ("5", "moOriginProfileFeature_c"),
+    ];
+    let lights = feature("lights", Some("6"), 0);
+    assert_eq!(
+        feature_tree_node_role(&lights, &roster_from(&lights, &default_frame, &["7", "8"])),
+        Some(TreeNodeRole::LightsAndCameras)
+    );
+
+    let ambient = feature("ambient", Some("10"), 0);
+    let mut folders_at_seven = default_frame.to_vec();
+    folders_at_seven.extend([("7", "moSolidBodyFolder_c"), ("8", "moSurfaceBodyFolder_c")]);
+    assert_eq!(
+        feature_tree_node_role(
+            &ambient,
+            &roster_from(&ambient, &folders_at_seven, &["6", "11", "12"]),
+        ),
+        Some(TreeNodeRole::AmbientLight)
+    );
+
+    let early_lights = feature("lights", Some("2"), 0);
+    let origin_at_six = [
+        ("1", "moDetailCabinet_c"),
+        ("3", "moRefPlane_c"),
+        ("4", "moRefPlane_c"),
+        ("5", "moRefPlane_c"),
+        ("6", "moOriginProfileFeature_c"),
+    ];
+    assert_eq!(
+        feature_tree_node_role(
+            &early_lights,
+            &roster_from(&early_lights, &origin_at_six, &["7", "8"]),
+        ),
+        Some(TreeNodeRole::LightsAndCameras)
+    );
+
+    let ambiguous = feature("node", Some("99"), 0);
+    assert_eq!(feature_tree_node_role(&ambiguous, &[]), None);
+
+    let mut exploded_views = ambiguous.clone();
+    exploded_views.name.clear();
+    assert_eq!(
+        feature_tree_node_role(&exploded_views, &roster(&exploded_views)),
+        Some(TreeNodeRole::ExplodedViews)
+    );
+
+    let mut reference_plane = feature("node", Some("5"), 0);
+    reference_plane.input_class = Some("moRefPlane_c".into());
+    assert_eq!(feature_tree_node_role(&reference_plane, &[]), None);
+
+    let mut sheet_metal = feature("node", Some("-1"), 0);
+    sheet_metal.name.clear();
+    assert_eq!(
+        feature_tree_node_role(&sheet_metal, &roster(&sheet_metal)),
+        Some(TreeNodeRole::SheetMetal)
+    );
+    sheet_metal.name = "任意本地化鈑金根節點".into();
+    assert_eq!(
+        feature_tree_node_role(&sheet_metal, &roster(&sheet_metal)),
+        Some(TreeNodeRole::SheetMetal)
+    );
+    assert_eq!(feature_tree_node_role(&sheet_metal, &[]), None);
+}
+#[test]
+fn sketch_block_instances_bind_to_adjacent_typed_definition_objects() {
+    let mut instance = feature("instance", Some("25"), 1);
+    instance.input_class = Some("moSketchBlockInst_c".into());
+    let mut compact_instance = feature("compact instance", Some("34"), 2);
+    compact_instance.input_class = Some("moSketchBlockInst_c".into());
+    let mut definition = feature("definition", Some("23"), 0);
+    definition.input_class = Some("moSketchBlockDef_c".into());
+    let mut histories = vec![FeatureHistory {
+        id: "history".into(),
+        part_name: None,
+        properties: BTreeMap::new(),
+        content: Vec::new(),
+        configurations: Vec::new(),
+        features: vec![definition, instance, compact_instance],
+    }];
+    let mut lane = feature_input_lane("lane", None);
+    lane.native_payload.resize(500, 0);
+    let write_local_id = |payload: &mut [u8], offset: usize, token: [u8; 4], local_id: u16| {
+        payload[offset..offset + 4].copy_from_slice(&[0xff; 4]);
+        payload[offset + 4..offset + 8].copy_from_slice(&token);
+        payload[offset + 12..offset + 18].copy_from_slice(&[0x02, 0, 0, 0, 0, 0]);
+        payload[offset + 18..offset + 20].copy_from_slice(&local_id.to_le_bytes());
+        payload[offset + 40..offset + 44].copy_from_slice(&[0, 0, 1, 0]);
+    };
+    write_local_id(&mut lane.native_payload, 180, [0x11, 0x22, 0x33, 0x01], 0);
+    write_local_id(
+        &mut lane.native_payload,
+        250,
+        [0x11, 0x22, 0x33, 0x01],
+        0x0115,
+    );
+    lane.native_payload[294..296].copy_from_slice(&[0x26, 0x81]);
+    for (index, value) in [0.00575_f64, -0.169, 0.0].into_iter().enumerate() {
+        let start = 296 + index * 8;
+        lane.native_payload[start..start + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    lane.native_payload[388..390].copy_from_slice(&0x0115_u16.to_le_bytes());
+    write_local_id(
+        &mut lane.native_payload,
+        420,
+        [0x44, 0x55, 0x66, 0x01],
+        0x0115,
+    );
+    lane.native_payload[464..466].copy_from_slice(&[0x73, 0x81]);
+    for (index, value) in [0.01075_f64, -0.132, 0.0].into_iter().enumerate() {
+        let start = 466 + index * 8;
+        lane.native_payload[start..start + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    lane.names = vec![
+        crate::records::FeatureInputName {
+            id: "instance-name".into(),
+            parent: "lane".into(),
+            ordinal: 0,
+            offset: 100,
+            object_id: ObjectId::from_value(25),
+            value: "instance".into(),
+        },
+        crate::records::FeatureInputName {
+            id: "definition-name".into(),
+            parent: "lane".into(),
+            ordinal: 1,
+            offset: 140,
+            object_id: ObjectId::from_value(23),
+            value: "definition".into(),
+        },
+        crate::records::FeatureInputName {
+            id: "compact-instance-name".into(),
+            parent: "lane".into(),
+            ordinal: 2,
+            offset: 340,
+            object_id: ObjectId::from_value(34),
+            value: "compact".into(),
+        },
+    ];
+
+    let mut missing_origin = lane.clone();
+    missing_origin.native_payload[250..320].fill(0);
+    let mut conflicting = histories.clone();
+    crate::resolved_features::reference_geometry::enrich_history_sketch_block_references(
+        &mut conflicting,
+        &[lane.clone(), missing_origin],
+        &[],
+    );
+    assert!(!conflicting[0].features[1]
+        .properties
+        .contains_key("BlockOrigin"));
+    assert!(conflicting[0].features[2]
+        .properties
+        .contains_key("BlockOrigin"));
+
+    crate::resolved_features::reference_geometry::enrich_history_sketch_block_references(
+        &mut histories,
+        &[lane],
+        &[],
+    );
+
+    assert_eq!(
+        histories[0].features[1]
+            .properties
+            .get("BlockDefinition")
+            .map(String::as_str),
+        Some("23")
+    );
+    assert_eq!(
+        histories[0].features[1]
+            .properties
+            .get("BlockOrigin")
+            .map(String::as_str),
+        Some("5.75mm,-169mm,0mm")
+    );
+    assert_eq!(
+        histories[0].features[2]
+            .properties
+            .get("BlockOrigin")
+            .map(String::as_str),
+        Some("10.75mm,-132mm,0mm")
+    );
+    assert_eq!(
+        histories[0].features[2]
+            .properties
+            .get("BlockDefinition")
+            .map(String::as_str),
+        Some("23")
+    );
+}
+
+/// A sketch-block instance record: the marker at offset 8 follows the object
+/// identifier, and the 256 bytes from the marker hold the fixed fields.
+fn block_instance_payload(source: u32, flag: u32, padding: u32, rows: [f64; 9]) -> Vec<u8> {
+    let marker = 8;
+    let mut payload = vec![0; marker + 256];
+    payload[marker - 4..marker].copy_from_slice(&source.to_le_bytes());
+    payload[marker..marker + 5].copy_from_slice(&[0xff, 0xff, 0x1f, 0x00, 0x03]);
+    payload[marker + 48..marker + 56].copy_from_slice(&1.0_f64.to_le_bytes());
+    for (index, value) in rows.into_iter().enumerate() {
+        let start = marker + 64 + index * 8;
+        payload[start..start + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    payload[marker + 136..marker + 140].copy_from_slice(&flag.to_le_bytes());
+    payload[marker + 140..marker + 144].copy_from_slice(&padding.to_le_bytes());
+    for (index, value) in [0.25_f64, -0.5, 0.0].into_iter().enumerate() {
+        let start = marker + 144 + index * 8;
+        payload[start..start + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    payload[marker + 168..marker + 176].copy_from_slice(&1.0_f64.to_le_bytes());
+    payload
+}
+
+fn block_instance_history(source: &str) -> Vec<FeatureHistory> {
+    let mut instance = feature("instance", Some(source), 0);
+    instance.input_class = Some("moSketchBlockInst_c".into());
+    vec![FeatureHistory {
+        id: "history".into(),
+        part_name: None,
+        properties: BTreeMap::new(),
+        content: Vec::new(),
+        configurations: Vec::new(),
+        features: vec![instance],
+    }]
+}
+
+#[test]
+fn sketch_block_placement_reads_the_record_of_a_supplemental_lane_with_any_padding() {
+    const QUARTER_TURN: [f64; 9] = [0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+    let main = feature_input_lane("lane", None);
+    let mut supplemental = feature_input_lane("lane#config-objects", None);
+    supplemental.native_payload = block_instance_payload(25, 0, 0x1234_5678, QUARTER_TURN).into();
+
+    let mut histories = block_instance_history("25");
+    crate::resolved_features::reference_geometry::enrich_history_sketch_block_references(
+        &mut histories,
+        std::slice::from_ref(&main),
+        std::slice::from_ref(&supplemental),
+    );
+    let properties = &histories[0].features[0].properties;
+    assert_eq!(
+        properties.get("BlockAxes").map(String::as_str),
+        Some("0,1,0,-1,0,0,0,0,1")
+    );
+    assert_eq!(
+        properties.get("BlockOrigin").map(String::as_str),
+        Some("250mm,-500mm,0mm")
+    );
+    assert_eq!(properties.get("BlockScale").map(String::as_str), Some("1"));
+
+    let mut histories = block_instance_history("25");
+    crate::resolved_features::reference_geometry::enrich_history_sketch_block_references(
+        &mut histories,
+        std::slice::from_ref(&main),
+        &[],
+    );
+    assert!(!histories[0].features[0]
+        .properties
+        .contains_key("BlockOrigin"));
+}
+
+#[test]
+fn sketch_block_placement_refuses_an_identity_flag_the_rows_contradict() {
+    const QUARTER_TURN: [f64; 9] = [0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+    const IDENTITY: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    let main = feature_input_lane("lane", None);
+    for (flag, rows, resolved) in [
+        (1, QUARTER_TURN, false),
+        (2, QUARTER_TURN, false),
+        (2, IDENTITY, false),
+        (1, IDENTITY, true),
+        (0, QUARTER_TURN, true),
+    ] {
+        let mut lane = feature_input_lane("lane#config-objects", None);
+        lane.native_payload = block_instance_payload(25, flag, 0, rows).into();
+        let mut histories = block_instance_history("25");
+        crate::resolved_features::reference_geometry::enrich_history_sketch_block_references(
+            &mut histories,
+            std::slice::from_ref(&main),
+            std::slice::from_ref(&lane),
+        );
+        assert_eq!(
+            histories[0].features[0]
+                .properties
+                .contains_key("BlockOrigin"),
+            resolved
+        );
+    }
+}
+
+#[test]
+fn principal_plane_requires_the_reference_plane_native_class() {
+    let mut plane = feature("plane", Some("2"), 0);
+    assert_eq!(crate::classification::principal_plane(&plane), None);
+    plane.input_class = Some("moRefPlane_c".into());
+    assert_eq!(
+        crate::classification::principal_plane(&plane),
+        Some(crate::classification::PrincipalPlane::Front)
+    );
+}
+#[test]
+fn shifted_reserved_triplet_does_not_classify_principal_planes() {
+    let mut scene = feature("scene", Some("2"), 0);
+    let mut front = feature("front", Some("3"), 1);
+    let mut top = feature("top", Some("4"), 2);
+    let mut right = feature("right", Some("5"), 3);
+    for plane in [&mut front, &mut top, &mut right] {
+        plane.input_class = Some("moRefPlane_c".into());
+    }
+    scene.input_class = Some("moSceneFolder_c".into());
+    let features = [scene, front.clone(), top.clone(), right.clone()];
+    let by_source = features
+        .iter()
+        .filter_map(|feature| Some((feature.source_id?, feature)))
+        .collect::<HashMap<_, _>>();
+
+    assert_eq!(
+        principal_plane_in_history(&front, &by_source, &features),
+        None
+    );
+    assert_eq!(
+        principal_plane_in_history(&top, &by_source, &features),
+        None
+    );
+    assert_eq!(
+        principal_plane_in_history(&right, &by_source, &features),
+        None
+    );
+}
+#[test]
+fn legacy_principal_plane_requires_a_complete_matching_triplet() {
+    let front = feature("front", Some("2"), 0);
+    let top = feature("top", Some("3"), 1);
+    let right = feature("right", Some("4"), 2);
+    let features = [&front, &top, &right]
+        .into_iter()
+        .map(|feature| (feature.source_id.expect("required invariant"), feature))
+        .collect::<HashMap<_, _>>();
+    assert_eq!(
+        principal_plane_in_history(&front, &features, &[]),
+        Some(crate::classification::PrincipalPlane::Front)
+    );
+
+    let mut mismatched = right.clone();
+    mismatched.kind = "Different".into();
+    let features = [&front, &top, &mismatched]
+        .into_iter()
+        .map(|feature| (feature.source_id.expect("required invariant"), feature))
+        .collect::<HashMap<_, _>>();
+    assert_eq!(principal_plane_in_history(&front, &features, &[]), None);
+}
+#[test]
+fn idless_legacy_principal_planes_require_an_exact_bounded_triplet() {
+    let front = feature("front", None, 10);
+    let top = feature("top", None, 11);
+    let right = feature("right", None, 12);
+    let mut successor = feature("origin", None, 13);
+    successor.kind = "Other".into();
+    let records = [front.clone(), top.clone(), right.clone(), successor.clone()];
+
+    assert_eq!(
+        principal_plane_in_history(&front, &HashMap::new(), &records),
+        Some(crate::classification::PrincipalPlane::Front)
+    );
+
+    let mut unbounded = records.clone();
+    unbounded[3].kind = unbounded[0].kind.clone();
+    assert_eq!(
+        principal_plane_in_history(&front, &HashMap::new(), &unbounded),
+        None
+    );
+
+    let second_front = feature("front-2", None, 20);
+    let second_top = feature("top-2", None, 21);
+    let second_right = feature("right-2", None, 22);
+    let mut second_successor = feature("origin-2", None, 23);
+    second_successor.kind = "Other".into();
+    let ambiguous = [
+        front,
+        top,
+        right,
+        successor,
+        second_front,
+        second_top,
+        second_right,
+        second_successor,
+    ];
+    assert_eq!(
+        principal_plane_in_history(&ambiguous[0], &HashMap::new(), &ambiguous),
+        None
+    );
+}
+#[test]
+fn hole_profile_rejects_more_than_supported_dimension_roles() {
+    let mut profile = feature("profile", Some("7"), 0);
+    for (name, expression) in [
+        ("a", "<MOD-DIAM>5"),
+        ("b", "1"),
+        ("c", "2"),
+        ("d", "3"),
+        ("e", "4"),
+        ("f", "5"),
+        ("g", "6"),
+        ("h", "7"),
+    ] {
+        profile.parameters.insert(
+            cadmpeg_core::text::NonBlankString::new(name).expect("named dimension"),
+            expression.into(),
+        );
+        profile.content.push(FeatureContent::Dimension(name.into()));
+    }
+    assert!(hole_sketch_construction(&profile).is_none());
+}
+#[test]
+fn hole_profile_parameter_fallback_requires_no_dimension_content() {
+    let mut profile = feature("profile", Some("7"), 0);
+    profile.parameters.insert(
+        cadmpeg_core::nonblank_literal!("diameter"),
+        "<MOD-DIAM>5".into(),
+    );
+    profile
+        .parameters
+        .insert(cadmpeg_core::nonblank_literal!("depth"), "9".into());
+    let construction = hole_sketch_construction(&profile).expect("fallback hole dimensions");
+    assert_eq!(construction.diameter.get(), 5.0);
+    assert_eq!(
+        construction
+            .depth
+            .map(cadmpeg_ir::scalar::PositiveLength::get),
+        Some(9.0)
+    );
+    profile
+        .content
+        .push(FeatureContent::Dimension("missing".into()));
+    assert!(hole_sketch_construction(&profile).is_none());
+}
+
+#[test]
+fn configuration_table_folder_uses_its_class_for_the_tables_role() {
+    let mut node = feature("node", Some("37"), 0);
+    node.kind = "Tables".into();
+    assert_eq!(feature_tree_node_role(&node, &[]), None);
+    node.input_class = Some("moConfigTableFolder_c".into());
+    node.name.clear();
+    assert_eq!(
+        feature_tree_node_role(&node, &[]),
+        Some(TreeNodeRole::Tables)
+    );
+}
+
+/// A mate-reference group: an entry, the opener `MateReferences`, and the folder that closes it.
+fn mate_reference_group(entry_kind: &str, opener_kind: &str) -> Vec<Feature> {
+    let mut entry = feature("entry", Some("36"), 0);
+    entry.kind = entry_kind.into();
+    entry.name = "entry-name".into();
+    let mut opener = feature("opener", Some("37"), 1);
+    opener.kind = opener_kind.into();
+    opener.name = "group".into();
+    let mut closer = feature("closer", Some("38"), 2);
+    closer.kind = "Folder".into();
+    closer.name = "group___EndTag___".into();
+    vec![entry, opener, closer]
+}
+
+#[test]
+fn a_mate_reference_group_has_the_mate_references_role_in_each_node() {
+    let group = mate_reference_group("any token", "MateReferences");
+    for node in &group {
+        assert_eq!(
+            feature_tree_node_role(node, &group),
+            Some(TreeNodeRole::MateReferences),
+            "{}",
+            node.id
+        );
+    }
+}
+
+#[test]
+fn a_node_outside_a_mate_reference_group_has_no_role() {
+    let mut roster = mate_reference_group("any token", "MateReferences");
+    let mut before = feature("before", Some("30"), 0);
+    before.kind = "Other".into();
+    for node in &mut roster {
+        node.ordinal += 1;
+    }
+    roster.insert(0, before.clone());
+    assert_eq!(feature_tree_node_role(&before, &roster), None);
+    let mut after = feature("after", Some("39"), 4);
+    after.kind = "Other".into();
+    roster.push(after.clone());
+    assert_eq!(feature_tree_node_role(&after, &roster), None);
+}
+
+#[test]
+fn a_group_opener_without_its_end_tag_folder_has_no_role() {
+    let mut roster = mate_reference_group("any token", "MateReferences");
+    roster[2].name = "other___EndTag___".into();
+    for node in &roster {
+        assert_eq!(feature_tree_node_role(node, &roster), None, "{}", node.id);
+    }
+    let mut renamed = mate_reference_group("any token", "Other");
+    renamed[2].name = "group___EndTag___".into();
+    for node in &renamed {
+        assert_eq!(feature_tree_node_role(node, &renamed), None, "{}", node.id);
+    }
+}
+
+#[test]
+fn a_mate_reference_node_with_a_class_or_a_parameter_has_no_role() {
+    let mut roster = mate_reference_group("any token", "MateReferences");
+    roster[0].input_class = Some("moRefPlane_c".into());
+    assert_eq!(feature_tree_node_role(&roster[0], &roster), None);
+    assert_eq!(
+        feature_tree_node_role(&roster[1], &roster),
+        Some(TreeNodeRole::MateReferences)
+    );
+    roster[0].input_class = None;
+    roster[0]
+        .parameters
+        .insert(cadmpeg_core::nonblank_literal!("D1"), "1".to_owned());
+    assert_eq!(feature_tree_node_role(&roster[0], &roster), None);
+}
+
+#[test]
+fn a_light_with_a_reserved_source_id_has_no_assumed_role() {
+    let mut roster = [
+        ("7", "moDocsFolder_c"),
+        ("8", "moCommentsFolder_c"),
+        ("9", "moSolidBodyFolder_c"),
+        ("10", "moSurfaceBodyFolder_c"),
+    ]
+    .into_iter()
+    .zip(0..)
+    .map(|((source, class), ordinal)| {
+        let mut folder = feature("folder", Some(source), ordinal);
+        folder.input_class = Some(class.into());
+        folder
+    })
+    .collect::<Vec<_>>();
+    let mut reserved = feature("reserved", Some("13"), 4);
+    reserved.kind = "Directional".into();
+    let mut plain = feature("plain", Some("13"), 4);
+    plain.kind = "Directional".into();
+    roster.push(reserved.clone());
+    assert_eq!(
+        feature_tree_node_role(&reserved, &roster),
+        Some(TreeNodeRole::DirectionalLight)
+    );
+    assert!(!scene_role_is_assumed(&reserved, &roster));
+    assert!(scene_role_is_assumed(&plain, std::slice::from_ref(&plain)));
+}
+
+#[test]
+fn scene_type_roles_require_empty_classless_records_and_ignore_names() {
+    let mut node = feature("Gerichtet1", Some("91"), 0);
+    assert_eq!(feature_tree_node_role(&node, &[]), None);
+    node.kind = "Gerichtet1".into();
+    assert_eq!(
+        feature_tree_node_role(&node, &[]),
+        Some(TreeNodeRole::DirectionalLight)
+    );
+    node.input_class = Some("moExtrusion_c".into());
+    assert_eq!(feature_tree_node_role(&node, &[]), None);
+    node.input_class = None;
+    node.text = Some("operand".into());
+    assert_eq!(feature_tree_node_role(&node, &[]), None);
+}

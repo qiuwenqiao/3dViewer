@@ -1,7 +1,7 @@
 import { IsObjectEmpty } from '../core/core.js';
 import { Coord3D } from '../geometry/coord3d.js';
 import { Direction } from '../geometry/geometry.js';
-import { ArrayBufferToUtf8String } from '../io/bufferutils.js';
+import { ReadJson } from '../io/modeljson.js';
 import { Node } from '../model/node.js';
 import { Mesh } from '../model/mesh.js';
 import { Triangle } from '../model/triangle.js';
@@ -47,10 +47,9 @@ export class ImporterBim extends ImporterBase
     {
         this.model.SetUnit (Unit.Meter);
 
-        let textContent = ArrayBufferToUtf8String (fileContent);
         let bimJson = null;
         try {
-            bimJson = JSON.parse (textContent);
+            bimJson = ReadJson (fileContent);
         } catch (err) {
             this.SetError (Loc ('Failed to parse bim file.'));
             onFinish ();
