@@ -185,6 +185,19 @@ function stlFacets(faces, binary, attributes = []) {
 
 for (const binary of [false, true]) {
   const kind = binary ? '二进制' : 'ASCII';
+  test(kind + ' STL 的重复外壳只计一次面积和体积，起始顶点轮换也不重复绘制', async () => {
+    // 037 的两份闭合网格完全相同，202 还存在首个顶点不同的同向重复面。
+    const faces = [
+      [0,0,0, 0,1,0, 1,0,0], [0,0,0, 1,0,0, 0,0,1],
+      [0,0,0, 0,0,1, 0,1,0], [1,0,0, 0,1,0, 0,0,1],
+    ];
+    const model = await read(stlFacets([...faces, ...faces, [0,1,0, 1,0,0, 0,0,0]], binary), 'stl');
+    assert.equal(model.TriangleCount(), 4);
+    assert.equal(model.GetMesh(0).VertexCount(), 12);
+    assert.ok(Math.abs(CalculateSurfaceArea(model) - (3 + Math.sqrt(3)) / 2) < 1e-12);
+    assert.equal(CalculateVolume(model), 1 / 6);
+  });
+
   test(kind + ' STL 的非法坐标不能进入网格并污染测量结果', async () => {
     const bad = binary ? NaN : 'blah';
     const input = stlFacets([[0,0,0, 1,0,0, 0,1,0], [0,0,1, 0,0,bad, 0,1,1]], binary);
@@ -206,6 +219,32 @@ for (const binary of [false, true]) {
     }
   });
 }
+
+test('ASCII STL 同一位置的反向面和其他实体不能合并', async () => {
+  const face = [0,0,0, 1,0,0, 0,1,0];
+  const first = stlFacets([face, face, [0,0,0, 0,1,0, 1,0,0]], false);
+  const model = await read(first + '\n' + stlFacets([face], false), 'stl');
+  assert.equal(model.MeshCount(), 2);
+  const mesh = model.GetMesh(0);
+  assert.equal(mesh.TriangleCount(), 2);
+  assert.equal(mesh.GetNormal(mesh.GetTriangle(0).n0).z, 1);
+  assert.equal(mesh.GetNormal(mesh.GetTriangle(1).n0).z, -1);
+  assert.equal(model.GetMesh(1).TriangleCount(), 1);
+});
+
+test('二进制 STL 同一位置的不同面色保留，同色重复面不再叠加透明度', async () => {
+  const face = [0,0,0, 1,0,0, 0,1,0];
+  const input = stlFacets([face, face, face], true, [31, 31, 31 << 10]);
+  new Uint8Array(input).set([...new TextEncoder().encode('COLOR='), 10, 20, 30, 128]);
+  const model = await read(input, 'stl');
+  assert.equal(model.TriangleCount(), 2);
+  const mesh = model.GetMesh(0);
+  for (const [i, rgb] of [[255,0,0], [0,0,255]].entries()) {
+    const mat = model.GetMaterial(mesh.GetTriangle(i).mat);
+    assert.deepEqual(mat.color, new RGBColor(...rgb));
+    assert.equal(mat.opacity, 128 / 255);
+  }
+});
 
 test('ASCII STL 的 ZeroSizeCube 全部顶点重合时报告空模型', async () => {
   await assert.rejects(read(stlFacets([Array(9).fill(0)], false), 'stl'), /contain any meshes/);
@@ -273,6 +312,40 @@ test('二进制 STL 的 MATERIAL= 不得跨过文件头读取面数和法线', a
   const model = await read(bytes, 'stl');
   assert.deepEqual(model.GetMaterial(0).color, new RGBColor(20,40,80));
   assert.equal(model.GetMaterial(0).useAmbientColor, false);
+});
+
+test('VisCAM 与 SolidView 的有效面色从高位读取红色，无效属性保留默认材质', async () => {
+  const faces = [0,1,2,3,4].map(z => [0,0,z, 1,0,z, 0,1,z]);
+  const input = stlFacets(faces, true, [0xfc00, 0x801f, 0x8200, 0x8000, 0x001f]);
+  const model = await read(input, 'stl');
+  const mesh = model.GetMesh(0);
+  const expected = [[255,0,0], [0,0,255], [0,132,0], [0,0,0], [200,200,200]];
+  for (const [i, rgb] of expected.entries()) {
+    const mat = model.GetMaterial(mesh.GetTriangle(i).mat);
+    assert.deepEqual(mat.color, new RGBColor(...rgb));
+    assert.equal(mat.transparent, false);
+  }
+  const root = await convert(model);
+  const colors = [];
+  root.traverse(obj => {
+    if (obj.isMesh) {
+      for (const mat of obj.material) colors.push(mat.color.getHexString(THREE.LinearSRGBColorSpace));
+    }
+  });
+  assert.deepEqual(colors.sort(), ['000000', '0000ff', '008400', 'c8c8c8', 'ff0000']);
+});
+
+test('单一高位属性需要明确的颜色约定，Magics 文件头优先于 VisCAM', async () => {
+  const faces = [0,1].map(z => [0,0,z, 1,0,z, 0,1,z]);
+  for (const name of ['VisCAM', 'SolidView']) {
+    const input = stlFacets(faces, true, [0xe9c0, 0xe9c0]);
+    const header = new Uint8Array(input);
+    assert.deepEqual((await read(input, 'stl')).GetMaterial(0).color, new RGBColor(200,200,200));
+    header.set(new TextEncoder().encode(name));
+    assert.deepEqual((await read(input, 'stl')).GetMaterial(0).color, new RGBColor(214,115,0));
+    header.set([...new TextEncoder().encode('COLOR='), 11, 22, 33, 255], 18);
+    assert.deepEqual((await read(input, 'stl')).GetMaterial(0).color, new RGBColor(11,22,33));
+  }
 });
 
 test('二进制 STL 的 COLOR= 默认色、面色和透明度传入渲染材质，普通属性不误作面色', async () => {

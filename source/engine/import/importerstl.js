@@ -33,6 +33,48 @@ function HasRepeatedVertex (a, b, c)
         (c.x === a.x && c.y === a.y && c.z === a.z);
 }
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  按轮廓记录面，防止重复外壳增加面积、体积或半透明层数。
+//Params: [IN/OUT] seen 当前实体已接收的面
+//        [IN] points 文件顺序的面顶点
+//        [IN] attribute 二进制面的原始属性字，文本面没有属性
+//Result: 同一实体已有同向、同属性的相同面时返回 true
+function IsDuplicateFacet (seen, points, attribute = 0)
+{
+    // 循环移动起点不改变绕序。反向面和不同属性的共面图元可能表示不同表面，不能合并。
+    const vertices = points.map (p => p.x + ',' + p.y + ',' + p.z);
+    let first = 0;
+    for (let i = 1; i < vertices.length; i++) {
+        if (vertices[i] < vertices[first]) first = i;
+    }
+    let key = String (attribute);
+    for (let i = 0; i < vertices.length; i++) {
+        key += ';' + vertices[(first + i) % vertices.length];
+    }
+    if (seen.has (key)) return true;
+    seen.add (key);
+    return false;
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  在没有 Magics 颜色声明时识别 VisCAM / SolidView 的有效面色。
+//Params: [IN] header 二进制文件头文本
+//        [IN] data 已校验长度的完整 STL 数据
+//Result: 明确标注格式或存在多种有效面色时返回 true
+function HasVisCamColors (header, data)
+{
+    if (/\b(?:VisCAM|SolidView)\b/i.test (header)) return true;
+    // 普通 STL 也会整份填入同一个属性字，如 0xffff。仅靠一个高位置位值无法判定色彩约定。
+    let first = null;
+    for (let offset = 84 + 48; offset < data.byteLength; offset += 50) {
+        const attribute = data.getUint16 (offset, true);
+        if (!(attribute & 0x8000)) continue;
+        if (first !== null && first !== attribute) return true;
+        first = attribute;
+    }
+    return false;
+}
+
 export class ImporterStl extends ImporterBase
 {
     constructor ()
@@ -77,9 +119,10 @@ export class ImporterStl extends ImporterBase
             this.ProcessBinary (fileContent);
         } else {
             let textContent = ArrayBufferToUtf8String (fileContent);
+            const seen = new Set ();
             ReadLines (textContent, (line) => {
                 if (!this.WasError ()) {
-                    this.ProcessLine (line);
+                    this.ProcessLine (line, seen);
                 }
             });
             if (this.facetVertices !== null) {
@@ -110,7 +153,8 @@ export class ImporterStl extends ImporterBase
     //////////////////////////////////////////////////////////////////////////
     //Desc:  解析文本 STL 的面和顶点。
     //Params: [IN] line 当前行
-    ProcessLine (line)
+    //        [IN/OUT] seen 同一实体内已接收的面，切换实体时重置
+    ProcessLine (line, seen)
     {
         if (line[0] === '#') {
             return;
@@ -133,6 +177,7 @@ export class ImporterStl extends ImporterBase
             if (this.mesh.TriangleCount () > 0) {
                 this.mesh = new Mesh ();
                 this.model.AddMeshToRootNode (this.mesh);
+                seen.clear ();
             }
             this.mesh.SetName (NameFromLine (line, keyword.length, '#'));
             return;
@@ -158,7 +203,7 @@ export class ImporterStl extends ImporterBase
                 this.SetError ('Incomplete STL facet.');
             } else if (points.length === 3 && HasRepeatedVertex (...points)) {
                 return;
-            } else {
+            } else if (!IsDuplicateFacet (seen, points)) {
                 // 有些文本文件把整块多边形写入一个 facet。按轮廓剖分，不能只取前三个顶点。
                 const start = this.mesh.VertexCount ();
                 for (const point of points) this.mesh.AddVertex (point);
@@ -175,7 +220,7 @@ export class ImporterStl extends ImporterBase
     }
 
     //////////////////////////////////////////////////////////////////////////
-    //Desc:  按顶点顺序读取二进制 STL 三角面，保留 Magics 扩展的整体材质与逐面颜色。
+    //Desc:  读取二进制三角面，区分 Magics 的整体材质与 VisCAM 的逐面颜色。
     //Params: [IN] fileContent 已按面数校验长度的 STL 缓冲区
     ProcessBinary (fileContent)
     {
@@ -188,7 +233,7 @@ export class ImporterStl extends ImporterBase
             return CreateStlVertex (reader.ReadFloat32 (), reader.ReadFloat32 (), reader.ReadFloat32 ());
         }
 
-        // 属性字并不一定代表颜色。只有文件头明确给出 COLOR= 和完整 RGBA 时才按 Magics 解释。
+        // 两种扩展的红蓝通道及最高位含义相反，完整的 COLOR=RGBA 声明优先。
         const header = new Uint8Array (fileContent, 0, 80);
         const text = String.fromCharCode (...header);
         const marker = text.indexOf ('COLOR=');
@@ -198,7 +243,10 @@ export class ImporterStl extends ImporterBase
         const reflection = color && text.startsWith ('MATERIAL=', offset) && offset + 21 <= header.length
             ? header.subarray (offset + 9, offset + 21) : null;
         const diffuse = reflection || color;
-        const materials = color ? new ColorToMaterialConverter (this.model) : null;
+        const data = new DataView (fileContent);
+        const visCam = !color && HasVisCamColors (text, data);
+        const materials = color || visCam ? new ColorToMaterialConverter (this.model) : null;
+        const seen = new Set ();
         let reader = new BinaryReader (fileContent, true);
         reader.Skip (80);
         let triangleCount = reader.ReadUnsignedInteger32 ();
@@ -206,7 +254,6 @@ export class ImporterStl extends ImporterBase
         // 先核实整份文件，避免后面的面引用全透明整体色时误改前面的透明度。
         let alpha = color?.[3];
         if (color && !reflection && color.every (value => value === 0)) {
-            const data = new DataView (fileContent);
             alpha = 255;
             for (let i = 0; i < triangleCount; i++) {
                 if (data.getUint16 (84 + i * 50 + 48, true) & 0x8000) {
@@ -223,18 +270,17 @@ export class ImporterStl extends ImporterBase
             const c = ReadVertex (reader);
             const attribute = reader.ReadUnsignedInteger16 ();
             // 消耗整条记录后再跳过退化面，既不留下孤立顶点，也不让后续面色错位。
-            if (HasRepeatedVertex (a, b, c)) continue;
+            if (HasRepeatedVertex (a, b, c) || IsDuplicateFacet (seen, [a, b, c], attribute)) continue;
             const triangle = new Triangle (this.mesh.AddVertex (a), this.mesh.AddVertex (b), this.mesh.AddVertex (c));
-            if (color) {
-                // 最高位为 1 时沿用整体漫反射色，否则由低到高为 R、G、B 各五位。
-                if (attribute & 0x8000) {
-                    triangle.SetMaterial (materials.GetMaterialIndex (diffuse[0], diffuse[1], diffuse[2], alpha));
-                } else {
-                    const r = Math.round ((attribute & 31) * 255 / 31);
-                    const g = Math.round (((attribute >> 5) & 31) * 255 / 31);
-                    const b = Math.round (((attribute >> 10) & 31) * 255 / 31);
-                    triangle.SetMaterial (materials.GetMaterialIndex (r, g, b, alpha));
-                }
+            const highBit = attribute & 0x8000;
+            if (color && highBit) {
+                triangle.SetMaterial (materials.GetMaterialIndex (diffuse[0], diffuse[1], diffuse[2], alpha));
+            } else if (color || (visCam && highBit)) {
+                // VisCAM 高位置位才有面色，未置位的面沿用查看器默认材质。
+                const low = Math.round ((attribute & 31) * 255 / 31);
+                const green = Math.round (((attribute >> 5) & 31) * 255 / 31);
+                const high = Math.round (((attribute >> 10) & 31) * 255 / 31);
+                triangle.SetMaterial (materials.GetMaterialIndex (visCam ? high : low, green, visCam ? low : high, alpha));
             }
             this.mesh.AddTriangle (triangle);
         }
