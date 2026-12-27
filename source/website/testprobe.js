@@ -104,6 +104,38 @@ export function createViewerTestProbe(website) {
       return count;
     },
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  核对显示列表里的实心箭头和进入线型着色器的实际距离。
+    //Result: 箭头数量、中心线长度与端点、表格范围和尺寸文字起点，长度为模型单位
+    getAnnotationGeometry() {
+      let arrows = 0;
+      const chainLengths = [];
+      const tables = [];
+      let dimensionY;
+      let start, next;
+      getRootObject()?.traverseVisible(object => {
+        if (object.userData.annotation && object.geometry.attributes.position.count === 3) arrows++;
+        if (object.userData.annotation && object.geometry.attributes.position.count === 4) {
+          const box = new THREE.Box3().setFromObject(object);
+          if (!object.material[0].alphaMap) {
+            tables.push({width: box.max.x - box.min.x, height: box.max.y - box.min.y, opacity: object.material[0].opacity});
+          } else if (object.userData.dimension) {
+            dimensionY = new THREE.Vector3().fromBufferAttribute(object.geometry.attributes.position, 2)
+              .applyMatrix4(object.matrixWorld).y;
+          }
+        }
+        const distances = object.geometry?.attributes.lineDistance;
+        if (!object.isLineSegments || !object.userData.chainEnds) return;
+        const positions = object.geometry.attributes.position;
+        if (!start) {
+          start = new THREE.Vector3().fromBufferAttribute(positions, 0).add(object.position).toArray();
+          next = new THREE.Vector3().fromBufferAttribute(positions, 1).add(object.position).toArray();
+        }
+        for (const end of object.userData.chainEnds) chainLengths.push(distances.getX(end - 1));
+      });
+      return {arrows, chainLengths, start, next, tables, dimensionY};
+    },
+
     getModelSummary() {
       const model = website.model;
       const viewer = website.viewer;

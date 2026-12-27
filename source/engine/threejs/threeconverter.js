@@ -2176,6 +2176,83 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 	}
 
 	//////////////////////////////////////////////////////////////////////////
+	//Desc:  把标注字形贴到文件指定的有向平面上，保留三维遮挡且不增加实体面数。
+	//Params: [IN] meshInstance 标注所属的模型实例
+	//        [IN] label 内容、字体、线色和局部坐标
+	//Result: 随所属实例变换的双面文字对象
+	function CreateThreeLabel (meshInstance, label)
+	{
+		const origin = new THREE.Vector3 ().fromArray (label.frame);
+		const right = new THREE.Vector3 ().fromArray (label.frame, 3);
+		const up = new THREE.Vector3 ().fromArray (label.frame, 6);
+		const normal = new THREE.Vector3 ().crossVectors (right, up).normalize ();
+
+		// 按 eDrawings 正交图量得，Century Gothic 大写字母约占标注字高的 3/4。
+		// 128 像素标注框对应 134 像素的字体 em，基线下的降部需另留空间。
+		const canvas = document.createElement ('canvas');
+		const ctx = canvas.getContext ('2d');
+		const font = '134px ' + JSON.stringify (label.font) + ', sans-serif';
+		ctx.font = font;
+		const metrics = ctx.measureText (label.text);
+		const width = 128 * right.length () / up.length ();
+		const advance = width * 134 / 128;
+		const scale = metrics.width > 0 ? advance / metrics.width : 1;
+		const extent = Math.max (width, metrics.actualBoundingBoxRight * scale);
+		const baseline = 128 * (1 - label.baseline);
+		canvas.width = Math.max (1, Math.min (2048, Math.ceil (extent)));
+		canvas.height = Math.max (128, Math.ceil (baseline + metrics.actualBoundingBoxDescent));
+		ctx.font = font;
+		ctx.fillStyle = 'black';
+		ctx.fillRect (0, 0, canvas.width, canvas.height);
+		ctx.fillStyle = 'white';
+		ctx.scale (canvas.width * scale / extent, 1);
+		ctx.fillText (label.text, 0, baseline);
+
+		const geometry = new THREE.PlaneGeometry (extent / width, canvas.height / 128);
+		geometry.translate (0.5 * extent / width, 1 - canvas.height / 256, 0);
+		const mesh = CreateThreeAnnotation (meshInstance, geometry, label.color, new THREE.CanvasTexture (canvas));
+		if (label.pivot?.length) {
+			// 将局部原点移到尺寸锚点，反向观察时只翻转文字横轴，保留与引线的间距。
+			mesh.position.fromArray (label.pivot);
+			geometry.scale (right.length (), up.length (), 1);
+			mesh.quaternion.setFromRotationMatrix (new THREE.Matrix4 ().makeBasis (right.normalize (), up.normalize (), normal));
+			const offset = origin.sub (mesh.position).applyQuaternion (mesh.quaternion.clone ().invert ());
+			geometry.translate (offset.x, offset.y, offset.z);
+			mesh.userData.dimension = true;
+		} else {
+			geometry.applyMatrix4 (new THREE.Matrix4 ().makeBasis (right, up, normal).setPosition (origin));
+		}
+		if (label.table) {
+			mesh.material[0].depthTest = false;
+			mesh.renderOrder = 3;
+		}
+		return mesh;
+	}
+
+	//////////////////////////////////////////////////////////////////////////
+	//Desc:  让文字和实心箭头跟随所属零件显示，使用原标注色，不受实体光照影响。
+	//Params: [IN] meshInstance 所属模型实例
+	//        [IN] geometry 已定位的文字平面或箭头三角形
+	//        [IN] rgb 显示列表的 COLORREF，未指定时使用浅灰色
+	//        [IN] map 字形贴图，实心箭头为空
+	//Result: 不参与实体测量及边线提取的显示对象
+	function CreateThreeAnnotation (meshInstance, geometry, rgb, map)
+	{
+		const color = rgb > 0xffffff ? 0xc0c0c0 : ((rgb & 255) << 16) | (rgb & 0xff00) | (rgb >> 16);
+		// 仅用灰度覆盖率作为透明度，防止斜视缩小时透明底色污染文字颜色。
+		if (map) map.anisotropy = 8;
+		const material = new THREE.MeshBasicMaterial ({alphaMap : map, color, side : THREE.DoubleSide, transparent : !!map, depthWrite : !map});
+		material.forceSinglePass = true;
+		geometry.addGroup (0, geometry.index?.count ?? geometry.attributes.position.count, 0);
+		const mesh = new THREE.Mesh (geometry, [material]);
+		mesh.userData = {
+			originalMeshInstance : meshInstance, originalMaterials : [], threeMaterials : null,
+			defaultThreeMaterials : [material], annotation : true
+		};
+		return mesh;
+	}
+
+	//////////////////////////////////////////////////////////////////////////
 	//Desc:  根据当前正交相机方向隐藏侧向投影为一条直线的尺寸标注。
 	//Params: [IN] renderer 当前渲染器
 	//        [IN] scene 当前场景
@@ -2191,6 +2268,72 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 	}
 
 	//////////////////////////////////////////////////////////////////////////
+	//Desc:  从明细表的两组正交网格线恢复半透明底板，保持表格与模型的遮挡顺序。
+	//Params: [IN] meshInstance 表格所属的模型实例
+	//        [IN/OUT] lines 同一明细表的全部网格线
+	//Result: 位于表格文字和网格线下方的底板，缺少两个方向的边界时为空
+	function CreateTableBackground (meshInstance, lines)
+	{
+		const points = lines.geometry.attributes.position;
+		const start = new THREE.Vector3 ();
+		const delta = new THREE.Vector3 ();
+		let y = null;
+		let x = null;
+		for (let i = 0; i < points.count; i += 2) {
+			start.fromBufferAttribute (points, i);
+			delta.fromBufferAttribute (points, i + 1).sub (start).normalize ();
+			if (!delta.lengthSq ()) continue;
+			if (!y) y = delta.clone ();
+			else if (Math.abs (delta.dot (y)) < 1e-6) {
+				x = delta.clone ();
+				break;
+			}
+		}
+		if (!x) return null;
+		const basis = new THREE.Matrix4 ().makeBasis (x, y, new THREE.Vector3 ().crossVectors (x, y));
+		const inverse = basis.clone ().invert ();
+		const bounds = new THREE.Box3 ();
+		for (let i = 0; i < points.count; i++) {
+			bounds.expandByPoint (start.fromBufferAttribute (points, i).applyMatrix4 (inverse));
+		}
+		const size = bounds.getSize (new THREE.Vector3 ());
+		const center = bounds.getCenter (new THREE.Vector3 ()).applyMatrix4 (basis).add (lines.position);
+		const geometry = new THREE.PlaneGeometry (size.x, size.y);
+		geometry.applyMatrix4 (basis.setPosition (center));
+		const background = CreateThreeAnnotation (meshInstance, geometry, 0xffffff, null);
+		Object.assign (background.material[0], {transparent : true, opacity : 0.5, depthTest : false, depthWrite : false});
+		background.renderOrder = 1;
+		// 表格按底板、格线和文字的顺序覆盖模型，不改动其他草图共享的线材质。
+		lines.material = lines.material.map (material => Object.assign (material.clone (), {
+			transparent : true, depthTest : false, depthWrite : false
+		}));
+		lines.userData.defaultThreeMaterials = lines.material.slice ();
+		lines.renderOrder = 2;
+		return background;
+	}
+
+	//////////////////////////////////////////////////////////////////////////
+	//Desc:  按 SolidWorks CHAIN 线型在长划的间隔内保留一段短划。
+	//Params: [IN] source 原有线色和透明度
+	//Result: 按毫米制线长着色的独立材质，不改变共用原材质的实线
+	function CreateChainMaterial (source)
+	{
+		// 一个周期是 0.25 英寸长划，随后为各 0.05 英寸的间隔、短划、间隔。
+		// 按沿线距离裁掉空隙，不随模型长度增加线段数量。
+		const material = new THREE.LineDashedMaterial ({
+			color : source.color, opacity : source.opacity, transparent : source.transparent,
+			dashSize : 6.35, gapSize : 3.81
+		});
+		material.onBeforeCompile = shader => {
+			shader.fragmentShader = shader.fragmentShader.replace (
+				'mod( vLineDistance, totalSize ) > dashSize',
+				'mod( vLineDistance, totalSize ) > dashSize && abs(mod(vLineDistance, totalSize) - 8.255) > 0.635'
+			);
+		};
+		return material;
+	}
+
+	//////////////////////////////////////////////////////////////////////////
 	//Desc:  展开同一显示方向的线段端点，保留各端点的颜色及透明度。
 	//Params: [IN] meshInstance 模型实例
 	//        [IN] materialHandler 材质缓存
@@ -2199,7 +2342,8 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 	function CreateThreeLineMesh (meshInstance, materialHandler, lineIndices)
 	{
 		let mesh = meshInstance.mesh;
-		const planeNormal = mesh.GetLine (lineIndices[0]).planeNormal;
+		const {planeNormal, chain} = mesh.GetLine (lineIndices[0]);
+		const chainEnds = [];
 		lineIndices.sort ((a, b) => {
 			let aLine = mesh.GetLine (a);
 			let bLine = mesh.GetLine (b);
@@ -2244,6 +2388,7 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 					pushColor ();
 				}
 			}
+			if (chain) chainEnds.push (vertices.length / 3);
 			meshMaterialHandler.ProcessItem (segmentCount, line.mat, line.variantMaterials);
 			segmentCount += line.SegmentCount ();
 		}
@@ -2256,13 +2401,18 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		}
 
 		let hasVariants = meshMaterialHandler.meshVariantMaterials.some ((v) => v !== null);
-		let threeLine = new THREE.LineSegments (threeGeometry, meshMaterialHandler.meshThreeMaterials);
+		if (chain) {
+			threeGeometry.setAttribute ('lineDistance', new THREE.Float32BufferAttribute (vertices.length / 3, 1));
+		}
+		const materials = meshMaterialHandler.meshThreeMaterials;
+		let threeLine = new THREE.LineSegments (threeGeometry, chain ? materials.map (CreateChainMaterial) : materials);
 		threeLine.position.copy (center);
 		threeLine.userData = {
+			chainEnds : chain ? chainEnds : null,
 			originalMeshInstance : meshInstance,
 			originalMaterials : meshMaterialHandler.meshOriginalMaterials,
 			threeMaterials : null,
-			defaultThreeMaterials : meshMaterialHandler.meshThreeMaterials.slice (),
+			defaultThreeMaterials : threeLine.material.slice (),
 			variantMaterialGroups : hasVariants ? meshMaterialHandler.meshVariantMaterials : null,
 			geometryType : MaterialGeometryType.Line,
 			hasTangents : false
@@ -2382,7 +2532,8 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		// 普通草图始终合批，标注按平面法向分组，以便转动相机时独立显隐。
 		const lineGroups = new Map ();
 		for (let i = 0; i < meshInstance.mesh.LineCount (); i++) {
-			const key = meshInstance.mesh.GetLine (i).planeNormal?.join (',') ?? '';
+			const line = meshInstance.mesh.GetLine (i);
+			const key = line.table ? 'table' + line.table : (line.chain ? 'chain' : '') + (line.planeNormal?.join (',') ?? '');
 			if (!lineGroups.has (key)) {
 				lineGroups.set (key, []);
 			}
@@ -2390,10 +2541,23 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		}
 		for (const indices of lineGroups.values ()) {
 			const lineMesh = CreateThreeLineMesh (meshInstance, materialHandler, indices);
+			if (meshInstance.mesh.GetLine (indices[0]).table) {
+				const background = CreateTableBackground (meshInstance, lineMesh);
+				if (background) threeObject.add (background);
+			}
 			threeObject.add (lineMesh);
 			if (lineMesh.userData.variantMaterialGroups !== null) {
 				variantTargets.push (lineMesh);
 			}
+		}
+
+		for (const arrow of meshInstance.mesh.arrows) {
+			const vertices = arrow.vertices.map (index => meshInstance.mesh.GetVertex (index));
+			const geometry = new THREE.BufferGeometry ().setFromPoints (vertices);
+			threeObject.add (CreateThreeAnnotation (meshInstance, geometry, arrow.color, null));
+		}
+		for (const label of meshInstance.mesh.labels) {
+			threeObject.add (CreateThreeLabel (meshInstance, label));
 		}
 
 		let pointMeshes = CreateThreePointMeshes (meshInstance, materialHandler);

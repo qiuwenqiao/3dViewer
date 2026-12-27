@@ -9,6 +9,8 @@ export class Line
     {
         this.vertices = vertices;
         this.planeNormal = null;
+        this.chain = false;
+        this.table = 0;
         this.vertexColors = null;
         this.mat = null;
         this.variantMaterials = null;
@@ -61,11 +63,13 @@ export class Line
     }
 
     //////////////////////////////////////////////////////////////////////////
-    //Desc:  复制折线以及随视角显隐的标注方向。
+    //Desc:  复制折线以及中心线样式、明细表分组和随视角显隐的标注方向。
     //Result: 使用相同网格顶点下标的独立折线
     Clone ()
     {
         let cloned = new Line ([...this.vertices]);
+        cloned.chain = this.chain;
+        cloned.table = this.table;
         if (this.planeNormal !== null) {
             cloned.planeNormal = [...this.planeNormal];
         }

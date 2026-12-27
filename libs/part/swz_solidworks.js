@@ -129,6 +129,157 @@ export class Instance {
 }
 if (Symbol.dispose) Instance.prototype[Symbol.dispose] = Instance.prototype.free;
 
+export class PartLabel {
+    static __wrap(ptr) {
+        const obj = Object.create(PartLabel.prototype);
+        obj.__wbg_ptr = ptr;
+        PartLabelFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+    }
+    static __unwrap(jsValue) {
+        if (!(jsValue instanceof PartLabel)) {
+            return 0;
+        }
+        return jsValue.__destroy_into_raw();
+    }
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        PartLabelFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_partlabel_free(ptr, 0);
+    }
+    /**
+     * 保存视图缩小时，字形放大而文字原点相对基线的距离保持不变。
+     * @returns {number}
+     */
+    get baseline() {
+        const ret = wasm.__wbg_get_partlabel_baseline(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * @returns {number}
+     */
+    get color() {
+        const ret = wasm.__wbg_get_partlabel_color(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * @returns {string}
+     */
+    get font() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.__wbg_get_partlabel_font(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * 左下角、整行宽度向量、字高向量，均为文档坐标中的三个分量。
+     * @returns {Float32Array}
+     */
+    get frame() {
+        const ret = wasm.__wbg_get_partlabel_frame(this.__wbg_ptr);
+        var v1 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
+    }
+    /**
+     * 背向观察时文字围绕此尺寸锚点翻转。普通标签为空。
+     * @returns {Float32Array}
+     */
+    get pivot() {
+        const ret = wasm.__wbg_get_partlabel_pivot(this.__wbg_ptr);
+        var v1 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
+    }
+    /**
+     * @returns {boolean}
+     */
+    get table() {
+        const ret = wasm.__wbg_get_partlabel_table(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
+     * @returns {string}
+     */
+    get text() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.__wbg_get_partlabel_text(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * 保存视图缩小时，字形放大而文字原点相对基线的距离保持不变。
+     * @param {number} arg0
+     */
+    set baseline(arg0) {
+        wasm.__wbg_set_partlabel_baseline(this.__wbg_ptr, arg0);
+    }
+    /**
+     * @param {number} arg0
+     */
+    set color(arg0) {
+        wasm.__wbg_set_partlabel_color(this.__wbg_ptr, arg0);
+    }
+    /**
+     * @param {string} arg0
+     */
+    set font(arg0) {
+        const ptr0 = passStringToWasm0(arg0, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.__wbg_set_partlabel_font(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
+     * 左下角、整行宽度向量、字高向量，均为文档坐标中的三个分量。
+     * @param {Float32Array} arg0
+     */
+    set frame(arg0) {
+        const ptr0 = passArrayF32ToWasm0(arg0, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.__wbg_set_partlabel_frame(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
+     * 背向观察时文字围绕此尺寸锚点翻转。普通标签为空。
+     * @param {Float32Array} arg0
+     */
+    set pivot(arg0) {
+        const ptr0 = passArrayF32ToWasm0(arg0, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.__wbg_set_partlabel_pivot(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
+     * @param {boolean} arg0
+     */
+    set table(arg0) {
+        wasm.__wbg_set_partlabel_table(this.__wbg_ptr, arg0);
+    }
+    /**
+     * @param {string} arg0
+     */
+    set text(arg0) {
+        const ptr0 = passStringToWasm0(arg0, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.__wbg_set_partlabel_text(this.__wbg_ptr, ptr0, len0);
+    }
+}
+if (Symbol.dispose) PartLabel.prototype[Symbol.dispose] = PartLabel.prototype.free;
+
 export class PartMesh {
     static __wrap(ptr) {
         const obj = Object.create(PartMesh.prototype);
@@ -176,6 +327,15 @@ export class PartMesh {
         return v1;
     }
     /**
+     * @returns {PartLabel[]}
+     */
+    get labels() {
+        const ret = wasm.__wbg_get_partmesh_labels(this.__wbg_ptr);
+        var v1 = getArrayJsValueFromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
+    }
+    /**
      * 每条曲线的 COLORREF，未指定线色时沿用查看器默认线材质。
      * @returns {Uint32Array}
      */
@@ -212,6 +372,16 @@ export class PartMesh {
     get line_start() {
         const ret = wasm.__wbg_get_partmesh_line_start(this.__wbg_ptr);
         return ret >>> 0;
+    }
+    /**
+     * 显示列表中的图元样式，0 为实线，1 为长短交替中心线，2 为实心三角形，3、4 为表格首线和续线。
+     * @returns {Uint8Array}
+     */
+    get line_styles() {
+        const ret = wasm.__wbg_get_partmesh_line_styles(this.__wbg_ptr);
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
     }
     /**
      * @returns {Float32Array}
@@ -301,6 +471,14 @@ export class PartMesh {
         wasm.__wbg_set_partmesh_indices(this.__wbg_ptr, ptr0, len0);
     }
     /**
+     * @param {PartLabel[]} arg0
+     */
+    set labels(arg0) {
+        const ptr0 = passArrayJsValueToWasm0(arg0, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.__wbg_set_partmesh_labels(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
      * 每条曲线的 COLORREF，未指定线色时沿用查看器默认线材质。
      * @param {Uint32Array} arg0
      */
@@ -333,6 +511,15 @@ export class PartMesh {
      */
     set line_start(arg0) {
         wasm.__wbg_set_partmesh_line_start(this.__wbg_ptr, arg0);
+    }
+    /**
+     * 显示列表中的图元样式，0 为实线，1 为长短交替中心线，2 为实心三角形，3、4 为表格首线和续线。
+     * @param {Uint8Array} arg0
+     */
+    set line_styles(arg0) {
+        const ptr0 = passArray8ToWasm0(arg0, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.__wbg_set_partmesh_line_styles(this.__wbg_ptr, ptr0, len0);
     }
     /**
      * @param {Float32Array} arg0
@@ -534,6 +721,14 @@ function __wbg_get_imports() {
             const ret = arg0.node;
             return ret;
         },
+        __wbg_partlabel_new: function(arg0) {
+            const ret = PartLabel.__wrap(arg0);
+            return ret;
+        },
+        __wbg_partlabel_unwrap: function(arg0) {
+            const ret = PartLabel.__unwrap(arg0);
+            return ret;
+        },
         __wbg_process_44c7a14e11e9f69e: function(arg0) {
             const ret = arg0.process;
             return ret;
@@ -604,6 +799,9 @@ const AssemblyFinalization = (typeof FinalizationRegistry === 'undefined')
 const InstanceFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_instance_free(ptr, 1));
+const PartLabelFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_partlabel_free(ptr, 1));
 const PartMeshFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_partmesh_free(ptr, 1));
@@ -633,6 +831,17 @@ function getArrayF64FromWasm0(ptr, len) {
     return getFloat64ArrayMemory0().subarray(ptr / 8, ptr / 8 + len);
 }
 
+function getArrayJsValueFromWasm0(ptr, len) {
+    ptr = ptr >>> 0;
+    const mem = getDataViewMemory0();
+    const result = [];
+    for (let i = ptr; i < ptr + 4 * len; i += 4) {
+        result.push(wasm.__wbindgen_externrefs.get(mem.getUint32(i, true)));
+    }
+    wasm.__externref_drop_slice(ptr, len);
+    return result;
+}
+
 function getArrayU32FromWasm0(ptr, len) {
     ptr = ptr >>> 0;
     return getUint32ArrayMemory0().subarray(ptr / 4, ptr / 4 + len);
@@ -641,6 +850,14 @@ function getArrayU32FromWasm0(ptr, len) {
 function getArrayU8FromWasm0(ptr, len) {
     ptr = ptr >>> 0;
     return getUint8ArrayMemory0().subarray(ptr / 1, ptr / 1 + len);
+}
+
+let cachedDataViewMemory0 = null;
+function getDataViewMemory0() {
+    if (cachedDataViewMemory0 === null || cachedDataViewMemory0.buffer.detached === true || (cachedDataViewMemory0.buffer.detached === undefined && cachedDataViewMemory0.buffer !== wasm.memory.buffer)) {
+        cachedDataViewMemory0 = new DataView(wasm.memory.buffer);
+    }
+    return cachedDataViewMemory0;
 }
 
 let cachedFloat32ArrayMemory0 = null;
@@ -717,6 +934,16 @@ function passArrayF64ToWasm0(arg, malloc) {
     const ptr = malloc(arg.length * 8, 8) >>> 0;
     getFloat64ArrayMemory0().set(arg, ptr / 8);
     WASM_VECTOR_LEN = arg.length;
+    return ptr;
+}
+
+function passArrayJsValueToWasm0(array, malloc) {
+    const ptr = malloc(array.length * 4, 4) >>> 0;
+    for (let i = 0; i < array.length; i++) {
+        const add = addToExternrefTable0(array[i]);
+        getDataViewMemory0().setUint32(ptr + 4 * i, add, true);
+    }
+    WASM_VECTOR_LEN = array.length;
     return ptr;
 }
 
@@ -797,6 +1024,7 @@ function __wbg_finalize_init(instance, module) {
     wasmInstance = instance;
     wasm = instance.exports;
     wasmModule = module;
+    cachedDataViewMemory0 = null;
     cachedFloat32ArrayMemory0 = null;
     cachedFloat64ArrayMemory0 = null;
     cachedUint32ArrayMemory0 = null;

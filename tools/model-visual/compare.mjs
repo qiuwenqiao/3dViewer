@@ -4,9 +4,16 @@ import {BACKGROUND_RGB, ENGINES, isEdrawingsEngine} from './formats.mjs';
 
 const TILE_SIZE = 32;
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  对称排除 eDrawings 导出时仍绘制的左下角坐标轴。
+//Params: [IN] x, y 从图像左上角起算的像素坐标
+//        [IN] w, h 图像宽高，单位为像素
+//        [IN] excludedTriad 是否需要排除坐标轴
+//Result: 落在图标范围内返回 true
 function isExcludedUiPixel(x, y, w, h, excludedTriad) {
-  // eDrawings 免费控件固定在左下角绘制小型坐标轴图标，两侧使用完全对称的排除区
-  return excludedTriad && x < 112 && y >= h - 112;
+  // 正面和右面的竖轴字母高于图标主体。512 和 2048 像素导出时均只超出这个窄条。
+  return excludedTriad && ((x < 112 && y >= h - 112) ||
+    (x >= 60 && x <= 65 && y >= h - 119));
 }
 
 export function classifyForeground(image, options = {}) {

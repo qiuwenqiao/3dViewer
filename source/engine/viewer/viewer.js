@@ -449,6 +449,7 @@ export class Viewer
         }
 
         this.shadingModel.UpdateByCamera (navigationCamera);
+        this.mainModel.UpdateAnnotations (this.camera);
         this.transparency.Render (this.renderer, this.scene, this.camera);
     }
 
@@ -852,6 +853,8 @@ export class Viewer
     {
         let withPolygonOffset = this.mainModel.HasLinesOrEdges ();
         this.mainModel.EnumerateMeshesAndLines ((mesh) => {
+            // 高亮替换材质会丢失字形的透明通道，标注保留原色。
+            if (mesh.userData.annotation) return;
             let highlighted = isHighlighted (mesh.userData);
             if (highlighted) {
                 if (mesh.userData.threeMaterials === null) {

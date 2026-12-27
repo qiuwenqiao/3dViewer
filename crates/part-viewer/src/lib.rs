@@ -37,6 +37,24 @@ mod sldasm;
 #[cfg(feature = "solidworks")]
 mod sldprt;
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  保存可见标注的文字、字体及毫米制局部坐标，独立于可测量的实体三角面。
+#[cfg(feature = "solidworks")]
+#[wasm_bindgen(getter_with_clone)]
+#[derive(Clone)]
+pub struct PartLabel {
+    pub text: String,
+    pub font: String,
+    /// 保存视图缩小时，字形放大而文字原点相对基线的距离保持不变。
+    pub baseline: f32,
+    /// 背向观察时文字围绕此尺寸锚点翻转。普通标签为空。
+    pub pivot: Vec<f32>,
+    pub table: bool,
+    pub color: u32,
+    /// 左下角、整行宽度向量、字高向量，均为文档坐标中的三个分量。
+    pub frame: Vec<f32>,
+}
+
 #[wasm_bindgen(getter_with_clone)]
 #[derive(Default)]
 pub struct PartMesh {
@@ -49,9 +67,14 @@ pub struct PartMesh {
     /// 每条曲线的 COLORREF，未指定线色时沿用查看器默认线材质。
     #[cfg(feature = "solidworks")]
     pub line_colors: Vec<u32>,
+    /// 显示列表中的图元样式，0 为实线，1 为长短交替中心线，2 为实心三角形，3、4 为表格首线和续线。
+    #[cfg(feature = "solidworks")]
+    pub line_styles: Vec<u8>,
     /// 每条尺寸线的标注平面单位法向量，普通草图用零向量，没有标注时整表为空。
     #[cfg(feature = "solidworks")]
     pub line_normals: Vec<f32>,
+    #[cfg(feature = "solidworks")]
+    pub labels: Vec<PartLabel>,
     /// 每条折线结束顶点下标（右开）。
     pub line_ends: Vec<u32>,
     /// 连续同色三角形闭区间 [first0, last0, first1, last1, ...]，对应 Online3DViewer brep_faces。

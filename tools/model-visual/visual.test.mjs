@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {PNG} from 'pngjs';
 import {BACKGROUND_RGB, ENGINES, enginesCompatible, formatRule, isEdrawingsEngine, orthonormalBasis} from './formats.mjs';
-import {compareModelImages} from './compare.mjs';
+import {classifyForeground, compareModelImages} from './compare.mjs';
 import {detectCadUnitScaleToMm, verifyProjection} from './replay.mjs';
 import {decideFrame, indexReviews, summarizeFrames} from './policy.mjs';
 import {checkDefaultUpOrientation} from './audit.mjs';
@@ -40,6 +40,19 @@ test('formatRule 按三维格式精确路由主基准与双核仲裁基准，并
   assert.equal(formatRule('part.3mf').primary, ENGINES.F3D);
   assert.throws(() => formatRule('part.ipt'), /未启用或不支持/);
   assert.throws(() => formatRule('curve.3dm'), /未启用或不支持/);
+});
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  正视与右视时，竖轴字母超出图标主体，但旁边的细小几何仍属于模型。
+test('eDrawings 竖轴字母不会计入薄草图的前景像素', () => {
+  for (const size of [512, 2048]) {
+    const image = makeSolidImage(128, size, (x, y) => {
+      if ([59, 60, 65, 66].includes(x) && y === size - 119) return [0, 0, 255, 255];
+      return null;
+    });
+    assert.equal(classifyForeground(image).ink, 4);
+    assert.equal(classifyForeground(image, {excludeEdrawingsTriad: true}).ink, 2);
+  }
 });
 
 test('compareModelImages 容许不同引擎的光照明暗梯度与左下角 eDrawings 坐标轴，准确捕获缺面与颜色丢失', () => {

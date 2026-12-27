@@ -80,6 +80,8 @@
                 lineStart: data.lineStart,
                 lineColors: data.lineColors,
                 lineNormals: data.lineNormals,
+                lineStyles: data.lineStyles,
+                labels: data.labels,
                 lineEnds: data.lineEnds,
                 threadRanges: data.threadRanges,
                 threadV: data.threadV,
@@ -115,11 +117,24 @@
         //Result: 保留可见折线和三角面材质的网格
         ImportMesh (source, colorToMaterial) {
             const mesh = super.ImportMesh(source, colorToMaterial);
+            if (source.labels?.length) mesh.labels = source.labels;
             if (source.lineEnds?.length) {
                 let start = source.lineStart ?? 0;
+                let table = 0;
                 for (const [index, end] of source.lineEnds.entries()) {
-                    const line = new OV.Engine.Line(Array.from({length: end - start}, (_, i) => start + i));
+                    const vertices = Array.from({length: end - start}, (_, i) => start + i);
                     const rgb = source.lineColors?.[index];
+                    const style = source.lineStyles?.[index];
+                    start = end;
+                    // 填充标记独立于实体和折线，不应参与零件的三角面计数和测量。
+                    if (style === 2) {
+                        mesh.arrows.push({vertices, color: rgb});
+                        continue;
+                    }
+                    const line = new OV.Engine.Line(vertices);
+                    line.chain = style === 1;
+                    if (style === 3) table++;
+                    if (style === 3 || style === 4) line.table = table;
                     if (rgb <= 0xffffff) {
                         line.SetMaterial(colorToMaterial.GetMaterialIndex(rgb & 255, (rgb >> 8) & 255, rgb >> 16));
                     }
@@ -128,7 +143,6 @@
                         if (normal.some(value => value !== 0)) line.planeNormal = Array.from(normal);
                     }
                     mesh.AddLine(line);
-                    start = end;
                 }
             }
             const {threadRanges, threadV} = source;

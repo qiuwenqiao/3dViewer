@@ -166,6 +166,8 @@ export class ViewerMainModel
     constructor (scene)
     {
         this.scene = scene;
+        this.chainLines = [];
+        this.dimensions = [];
 
         this.mainModel = new ViewerModel (this.scene);
         this.edgeModel = new ViewerModel (this.scene);
@@ -181,14 +183,60 @@ export class ViewerMainModel
         this.hasLines = false;
         this.hasPolygonOffset = false;
 
-        this.EnumerateLines ((line) => {
-            this.hasLines = true;
+        this.chainLines.length = 0;
+        this.dimensions.length = 0;
+        this.mainModel.Traverse ((object) => {
+            if (object.isLineSegments) this.hasLines = true;
+            if (object.userData.chainEnds) this.chainLines.push (object);
+            if (object.userData.dimension) this.dimensions.push (object);
         });
 
         if (this.edgeSettings.showEdges) {
             this.GenerateEdgeModel ();
         }
         this.UpdatePolygonOffset ();
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  在绘制前按当前视向更新尺寸文字的朝向及中心线的长短划位置。
+    //Params: [IN] camera 已设置位置和朝向的绘制相机
+    //Note:  正交视图按投影后的毫米数排线，透视视图保留空间长度。
+    UpdateAnnotations (camera)
+    {
+        if (this.chainLines.length === 0 && this.dimensions.length === 0) return;
+        camera.updateMatrixWorld ();
+        const modelView = new THREE.Matrix4 ();
+        const normal = new THREE.Vector3 ();
+        const rotationScale = new THREE.Matrix3 ();
+        for (const label of this.dimensions) {
+            label.updateWorldMatrix (true, false);
+            modelView.multiplyMatrices (camera.matrixWorldInverse, label.matrixWorld);
+            // 只翻转局部 X，局部 Z 法线不变。重复渲染同一视角不会来回翻动。
+            normal.set (0, 0, 1).applyNormalMatrix (rotationScale.getNormalMatrix (modelView));
+            label.scale.x = normal.z < 0 ? -1 : 1;
+        }
+        const delta = new THREE.Vector3 ();
+        const start = new THREE.Vector3 ();
+        for (const line of this.chainLines) {
+            line.updateWorldMatrix (true, false);
+            modelView.multiplyMatrices (camera.matrixWorldInverse, line.matrixWorld);
+            rotationScale.setFromMatrix4 (modelView);
+            const {position, lineDistance} = line.geometry.attributes;
+            let i = 0;
+            // 同一圆弧的相邻线段共享端点距离，下一条曲线才重新起划。
+            for (const end of line.userData.chainEnds) {
+                let length = 0;
+                for (; i < end; i += 2) {
+                    start.fromBufferAttribute (position, i);
+                    delta.fromBufferAttribute (position, i + 1).sub (start).applyMatrix3 (rotationScale);
+                    if (camera.isOrthographicCamera) delta.z = 0;
+                    lineDistance.setX (i, length);
+                    length += delta.length ();
+                    lineDistance.setX (i + 1, length);
+                }
+            }
+            lineDistance.needsUpdate = true;
+        }
     }
 
     UpdateWorldMatrix ()
@@ -292,6 +340,8 @@ export class ViewerMainModel
 
         this.UpdateWorldMatrix ();
         this.EnumerateMeshes ((mesh) => {
+            // 文字贴图的外框不属于模型轮廓。
+            if (mesh.userData.annotation) return;
             let edges = this.GetEdgeGeometry (mesh);
             let line = new THREE.LineSegments (edges, new THREE.LineBasicMaterial ({
                 color: edgeColor
@@ -355,6 +405,8 @@ export class ViewerMainModel
 
     Clear ()
     {
+        this.chainLines.length = 0;
+        this.dimensions.length = 0;
         this.mainModel.Clear ();
         this.ClearEdgeModel ();
     }
@@ -454,7 +506,8 @@ export class ViewerMainModel
         let iSectObjects = raycaster.intersectObject (this.mainModel.GetRootObject (), true);
         for (let i = 0; i < iSectObjects.length; i++) {
             let iSectObject = iSectObjects[i];
-            if (!IsObjectVisible (iSectObject.object)) {
+            // 不能让文字的透明区域拦住后方零件的选择和测量。
+            if (iSectObject.object.userData.annotation || !IsObjectVisible (iSectObject.object)) {
                 continue;
             }
             if (iSectObject.object.isMesh) {

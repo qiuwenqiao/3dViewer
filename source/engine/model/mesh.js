@@ -1,7 +1,11 @@
+//////////////////////////////////////////////////////////////////////////
+//Desc:  保存模型顶点、面、折线、标注和其他几何属性。
 import { ModelObject3D } from './object.js';
 
 export class Mesh extends ModelObject3D
 {
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  初始化尚未填入几何数据和标注的网格。
     constructor ()
     {
         super ();
@@ -16,6 +20,8 @@ export class Mesh extends ModelObject3D
         this.uvs2 = [];
         this.uvs3 = [];
         this.lines = [];
+        this.labels = [];
+        this.arrows = [];
         this.points = [];
         this.triangles = [];
         this.renderOrder = 0;
@@ -343,10 +349,15 @@ SetNormal (index, normal)
         }
     }
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  复制几何及随网格显示的标注。
+    //Result: 可独立变换的网格副本
     Clone ()
     {
         let cloned = new Mesh ();
         cloned.renderOrder = this.renderOrder;
+        cloned.labels = this.labels.map (label => ({...label, frame : label.frame.slice ()}));
+        cloned.arrows = this.arrows.map (arrow => ({...arrow, vertices : [...arrow.vertices]}));
 
         cloned.SetName (this.GetName ());
         this.CloneProperties (cloned);

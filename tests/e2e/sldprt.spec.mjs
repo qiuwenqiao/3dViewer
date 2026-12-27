@@ -413,10 +413,16 @@ for (const ext of ['sldprt', 'sldasm']) {
     // 在 YZ 平面上画直径 4 毫米的整圆，并添加一条超出实体边界的直线。
     const curves = Buffer.concat([
       // 旧版分组只占 38 字节。两种文档标志下都可能保存当前可见的线段。
-      words(0xfffeff, 1, 3, ext === 'sldprt' ? 0 : 1, 15 << 16),
+      // 保存视图的横轴为 Z、纵轴为 Y，视图比例 1:2 时，12 毫米的面名从 Z=50 向外延伸 24 毫米。
+      Buffer.from(new Float64Array([0, 0, -1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1]).buffer), Buffer.alloc(26),
+      Buffer.from(new Float64Array([0.5]).buffer), Buffer.alloc(1),
+      words(0xfffeff, 1, 3, ext === 'sldprt' ? 0 : 1, 26 << 16),
       words(56, 9, 15, 15), Buffer.alloc(22),
+      words(126, 10), Buffer.from(new Float64Array([-1]).buffer), words(12), Buffer.alloc(20), utf16('Century Gothic'),
+      Buffer.from(new Float64Array([1, 0]).buffer),
       // 旧版标签在字宽数组后直接结束，后续尺寸引用有四个 UTF-16 字段。
-      words(174, 18), Buffer.alloc(40), utf16('Plane1'), Buffer.from([1, 0]), words(6), Buffer.alloc(24),
+      words(174, 18), Buffer.from(new Float64Array([0, 0, .05]).buffer), Buffer.alloc(16),
+      utf16('Plane1'), Buffer.from([1, 0]), words(6), Buffer.from(new Float32Array(6).fill(.002).buffer),
       words(66, 29, 200, 1, 1), Buffer.alloc(16), words(2, 0), utf16(''), utf16('; <1>'), utf16(''), utf16('objID1'),
       words(24, 27),
       // 带旋转矩阵的尺寸文字与普通平面标签的字符串起点不同。
@@ -428,12 +434,28 @@ for (const ext of ['sldprt', 'sldasm']) {
       words(56, 30), Buffer.alloc(28),
       // XY 平面上的可见尺寸，侧视时只应隐藏该尺寸，不影响下面的草图。
       words(66, 29, 200, 1, 1), Buffer.alloc(16), words(1, 0), utf16(''), utf16('; <1>'), utf16(''), utf16('objID1'),
+      // 尺寸文字使用自身的轴，逆时针转 90° 后字高沿负 X 方向展开。
+      words(156, 18), Buffer.from(new Float64Array([-.03, 0, 0]).buffer), words(1), Buffer.from([1]),
+      Buffer.from(new Float64Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]).buffer),
+      Buffer.alloc(1), Buffer.from(new Float64Array([Math.PI / 2]).buffer), words(0),
+      utf16('5'), Buffer.from([1, 0]), words(1), Buffer.from(new Float32Array([.003]).buffer), Buffer.alloc(12),
+      // 反向观察时应绕尺寸锚点翻转文字，不能沿字框中心原地镜像。
+      words(104, 28), Buffer.from(new Float64Array([-.03, .01, 0, 0, 0, 1, -1, 0, 0]).buffer), words(1),
       words(80, 4), Buffer.from(new Float64Array([0, 0, 0, 0, .001, 0]).buffer), Buffer.alloc(1),
+      // 带填充标志的三个点组成实心箭头，不能当成两条普通线段。
+      words(120, 6, 1, 3), Buffer.from(new Float64Array([0, .001, 0, -.001, 0, 0, .001, 0, 0]).buffer),
       words(56, 30), Buffer.from(new Float64Array([0, 0, 1]).buffer), words(1),
-      words(78, 12, 0xff0000, 1), Buffer.from([128, 191]), words(0xffffffff, 0, 0x0afffeff), Buffer.from('CONTINUOUS', 'utf16le'),
+      // 明细表的横竖线分段存储，底板应覆盖整个表格，不能盖住表格后的独立草图。
+      words(134, 23, 1, 1, 1), utf16('Bill of Materials1'), words(199, 0), utf16(';<1.000000>'),
+      words(28, 25, 42),
+      ...[[0, 0, 0, 0, .01, 0], [.02, 0, 0, .02, .01, 0], [0, 0, 0, .02, 0, 0], [0, .01, 0, .02, .01, 0]]
+        .flatMap(coords => [words(80, 4), Buffer.from(new Float64Array(coords).buffer), Buffer.alloc(1)]),
+      words(28, 26, 42),
+      // 整圆保存的重合端点不是中心线长划的起点。
+      words(68, 12, 0xff0000, 0), Buffer.from([128, 191]), words(0xffffffff, 0), utf16('CHAIN'),
       words(128, 2),
       Buffer.from(new Float64Array([0, .002, 0, 0, .002, 0, 0, 0, 0, 1, 0, 0]).buffer), words(0),
-      words(78, 12, 0x0000ff, 1), Buffer.from([128, 191]), words(0xffffffff, 0, 0x0afffeff), Buffer.from('CONTINUOUS', 'utf16le'),
+      words(68, 12, 0x0000ff, 0), Buffer.from([128, 191]), words(0xffffffff, 0), utf16('CHAIN'),
       words(96, 5, 2), Buffer.from(new Float64Array([0, 0, 0, 0, 0, -.02]).buffer), words(0),
       words(1, 1), Buffer.from([4, 0, 255, 255, 1, 0, 16, 0]), Buffer.from('moAmbientLight_c'),
     ]);
@@ -447,17 +469,37 @@ for (const ext of ['sldprt', 'sldasm']) {
       return window.modelViewerTest.getModelSummary();
     }, {ext, bytes: [...raw]});
     expect(summary.triangleCount).toBe(ext === 'sldprt' ? 3 : 6);
-    expect(summary.lineCount).toBe(3);
-    const segments = await page.evaluate(() => {
+    expect.soft(summary.lineCount).toBe(7);
+    const views = await page.evaluate(() => {
       const probe = window.modelViewerTest;
-      return [[1, 0, 0], [0, 0, -1], [1, 0, 0]].map(right => {
+      return [[1, 0, 0], [0, 0, -1], [-1, 0, 0], [1, 0, 0]].map(right => {
         probe.setOrthographicView({center: [0, 0, 0], up: [0, 1, 0], right, unit: 1, size: [256, 256]});
-        return probe.getVisibleSegmentCount();
+        return {segments: probe.getVisibleSegmentCount(), ...probe.getAnnotationGeometry()};
       });
     });
-    // 整圆离散为 120 段，另有 1 条普通直线和 1 条随视角显隐的尺寸线。
-    expect(segments).toEqual([122, 121, 122]);
+    // 从正面看，直径 4 mm 的圆投影往返共 8 mm，沿 Z 轴的直线缩为一点。
+    for (const view of [views[0], views[2]]) {
+      expect(view.chainLengths).toHaveLength(2);
+      expect(view.chainLengths[0]).toBeCloseTo(8);
+      expect(view.chainLengths[1]).toBeCloseTo(0);
+    }
+    expect.soft(views[0].tables).toEqual([{width: 20, height: 10, opacity: 0.5}]);
+    expect.soft(views[0].dimensionY).toBeCloseTo(0);
+    expect.soft(views[2].dimensionY).toBeCloseTo(20);
+    expect.soft(views[3].dimensionY).toBeCloseTo(0);
+    const annotations = views[1];
+    expect.soft(annotations.arrows).toBe(1);
+    expect(annotations.chainLengths).toHaveLength(2);
+    expect(annotations.chainLengths[0]).toBeCloseTo(4 * Math.PI);
+    expect(annotations.chainLengths[1]).toBeCloseTo(20);
+    expect(annotations.start).toEqual([0, 0, -2]);
+    expect(annotations.next[1]).toBeLessThan(0);
+    const segments = views.map(view => view.segments);
+    // 整圆离散为 120 段，另有 4 条表格线、1 条普通直线和 1 条随视角显隐的尺寸线。
+    expect.soft(segments).toEqual([126, 125, 126, 126]);
     expect(summary.materials.map(m => m.color)).toEqual(expect.arrayContaining([[0, 0, 255], [255, 0, 0]]));
+    expect.soft(summary.sceneBox.max[2]).toBeCloseTo(74);
+    expect.soft(summary.sceneBox.min[0]).toBeCloseTo(-30 - 24 * 25.4 / 72);
     expect(summary.sceneBox.min[2]).toBeCloseTo(-20);
     expect(summary.sceneBox.min[1]).toBeCloseTo(-2);
   });
