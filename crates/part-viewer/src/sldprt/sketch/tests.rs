@@ -34,6 +34,26 @@ fn record(size: u32, kind: u32, bytes: usize) -> Vec<u8> {
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  正视图的整圆中心线从负 Y 轴顺时针起划，存档中的接缝不决定长短划的位置。
+#[test]
+fn xy_chain_starts_at_bottom() {
+    let mut style = record(68, 12, 26);
+    style.extend_from_slice(b"\xff\xfe\xff\x05");
+    style.extend("CHAIN".encode_utf16().flat_map(u16::to_le_bytes));
+    let mut circle = record(128, 2, 8);
+    let seam = [0.0012_f64, 0.0009, 0.];
+    for p in [seam, seam, [0.; 3], [0., 0., 1.]] {
+        circle.extend(p.into_iter().flat_map(f64::to_le_bytes));
+    }
+    circle.extend([0; 4]);
+    let mesh = read(&[style, circle]);
+    assert_eq!(mesh.line_styles, [1]);
+    assert_eq!(&mesh.positions[..3], &[0., -1.5, 0.]);
+    assert!(mesh.positions[3] < 0.);
+    assert_eq!(mesh.positions.last_chunk::<3>(), mesh.positions.first_chunk::<3>());
+}
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  紧凑视图省略旋转，名称应沿正 X 排列，并保留按保存比例换算的字宽。
 #[test]
 fn compact_view_keeps_plane_name() {

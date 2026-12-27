@@ -121,6 +121,7 @@ export class TransparencyRenderer
     {
         this.prepared = new WeakSet ();
         this.indices = new WeakMap ();
+        this.depthMaterials = new Map ();
         this.linear = { value : false };
         this.target = null;
     }
@@ -180,6 +181,34 @@ export class TransparencyRenderer
     }
 
     //////////////////////////////////////////////////////////////////////////
+    //Desc:  为半透明外壳添加只写深度的绘制分组，后续仅最近的表面参与颜色混合。
+    //Params: [IN/OUT] mesh 按透明材质拆分后的三角网格，调用方在帧结束时还原材质与分组
+    //Note:  不透明构件已先画入颜色缓冲，外壳之后仍能看到内部构件，背壁不会再加深外壳。
+    PrepareSurfaceDepth (mesh)
+    {
+        const material = mesh.material[0];
+        // 显示草图或边线时实体会偏移深度。预绘制必须使用相同偏移，否则斜面会被自身遮挡。
+        const key = [material.side, material.polygonOffset, material.polygonOffsetFactor, material.polygonOffsetUnits].join ();
+        let depth = this.depthMaterials.get (key);
+        if (!depth) {
+            depth = new THREE.MeshBasicMaterial ({
+                side : material.side, transparent : true, colorWrite : false, depthWrite : true,
+                polygonOffset : material.polygonOffset, polygonOffsetFactor : material.polygonOffsetFactor,
+                polygonOffsetUnits : material.polygonOffsetUnits
+            });
+            depth.forceSinglePass = true;
+            this.depthMaterials.set (key, depth);
+        }
+        // CompareDepth 将所有外壳的深度分组排在颜色分组之前，跨材质也能正确遮挡。
+        const groups = mesh.geometry.groups;
+        mesh.material = [material, depth];
+        mesh.geometry.groups = [
+            ...groups.map (group => ({...group, materialIndex : 1, depth : Infinity})),
+            ...groups
+        ];
+    }
+
+    //////////////////////////////////////////////////////////////////////////
     //Desc:  绘制当前帧，只有存在半透明表面时才启用线性合成。
     //Params: [IN/OUT] renderer 当前渲染器，退出时恢复背景、排序和画布
     //        [IN] scene 待绘制场景
@@ -212,13 +241,17 @@ export class TransparencyRenderer
         const alpha = renderer.getClearAlpha ();
         const original = new Map ();
         try {
-            if (meshes.length > 1 || needsDepthGroups) {
-                scene.updateMatrixWorld ();
-                for (const mesh of meshes) {
-                    if (!Array.isArray (mesh.material)) continue;
-                    original.set (mesh.geometry, mesh.geometry.groups);
-                    mesh.geometry.groups = DepthGroups (mesh, camera, this.indices);
-                }
+            const sortFaces = meshes.length > 1 || needsDepthGroups;
+            if (sortFaces) scene.updateMatrixWorld ();
+            for (const mesh of meshes) {
+                if (!Array.isArray (mesh.material)) continue;
+                // 文字和表格也关联原始网格，不能将字形贴图的透明区域写入深度。
+                const surface = !mesh.userData.annotation && mesh.userData.originalMeshInstance?.mesh.singleLayerTransparency
+                    && mesh.material.length === 1 && mesh.material[0].opacity > 0;
+                if (!surface && !sortFaces) continue;
+                original.set (mesh, {groups : mesh.geometry.groups, material : mesh.material});
+                if (surface) this.PrepareSurfaceDepth (mesh);
+                else mesh.geometry.groups = DepthGroups (mesh, camera, this.indices);
             }
             this.linear.value = true;
             renderer.setTransparentSort (CompareDepth);
@@ -226,7 +259,10 @@ export class TransparencyRenderer
             renderer.setClearColor (background.clone ().convertSRGBToLinear (), alpha);
             renderer.render (scene, camera);
         } finally {
-            for (const [geometry, groups] of original) geometry.groups = groups;
+            for (const [mesh, state] of original) {
+                mesh.geometry.groups = state.groups;
+                mesh.material = state.material;
+            }
             renderer.setClearColor (background, alpha);
             renderer.setRenderTarget (null);
             renderer.setTransparentSort (null);
@@ -240,6 +276,8 @@ export class TransparencyRenderer
     Dispose ()
     {
         if (!this.target) return;
+        for (const material of this.depthMaterials.values ()) material.dispose ();
+        this.depthMaterials.clear ();
         this.target.dispose ();
         this.quad.geometry.dispose ();
         this.quad.material.dispose ();

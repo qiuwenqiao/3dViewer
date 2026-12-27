@@ -2104,6 +2104,19 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		}
 		threeGeometry.computeBoundingSphere ();
 
+		// 零件显示状态不属于原始面材质。同色面可能被另一个零件复用，只修改当前绘制副本。
+		// 已有透明度的面按其自身外观显示，不再乘一次整件透明度。
+		if (mesh.displayOpacity !== undefined) {
+			meshMaterialHandler.meshThreeMaterials = meshMaterialHandler.meshThreeMaterials.map (material => {
+				if (material.transparent) return material;
+				const copy = material.clone ();
+				copy.opacity = mesh.displayOpacity;
+				copy.transparent = true;
+				copy.depthWrite = false;
+				return copy;
+			});
+		}
+
 		let threeMesh = isSkinned
 			? new THREE.SkinnedMesh (threeGeometry, meshMaterialHandler.meshThreeMaterials)
 			: new THREE.Mesh (threeGeometry, meshMaterialHandler.meshThreeMaterials);
@@ -2149,7 +2162,7 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		let translucentByMat = new Map ();
 		for (let i = 0; i < triangleCount; i++) {
 			let matIndex = mesh.GetTriangle (i).mat;
-			if (IsAlphaBlendedMaterial (matIndex)) {
+			if (mesh.displayOpacity !== undefined || IsAlphaBlendedMaterial (matIndex)) {
 				if (!translucentByMat.has (matIndex)) {
 					translucentByMat.set (matIndex, []);
 				}
@@ -2221,6 +2234,13 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 			mesh.userData.dimension = true;
 		} else {
 			geometry.applyMatrix4 (new THREE.Matrix4 ().makeBasis (right, up, normal).setPosition (origin));
+			if (label.viewAxes?.length) {
+				// 注释本身可能有旋转角。只抵消保存视图的旋转，不把文字的斜向排版一起抵消。
+				const x = new THREE.Vector3 ().fromArray (label.viewAxes);
+				const y = new THREE.Vector3 ().fromArray (label.viewAxes, 3);
+				const basis = new THREE.Matrix4 ().makeBasis (x, y, new THREE.Vector3 ().crossVectors (x, y));
+				mesh.userData.noteView = new THREE.Quaternion ().setFromRotationMatrix (basis).invert ();
+			}
 		}
 		if (label.table) {
 			mesh.material[0].depthTest = false;

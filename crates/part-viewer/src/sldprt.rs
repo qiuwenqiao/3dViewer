@@ -1566,13 +1566,13 @@ fn component_appearances(
 //Desc:  在已解码网格之间定位面外观，按存档对象序号还原复用的外观。
 //Params: [IN] display 当前显示列表和配置
 //        [IN] meshes 解码器输出的网格
-//        [IN] use_part 独立零件允许继承文档外观，装配体使用各自组件的颜色
+//        [OUT] part_mesh 独立零件接收文档显示状态，装配体传 None 并使用各自组件的颜色
 //        [OUT] threads 带装饰螺纹的显示面及其纹理坐标或局部拆分网格
 //Result: 以网格标识索引的面颜色。无法确认归属的面沿用原有绑定。
 pub(super) fn face_colors<'a>(
     display: &Display,
     meshes: &'a [Tessellation],
-    use_part: bool,
+    part_mesh: Option<&mut crate::PartMesh>,
     threads: &mut HashMap<&'a TessellationId, FaceThread>,
 ) -> HashMap<&'a TessellationId, Color> {
     let bytes = &display.data;
@@ -1581,6 +1581,7 @@ pub(super) fn face_colors<'a>(
     let Some(marker) = bytes.windows(FACE.len()).position(|w| w == FACE) else {
         return colors;
     };
+    let use_part = part_mesh.is_some();
     let part = if use_part { document_color(bytes) } else { None };
     let spans = face_spans(bytes, marker, meshes);
     let Some(&(first, _, _)) = spans.first() else {
@@ -1701,6 +1702,16 @@ pub(super) fn face_colors<'a>(
         }
         inherited.clear();
         if i + 1 == spans.len() {
+            // 独立零件在最后一个实体之后保存当前显示状态。与文档外观一致的
+            // 透明度同样作用于单独着色的面。仅有默认材质时不能覆盖面外观。
+            if let Some(default) = part.filter(|c| c.a.get() < 1.)
+                && let Some((_, p)) = property
+                && let Some(state) = component_color(&meta[p..])
+                && state.a == default.a
+                && let Some(mesh) = part_mesh
+            {
+                mesh.display_opacity = Some(state.a.get() as f32);
+            }
             break;
         }
         let Some(tail) = meta.last_chunk::<4>() else {

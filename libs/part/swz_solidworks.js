@@ -225,6 +225,16 @@ export class PartLabel {
         }
     }
     /**
+     * 无引线注释保存视图的屏幕右向、上向。附着于几何的标注为空。
+     * @returns {Float32Array}
+     */
+    get view_axes() {
+        const ret = wasm.__wbg_get_partlabel_view_axes(this.__wbg_ptr);
+        var v1 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
+    }
+    /**
      * 保存视图缩小时，字形放大而文字原点相对基线的距离保持不变。
      * @param {number} arg0
      */
@@ -277,6 +287,15 @@ export class PartLabel {
         const len0 = WASM_VECTOR_LEN;
         wasm.__wbg_set_partlabel_text(this.__wbg_ptr, ptr0, len0);
     }
+    /**
+     * 无引线注释保存视图的屏幕右向、上向。附着于几何的标注为空。
+     * @param {Float32Array} arg0
+     */
+    set view_axes(arg0) {
+        const ptr0 = passArrayF32ToWasm0(arg0, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.__wbg_set_partlabel_view_axes(this.__wbg_ptr, ptr0, len0);
+    }
 }
 if (Symbol.dispose) PartLabel.prototype[Symbol.dispose] = PartLabel.prototype.free;
 
@@ -316,6 +335,14 @@ export class PartMesh {
         var v1 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
         wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
         return v1;
+    }
+    /**
+     * 零件显示状态附加的不透明度（0 到 1），不改写面本身的材质。
+     * @returns {number | undefined}
+     */
+    get display_opacity() {
+        const ret = wasm.__wbg_get_partmesh_display_opacity(this.__wbg_ptr);
+        return ret === Number.MAX_SAFE_INTEGER ? undefined : ret;
     }
     /**
      * @returns {Uint32Array}
@@ -461,6 +488,13 @@ export class PartMesh {
         const ptr0 = passArrayF32ToWasm0(arg0, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
         wasm.__wbg_set_partmesh_color_values(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
+     * 零件显示状态附加的不透明度（0 到 1），不改写面本身的材质。
+     * @param {number | null} [arg0]
+     */
+    set display_opacity(arg0) {
+        wasm.__wbg_set_partmesh_display_opacity(this.__wbg_ptr, isLikeNone(arg0) ? Number.MAX_SAFE_INTEGER : Math.fround(arg0));
     }
     /**
      * @param {Uint32Array} arg0

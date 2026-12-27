@@ -27,14 +27,14 @@ async function decodeFile(parser, extension, content) {
 //        [OUT] buffers 本次导入要转移的缓冲区
 //Result: 包含三角面或独立草图折线、外观和告警信息的网格
 function readMesh(mesh, buffers) {
-    const {positions, normals, indices, color_ranges: colorRanges, color_values: colorValues, solid, warning} = mesh;
+    const {positions, normals, indices, color_ranges: colorRanges, color_values: colorValues, solid, display_opacity: displayOpacity, warning} = mesh;
     const {thread_ranges: threadRanges, thread_v: threadV, line_start: lineStart, line_ends: lineEnds,
         line_colors: lineColors, line_normals: lineNormals, line_styles: lineStyles} = mesh;
     // 标注含字符串和局部坐标，转成普通数据后再释放各自的 WASM 句柄。
     const labels = mesh.labels?.map(label => {
-        const {text, font, color, frame, baseline, pivot, table} = label;
+        const {text, font, color, frame, baseline, pivot, table, view_axes: viewAxes} = label;
         label.free();
-        return {text, font, color, frame, baseline, pivot, table};
+        return {text, font, color, frame, baseline, pivot, table, viewAxes};
     });
     mesh.free();
     buffers.push(positions.buffer, normals.buffer, indices.buffer, colorRanges.buffer, colorValues.buffer,
@@ -43,7 +43,7 @@ function readMesh(mesh, buffers) {
     if (lineColors) buffers.push(lineColors.buffer);
     if (lineNormals) buffers.push(lineNormals.buffer);
     if (lineStyles) buffers.push(lineStyles.buffer);
-    return {positions, normals, indices, colorRanges, colorValues, threadRanges, threadV, solid, warning, lineStart, lineEnds, lineColors, lineNormals, lineStyles, labels};
+    return {positions, normals, indices, colorRanges, colorValues, threadRanges, threadV, solid, displayOpacity, warning, lineStart, lineEnds, lineColors, lineNormals, lineStyles, labels};
 }
 
 //////////////////////////////////////////////////////////////////////////

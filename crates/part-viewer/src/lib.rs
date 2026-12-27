@@ -49,6 +49,8 @@ pub struct PartLabel {
     pub baseline: f32,
     /// 背向观察时文字围绕此尺寸锚点翻转。普通标签为空。
     pub pivot: Vec<f32>,
+    /// 无引线注释保存视图的屏幕右向、上向。附着于几何的标注为空。
+    pub view_axes: Vec<f32>,
     pub table: bool,
     pub color: u32,
     /// 左下角、整行宽度向量、字高向量，均为文档坐标中的三个分量。
@@ -87,6 +89,9 @@ pub struct PartMesh {
     pub thread_v: Vec<f32>,
     /// 仅在 SolidWorks 零件的所有体均为封闭实体时启用透明材质背面剔除。
     pub solid: bool,
+    /// 零件显示状态附加的不透明度（0 到 1），不改写面本身的材质。
+    #[cfg(feature = "solidworks")]
+    pub display_opacity: Option<f32>,
     pub warning: String,
 }
 
@@ -407,7 +412,7 @@ fn display_groups(
         face_colors = sldprt::face_colors(
             display,
             &ir.model.tessellations,
-            colors.is_empty(),
+            if colors.is_empty() { results.first_mut() } else { None },
             &mut threads,
         );
     }

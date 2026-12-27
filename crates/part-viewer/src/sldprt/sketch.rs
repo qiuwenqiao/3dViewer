@@ -42,9 +42,13 @@ fn arc(data: &[u8], chain: bool, points: &mut Vec<Vector3>) -> Option<()> {
     if (end - start).norm() < u.norm() * 1e-9 {
         sweep = std::f64::consts::TAU;
         if chain {
-            // 整圆记录的重合端点只用于确定半径。中心线从局部横轴开始顺时针排划，
-            // 否则存档接缝的任意角度会改变缺口位置。有明确端点的圆弧仍沿原方向。
-            let axis = Vector3::new(0., 1., 0.).cross(normal);
+            // 整圆接缝只确定半径。XY 平面的中心线以 X 轴与法线的叉积起划，
+            // 正视时从圆底顺时针排划。沿用侧面圆的局部横轴，不改变有端点的圆弧。
+            let axis = if normal.x.hypot(normal.y) < 1e-9 {
+                Vector3::new(1., 0., 0.).cross(normal)
+            } else {
+                Vector3::new(0., 1., 0.).cross(normal)
+            };
             let right = if axis.norm() > 1e-9 { axis.unit()? } else { Vector3::new(1., 0., 0.) };
             u = right.scale(u.norm());
             v = u.cross(normal);
@@ -185,6 +189,11 @@ fn label(record: &[u8], style: &(String, f64, bool), view: &[u8], color: u32, no
     frame.iter().all(|v| v.is_finite()).then(|| PartLabel {
         text, font: style.0.clone(), color, frame, baseline: (0.22 / scale) as f32,
         pivot: Vec::new(), table: false,
+        view_axes: if note && offset == 48 {
+            [x.x, x.y, x.z, y.x, y.y, y.z].map(|v| v as f32).to_vec()
+        } else {
+            Vec::new()
+        },
     })
 }
 
@@ -350,6 +359,7 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh) {
     let mut color = u32::MAX;
     let mut hidden_dimension = false;
     let mut note = false;
+    let mut screen_note = false;
     let mut dimension_start = None;
     let mut label_start = 0;
     let mut table_start = None;
@@ -380,7 +390,10 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh) {
             }
             10 => style = font(record),
             18 if !hidden_dimension => {
-                if let Some(text) = style.as_ref().and_then(|f| label(record, f, view, color, note)) {
+                if let Some(mut text) = style.as_ref().and_then(|f| label(record, f, view, color, note)) {
+                    if !screen_note || table_start.is_some() {
+                        text.view_axes.clear();
+                    }
                     labels.push(text);
                 }
             }
@@ -393,6 +406,8 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh) {
             // 只限制该尺寸内部的命令，不能丢弃同组的基准面和后续草图。
             29 => {
                 note = length(&record[12..]) == Some(2);
+                // 无引线注释的 40 字节记录没有几何引用，行间偏移属于保存视图。
+                screen_note = note && record.len() == 40;
                 hidden_dimension = length(&record[16..]) == Some(1)
                     && reference_state(record).and_then(|at| length(&record[at..])) == Some(2);
                 dimension_start = Some(curves.len());
@@ -431,6 +446,7 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh) {
                 }
                 hidden_dimension = false;
                 note = false;
+                screen_note = false;
             }
             19 if !hidden_dimension && length(record) == Some(370) => {
                 // 子命令与引线共用颜色和尺寸结束记录中的法向量。

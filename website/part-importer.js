@@ -82,6 +82,7 @@
                 lineNormals: data.lineNormals,
                 lineStyles: data.lineStyles,
                 labels: data.labels,
+                displayOpacity: data.displayOpacity,
                 lineEnds: data.lineEnds,
                 threadRanges: data.threadRanges,
                 threadV: data.threadV,
@@ -117,6 +118,11 @@
         //Result: 保留可见折线和三角面材质的网格
         ImportMesh (source, colorToMaterial) {
             const mesh = super.ImportMesh(source, colorToMaterial);
+            // SolidWorks 的半透明外壳只混合最近表面。标记随网格传递，避免影响其他格式的分层混合。
+            if (this.extension === 'sldprt' || this.extension === 'sldasm') {
+                mesh.singleLayerTransparency = true;
+                mesh.displayOpacity = source.displayOpacity;
+            }
             if (source.labels?.length) mesh.labels = source.labels;
             if (source.lineEnds?.length) {
                 let start = source.lineStart ?? 0;

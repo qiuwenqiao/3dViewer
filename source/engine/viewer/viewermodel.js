@@ -188,8 +188,20 @@ export class ViewerMainModel
         this.mainModel.Traverse ((object) => {
             if (object.isLineSegments) this.hasLines = true;
             if (object.userData.chainEnds) this.chainLines.push (object);
-            if (object.userData.dimension) this.dimensions.push (object);
+            if (object.userData.dimension || object.userData.noteView) this.dimensions.push (object);
         });
+
+        // 同一注释的各行共用模型中心，不能让每行绕各自的起点转动，否则俯视会出现重叠。
+        // 只取初始包围盒，转动后重新计算中心会使文字逐帧漂移。
+        if (this.dimensions.some (label => label.userData.noteView)) {
+            const center = this.GetBoundingBox (() => true)?.getCenter (new THREE.Vector3 ());
+            for (const label of this.dimensions) {
+                if (!label.userData.noteView || !center) continue;
+                const pivot = label.parent.worldToLocal (center.clone ());
+                label.position.copy (pivot);
+                label.geometry.translate (-pivot.x, -pivot.y, -pivot.z);
+            }
+        }
 
         if (this.edgeSettings.showEdges) {
             this.GenerateEdgeModel ();
@@ -198,7 +210,7 @@ export class ViewerMainModel
     }
 
     //////////////////////////////////////////////////////////////////////////
-    //Desc:  在绘制前按当前视向更新尺寸文字的朝向及中心线的长短划位置。
+    //Desc:  在绘制前按当前视向更新无引线注释、尺寸文字的朝向及中心线的长短划位置。
     //Params: [IN] camera 已设置位置和朝向的绘制相机
     //Note:  正交视图按投影后的毫米数排线，透视视图保留空间长度。
     UpdateAnnotations (camera)
@@ -209,6 +221,12 @@ export class ViewerMainModel
         const normal = new THREE.Vector3 ();
         const rotationScale = new THREE.Matrix3 ();
         for (const label of this.dimensions) {
+            if (label.userData.noteView) {
+                // 从保存视图转到当前相机，再换回父节点局部坐标，保留模型的整体变换。
+                label.parent.getWorldQuaternion (label.quaternion);
+                label.quaternion.invert ().multiply (camera.quaternion).multiply (label.userData.noteView);
+                continue;
+            }
             label.updateWorldMatrix (true, false);
             modelView.multiplyMatrices (camera.matrixWorldInverse, label.matrixWorld);
             // 只翻转局部 X，局部 Z 法线不变。重复渲染同一视角不会来回翻动。

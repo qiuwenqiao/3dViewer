@@ -157,6 +157,88 @@ async function readFaces(page, file, property = 'rgba') {
   }, {bytes: Array.from(file), property});
 }
 
+test('SLDPRT 零件显示状态的透明度作用于独立着色面和复用面', async ({page}) => {
+  const src = displayPart(Buffer.alloc(0));
+  const data = inflateRawSync(src.subarray(8 + 26 + 'Contents/DisplayLists'.length));
+  const part = Buffer.concat([
+    data, words(0, 1, 0), utf16('Fillet9'), words(0, 1, 0xffffffff),
+    Buffer.from([1, 128]), visualRecord([48, 80, 128], '', 0.6),
+  ]);
+  const file = Buffer.concat([words(1, 0x4000000), block('Contents/DisplayLists', part)]);
+  // 导出和属性查询仍需原始面色。显示状态只在绘制时作用于单独指定色相的面。
+  expect(await readFaces(page, file)).toEqual([[192, 0, 0, 255], [192, 0, 0, 255], [48, 80, 128, 102]]);
+  const colors = await page.evaluate(async bytes => {
+    const proto = window.OV.Engine.Viewer.prototype, set = proto.SetMainObject;
+    const colors = [];
+    proto.SetMainObject = function (object) {
+      object.traverse(mesh => {
+        if (!mesh.isMesh) return;
+        for (const mat of mesh.material) {
+          colors.push([mat.color.getHex('srgb-linear'), Math.round(mat.opacity * 255), mat.transparent, mat.depthWrite]);
+        }
+      });
+      return set.call(this, object);
+    };
+    try {
+      const model = new File([new Uint8Array(bytes)], 'colors.sldprt');
+      await window.modelViewer.openFile(model, model.name);
+      return colors;
+    } finally {
+      proto.SetMainObject = set;
+    }
+  }, [...file]);
+  expect(colors).toEqual(expect.arrayContaining([[0xc00000, 102, true, false], [0x305080, 102, true, false]]));
+});
+
+for (const ext of ['sldprt', 'sldasm']) {
+  test(ext + ' 半透明外壳只混合最近表面，旋转后显示另一侧颜色', async ({page}) => {
+    // 内嵌装配与独立零件使用相同的两片显示网格。两面颜色不同，正反查看时应分别只看见靠前一面。
+    const dl = Buffer.concat([
+      // 共存的草图会使实体启用深度偏移，斜看时深度预绘制与着色必须仍然重合。
+      ...(ext === 'sldprt' ? [
+        words(0xfffeff, 1, 3, 0, 1 << 16),
+        words(80, 4), Buffer.from(new Float64Array([0, 0, 0, 0, .01, 0]).buffer), Buffer.alloc(1),
+        words(1, 1), Buffer.from([4, 0, 255, 255, 1, 0, 16, 0]), Buffer.from('moAmbientLight_c'),
+      ] : []),
+      Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('moVisualProperties_c'), visualRecord([192, 192, 192]),
+      ...(ext === 'sldasm' ? [
+        Buffer.from([255, 255, 1, 0, 23, 0]), Buffer.from('uoTempAssemblySHDData_c'),
+        asmRecordHeader('cover-1@root', 'C:\\cad\\cover.SLDPRT'),
+        Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempPartTessData_c'), Buffer.from([1, 0]),
+      ] : []),
+      Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempBodyTessData_c'), Buffer.from([2, 0]),
+      Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempFaceTessData_c'),
+      triFaceTable(), Buffer.alloc(196), words(1, 0xffffffff), Buffer.from([1, 128]), visualRecord([255, 0, 0], '', 0.65),
+      Buffer.from([ext === 'sldasm' ? 9 : 5, 128]), triFaceTable([0, 0, 0.002, 0.01, 0, 0.002, 0, 0.01, 0.002]),
+      Buffer.alloc(196), words(1, 0xffffffff), Buffer.from([1, 128]), visualRecord([0, 0, 255], '', 0.65),
+      Buffer.from([255, 255, 1, 0, 16, 0]), Buffer.from('uoBodyPropInfo_c'), Buffer.from([0, 0]), words(1, 6),
+    ]);
+    const file = Buffer.concat([words(1, 0x4000000), block('Contents/DisplayLists', dl)]);
+    await page.goto('/3d/website/index.html');
+    await page.waitForFunction(() => Boolean(window.modelViewerTest));
+    const pixels = await page.evaluate(async ({ext, bytes}) => {
+      const input = new File([new Uint8Array(bytes)], 'cover.' + ext);
+      await window.modelViewer.openFile(input, input.name);
+      const gl = document.getElementById('viewer').getContext('webgl2');
+      if (ext === 'sldprt' && window.modelViewerTest.getModelSummary().lineCount !== 1) throw new Error('缺少草图');
+      return [1, -1, 1].map(sign => {
+        window.modelViewerTest.setOrthographicView({
+          center: [2, 2, 1], up: [0, 1, 0], right: [0.8 * sign, 0, -0.6 * sign], size: [128, 128],
+          unit: 0.1, background: [0, 0, 0, 0], unlit: ext === 'sldasm',
+        });
+        // 当帧读取三角形内部一个像素，避免边界抗锯齿影响不透明度。
+        const rgba = new Uint8Array(4);
+        gl.readPixels(64, 64, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+        return [...rgba];
+      });
+    }, {ext, bytes: [...file]});
+    expect(pixels.map(p => p[3])).toEqual([89, 89, 89]);
+    expect(pixels[0][2]).toBeGreaterThan(pixels[0][0]);
+    expect(pixels[1][0]).toBeGreaterThan(pixels[1][2]);
+    expect(pixels[2]).toEqual(pixels[0]);
+  });
+}
+
 test('SLDPRT 不透明面保留原始 sRGB，复用外观与带纹理名称的透明材质分开绑定', async ({page}) => {
   const faces = await readFaces(page, displayPart(Buffer.alloc(0)));
   expect.soft(faces?.[0]).toEqual([192, 0, 0, 255]);
@@ -542,6 +624,60 @@ for (const storage of ['inline', 'separate', 'external']) {
     ]);
   });
 }
+
+test('SLDASM 无引线多行注释在正视右视及俯视时均保持朝向和行距', async ({page}) => {
+  const file = assemblyFile('inline');
+  const start = 8 + 26 + 'Contents/DisplayLists'.length;
+  const end = start + file.readUInt32LE(8 + 14);
+  // 保存视图的横轴为 Z，纵轴为 Y。两行的文档原点相差 5 毫米。
+  const lines = [0.01, 0.005].map(y => Buffer.concat([
+    words(140, 18), Buffer.from(new Float64Array([0, y, .05]).buffer), Buffer.alloc(16),
+    utf16('X'), Buffer.from([1, 0]), words(1), Buffer.from(new Float32Array([.002, -1]).buffer),
+  ]));
+  const data = Buffer.concat([
+    Buffer.from(new Float64Array([0, 0, -1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1]).buffer),
+    Buffer.alloc(26), Buffer.from(new Float64Array([.5]).buffer), Buffer.alloc(1),
+    words(0xfffeff, 1, 3, 1, 6 << 16),
+    words(40, 29, 200, 2, 1, 0, 1, 0xfffffdd5, 0, 0),
+    words(126, 10), Buffer.from(new Float64Array([.003]).buffer), Buffer.alloc(24),
+    utf16('Century Gothic'), Buffer.from(new Float64Array([1, 0]).buffer),
+    ...lines, words(56, 30), Buffer.alloc(28),
+    words(80, 4), Buffer.from(new Float64Array([0, 0, 0, 0, .01, 0]).buffer), Buffer.alloc(1),
+    words(1, 1), Buffer.from([4, 0, 255, 255, 1, 0, 16, 0]), Buffer.from('moAmbientLight_c'),
+    inflateRawSync(file.subarray(start, end)),
+  ]);
+  const raw = Buffer.concat([file.subarray(0, 8), block('Contents/DisplayLists', data), file.subarray(end)]);
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => Boolean(window.modelViewerTest));
+  const views = await page.evaluate(async bytes => {
+    const input = new File([new Uint8Array(bytes)], 'notes.sldasm');
+    await window.modelViewer.openFile(input, input.name);
+    const proto = window.OV.Engine.Viewer.prototype, render = proto.Render;
+    let viewer;
+    proto.Render = function () { viewer = this; render.call(this); };
+    try {
+      return [[[1,0,0],[0,1,0]], [[0,0,-1],[0,1,0]], [[1,0,0],[0,0,-1]]].map(([right, up]) => {
+        window.modelViewerTest.setOrthographicView({center: [0, 0, 0], up, right, unit: 10, size: [256, 256]});
+        const rows = [];
+        viewer.scene.traverseVisible(mesh => {
+          if (!mesh.userData.annotation || !mesh.material[0].alphaMap) return;
+          const pos = mesh.geometry.attributes.position;
+          const local = viewer.camera.matrixWorldInverse.clone().multiply(mesh.matrixWorld);
+          const points = [0, 1].map(i => mesh.position.clone().fromBufferAttribute(pos, i).applyMatrix4(local));
+          rows.push({y: points[0].y, width: points[1].x - points[0].x});
+        });
+        return rows;
+      });
+    } finally {
+      proto.Render = render;
+    }
+  }, [...raw]);
+  for (const lines of views) {
+    expect(lines).toHaveLength(2);
+    expect(lines[0].width).toBeGreaterThan(1.9);
+    expect(lines[0].y - lines[1].y).toBeCloseTo(5);
+  }
+});
 
 test('SLDASM 另存的展开视图保留活动实体并排除隐藏实例', async ({page}) => {
   await page.goto('/3d/website/index.html');
