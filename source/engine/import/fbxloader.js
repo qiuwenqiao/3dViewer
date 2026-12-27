@@ -72,6 +72,7 @@ import {
 
 import * as fflate from 'three/examples/jsm/libs/fflate.module.js';
 import { NURBSCurve } from 'three/examples/jsm/curves/NURBSCurve.js';
+import * as NURBSUtils from 'three/examples/jsm/curves/NURBSUtils.js';
 import { ParseFbx6Ascii, ParseFbx6Binary } from './fbx6upgrade.js';
 
 let fbxTree;
@@ -244,7 +245,7 @@ class FBXTreeParser {
 
 		const connectionMap = new Map();
 
-		if ( 'Connections' in fbxTree ) {
+		if ( 'Connections' in fbxTree && Array.isArray( fbxTree.Connections.connections ) ) {
 
 			const rawConnections = fbxTree.Connections.connections;
 
@@ -939,20 +940,28 @@ class FBXTreeParser {
 			const channel = deformerNodes[ child.ID ];
 			if ( channel?.attrType !== 'BlendShapeChannel' ) continue;
 			const shapes = connections.get( child.ID ).children.filter( item => fbxTree.Objects.Geometry[ item.ID ]?.attrType === 'Shape' );
-			const percent = Number( channel.DeformPercent?.value ?? channel.DeformPercent ?? 0 );
-			const levels = channel.FullWeights.a;
+			const rawPercent = channel.DeformPercent?.value ?? channel.DeformPercent;
+			const percent = Number.isFinite( Number( rawPercent ) ) ? Number( rawPercent ) : 0;
+			const levels = channel.FullWeights?.a ?? [];
 			for ( let i = 0; i < shapes.length; i ++ ) {
 
 				// 多级目标均相对于基础网格，超过当前级别后其贡献随下一级权重增加而递减。
-				const lower = i === 0 ? 0 : levels[ i - 1 ];
-				const upper = levels[ i ];
-				let weight = ( percent - lower ) / ( upper - lower );
+				const lower = i === 0 ? 0 : Number( levels[ i - 1 ] ?? 0 );
+				const upper = Number( levels[ i ] ?? 100 );
+				const denom = upper - lower;
+				let weight = denom > 0 ? ( percent - lower ) / denom : 0;
 				if ( shapes.length > 1 ) {
 
-					if ( percent > upper && i + 1 < shapes.length ) weight = ( levels[ i + 1 ] - percent ) / ( levels[ i + 1 ] - upper );
+					if ( percent > upper && i + 1 < shapes.length ) {
+
+						const nextDenom = Number( levels[ i + 1 ] ?? upper ) - upper;
+						weight = nextDenom > 0 ? ( Number( levels[ i + 1 ] ) - percent ) / nextDenom : 0;
+
+					}
 					weight = MathUtils.clamp( weight, 0, 1 );
 
 				}
+				if ( ! Number.isFinite( weight ) ) weight = 0;
 				targets.push( { name: channel.attrName, geoID: shapes[ i ].ID, weight } );
 
 			}
@@ -1027,7 +1036,7 @@ class FBXTreeParser {
 		// 网格的几何变换只作用于自身顶点，层级只继承局部变换。保留无网格组的原有定位。
 		sceneGraph.traverse( function ( node ) {
 
-			const offset = modelNodes[ node.ID ]?.GeometricTranslation?.value;
+			const offset = modelNodes?.[ node.ID ]?.GeometricTranslation?.value;
 			if ( node.isMesh || ! offset || ! node.children.length ) return;
 			const translation = new Matrix4().makeTranslation( ...offset );
 			for ( const child of node.children ) child.applyMatrix4( translation );
@@ -1071,6 +1080,7 @@ class FBXTreeParser {
 					model = this.createLight( relationships );
 					break;
 				case 'Mesh':
+				case 'NurbsSurface':
 					model = this.createMesh( id, relationships, geometryMap, materialMap );
 					break;
 				case 'Line':
@@ -1349,6 +1359,8 @@ class FBXTreeParser {
 
 		} );
 
+		if ( ! geometry ) return new Group();
+
 		if ( materials.length > 1 ) {
 
 			material = materials;
@@ -1431,6 +1443,8 @@ class FBXTreeParser {
 			return geo;
 
 		}, null );
+
+		if ( ! geometry ) return new Group();
 
 		// FBX does not list materials for Nurbs lines, so we'll just put our own in here.
 		const material = new LineBasicMaterial( {
@@ -1679,6 +1693,9 @@ class GeometryParser {
 				return this.parseNurbsGeometry( geoNode );
 				break;
 
+			case 'NurbsSurface':
+				return this.parseNurbsSurfaceGeometry( relationships, geoNode );
+
 		}
 
 	}
@@ -1694,11 +1711,13 @@ class GeometryParser {
 		const skeletons = deformers.skeletons;
 		const morphTargets = [];
 
+		if ( ! relationships || ! fbxTree.Objects.Model ) return;
+
 		const modelNodes = relationships.parents.map( function ( parent ) {
 
 			return fbxTree.Objects.Model[ parent.ID ];
 
-		} );
+		} ).filter( Boolean );
 
 		// don't create geometry if it is not associated with any models
 		if ( modelNodes.length === 0 ) return;
@@ -2179,6 +2198,9 @@ class GeometryParser {
 	// Generate data for a single face in a geometry. If the face is a quad then split it into 2 tris
 	genFace( buffers, geoInfo, facePositionIndexes, materialIndex, faceNormals, faceColors, faceUVs, faceWeights, faceWeightIndices, faceLength ) {
 
+		// 少于 3 个顶点的纯边/单点多边形无法构成三角形，跳过以免向顶点缓冲区写入 NaN。
+		if ( faceLength < 3 ) return;
+
 		let triangles;
 
 		if ( faceLength > 3 ) {
@@ -2468,6 +2490,8 @@ class GeometryParser {
 	//Result: 按图层映射方式取值的属性描述，缺少必要索引时报告错误
 	parseAttribute( layer, field, indexField, dataSize, pointCount ) {
 
+		if ( ! layer?.[ field ]?.a?.length ) return undefined;
+
 		const mappingType = layer.MappingInformationType;
 		let referenceType = layer.ReferenceInformationType;
 		const buffer = layer[ field ].a;
@@ -2616,6 +2640,175 @@ class GeometryParser {
 		const points = curve.getPoints( controlPoints.length * 12 );
 
 		return new BufferGeometry().setFromPoints( points );
+
+	}
+
+	//////////////////////////////////////////////////////////////////////////
+	//Desc:  按 FBX NurbsSurface 控制网、阶数、周期性与节点向量求值并三角化曲面。
+	//Params: [IN] relationships 几何连接
+	//        [IN] geoNode NURBS 曲面几何定义
+	//Result: 按模型节点编号索引的三角网格映射，缺少有效参数时返回 undefined
+	parseNurbsSurfaceGeometry( relationships, geoNode ) {
+
+		const toPair = raw => {
+
+			if ( Array.isArray( raw ) ) return raw;
+			if ( raw?.propertyList && Array.isArray( raw.propertyList ) ) return raw.propertyList;
+			if ( raw?.a && Array.isArray( raw.a ) ) return raw.a;
+			if ( typeof raw === 'string' ) return raw.split( ',' ).map( s => s.trim().replace( /^"|"$/g, '' ) );
+			if ( raw && typeof raw === 'object' ) {
+
+				const first = Object.values( raw )[ 0 ];
+				if ( first?.propertyList && Array.isArray( first.propertyList ) ) return first.propertyList;
+
+			}
+			return [];
+
+		};
+
+		const orders = toPair( geoNode.NurbsSurfaceOrder ).map( Number );
+		const dims = toPair( geoNode.Dimensions ).map( Number );
+		const forms = toPair( geoNode.Form ).map( s => String( s ?? 'Open' ) );
+		const knotsU = geoNode.KnotVectorU?.a;
+		const knotsV = geoNode.KnotVectorV?.a;
+		const pointsValues = geoNode.Points?.a;
+
+		if ( orders.length < 2 || dims.length < 2 || ! knotsU?.length || ! knotsV?.length || ! pointsValues?.length ) {
+
+			return;
+
+		}
+
+		const orderU = orders[ 0 ], orderV = orders[ 1 ];
+		const degreeU = orderU - 1, degreeV = orderV - 1;
+		const dimU = dims[ 0 ], dimV = dims[ 1 ];
+		if ( degreeU < 1 || degreeV < 1 || dimU < 2 || dimV < 2 || pointsValues.length < dimU * dimV * 4 ) {
+
+			return;
+
+		}
+
+		// FBX NurbsSurface 控制点按 U 变化最快排列：index = (v * dimU + u) * 4，四元齐次坐标 (x, y, z, w)。
+		const grid = [];
+		for ( let u = 0; u < dimU; u ++ ) {
+
+			const row = [];
+			for ( let v = 0; v < dimV; v ++ ) {
+
+				const off = ( v * dimU + u ) * 4;
+				const w = pointsValues[ off + 3 ] || 1;
+				row.push( new Vector4( pointsValues[ off ], pointsValues[ off + 1 ], pointsValues[ off + 2 ], w ) );
+
+			}
+			grid.push( row );
+
+		}
+
+		const wrapCount = ( form, degree, dim, knotsLen ) => {
+
+			const need = knotsLen - degree - 1 - dim;
+			if ( need <= 0 ) return 0;
+			if ( form === 'Periodic' ) return Math.min( degree, need );
+			if ( form === 'Closed' ) return Math.min( 1, need );
+			return 0;
+
+		};
+
+		const extraU = wrapCount( forms[ 0 ], degreeU, dimU, knotsU.length );
+		for ( let i = 0; i < extraU; i ++ ) grid.push( grid[ i % dimU ].map( p => p.clone() ) );
+
+		const extraV = wrapCount( forms[ 1 ], degreeV, dimV, knotsV.length );
+		if ( extraV > 0 ) {
+
+			for ( const row of grid ) {
+
+				for ( let i = 0; i < extraV; i ++ ) row.push( row[ i % dimV ].clone() );
+
+			}
+
+		}
+
+		if ( grid.length < knotsU.length - degreeU - 1 || grid[ 0 ].length < knotsV.length - degreeV - 1 ) {
+
+			return;
+
+		}
+
+		const uMin = knotsU[ degreeU ], uMax = knotsU[ knotsU.length - 1 - degreeU ];
+		const vMin = knotsV[ degreeV ], vMax = knotsV[ knotsV.length - 1 - degreeV ];
+		if ( ! ( uMax > uMin ) || ! ( vMax > vMin ) ) return;
+
+		const segU = Math.min( 96, Math.max( 16, ( grid.length - degreeU ) * 6 ) );
+		const segV = Math.min( 96, Math.max( 16, ( grid[ 0 ].length - degreeV ) * 6 ) );
+		const sampled = [];
+		const target = new Vector3();
+
+		for ( let iu = 0; iu <= segU; iu ++ ) {
+
+			const tu = iu / segU;
+			const u = iu === segU ? uMax : uMin + ( uMax - uMin ) * tu;
+			for ( let iv = 0; iv <= segV; iv ++ ) {
+
+				const tv = iv / segV;
+				const v = iv === segV ? vMax : vMin + ( vMax - vMin ) * tv;
+				NURBSUtils.calcSurfacePoint( degreeU, degreeV, knotsU, knotsV, grid, u, v, target );
+				sampled.push( target.x, target.y, target.z );
+
+			}
+
+		}
+
+		const positions = [];
+		const uvs = [];
+		const stride = segV + 1;
+		const pushVert = ( iu, iv ) => {
+
+			const off = ( iu * stride + iv ) * 3;
+			positions.push( sampled[ off ], sampled[ off + 1 ], sampled[ off + 2 ] );
+			uvs.push( iu / segU, iv / segV );
+
+		};
+
+		for ( let iu = 0; iu < segU; iu ++ ) {
+
+			for ( let iv = 0; iv < segV; iv ++ ) {
+
+				pushVert( iu, iv );
+				pushVert( iu + 1, iv );
+				pushVert( iu + 1, iv + 1 );
+
+				pushVert( iu, iv );
+				pushVert( iu + 1, iv + 1 );
+				pushVert( iu, iv + 1 );
+
+			}
+
+		}
+
+		const modelNodes = relationships.parents.map( parent => fbxTree.Objects.Model[ parent.ID ] ).filter( Boolean );
+		if ( ! modelNodes.length ) return;
+
+		const instances = new Map();
+		for ( const modelNode of modelNodes ) {
+
+			const transform = generateTransform( {
+				eulerOrder: getEulerOrder( modelNode.RotationOrder?.value ),
+				translation: modelNode.GeometricTranslation?.value,
+				rotation: modelNode.GeometricRotation?.value,
+				scale: modelNode.GeometricScaling?.value
+			} );
+			const geo = new BufferGeometry();
+			if ( geoNode.attrName ) geo.name = geoNode.attrName;
+			const posAttr = new Float32BufferAttribute( positions, 3 );
+			posAttr.applyMatrix4( transform );
+			geo.setAttribute( 'position', posAttr );
+			geo.setAttribute( 'uv', new Float32BufferAttribute( uvs, 2 ) );
+			geo.computeVertexNormals();
+			instances.set( modelNode.id, geo );
+
+		}
+
+		return instances;
 
 	}
 

@@ -710,3 +710,151 @@ test('半空间裁剪平面原点沿斜平面偏移数亿单位时仍准确裁�
   expect(part.size[1]).toBeCloseTo(0.343, 3);
   expect(part.size[2]).toBeCloseTo(0.1414, 3);
 });
+
+test('IfcCShapeProfileDef、IfcZShapeProfileDef 与 IfcTrapeziumProfileDef 按 ISO 16739 尺寸和中心定位生成实体', async ({page}) => {
+  const cPart = await inspect(page, modelText(`#10=IFCCARTESIANPOINT((0.,0.));
+#11=IFCAXIS2PLACEMENT2D(#10,$);
+#19=IFCCSHAPEPROFILEDEF(.AREA.,$,#11,5.,2.5,0.5,1.,0.2,$);
+#20=IFCEXTRUDEDAREASOLID(#19,#2,#9,2.);`, 'IFC2X3'));
+  expect(cPart.size[0]).toBeCloseTo(2.5, 2);
+  expect(cPart.size[1]).toBeCloseTo(2.0, 2);
+  expect(cPart.size[2]).toBeCloseTo(5.0, 2);
+  expect(cPart.volume).toBeGreaterThan(8);
+
+  const zPart = await inspect(page, modelText(`#10=IFCCARTESIANPOINT((0.,0.));
+#11=IFCAXIS2PLACEMENT2D(#10,$);
+#19=IFCZSHAPEPROFILEDEF(.AREA.,$,#11,5.,2.5,0.5,0.5,0.2,0.2);
+#20=IFCEXTRUDEDAREASOLID(#19,#2,#9,2.);`, 'IFC2X3'));
+  // ISO 16739：Z 型钢总宽为 2 * FlangeWidth = 5.0。
+  expect(zPart.size[0]).toBeCloseTo(5.0, 2);
+  expect(zPart.size[1]).toBeCloseTo(2.0, 2);
+  expect(zPart.size[2]).toBeCloseTo(5.0, 2);
+
+  // 两个梯形共用 Y 方向间距，检查 TopXOffset=3 时包围盒居中使得整体 X 跨度为 13 而非 15。
+  const trapPart = await inspect(page, modelText(`#10=IFCCARTESIANPOINT((0.,0.));
+#11=IFCAXIS2PLACEMENT2D(#10,$);
+#18=IFCTRAPEZIUMPROFILEDEF(.AREA.,$,#11,5.,3.,2.5,0.);
+#19=IFCTRAPEZIUMPROFILEDEF(.AREA.,$,#11,5.,10.,2.5,3.);
+#20=IFCEXTRUDEDAREASOLID(#18,#2,#9,2.);`, 'IFC2X3', `#30=IFCCARTESIANPOINT((0.,10.,0.));
+#31=IFCAXIS2PLACEMENT3D(#30,$,$);
+#32=IFCEXTRUDEDAREASOLID(#19,#31,#9,2.);
+#33=IFCSHAPEREPRESENTATION(#3,'Body','SweptSolid',(#32));
+#34=IFCPRODUCTDEFINITIONSHAPE($,$,(#33));
+#35=IFCBUILDINGELEMENTPROXY('0000000000000000000009',$,'T2',$,$,#8,#34,$,$);`));
+  expect(trapPart.size[0]).toBeCloseTo(13.0, 2);
+  expect(trapPart.size[1]).toBeCloseTo(2.0, 2);
+  expect(trapPart.size[2]).toBeCloseTo(12.5, 2);
+});
+
+test('IfcExtrudedAreaSolidTapered（含空心截面）与 IfcRevolvedAreaSolidTapered 正确放样变截面实体', async ({page}) => {
+  const extTapered = await inspect(page, modelText(`#10=IFCCARTESIANPOINT((0.,0.));
+#11=IFCRECTANGLEHOLLOWPROFILEDEF(.AREA.,$,$,4.,4.,0.5,0.2,0.);
+#12=IFCCARTESIANTRANSFORMATIONOPERATOR2D($,$,#10,0.5);
+#13=IFCDERIVEDPROFILEDEF(.AREA.,$,#11,#12,$);
+#20=IFCEXTRUDEDAREASOLIDTAPERED(#11,#2,#9,3.,#13);`));
+  expect(extTapered.size[0]).toBeCloseTo(4, 2);
+  expect(extTapered.size[1]).toBeCloseTo(3, 2);
+  expect(extTapered.size[2]).toBeCloseTo(4, 2);
+  expect(extTapered.volume).toBeGreaterThan(10);
+
+  const revTapered = await inspect(page, modelText(`#10=IFCCARTESIANPOINT((0.,0.));
+#11=IFCAXIS2PLACEMENT2D(#10,$);
+#12=IFCISHAPEPROFILEDEF(.AREA.,'I',#11,0.4,0.6,0.02,0.04,0.02,$,$);
+#13=IFCCARTESIANTRANSFORMATIONOPERATOR2D($,$,#10,0.5);
+#14=IFCDERIVEDPROFILEDEF(.AREA.,$,#12,#13,$);
+#15=IFCCARTESIANPOINT((5.,0.,0.));
+#16=IFCDIRECTION((0.,1.,0.));
+#17=IFCAXIS1PLACEMENT(#15,#16);
+#20=IFCREVOLVEDAREASOLIDTAPERED(#12,$,#17,1.57079632679,#14);`));
+  // 半径 5 绕 Y 轴旋转 90° 且末端缩至 0.5 倍：X 从 -0.2 到 5.0（跨度 5.2），Y 从 0 到 5.1（跨度 5.1），Z 跨度 0.6。
+  expect(revTapered.size[0]).toBeCloseTo(5.2, 1);
+  expect(revTapered.size[1]).toBeCloseTo(5.1, 1);
+  expect(revTapered.size[2]).toBeCloseTo(0.6, 2);
+  expect(revTapered.volume).toBeGreaterThan(0.15);
+});
+
+test('IfcSurfaceCurveSweptAreaSolid 沿二维圆弧导轨在拉伸参考面上生成弯管实体', async ({page}) => {
+  const elbow = await inspect(page, modelText(`#10=IFCCARTESIANPOINT((0.,0.));
+#11=IFCAXIS2PLACEMENT2D(#10,$);
+#12=IFCCIRCLEPROFILEDEF(.AREA.,$,#11,0.5);
+#13=IFCCIRCLE(#11,2.);
+#14=IFCTRIMMEDCURVE(#13,(IFCPARAMETERVALUE(0.)),(IFCPARAMETERVALUE(1.57079632679)),.T.,.PARAMETER.);
+#15=IFCARBITRARYOPENPROFILEDEF(.CURVE.,$,#14);
+#16=IFCSURFACEOFLINEAREXTRUSION(#15,#2,#9,1.);
+#20=IFCSURFACECURVESWEPTAREASOLID(#12,#2,#14,0.,1.57079632679,#16);`));
+  // 半径 2 的 90° 圆弧扫掠半径 0.5 的圆截面：X/Z 平面跨度 2.5，高度 1.0。
+  expect(elbow.size[0]).toBeCloseTo(2.5, 1);
+  expect(elbow.size[1]).toBeCloseTo(1.0, 1);
+  expect(elbow.size[2]).toBeCloseTo(2.5, 1);
+  expect(elbow.area).toBeGreaterThan(10);
+});
+
+test('含 IfcArcIndex 的三维 IfcIndexedPolyCurve 扫掠与含反向圆弧的 Ifc2DCompositeCurve 弧墙轮廓准确还原圆弧', async ({page}) => {
+  const arcSweep = await inspect(page, modelText(`#10=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.,0.),(1.2,0.2,0.),(1.,0.4,0.),(0.5,0.4,0.)),$);
+#11=IFCINDEXEDPOLYCURVE(#10,(IFCLINEINDEX((1,2)),IFCARCINDEX((2,3,4)),IFCLINEINDEX((4,5))),.F.);
+#20=IFCSWEPTDISKSOLID(#11,0.01,$,0.,0.5);`));
+  expect(arcSweep.size[0]).toBeCloseTo(1.21, 2);
+  expect(arcSweep.size[1]).toBeCloseTo(0.02, 3);
+  expect(arcSweep.size[2]).toBeCloseTo(0.42, 2);
+
+  const curvedWall = await inspect(page, modelText(`#10=IFCCARTESIANPOINT((0.,0.));
+#11=IFCAXIS2PLACEMENT2D(#10,$);
+#12=IFCCIRCLE(#11,2.9);
+#13=IFCCIRCLE(#11,3.1);
+#14=IFCCARTESIANPOINT((2.9,0.));
+#15=IFCCARTESIANPOINT((0.,2.9));
+#16=IFCCARTESIANPOINT((3.1,0.));
+#17=IFCCARTESIANPOINT((0.,3.1));
+#18=IFCTRIMMEDCURVE(#12,(#14,IFCPARAMETERVALUE(0.)),(#15,IFCPARAMETERVALUE(1.57079632679)),.T.,.CARTESIAN.);
+#19=IFCTRIMMEDCURVE(#13,(#17,IFCPARAMETERVALUE(1.57079632679)),(#16,IFCPARAMETERVALUE(0.)),.F.,.CARTESIAN.);
+#25=IFCPOLYLINE((#15,#17));
+#26=IFCPOLYLINE((#16,#14));
+#27=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#18);
+#28=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#25);
+#29=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#19);
+#30=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#26);
+#31=IFC2DCOMPOSITECURVE((#27,#28,#29,#30),.F.);
+#32=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#31);
+#20=IFCEXTRUDEDAREASOLID(#32,#2,#9,2.5);`, 'IFC2X3'));
+  expect(curvedWall.size[0]).toBeCloseTo(3.1, 1);
+  expect(curvedWall.size[1]).toBeCloseTo(2.5, 2);
+  expect(curvedWall.size[2]).toBeCloseTo(3.1, 1);
+});
+
+test('IfcSectionedSolidHorizontal 支持非负长度、圆弧参数长度与派生任意闭合截面', async ({page}) => {
+  const rail = await inspect(page, modelText(`#10=IFCCARTESIANPOINT((0.,0.));
+#11=IFCDIRECTION((1.,0.));
+#12=IFCAXIS2PLACEMENT2D(#10,#11);
+#13=IFCVECTOR(#11,1.);
+#14=IFCLINE(#10,#13);
+#15=IFCCURVESEGMENT(.CONTSAMEGRADIENTSAMECURVATURE.,#12,IFCNONNEGATIVELENGTHMEASURE(0.),IFCNONNEGATIVELENGTHMEASURE(10.),#14);
+#16=IFCCARTESIANPOINT((10.,0.));
+#17=IFCAXIS2PLACEMENT2D(#16,#11);
+#18=IFCCIRCLE(#12,20.);
+#19=IFCCURVESEGMENT(.DISCONTINUOUS.,#17,IFCNONNEGATIVELENGTHMEASURE(0.),IFCPARAMETERVALUE(0.5),#18);
+#25=IFCCOMPOSITECURVE((#15,#19),.U.);
+#26=IFCCURVESEGMENT(.DISCONTINUOUS.,#12,IFCNONNEGATIVELENGTHMEASURE(0.),IFCPARAMETERVALUE(20.),#14);
+#27=IFCGRADIENTCURVE((#26),.U.,#25,$);
+#28=IFCCARTESIANPOINTLIST2D(((-1.,0.),(-2.,-1.),(2.,-1.),(1.,0.)),$);
+#29=IFCINDEXEDPOLYCURVE(#28,(IFCLINEINDEX((1,2)),IFCLINEINDEX((2,3)),IFCLINEINDEX((3,4)),IFCLINEINDEX((4,1))),$);
+#30=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,'P1',#29);
+#31=IFCDIRECTION((0.,1.));
+#32=IFCCARTESIANTRANSFORMATIONOPERATOR2D(#11,#31,#10,$);
+#33=IFCDERIVEDPROFILEDEF(.AREA.,$,#30,#32,$);
+#34=IFCPOINTBYDISTANCEEXPRESSION(IFCNONNEGATIVELENGTHMEASURE(2.),$,$,$,#27);
+#35=IFCPOINTBYDISTANCEEXPRESSION(IFCNONNEGATIVELENGTHMEASURE(18.),$,$,$,#27);
+#36=IFCAXIS2PLACEMENTLINEAR(#34,$,$);
+#37=IFCAXIS2PLACEMENTLINEAR(#35,$,$);
+#20=IFCSECTIONEDSOLIDHORIZONTAL(#27,(#33,#33),(#36,#37),.T.);`, 'IFC4X3_ADD2'));
+  expect(rail.size[0]).toBeGreaterThan(15);
+  expect(rail.size[1]).toBeCloseTo(1.0, 2);
+  expect(rail.volume).toBeGreaterThan(40);
+});
+
+test('IFC 文件包含残缺属性关系时仍安全导入实体几何而不抛错', async ({page}) => {
+  const brokenRel = modelText(`#19=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,2.);
+#20=IFCEXTRUDEDAREASOLID(#19,#2,#9,3.);`, 'IFC4',
+    `#90=IFCRELDEFINESBYPROPERTIES('0000000000000000000099',$,'Broken',$,(#23),$);`);
+  const part = await inspect(page, brokenRel);
+  expect(part.size).toEqual([2, 3, 2]);
+});

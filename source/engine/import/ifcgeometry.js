@@ -1,8 +1,16 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  在 web-ifc 生成几何前，将内核无法直接求值的 IFC 定位和曲线转为等价表示。
 //Note:  只改本次打开的内存模型，不回写源文件。
-import { Vector3, Vector4 } from 'three';
+import { ShapeUtils, Vector2, Vector3, Vector4 } from 'three';
 import { calcBSplinePoint } from 'three/examples/jsm/curves/NURBSUtils.js';
+import {
+    ResolveDefectiveProfiles,
+    ResolveIndexedPolyCurveArcs,
+    ResolveReversedCompositeProfiles,
+    ResolveSurfaceCurveSweeps,
+    ResolveTaperedSolids,
+    SampleProfile2D
+} from './ifcextensions.js';
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  复制实体编号，避免修改记录时继续持有内核的查询向量。
@@ -205,9 +213,10 @@ function ResolvePlacements (api, model, read)
 function ProjectUnits (api, model)
 {
     const [id] = IfcIds (api, model, WebIFC.IFCPROJECT);
-    const units = id && api.GetRawLineData (model, id).arguments.at (-1);
+    const raw = id ? api.GetRawLineData (model, id) : null;
+    const units = raw?.arguments?.at (-1);
     if (!units?.value || api.GetLineType (model, units.value) !== WebIFC.IFCUNITASSIGNMENT) return [];
-    return api.GetLine (model, units.value).Units;
+    return api.GetLine (model, units.value)?.Units ?? [];
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -334,20 +343,35 @@ function Polyline (api, model, points)
 //Params: [IN] curve 水平组合曲线或纵坡曲线
 //        [IN] read 按引用读取实体
 //Result: 按里程排列的有效线段，非长度参数或非平面定位返回 null
-function RouteSegments (curve, read)
+function RouteSegments (curve, read, radiansPerUnit = 1)
 {
+    const isLength = v => v?.name === 'IFCLENGTHMEASURE' || v?.name === 'IFCNONNEGATIVELENGTHMEASURE';
     const segments = [];
-    for (const ref of curve.Segments) {
+    for (const ref of curve.Segments ?? []) {
         const segment = read (ref);
-        if (segment.SegmentLength?.name !== 'IFCLENGTHMEASURE' || segment.SegmentStart.name !== 'IFCLENGTHMEASURE') return null;
-        const length = segment.SegmentLength.value;
+        if (!segment?.SegmentLength || !segment.SegmentStart) return null;
+        const startOk = isLength (segment.SegmentStart) || segment.SegmentStart.name === 'IFCPARAMETERVALUE';
+        const lenOk = isLength (segment.SegmentLength) || segment.SegmentLength.name === 'IFCPARAMETERVALUE';
+        if (!startOk || !lenOk) return null;
+        const parent = read (segment.ParentCurve);
+        if (!parent) return null;
+        let length = segment.SegmentLength.value;
+        if (segment.SegmentLength.name === 'IFCPARAMETERVALUE') {
+            if (parent.type === WebIFC.IFCCIRCLE) {
+                length *= radiansPerUnit * parent.Radius.value;
+            } else if (parent.type === WebIFC.IFCLINE) {
+                const mag = parent.Dir ? read (parent.Dir)?.Magnitude?.value ?? 1 : 1;
+                length *= mag;
+            } else if (parent.type !== WebIFC.IFCCLOTHOID) {
+                return null;
+            }
+        }
         if (!length) continue;
         const frame = read (segment.Placement);
-        if (frame.type !== WebIFC.IFCAXIS2PLACEMENT2D) return null;
+        if (frame?.type !== WebIFC.IFCAXIS2PLACEMENT2D) return null;
         const [x, y] = read (frame.Location).Coordinates.map (v => v.value);
         const [dx, dy] = frame.RefDirection ? read (frame.RefDirection).DirectionRatios.map (v => v.value) : [1, 0];
-        segments.push ({x, y, angle : Math.atan2 (dy, dx), length, start : segment.SegmentStart.value,
-            parent : read (segment.ParentCurve)});
+        segments.push ({x, y, angle : Math.atan2 (dy, dx), length, start : segment.SegmentStart.value, parent});
     }
     return segments.length ? segments : null;
 }
@@ -389,12 +413,12 @@ function RouteElevation (profile, station)
 //        [IN] read 按引用读取实体
 //        [IN] stations 分段截面里程，省略时仅生成路径折线
 //Result: 三维折线点，指定截面时同时返回里程、平面切向角和纵坡角，不支持的曲线返回 null
-function RoutePoints (path, from, to, read, stations = null)
+function RoutePoints (path, from, to, read, stations = null, radiansPerUnit = 1)
 {
     const base = read (path.BaseCurve);
-    if (base.type !== WebIFC.IFCCOMPOSITECURVE) return null;
-    const plan = RouteSegments (base, read);
-    const profile = RouteSegments (path, read);
+    if (base?.type !== WebIFC.IFCCOMPOSITECURVE) return null;
+    const plan = RouteSegments (base, read, radiansPerUnit);
+    const profile = RouteSegments (path, read, radiansPerUnit);
     if (!plan || !profile) return null;
     const points = [];
     let station = 0;
@@ -512,26 +536,27 @@ function RollingRectangle (api, model, solid, read)
 //        [IN] item 水平分段实体或分段曲面
 //        [IN] read 按引用读取实体
 //Result: 由对应断点连接的三角网格，其他截面或带独立旋转的定位交给内核处理
-function RouteSections (api, model, item, read)
+function RouteSections (api, model, item, read, radiansPerUnit = 1)
 {
     const closed = item.type === WebIFC.IFCSECTIONEDSOLIDHORIZONTAL;
     const sections = [];
     let tags = null;
     for (const [i, ref] of item.CrossSectionPositions.entries ()) {
         const frame = read (ref);
-        if (frame.type !== WebIFC.IFCAXIS2PLACEMENTLINEAR || frame.Axis || frame.RefDirection) return null;
+        if (frame?.type !== WebIFC.IFCAXIS2PLACEMENTLINEAR || frame.Axis || frame.RefDirection) return null;
         const position = read (frame.Location);
-        if (position.BasisCurve?.value !== item.Directrix.value || position.OffsetLongitudinal?.value ||
-            position.DistanceAlong?.name !== 'IFCLENGTHMEASURE') return null;
+        const distName = position?.DistanceAlong?.name;
+        if (position?.BasisCurve?.value !== item.Directrix.value || position.OffsetLongitudinal?.value ||
+            (distName !== 'IFCLENGTHMEASURE' && distName !== 'IFCNONNEGATIVELENGTHMEASURE')) return null;
         const station = position.DistanceAlong.value;
         if (i && station <= sections[i - 1].station) return null;
         const x = position.OffsetLateral?.value ?? 0, y = position.OffsetVertical?.value ?? 0;
         const profile = read (item.CrossSections[i]);
         let points;
         if (closed) {
-            if (profile.type !== WebIFC.IFCRECTANGLEPROFILEDEF || profile.Position) return null;
-            const w = profile.XDim.value / 2, h = profile.YDim.value / 2;
-            points = [[x - w, y - h], [x + w, y - h], [x + w, y + h], [x - w, y + h]];
+            const sampled = SampleProfile2D (profile, read, radiansPerUnit);
+            if (!sampled || sampled.holes.length) return null;
+            points = sampled.outer.map (p => [x + p.x, y + p.y]);
         } else {
             if (profile.type !== WebIFC.IFCOPENCROSSPROFILEDEF || profile.Slopes.some (s => s.value !== 0)) return null;
             const labels = profile.Tags?.map (t => t.value) ?? [];
@@ -547,15 +572,17 @@ function RouteSections (api, model, item, read)
     }
     if (sections.length < 2) return null;
     const stations = sections.map (s => s.station);
-    const path = RoutePoints (read (item.Directrix), stations[0], stations.at (-1), read, stations);
+    const path = RoutePoints (read (item.Directrix), stations[0], stations.at (-1), read, stations, radiansPerUnit);
     if (!path) return null;
     const coords = [];
     const width = sections[0].points.length;
+    const fixedVertical = item.FixedAxisVertical?.value === true || item.FixedAxisVertical === true;
     let index = 1;
     for (const {point, station, angle, pitch} of path) {
-        // 省略 Axis 时截面向上方向取纵断面内的路线法向，纵坡上不能直接沿世界 Z 轴拉伸。
+        // 省略 Axis 时截面向上方向默认取纵断面路线法向，声明 FixedAxisVertical 时保持竖直向上。
         const left = new Vector3 (-Math.sin (angle), Math.cos (angle), 0);
-        const up = new Vector3 (-Math.cos (angle) * Math.sin (pitch), -Math.sin (angle) * Math.sin (pitch), Math.cos (pitch));
+        const up = fixedVertical ? new Vector3 (0, 0, 1) :
+            new Vector3 (-Math.cos (angle) * Math.sin (pitch), -Math.sin (angle) * Math.sin (pitch), Math.cos (pitch));
         while (index < sections.length - 1 && station > stations[index]) ++index;
         const a = sections[index - 1], b = sections[index];
         const t = (station - a.station) / (b.station - a.station);
@@ -566,19 +593,23 @@ function RouteSections (api, model, item, read)
             coords.push (point.clone ().addScaledVector (left, lateral).addScaledVector (up, height).toArray ());
         }
     }
-    return SectionMesh (api, model, coords, width, closed);
+    const capStart = closed ? sections[0].points.map (([u, v]) => new Vector2 (u, v)) : null;
+    const capEnd = closed ? sections.at (-1).points.map (([u, v]) => new Vector2 (u, v)) : null;
+    return SectionMesh (api, model, coords, width, closed, false, capStart, capEnd);
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  将沿线截面组成的网格写为 IFC 三角面集，仅为矩形实体补齐两端封口。
+//Desc:  将沿线截面组成的网格写为 IFC 三角面集，并为封闭截面实体补齐两端耳切封口。
 //Params: [IN] api web-ifc 接口
 //        [IN] model 当前模型编号
 //        [IN/OUT] coords 按里程排列的横断点坐标，扭转时追加侧面中心点
 //        [IN] width 每个截面的点数
-//        [IN] closed 是否为封闭矩形实体
+//        [IN] closed 是否为封闭截面实体
 //        [IN] twisted 是否存在绕轴线变化的横坡
+//        [IN] capStart2D 首端封闭截面的二维顶点（可选，缺省按矩形处理）
+//        [IN] capEnd2D 末端封闭截面的二维顶点（可选，缺省按矩形处理）
 //Result: 供形状表示引用的三角面集
-function SectionMesh (api, model, coords, width, closed, twisted = false)
+function SectionMesh (api, model, coords, width, closed, twisted = false, capStart2D = null, capEnd2D = null)
 {
     const n = coords.length, faces = [];
     for (let first = width + 1; first <= n; first += width) {
@@ -596,7 +627,17 @@ function SectionMesh (api, model, coords, width, closed, twisted = false)
         }
     }
     if (closed) {
-        faces.push ([1, 3, 2], [1, 4, 3], [n - 3, n - 2, n - 1], [n - 3, n - 1, n]);
+        if (capStart2D && capEnd2D) {
+            for (const [a, b, c] of ShapeUtils.triangulateShape (capStart2D, [])) {
+                faces.push ([1 + a, 1 + c, 1 + b]);
+            }
+            const endBase = n - width + 1;
+            for (const [a, b, c] of ShapeUtils.triangulateShape (capEnd2D, [])) {
+                faces.push ([endBase + a, endBase + b, endBase + c]);
+            }
+        } else {
+            faces.push ([1, 3, 2], [1, 4, 3], [n - 3, n - 2, n - 1], [n - 3, n - 1, n]);
+        }
     }
     const rows = coords.map (row => row.map (v => new WebIFC.IFC4X3.IfcLengthMeasure (v)));
     const vertices = api.CreateIfcEntity (model, WebIFC.IFCCARTESIANPOINTLIST3D, rows, null);
@@ -609,7 +650,8 @@ function SectionMesh (api, model, coords, width, closed, twisted = false)
 //Params: [IN] api web-ifc 接口
 //        [IN/OUT] model 当前模型编号
 //        [IN] read 按引用读取实体
-function ResolveGradientSweeps (api, model, read)
+//        [IN] radiansPerUnit 平面角单位到弧度换算系数
+function ResolveGradientSweeps (api, model, read, radiansPerUnit = 1)
 {
     const paths = new Set (IfcIds (api, model, WebIFC.IFCGRADIENTCURVE));
     if (!paths.size) return;
@@ -626,7 +668,7 @@ function ResolveGradientSweeps (api, model, read)
                 if (!converted.has (item.value)) {
                     const solid = read (item);
                     const mesh = rolling.has (item.value) ? RollingRectangle (api, model, solid, read) :
-                        (paths.has (solid.Directrix.value) && RouteSections (api, model, solid, read));
+                        (paths.has (solid.Directrix.value) && RouteSections (api, model, solid, read, radiansPerUnit));
                     if (!mesh) continue;
                     api.WriteLine (model, mesh);
                     converted.set (item.value, mesh.expressID);
@@ -642,8 +684,8 @@ function ResolveGradientSweeps (api, model, read)
             if (converted.has (id)) continue;
             const solid = api.GetLine (model, id);
             if (!paths.has (solid.Directrix.value)) continue;
-            if ([solid.StartParam, solid.EndParam].some (v => v && v.name !== 'IFCLENGTHMEASURE')) continue;
-            const points = RoutePoints (read (solid.Directrix), solid.StartParam?.value ?? 0, solid.EndParam?.value ?? Infinity, read);
+            if ([solid.StartParam, solid.EndParam].some (v => v && v.name !== 'IFCLENGTHMEASURE' && v.name !== 'IFCNONNEGATIVELENGTHMEASURE')) continue;
+            const points = RoutePoints (read (solid.Directrix), solid.StartParam?.value ?? 0, solid.EndParam?.value ?? Infinity, read, null, radiansPerUnit);
             if (!points) continue;
             solid.Directrix = Polyline (api, model, points);
             if (type === WebIFC.IFCFIXEDREFERENCESWEPTAREASOLID) {
@@ -689,16 +731,17 @@ function ResolveEllipseEdges (api, model, read)
 //Result: 源文件单位下的平面偏差，缺少更精确的上下文时保持内核默认值
 export function OpeningPlaneTolerance (api, model)
 {
-    const read = ref => api.GetLine (model, ref.value);
+    const read = ref => ref?.value != null ? api.GetLine (model, ref.value) : null;
     let tolerance = 0.0001;
     for (const id of IfcIds (api, model, WebIFC.IFCOPENINGELEMENT)) {
         const opening = api.GetLine (model, id);
-        if (!opening.Representation) continue;
-        for (const ref of read (opening.Representation).Representations) {
+        if (!opening?.Representation) continue;
+        for (const ref of read (opening.Representation)?.Representations ?? []) {
             const shape = read (ref);
-            if (!shape.Items.some (item => api.GetLineType (model, item.value) === WebIFC.IFCFACETEDBREP)) continue;
+            if (!shape?.Items?.some (item => api.GetLineType (model, item.value) === WebIFC.IFCFACETEDBREP)) continue;
             const context = read (shape.ContextOfItems);
-            const precision = (context.ParentContext ? read (context.ParentContext) : context).Precision?.value;
+            if (!context) continue;
+            const precision = (context.ParentContext ? read (context.ParentContext) : context)?.Precision?.value;
             if (precision > 0) tolerance = Math.min (tolerance, precision);
         }
     }
@@ -714,17 +757,17 @@ export function IfcMillimeterUnit (api, model)
 {
     let millimeter = null;
     for (const ref of ProjectUnits (api, model)) {
-        if (api.GetLineType (model, ref.value) !== WebIFC.IFCSIUNIT) continue;
+        if (!ref?.value || api.GetLineType (model, ref.value) !== WebIFC.IFCSIUNIT) continue;
         const unit = api.GetLine (model, ref.value);
-        if (unit.UnitType === null) {
+        if (unit?.UnitType === null) {
             // 内核会略过派生量纲的 *，却保留 $，导致后面三列错位。按原字段恢复后
             // 用实体接口写回，让网格内核和查看器读取相同的单位及前缀。
-            const fields = api.GetRawLineData (model, ref.value).arguments;
-            if (fields.length !== 4 || fields[0] !== null) continue;
+            const fields = api.GetRawLineData (model, ref.value)?.arguments;
+            if (!fields || fields.length !== 4 || fields[0] !== null) continue;
             [, unit.UnitType, unit.Prefix, unit.Name] = fields;
             api.WriteLine (model, unit);
         }
-        if (unit.UnitType?.value === 'LENGTHUNIT' && unit.Prefix?.value === 'MILLI') millimeter ??= unit;
+        if (unit?.UnitType?.value === 'LENGTHUNIT' && unit.Prefix?.value === 'MILLI') millimeter ??= unit;
     }
     return millimeter;
 }
@@ -739,18 +782,20 @@ export function HasClippedArcs (api, model)
 {
     const raw = ref => ref?.value ? api.GetRawLineData (model, ref.value) : null;
     for (const id of IfcIds (api, model, WebIFC.IFCBOOLEANCLIPPINGRESULT)) {
-        const [, first, second] = api.GetRawLineData (model, id).arguments;
+        const args = api.GetRawLineData (model, id)?.arguments;
+        if (!args) continue;
+        const [, first, second] = args;
         if (raw (second)?.type !== WebIFC.IFCPOLYGONALBOUNDEDHALFSPACE) continue;
         const solid = raw (first);
         if (solid?.type !== WebIFC.IFCEXTRUDEDAREASOLID) continue;
-        const profile = raw (solid.arguments[0]);
+        const profile = raw (solid.arguments?.[0]);
         if (profile?.type !== WebIFC.IFCARBITRARYCLOSEDPROFILEDEF) continue;
         // 旧模型的星号占位可能从参数中省去，外轮廓始终位于截面定义末尾。
-        const curve = raw (profile.arguments.at (-1));
+        const curve = raw (profile.arguments?.at (-1));
         if (curve?.type !== WebIFC.IFCCOMPOSITECURVE) continue;
-        for (const segment of curve.arguments[0]) {
-            const arc = raw (raw (segment).arguments.at (-1));
-            if (arc?.type === WebIFC.IFCTRIMMEDCURVE && raw (arc.arguments[0])?.type === WebIFC.IFCCIRCLE) return true;
+        for (const segment of curve.arguments?.[0] ?? []) {
+            const arc = raw (raw (segment)?.arguments?.at (-1));
+            if (arc?.type === WebIFC.IFCTRIMMEDCURVE && raw (arc.arguments?.[0])?.type === WebIFC.IFCCIRCLE) return true;
         }
     }
     return false;
@@ -1347,7 +1392,8 @@ function NormalizeHalfSpacePlanes (api, model, read)
 //        [IN/OUT] model 已打开、尚未生成几何的 IFC 模型编号
 export function PrepareIfcGeometry (api, model)
 {
-    const read = ref => api.GetLine (model, ref.value);
+    const read = ref => ref?.value != null ? api.GetLine (model, ref.value) : null;
+    const radiansPerUnit = RadiansPerUnit (api, model, read);
     for (const id of IfcIds (api, model, WebIFC.IFCCARTESIANTRANSFORMATIONOPERATOR3DNONUNIFORM)) {
         const op = api.GetLine (model, id);
         if (op.Scale && (!op.Scale2 || !op.Scale3)) {
@@ -1362,15 +1408,14 @@ export function PrepareIfcGeometry (api, model)
     }
     if (api.GetModelSchema (model) === 'IFC2X3') {
         const bars = BarSweeps (api, model, read);
-        let radians;
         for (const id of IfcIds (api, model, WebIFC.IFCSWEPTDISKSOLID)) {
             const solid = api.GetLine (model, id);
             const path = read (solid.Directrix);
             // 旧版配筋以 0..1 表示从首端弯钩到末端弯钩的整条折线。
-            const fullBar = bars.has (id) && path.type === WebIFC.IFCPOLYLINE && path.Points.length > 2 &&
+            const fullBar = bars.has (id) && path?.type === WebIFC.IFCPOLYLINE && path.Points.length > 2 &&
                 solid.StartParam?.value === 0 && solid.EndParam?.value === 1;
-            const points = bars.has (id) && path.type === WebIFC.IFCCOMPOSITECURVE ?
-                ContinuousBarPoints (solid, path, read, radians ??= RadiansPerUnit (api, model, read)) : null;
+            const points = bars.has (id) && path?.type === WebIFC.IFCCOMPOSITECURVE ?
+                ContinuousBarPoints (solid, path, read, radiansPerUnit) : null;
             if (points || fullBar || IsFullCompositeSweep (solid, read)) {
                 if (points) solid.Directrix = Polyline (api, model, points);
                 solid.StartParam = null;
@@ -1383,13 +1428,18 @@ export function PrepareIfcGeometry (api, model)
             }
         }
     }
+    ResolveDefectiveProfiles (api, model, read);
+    ResolveReversedCompositeProfiles (api, model, read, radiansPerUnit);
+    ResolveIndexedPolyCurveArcs (api, model, read);
+    ResolveTaperedSolids (api, model, read, radiansPerUnit);
+    ResolveSurfaceCurveSweeps (api, model, read, radiansPerUnit);
     ResolveFillets (api, model, read);
     ResolvePolygonalSweptDisks (api, model, read);
     NormalizeHalfSpacePlanes (api, model, read);
     ResolveSweptFaces (api, model, read);
     ResolveConicTrims (api, model, read);
     ResolveEllipseEdges (api, model, read);
-    ResolveGradientSweeps (api, model, read);
+    ResolveGradientSweeps (api, model, read, radiansPerUnit);
     ResolveClosedSplineEdges (api, model, read);
     ResolvePlacements (api, model, read);
 }

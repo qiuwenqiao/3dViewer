@@ -216,10 +216,12 @@ export class ImporterIfc extends ImporterBase
         const relationIds = IfcIds (this.ifc, modelID, WebIFC.IFCRELDEFINESBYPROPERTIES);
         for (const relID of relationIds) {
             const rel = this.ifc.GetLine (modelID, relID);
+            if (!rel?.RelatingPropertyDefinition || !rel.RelatedObjects) continue;
             // IFC4 允许一条关联携带多个属性集，内核将整组编号放在同一个引用中。
             const definition = rel.RelatingPropertyDefinition.value;
             const ids = Array.isArray (definition) ? definition : [definition];
             rel.RelatedObjects.forEach ((objectRelID) => {
+                if (!objectRelID?.value) return;
                 let element = null;
                 if (this.expressIDToMesh.has (objectRelID.value)) {
                     element = this.expressIDToMesh.get (objectRelID.value);
@@ -231,6 +233,7 @@ export class ImporterIfc extends ImporterBase
                     return;
                 }
                 for (const id of ids) {
+                    if (!id) continue;
                     const propSet = this.ifc.GetLine (modelID, id, true);
                     if (propSet?.HasProperties) {
                         this.ImportPropertySet (element, propSet);

@@ -268,33 +268,41 @@ export function AddBeamLattice (part, object, geometry, lattice, mesh, model, ap
         axis.divideScalar (len);
         const { u, v } = OrthoBasis (axis);
         const ring1 = [], ring2 = [];
+        const tip1 = r1 <= 0 ? addVert (a) : null;
+        const tip2 = r2 <= 0 ? addVert (b) : null;
         for (let i = 0; i < segs; ++i) {
             const ang = (2 * Math.PI * i) / segs;
             const ca = Math.cos (ang), sa = Math.sin (ang);
             const dir = u.clone ().multiplyScalar (ca).addScaledVector (v, sa);
-            ring1.push (addVert (a.clone ().addScaledVector (dir, r1)));
-            ring2.push (addVert (b.clone ().addScaledVector (dir, r2)));
+            if (r1 > 0) ring1.push (addVert (a.clone ().addScaledVector (dir, r1)));
+            if (r2 > 0) ring2.push (addVert (b.clone ().addScaledVector (dir, r2)));
         }
         for (let i = 0; i < segs; ++i) {
             const j = (i + 1) % segs;
-            emitTri (ring1[i], ring1[j], ring2[j], pid, p1Idx, p1Idx, p2Idx);
-            emitTri (ring1[i], ring2[j], ring2[i], pid, p1Idx, p2Idx, p2Idx);
+            if (r1 > 0 && r2 > 0) {
+                emitTri (ring1[i], ring1[j], ring2[j], pid, p1Idx, p1Idx, p2Idx);
+                emitTri (ring1[i], ring2[j], ring2[i], pid, p1Idx, p2Idx, p2Idx);
+            } else if (r1 > 0) {
+                emitTri (ring1[i], ring1[j], tip2, pid, p1Idx, p1Idx, p2Idx);
+            } else {
+                emitTri (tip1, ring2[j], ring2[i], pid, p1Idx, p2Idx, p2Idx);
+            }
         }
         if (cap1 === 'butt' && r1 > 0) {
             const c1 = addVert (a);
             for (let i = 0; i < segs; ++i) emitTri (c1, ring1[(i + 1) % segs], ring1[i], pid, p1Idx, p1Idx, p1Idx);
-        } else if (cap1 === 'hemisphere' && r1 > 0) {
-            emitHemisphere (a, r1, axis.clone ().negate (), u, v, ring1, true, pid, p1Idx);
         } else if (cap1 === 'sphere' && r1 > 0) {
             emitSphere (a, r1, pid, p1Idx);
+        } else if (cap1 === 'hemisphere' && r1 > 0) {
+            emitHemisphere (a, r1, axis.clone ().negate (), u, v, ring1, true, pid, p1Idx);
         }
         if (cap2 === 'butt' && r2 > 0) {
             const c2 = addVert (b);
             for (let i = 0; i < segs; ++i) emitTri (c2, ring2[i], ring2[(i + 1) % segs], pid, p2Idx, p2Idx, p2Idx);
-        } else if (cap2 === 'hemisphere' && r2 > 0) {
-            emitHemisphere (b, r2, axis, u, v, ring2, false, pid, p2Idx);
         } else if (cap2 === 'sphere' && r2 > 0) {
             emitSphere (b, r2, pid, p2Idx);
+        } else if (cap2 === 'hemisphere' && r2 > 0) {
+            emitHemisphere (b, r2, axis, u, v, ring2, false, pid, p2Idx);
         }
     };
 
@@ -350,4 +358,5 @@ export function AddBeamLattice (part, object, geometry, lattice, mesh, model, ap
             emitSphere (center, r, latticePid, pIdx);
         }
     }
+    if (mesh.TriangleCount () > 0) mesh.hasBeamLattice = true;
 }

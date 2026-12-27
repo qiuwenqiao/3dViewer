@@ -5,14 +5,17 @@ import { Box3, Vector3 } from 'three';
 const SolidRepresentations = new Set (['ADVANCED_BREP_SHAPE_REPRESENTATION', 'FACETED_BREP_SHAPE_REPRESENTATION']);
 const GeometryTypes = new Set ([
     ...SolidRepresentations, 'MANIFOLD_SURFACE_SHAPE_REPRESENTATION', 'SHAPE_REPRESENTATION',
-    'MECHANICAL_DESIGN_AND_DRAUGHTING_RELATIONSHIP', 'COMPLEX_TRIANGULATED_FACE',
+    'MECHANICAL_DESIGN_AND_DRAUGHTING_RELATIONSHIP', 'COMPLEX_TRIANGULATED_FACE', 'TRIANGULATED_FACE',
+    'SHAPE_DEFINITION_REPRESENTATION', 'PRODUCT_DEFINITION_SHAPE', 'PRODUCT_DEFINITION',
+    'NEXT_ASSEMBLY_USAGE_OCCURRENCE', 'CONTEXT_DEPENDENT_SHAPE_REPRESENTATION',
+    'MAPPED_ITEM', 'REPRESENTATION_MAP',
     'FACE_SURFACE', 'POLY_LOOP', 'PLANE', 'ADVANCED_FACE', 'FACE_OUTER_BOUND', 'FACE_BOUND',
     'EDGE_LOOP', 'ORIENTED_EDGE', 'EDGE_CURVE', 'VERTEX_POINT', 'CONICAL_SURFACE', 'AXIS2_PLACEMENT_3D',
     'CARTESIAN_POINT', 'DIRECTION', 'LINE', 'VECTOR', 'SURFACE_CURVE', 'SEAM_CURVE', 'PCURVE',
     'CYLINDRICAL_SURFACE', 'CIRCLE', 'GEOMETRIC_SET', 'GEOMETRIC_CURVE_SET',
     'CARTESIAN_TRANSFORMATION_OPERATOR_2D', 'CARTESIAN_TRANSFORMATION_OPERATOR_3D',
     'B_SPLINE_CURVE_WITH_KNOTS', 'B_SPLINE_SURFACE_WITH_KNOTS', 'UNCERTAINTY_MEASURE_WITH_UNIT',
-    'SURFACE_OF_LINEAR_EXTRUSION', 'DEFINITIONAL_REPRESENTATION', 'VECTOR'
+    'SURFACE_OF_LINEAR_EXTRUSION', 'DEFINITIONAL_REPRESENTATION'
 ]);
 
 //////////////////////////////////////////////////////////////////////////
@@ -36,7 +39,26 @@ function ExpandStrips (value)
         }
     }
     if (!triangles.length) return value;
-    return value.slice ('COMPLEX_'.length, strips.index) + ',(' + triangles.join (',') + '))';
+    return FillTriangulatedPnindex (value.slice ('COMPLEX_'.length, strips.index) + ',(' + triangles.join (',') + '))');
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  为 AP242 离散三角面补全省略的恒等顶点索引表 pnindex。
+//Params: [IN] value TRIANGULATED_FACE 实体内容
+//Result: 补全 1..pnmax 后的实体内容；非空索引或非法数量时保持原记录
+//Note:  ISO 10303-42 允许 pnindex 为空列表 () 表示按 1..pnmax 顺序引用坐标表，
+//       但旧版 OCCT 将空列表误判为零顶点并跳过整个面。
+function FillTriangulatedPnindex (value)
+{
+    const m = /^TRIANGULATED_FACE\s*\(\s*'(?:''|[^'])*'\s*,\s*#\d+\s*,\s*(\d+)\s*,/i.exec (value);
+    if (!m) return value;
+    const pnmax = Number (m[1]);
+    if (!Number.isSafeInteger (pnmax) || pnmax < 3 || pnmax > 1000000) return value;
+    // 定位紧跟在 geometric_link（$ 或 #id）之后的空 pnindex 列表 ()，其后是三角形索引列表 ((...))。
+    const emptyPn = /(,\s*(?:\$|#\d+)\s*,\s*)\(\s*\)(\s*,\s*\(\s*\()/;
+    if (!emptyPn.test (value)) return value;
+    const indices = Array.from ({ length: pnmax }, (_, i) => i + 1).join (',');
+    return value.replace (emptyPn, `$1(${indices})$2`);
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -430,7 +452,7 @@ export function PrepareStepGeometry (buffer, params = null)
     const text = new TextDecoder ('latin1').decode (buffer);
     const checkStrips = params && /\bB_SPLINE_SURFACE_WITH_KNOTS\s*\(/i.test (text);
     if (!checkStrips && /\bSHAPE_DEFINITION_REPRESENTATION\s*\(/i.test (text) &&
-        !/\b(?:MECHANICAL_DESIGN_AND_DRAUGHTING_RELATIONSHIP|COMPLEX_TRIANGULATED_FACE|POLY_LOOP|CONICAL_SURFACE|OPEN_SHELL|GEOMETRIC_(?:CURVE_)?SET|CARTESIAN_TRANSFORMATION_OPERATOR_[23]D|EDGE_CURVE)\s*\(/i.test (text)) return buffer;
+        !/\b(?:MECHANICAL_DESIGN_AND_DRAUGHTING_RELATIONSHIP|COMPLEX_TRIANGULATED_FACE|TRIANGULATED_FACE|MAPPED_ITEM|POLY_LOOP|CONICAL_SURFACE|OPEN_SHELL|GEOMETRIC_(?:CURVE_)?SET|CARTESIAN_TRANSFORMATION_OPERATOR_[23]D|EDGE_CURVE)\s*\(/i.test (text)) return buffer;
     const records = /'(?:''|[^'])*'|\/\*[\s\S]*?\*\/|#(\d+)\s*=\s*((?:'(?:''|[^'])*'|[^';])*)\s*;/gi;
     const entities = new Map ();
     const placements = [];
@@ -570,6 +592,8 @@ export function PrepareStepGeometry (buffer, params = null)
             replacement = value.replace (/^\w+/, 'SHAPE_REPRESENTATION_RELATIONSHIP');
         } else if (type === 'COMPLEX_TRIANGULATED_FACE') {
             replacement = ExpandStrips (value);
+        } else if (type === 'TRIANGULATED_FACE') {
+            replacement = FillTriangulatedPnindex (value);
         } else if (type === 'SURFACE_CURVE' && edgeByCurve) {
             replacement = RepairNullSurfaceCurve (id, entry, edgeByCurve, get, add, tolerance);
         } else if (type === 'SURFACE_OF_LINEAR_EXTRUSION' && pcurvesBySurface) {
@@ -604,6 +628,55 @@ export function PrepareStepGeometry (buffer, params = null)
         const usage = add (`NEXT_ASSEMBLY_USAGE_OCCURRENCE('${relation.slice (1)}','','',${definitions.get (parent)},${definitions.get (child)},$)`);
         const shape = add (`PRODUCT_DEFINITION_SHAPE('','',${usage})`);
         add (`CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(${relation},${shape})`);
+    }
+    // 部分 AP203/Creo 装配用 SHAPE_DEFINITION_REPRESENTATION(PDS(NAUO), SR(MAPPED_ITEM)) 表达子件位姿，
+    // 缺少 CONTEXT_DEPENDENT_SHAPE_REPRESENTATION 时 OCCT 会丢弃整棵装配树。
+    const cdsrPds = new Set ();
+    const pdToSr = new Map ();
+    const pdToCtx = new Map ();
+    const mappedNauos = [];
+    for (const entry of entities.values ()) {
+        if (entry.type === 'CONTEXT_DEPENDENT_SHAPE_REPRESENTATION' && entry.refs[1]) {
+            cdsrPds.add (entry.refs[1]);
+        }
+    }
+    for (const entry of entities.values ()) {
+        if (entry.type !== 'SHAPE_DEFINITION_REPRESENTATION' || entry.refs.length < 2) continue;
+        const [pdsId, srId] = entry.refs;
+        const pds = get (pdsId);
+        const targetId = pds?.type === 'PRODUCT_DEFINITION_SHAPE' ? pds.refs[0] : null;
+        const target = get (targetId);
+        if (target?.type === 'PRODUCT_DEFINITION') {
+            pdToSr.set (targetId, srId);
+            const sr = get (srId);
+            if (sr?.refs?.length) pdToCtx.set (targetId, sr.refs.at (-1));
+        } else if (target?.type === 'NEXT_ASSEMBLY_USAGE_OCCURRENCE' && !cdsrPds.has (pdsId)) {
+            mappedNauos.push ({ pdsId, nauo: target, srId });
+        }
+    }
+    if (mappedNauos.length) {
+        const fallbackCtx = [...pdToCtx.values ()][0];
+        for (const { pdsId, nauo, srId } of mappedNauos) {
+            const parentPd = nauo.refs[0];
+            const sr = get (srId);
+            const mi = get (sr?.refs[0]);
+            if (mi?.type !== 'MAPPED_ITEM') continue;
+            const rmap = get (mi.refs[0]);
+            if (rmap?.type !== 'REPRESENTATION_MAP' || !rmap.refs[0] || !rmap.refs[1] || !mi.refs[1]) continue;
+            const origAxis = rmap.refs[0], childRep = rmap.refs[1], targetAxis = mi.refs[1];
+            let parentRep = pdToSr.get (parentPd);
+            if (!parentRep) {
+                const ctx = sr.refs.at (-1) || fallbackCtx;
+                if (!ctx) continue;
+                parentRep = add (`SHAPE_REPRESENTATION('',(${targetAxis}),${ctx})`);
+                const parentPds = add (`PRODUCT_DEFINITION_SHAPE('','',${parentPd})`);
+                add (`SHAPE_DEFINITION_REPRESENTATION(${parentPds},${parentRep})`);
+                pdToSr.set (parentPd, parentRep);
+            }
+            const idt = add (`ITEM_DEFINED_TRANSFORMATION('','',${origAxis},${targetAxis})`);
+            const rel = add (`(REPRESENTATION_RELATIONSHIP('','',${childRep},${parentRep})REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(${idt})SHAPE_REPRESENTATION_RELATIONSHIP())`);
+            add (`CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(${rel},${pdsId})`);
+        }
     }
     if (added.length) {
         const end = text.lastIndexOf ('ENDSEC;');

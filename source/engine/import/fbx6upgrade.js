@@ -425,7 +425,56 @@ function UpgradeFbx6Nodes (roots)
                 tree.Objects.Geometry ??= {};
                 tree.Objects.Geometry[geoId] = geo;
                 tree.Connections.connections.push ([geoId, modelId]);
+            } else if (attrType === 'NurbsCurve' || attrType === 'NurbsSurface') {
+                const pointsNode = obj.children.find (c => c.name === 'Points');
+                if (pointsNode) {
+                    const geoId = nextId++;
+                    idToGeo.set (modelId, geoId);
+                    const geo = {
+                        id : geoId,
+                        name : 'Geometry',
+                        attrName,
+                        attrType,
+                        Points : { a : FlatNumbers (pointsNode) }
+                    };
+                    for (const child of obj.children) {
+                        if (child.name === 'Order' && child.props.length) geo.Order = Number (child.props[0]);
+                        else if (child.name === 'NurbsSurfaceOrder') geo.NurbsSurfaceOrder = FlatNumbers (child);
+                        else if (child.name === 'Dimensions') geo.Dimensions = FlatNumbers (child);
+                        else if (child.name === 'Form') {
+                            geo.Form = child.props.length > 1 ? child.props.map (String) : String (child.props[0] ?? 'Open');
+                        } else if (child.name === 'KnotVector' || child.name === 'KnotVectorU' || child.name === 'KnotVectorV') {
+                            geo[child.name] = { a : FlatNumbers (child) };
+                        }
+                    }
+                    tree.Objects.Geometry ??= {};
+                    tree.Objects.Geometry[geoId] = geo;
+                    tree.Connections.connections.push ([geoId, modelId]);
+                }
             }
+        } else if (obj.name === 'Geometry') {
+            const geoId = nextId++;
+            registerKey (rawName, geoId);
+            const geo = { id : geoId, name : 'Geometry', attrName, attrType };
+            for (const child of obj.children) {
+                if (child.name === 'Vertices' || child.name === 'PolygonVertexIndex' ||
+                    child.name === 'Points' || child.name === 'KnotVector' ||
+                    child.name === 'KnotVectorU' || child.name === 'KnotVectorV') {
+                    geo[child.name] = { a : FlatNumbers (child) };
+                } else if (child.name === 'Order' && child.props.length) {
+                    geo.Order = Number (child.props[0]);
+                } else if (child.name === 'NurbsSurfaceOrder' || child.name === 'Dimensions') {
+                    geo[child.name] = FlatNumbers (child);
+                } else if (child.name === 'Form') {
+                    geo.Form = child.props.length > 1 ? child.props.map (String) : String (child.props[0] ?? 'Open');
+                } else if (child.name.startsWith ('LayerElement')) {
+                    const layerIdx = Number (child.props[0] ?? 0);
+                    geo[child.name] ??= {};
+                    geo[child.name][layerIdx] = ConvertLayerElement (child);
+                }
+            }
+            tree.Objects.Geometry ??= {};
+            tree.Objects.Geometry[geoId] = geo;
         } else if (obj.name === 'Material') {
             const matId = nextId++;
             registerKey (rawName, matId);

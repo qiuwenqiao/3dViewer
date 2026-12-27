@@ -432,3 +432,96 @@ test('3MF 梁格裁剪模式按 clippingmesh 保留内部梁段', async ({page})
   expect(r.max.x).toBeCloseTo(10, 2);
   expect(r.max.y - r.min.y).toBeCloseTo(1, 1);
 });
+
+test('3MF 布尔操作数跨部件引用外部 .model 资源时正确执行布尔运算', async ({page}) => {
+  const cube = (id, x0, y0, z0, x1, y1, z1) => {
+    const verts = [[x0,y0,z0],[x1,y0,z0],[x1,y1,z0],[x0,y1,z0],[x0,y0,z1],[x1,y0,z1],[x1,y1,z1],[x0,y1,z1]]
+      .map(([x,y,z]) => `<vertex x="${x}" y="${y}" z="${z}"/>`).join('');
+    const tris = [[0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],[2,3,7],[2,7,6],[1,2,6],[1,6,5],[3,0,4],[3,4,7]]
+      .map(([a,b,c]) => `<triangle v1="${a}" v2="${b}" v3="${c}"/>`).join('');
+    return `<object id="${id}" type="model"><mesh><vertices>${verts}</vertices><triangles>${tris}</triangles></mesh></object>`;
+  };
+  const externalPart = `<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+    <resources>${cube(1, 0, 0, 0, 10, 10, 10)}${cube(2, 5, -1, -1, 12, 11, 11)}</resources><build/></model>`;
+  const mainXml = `<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
+    xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06"
+    xmlns:bo="http://schemas.3mf.io/3dmanufacturing/booleanoperations/2023/07">
+    <resources>
+      <object id="3" type="model">
+        <bo:booleanshape objectid="1" path="/3D/parts.model" operation="difference">
+          <bo:boolean objectid="2" path="/3D/parts.model"/>
+        </bo:booleanshape>
+      </object>
+    </resources>
+    <build><item objectid="3"/></build></model>`;
+  const r = await inspect(page, mainXml, {'3D/parts.model': externalPart});
+  // [0,10]^3 减去 x>=5 半块后仅剩 [0,5] x [0,10] x [0,10]。
+  expect(r.min.x).toBeCloseTo(0, 3);
+  expect(r.max.x).toBeCloseTo(5, 3);
+  expect(r.max.y).toBeCloseTo(10, 3);
+  expect(r.max.z).toBeCloseTo(10, 3);
+});
+
+test('3MF 布尔并集包含梁格操作数时闭合球帽并正确合并几何', async ({page}) => {
+  const boxVerts = [[10,0,0],[16,0,0],[16,6,0],[10,6,0],[10,0,6],[16,0,6],[16,6,6],[10,6,6]]
+    .map(([x,y,z]) => `<vertex x="${x}" y="${y}" z="${z}"/>`).join('');
+  const boxTris = [[0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],[2,3,7],[2,7,6],[1,2,6],[1,6,5],[3,0,4],[3,4,7]]
+    .map(([a,b,c]) => `<triangle v1="${a}" v2="${b}" v3="${c}"/>`).join('');
+  const xml = `<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
+    xmlns:b="http://schemas.3mf.io/3dmanufacturing/beamlattice/2017/02"
+    xmlns:bo="http://schemas.3mf.io/3dmanufacturing/booleanoperations/2023/07">
+    <resources>
+      <object id="1" type="model"><mesh>
+        <vertices><vertex x="0" y="3" z="3"/><vertex x="10" y="3" z="3"/><vertex x="5" y="8" z="3"/></vertices>
+        <triangles/>
+        <b:beamlattice radius="1" minlength="0.01" cap="sphere">
+          <b:beams><b:beam v1="0" v2="1"/><b:beam v1="0" v2="2"/><b:beam v1="1" v2="2"/></b:beams>
+        </b:beamlattice>
+      </mesh></object>
+      <object id="2" type="model"><mesh><vertices>${boxVerts}</vertices><triangles>${boxTris}</triangles></mesh></object>
+      <object id="3" type="model">
+        <bo:booleanshape objectid="1" operation="union"><bo:boolean objectid="2"/></bo:booleanshape>
+      </object>
+    </resources>
+    <build><item objectid="3"/></build></model>`;
+  const r = await inspect(page, xml);
+  // 梁格左端球帽延至 x=-1，上端球帽延至 y=9，并入的立方体延至 x=16。
+  expect(r.min.x).toBeCloseTo(-1, 1);
+  expect(r.max.x).toBeCloseTo(16, 1);
+  expect(r.max.y).toBeCloseTo(9, 1);
+});
+
+test('3MF 超高密度位移网格自动按整除步长降采样并保留位移高度', async ({page}) => {
+  // 1x1 像素（G=255）配 u/v 跨度 1500（原细分达 225 万纹素单元，超 100 万阈值），位移高度 5mm。
+  const greenPng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==', 'base64');
+  const xml = `<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
+    xmlns:d="http://schemas.3mf.io/3dmanufacturing/displacement/2023/10">
+    <resources>
+      <d:displacement2d id="10" path="/3D/Textures/h.png" channel="G" filter="nearest" tilestyleu="wrap" tilestylev="wrap"/>
+      <d:normvectorgroup id="11"><d:normvector x="0" y="0" z="1"/></d:normvectorgroup>
+      <d:disp2dgroup id="12" dispid="10" nid="11" height="5" offset="0">
+        <d:disp2dcoord u="0" v="0" n="0" f="1"/>
+        <d:disp2dcoord u="1500" v="0" n="0" f="1"/>
+        <d:disp2dcoord u="1500" v="1500" n="0" f="1"/>
+        <d:disp2dcoord u="0" v="1500" n="0" f="1"/>
+      </d:disp2dgroup>
+      <object id="1" type="model">
+        <d:displacementmesh>
+          <d:vertices>
+            <d:vertex x="0" y="0" z="0"/><d:vertex x="10" y="0" z="0"/>
+            <d:vertex x="10" y="10" z="0"/><d:vertex x="0" y="10" z="0"/>
+          </d:vertices>
+          <d:triangles did="12">
+            <d:triangle v1="0" v2="1" v3="2" d1="0" d2="1" d3="2"/>
+            <d:triangle v1="0" v2="2" v3="3" d1="0" d2="2" d3="3"/>
+          </d:triangles>
+        </d:displacementmesh>
+      </object>
+    </resources>
+    <build><item objectid="1"/></build></model>`;
+  const r = await inspect(page, xml, {'3D/Textures/h.png': greenPng}, undefined, true);
+  // 裙边底面留在 z=0，位移顶面抬升至 z=5。
+  expect(r.min.z).toBeCloseTo(0, 2);
+  expect(r.max.z).toBeCloseTo(5, 2);
+  expect(r.max.x).toBeCloseTo(10, 2);
+});

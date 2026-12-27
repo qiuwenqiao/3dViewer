@@ -867,3 +867,234 @@ test('FBX 6100 二进制（含内嵌网格与 Skin/Cluster 蒙皮连接）正常
   assert.equal(model.TriangleCount(), 1);
   assert.deepEqual(firstPosition(model), [0, 4, 0]);
 });
+
+test('FBX 含退化二顶点边多边形和零权重变形目标时不产生 NaN 顶点', () => {
+  const model = readFbx({
+    objects: `	Deformer: 3, "Deformer::blend", "BlendShape" {
+		Version: 100
+	}
+	Deformer: 4, "SubDeformer::ch", "BlendShapeChannel" {
+		Version: 100
+		DeformPercent: 0
+		FullWeights: *1 {
+			a: 0
+		}
+	}
+	Geometry: 5, "Geometry::shape", "Shape" {
+		Indexes: *1 {
+			a: 0
+		}
+		Vertices: *3 {
+			a: 0,1,0
+		}
+	}`,
+    links: `	C: "OO",3,1
+	C: "OO",4,3
+	C: "OO",5,4`
+  }, text => text
+    .replace('PolygonVertexIndex: *3 {\n\t\t\ta: 0,1,-3', 'PolygonVertexIndex: *5 {\n\t\t\ta: 0,-2,0,1,-3'));
+  assert.equal(model.TriangleCount(), 1);
+  let nonFinite = 0;
+  model.EnumerateVertices(p => {
+    if (!Number.isFinite(p.x) || !Number.isFinite(p.y) || !Number.isFinite(p.z)) nonFinite++;
+  });
+  assert.equal(nonFinite, 0);
+});
+
+test('FBX 缺少法线数组或缺少 Model 节点时安全跳过而不抛错', () => {
+  const noNormals = readFbx({}, text => text.replace(
+    'PolygonVertexIndex: *3 {\n\t\t\ta: 0,1,-3\n\t\t}',
+    `PolygonVertexIndex: *3 {
+			a: 0,1,-3
+		}
+		LayerElementNormal: 0 {
+			Version: 101
+			MappingInformationType: "ByPolygonVertex"
+			ReferenceInformationType: "Direct"
+		}`
+  ));
+  assert.equal(noNormals.TriangleCount(), 1);
+
+  const emptyScene = `FBXHeaderExtension:  {
+	FBXVersion: 7500
+}
+Objects:  {
+	Geometry: 1, "Geometry::orphan", "Mesh" {
+		Vertices: *9 {
+			a: 0,0,0,1,0,0,0,1,0
+		}
+		PolygonVertexIndex: *3 {
+			a: 0,1,-3
+		}
+	}
+}
+Connections:  {
+}`;
+  const importer = new ImporterThreeFbx();
+  importer.model = new Model();
+  importer.ResetContent();
+  const scene = importer.CreateLoader(new LoadingManager()).parse(new TextEncoder().encode(emptyScene).buffer, '');
+  assert.equal(scene.children.length, 0);
+});
+
+test('FBX 7500 NURBS 曲面（开放与周期形态）按控制点精确采样生成网格', () => {
+  const nurbsFbx = `FBXHeaderExtension:  {
+	FBXVersion: 7500
+}
+Objects:  {
+	Geometry: 1, "Geometry::patch", "NurbsSurface" {
+		Dimensions: 2, 2
+		NurbsSurfaceOrder: 2, 2
+		KnotVectorU: *4 {
+			a: 0,0,1,1
+		}
+		KnotVectorV: *4 {
+			a: 0,0,1,1
+		}
+		Form: "Open", "Open"
+		Points: *16 {
+			a: 0,0,2,1, 4,0,2,1, 0,6,2,1, 4,6,2,1
+		}
+	}
+	Model: 2, "Model::patch", "NurbsSurface" {
+		Version: 232
+		Properties70: {
+		}
+	}
+}
+Connections:  {
+	C: "OO",1,2
+	C: "OO",2,0
+}`;
+  const importer = new ImporterThreeFbx();
+  importer.model = new Model();
+  importer.ResetContent();
+  const scene = importer.CreateLoader(new LoadingManager()).parse(new TextEncoder().encode(nurbsFbx).buffer, '');
+  importer.OnThreeObjectsLoaded(scene, () => {});
+  const model = importer.GetModel();
+  assert.ok(model.TriangleCount() > 100);
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
+  model.EnumerateVertices(p => {
+    minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
+    minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
+    minZ = Math.min(minZ, p.z); maxZ = Math.max(maxZ, p.z);
+  });
+  assert.ok(Math.abs(minX - 0) < 1e-4 && Math.abs(maxX - 4) < 1e-4);
+  assert.ok(Math.abs(minY - 0) < 1e-4 && Math.abs(maxY - 6) < 1e-4);
+  assert.ok(Math.abs(minZ - 2) < 1e-4 && Math.abs(maxZ - 2) < 1e-4);
+});
+
+test('FBX 6100 独立 Geometry 的 NURBS 曲面与空曲线升级后正常生成几何', () => {
+  const enc = new TextEncoder();
+  const prop = (type, value) => {
+    if (type === 'S') {
+      const s = enc.encode(value);
+      const b = new Uint8Array(5 + s.length);
+      b[0] = 0x53;
+      new DataView(b.buffer).setUint32(1, s.length, true);
+      b.set(s, 5);
+      return b;
+    }
+    if (type === 'I') {
+      const b = new Uint8Array(5);
+      b[0] = 0x49;
+      new DataView(b.buffer).setInt32(1, value, true);
+      return b;
+    }
+    if (type === 'D') {
+      const b = new Uint8Array(9);
+      b[0] = 0x44;
+      new DataView(b.buffer).setFloat64(1, value, true);
+      return b;
+    }
+    throw new Error(type);
+  };
+  const concat = arrays => {
+    const out = new Uint8Array(arrays.reduce((n, a) => n + a.length, 0));
+    let off = 0;
+    for (const a of arrays) { out.set(a, off); off += a.length; }
+    return out;
+  };
+  const writeNode6 = (name, props = [], children = [], baseOffset = 0) => {
+    const nameBytes = enc.encode(name);
+    const propBuf = concat(props);
+    const headerLen = 13 + nameBytes.length;
+    let cursor = baseOffset + headerLen + propBuf.length;
+    const childBufs = [];
+    for (const child of children) {
+      const built = writeNode6(child.name, child.props, child.children, cursor);
+      childBufs.push(built);
+      cursor += built.length;
+    }
+    if (children.length > 0) {
+      childBufs.push(new Uint8Array(13));
+      cursor += 13;
+    }
+    const header = new Uint8Array(headerLen);
+    const dv = new DataView(header.buffer);
+    dv.setUint32(0, cursor, true);
+    dv.setUint32(4, props.length, true);
+    dv.setUint32(8, propBuf.length, true);
+    header[12] = nameBytes.length;
+    header.set(nameBytes, 13);
+    return concat([header, propBuf, ...childBufs]);
+  };
+  const header = new Uint8Array(27);
+  header.set(enc.encode('Kaydara FBX Binary  \0\x1a\0'));
+  new DataView(header.buffer).setUint32(23, 6100, true);
+  const topNodes = [
+    {
+      name: 'Objects',
+      children: [
+        {
+          name: 'Geometry',
+          props: [prop('S', 'SurfA\0\x01Geometry'), prop('S', 'NurbsSurface')],
+          children: [
+            {name: 'Dimensions', props: [prop('I', 2), prop('I', 2)]},
+            {name: 'NurbsSurfaceOrder', props: [prop('I', 2), prop('I', 2)]},
+            {name: 'KnotVectorU', props: [0, 0, 1, 1].map(v => prop('D', v))},
+            {name: 'KnotVectorV', props: [0, 0, 1, 1].map(v => prop('D', v))},
+            {name: 'Form', props: [prop('S', 'Open'), prop('S', 'Open')]},
+            {name: 'Points', props: [0,0,0,1, 3,0,0,1, 0,5,0,1, 3,5,0,1].map(v => prop('D', v))}
+          ]
+        },
+        {
+          name: 'Model',
+          props: [prop('S', 'SurfA\0\x01Model'), prop('S', 'NurbsSurface')],
+          children: []
+        },
+        {
+          name: 'Model',
+          props: [prop('S', 'EmptyCurve\0\x01Model'), prop('S', 'NurbsCurve')],
+          children: []
+        }
+      ]
+    },
+    {
+      name: 'Connections',
+      children: [
+        {name: 'Connect', props: [prop('S', 'OO'), prop('S', 'SurfA\0\x01Geometry'), prop('S', 'SurfA\0\x01Model')]},
+        {name: 'Connect', props: [prop('S', 'OO'), prop('S', 'SurfA\0\x01Model'), prop('S', 'Scene\0\x01Model')]},
+        {name: 'Connect', props: [prop('S', 'OO'), prop('S', 'EmptyCurve\0\x01Model'), prop('S', 'Scene\0\x01Model')]}
+      ]
+    }
+  ];
+  let cursor = header.length;
+  const parts = [header];
+  for (const n of topNodes) {
+    const built = writeNode6(n.name, n.props, n.children, cursor);
+    parts.push(built);
+    cursor += built.length;
+  }
+  parts.push(new Uint8Array(13));
+  const importer = new ImporterThreeFbx();
+  importer.model = new Model();
+  importer.ResetContent();
+  const scene = importer.CreateLoader(new LoadingManager()).parse(concat(parts).buffer, '');
+  importer.OnThreeObjectsLoaded(scene, () => {});
+  const model = importer.GetModel();
+  assert.ok(model.TriangleCount() > 100);
+  let maxX = -Infinity, maxY = -Infinity;
+  model.EnumerateVertices(p => { maxX = Math.max(maxX, p.x); maxY = Math.max(maxY, p.y); });
+  assert.ok(Math.abs(maxX - 3) < 1e-4 && Math.abs(maxY - 5) < 1e-4);
+});

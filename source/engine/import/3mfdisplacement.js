@@ -181,31 +181,56 @@ export async function DisplaceMesh (part, geometry, mesh)
         add (tip, prev, b, mat);
     };
     const plain = [];
+    const faceEls = Array.from (geometry.getElementsByTagNameNS ('*', 'triangle'));
+    // 预扫描各组位移跨度：超过单面纹素预算时按整组统一整数步长降采样，保证公共边严格对齐且不触发内存溢出。
+    const groupMaxCells = new Map ();
+    for (const face of faceEls) {
+        if (!face.hasAttribute ('d1')) continue;
+        const id = face.getAttribute ('did') ?? face.parentElement.getAttribute ('did');
+        if (!groups.has (id)) groups.set (id, await DisplacementGroup (part, part.resources.get (id)));
+        const {coords} = groups.get (id);
+        const pts = [0, 1, 2].map (i => coords[Number (face.getAttribute ('d' + (i + 1)) ?? face.getAttribute ('d1'))]);
+        if (pts.some (p => !p || !Number.isFinite (p.u) || !Number.isFinite (p.v))) {
+            throw new Error ('3MF 位移纹理坐标超出可细分范围');
+        }
+        const spanU = Math.max (...pts.map (p => p.u)) - Math.min (...pts.map (p => p.u));
+        const spanV = Math.max (...pts.map (p => p.v)) - Math.min (...pts.map (p => p.v));
+        const cells = (1 + spanU) * (1 + spanV);
+        if (!Number.isFinite (cells) || cells > 1e12) throw new Error ('3MF 位移面超出可细分范围');
+        groupMaxCells.set (id, Math.max (groupMaxCells.get (id) ?? 0, cells));
+    }
+    const groupStride = new Map ();
+    for (const [id, maxCells] of groupMaxCells) {
+        groupStride.set (id, maxCells > 1000000 ? Math.ceil (Math.sqrt (maxCells / 250000)) : 1);
+    }
     let index = 0;
-    for (const face of geometry.getElementsByTagNameNS ('*', 'triangle')) {
+    for (const face of faceEls) {
         const source = faces[index++];
         if (!face.hasAttribute ('d1')) {
             plain.push (source);
             continue;
         }
         const id = face.getAttribute ('did') ?? face.parentElement.getAttribute ('did');
-        if (!groups.has (id)) groups.set (id, await DisplacementGroup (part, part.resources.get (id)));
         const {coords, nearest, sample} = groups.get (id);
-        const corners = [source.v0, source.v1, source.v2].map ((v, i) => ({
-            ...coords[Number (face.getAttribute ('d' + (i + 1)) ?? face.getAttribute ('d1'))],
-            // 每一位代表一条原三角边，插值时仅继承两端共同所属的边。
-            sides : [5, 3, 6][i], position : new Vector3 ().copy (mesh.GetVertex (v))
-        }));
-        const span = axis => Math.max (...corners.map (p => p[axis])) - Math.min (...corners.map (p => p[axis]));
-        if (!((1 + span ('u')) * (1 + span ('v')) <= 1000000)) throw new Error ('3MF 位移面超出可细分范围');
+        const stride = groupStride.get (id) ?? 1;
+        const corners = [source.v0, source.v1, source.v2].map ((v, i) => {
+            const c = coords[Number (face.getAttribute ('d' + (i + 1)) ?? face.getAttribute ('d1'))];
+            return {
+                ...c,
+                u : c.u / stride,
+                v : c.v / stride,
+                // 每一位代表一条原三角边，插值时仅继承两端共同所属的边。
+                sides : [5, 3, 6][i], position : new Vector3 ().copy (mesh.GetVertex (v))
+            };
+        });
         const shift = nearest ? 0 : 0.5;
         for (const row of PixelStrips (corners, 'v', shift)) {
             for (const cell of PixelStrips (row, 'u', shift)) {
                 // 最近邻在整个单元内取同一高度，边界两侧分别取值，避免把凸字斜切成坡面。
                 const center = axis => cell.reduce ((sum, p) => sum + p[axis], 0) / cell.length;
-                const height = nearest ? sample (center ('u'), center ('v')) : null;
+                const height = nearest ? sample (center ('u') * stride, center ('v') * stride) : null;
                 const ids = cell.map (p => vertex (p.position.clone ().addScaledVector (p.normal.clone ().normalize (),
-                    p.factor * (height ?? sample (p.u, p.v)))));
+                    p.factor * (height ?? sample (p.u * stride, p.v * stride)))));
                 for (let i = 2; i < ids.length; ++i) add (ids[0], ids[i - 1], ids[i], source.mat);
                 const keys = cell.map (p => key (p.position));
                 for (let i = 0; i < ids.length; ++i) {

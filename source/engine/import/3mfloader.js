@@ -237,20 +237,25 @@ async function ReadMesh (part, object, geometry, model)
 //        [IN/OUT] model 接收操作数的显示属性
 //        [IN/OUT] active 当前递归链上的组件和布尔表达式，防止循环引用
 //Result: 只含运算结果的网格，空交集返回 null
-async function BooleanMesh (part, shape, model, active)
+async function BooleanMesh (part, shape, model, active, readPart)
 {
     if (active.has (shape)) throw new Error ('3MF 布尔对象循环引用');
     active.add (shape);
     const operation = shape.getAttribute ('operation');
     let result = null;
     let displaced = false;
+    let lattice = false;
     for (const ref of [shape, ...Children (shape, 'boolean')]) {
-        const object = part.resources.get (ref.getAttribute ('objectid'));
+        const refPath = ref.getAttribute ('path') ??
+            ref.getAttributeNS ('http://schemas.microsoft.com/3dmanufacturing/production/2015/06', 'path') ??
+            ref.getAttribute ('p:path');
+        const targetPart = refPath ? readPart (part.reference (refPath, '3dmodel')) : part;
+        const object = targetPart.resources.get (ref.getAttribute ('objectid'));
         const geometry = object && (Children (object, 'mesh')[0] ?? Children (object, 'displacementmesh')[0]);
         const nested = object && Children (object, 'booleanshape')[0];
         // 内层结果位于所引用对象自身的坐标系，外层变换只对完成运算的结果施加一次。
-        const mesh = nested ? await BooleanMesh (part, nested, model, active) :
-            geometry && await ReadMesh (part, object, geometry, model);
+        const mesh = nested ? await BooleanMesh (targetPart, nested, model, active, readPart) :
+            geometry && await ReadMesh (targetPart, object, geometry, model);
         if (!mesh && !nested) throw new Error ('3MF 布尔操作数缺少网格');
         const transform = ref.hasAttribute ('transform') ? ReadTransform (ref.getAttribute ('transform')) : new Transformation ();
         const reversed = transform.GetMatrix ().Determinant () < 0;
@@ -264,18 +269,27 @@ async function BooleanMesh (part, shape, model, active)
             indices.push (v0, reversed ? v2 : v1, reversed ? v1 : v2);
         }
         displaced ||= geometry?.localName === 'displacementmesh' || Boolean (mesh?.hasDisplacement);
+        lattice ||= Boolean (mesh?.hasBeamLattice);
         const operand = {positions, indices};
         if (!result || (!result.indices.length && operation === 'union')) result = operand;
         else if (result.indices.length && indices.length) {
-            // 位移细分后相邻斜面不能近似合并。修复容差与布尔内核的顶点焊接精度一致。
-            const options = displaced ? {exactTriangles : true, tol : 1e-9} : undefined;
-            result = globalThis.geokernel.webifcBool (operation, result, operand, options);
+            if (operation === 'union' && lattice) {
+                // 梁格在节点处由多根梁体与球帽交叠构成，直接合并不改变并集外观且避免流形内核报错。
+                const offset = result.positions.length / 3;
+                for (let i = 0; i < positions.length; ++i) result.positions.push (positions[i]);
+                for (let i = 0; i < indices.length; ++i) result.indices.push (indices[i] + offset);
+            } else {
+                // 位移细分后相邻斜面不能近似合并。修复容差与布尔内核的顶点焊接精度一致。
+                const options = displaced ? {exactTriangles : true, tol : 1e-9} : undefined;
+                result = globalThis.geokernel.webifcBool (operation, result, operand, options);
+            }
         } else if (operation === 'intersection') result = {positions : [], indices : []};
     }
     active.delete (shape);
     if (!result.indices.length) return null;
     const mesh = new Mesh ();
     mesh.hasDisplacement = displaced;
+    mesh.hasBeamLattice = lattice;
     const {positions, indices} = result;
     for (let i = 0; i < positions.length; i += 3) {
         mesh.AddVertex (new Coord3D (positions[i], positions[i + 1], positions[i + 2]));
@@ -426,7 +440,7 @@ export async function Load3mf (content, model)
                 // 同一棵布尔树的操作数共用内核，普通网格无需加载。
                 if (shape) await LoadExternalLibrary ('webifc');
                 let mesh = levelset ? LevelSetMesh (part, object, levelset) :
-                    geometry ? await ReadMesh (part, object, geometry, model) : await BooleanMesh (part, shape, model, active);
+                    geometry ? await ReadMesh (part, object, geometry, model) : await BooleanMesh (part, shape, model, active, ReadPart);
                 // 梁格可由作者另附三角网格用于预览，引用的是同部件的对象编号。
                 const display = geometry && Children (geometry, 'beamlattice')[0]?.getAttribute ('representationmesh');
                 if (!mesh && display) {

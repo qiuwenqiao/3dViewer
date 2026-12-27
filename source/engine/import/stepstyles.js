@@ -7,7 +7,10 @@ const StyleEntityTypes = new Set ([
     'PRODUCT_DEFINITION_SHAPE', 'PRODUCT_DEFINITION_FORMATION',
     'PRODUCT_DEFINITION_FORMATION_WITH_SPECIFIED_SOURCE', 'SHAPE_DEFINITION_REPRESENTATION',
     'SHAPE_REPRESENTATION', 'SHAPE_REPRESENTATION_RELATIONSHIP', 'ADVANCED_BREP_SHAPE_REPRESENTATION',
-    'FACETED_BREP_SHAPE_REPRESENTATION', 'MANIFOLD_SOLID_BREP', 'FACETED_BREP', 'CLOSED_SHELL',
+    'FACETED_BREP_SHAPE_REPRESENTATION', 'MANIFOLD_SURFACE_SHAPE_REPRESENTATION',
+    'GEOMETRICALLY_BOUNDED_SURFACE_SHAPE_REPRESENTATION',
+    'MANIFOLD_SOLID_BREP', 'FACETED_BREP', 'SHELL_BASED_SURFACE_MODEL',
+    'CLOSED_SHELL', 'OPEN_SHELL', 'ORIENTED_OPEN_SHELL',
     'TESSELLATED_SHAPE_REPRESENTATION', 'TESSELLATED_SOLID',
     'NEXT_ASSEMBLY_USAGE_OCCURRENCE', 'BREP_WITH_VOIDS', 'ORIENTED_CLOSED_SHELL',
     'CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM', 'CONTEXT_DEPENDENT_SHAPE_REPRESENTATION',
@@ -165,6 +168,7 @@ export async function RestoreStepStyles (buffer, result, readParts)
             if (entities.get (first)?.type === 'TESSELLATED_SHAPE_REPRESENTATION') {
                 representations.set (second, [first]);
             } else if (['ADVANCED_BREP_SHAPE_REPRESENTATION', 'FACETED_BREP_SHAPE_REPRESENTATION',
+                'MANIFOLD_SURFACE_SHAPE_REPRESENTATION', 'GEOMETRICALLY_BOUNDED_SURFACE_SHAPE_REPRESENTATION',
                 'TESSELLATED_SHAPE_REPRESENTATION'].includes (entities.get (second)?.type)) {
                 // 同一个产品可同时关联实体和辅助曲面。后者没有可匹配的实体壳。
                 // 产品可按零件分组关联多个实体表示，顺序与合并后的网格列表一致。
@@ -208,6 +212,17 @@ export async function RestoreStepStyles (buffer, result, readParts)
             if (solid?.type === 'TESSELLATED_SOLID') {
                 const faces = solid.args.match (/\(\s*(#[\d#,\s]+)\)/)?.[1].match (/#\d+/g);
                 if (faces) shells.push ({ solidId, faces, tessellated: true });
+                continue;
+            }
+            if (solid?.type === 'SHELL_BASED_SURFACE_MODEL') {
+                const faces = solid.refs.flatMap (ref => {
+                    let shell = entities.get (ref);
+                    if (shell?.type === 'ORIENTED_CLOSED_SHELL' || shell?.type === 'ORIENTED_OPEN_SHELL') {
+                        shell = entities.get (shell.refs[0]);
+                    }
+                    return (shell?.type === 'CLOSED_SHELL' || shell?.type === 'OPEN_SHELL') ? shell.refs : [];
+                });
+                shells.push ({ solidId, faces, representation });
                 continue;
             }
             if (!['MANIFOLD_SOLID_BREP', 'FACETED_BREP', 'BREP_WITH_VOIDS'].includes (solid?.type)) continue;

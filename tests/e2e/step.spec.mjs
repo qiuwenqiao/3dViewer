@@ -382,3 +382,88 @@ END-ISO-10303-21;`;
   // 4x3 竖直拉伸面（12）+ 4x2 水平底面（8）= 20 平方毫米。
   expect(area).toBeCloseTo(20, 2);
 });
+
+test('AP242 三角网格面省略 pnindex 时自动补齐顶点索引并保留几何面积', async ({page}) => {
+  const emptyComplex = strips.replace('(1,2,3,4,5,6,7)', '()');
+  const complexRes = await inspectStep(page, emptyComplex);
+  expect(complexRes.faces[0]).toHaveLength(5);
+  expect(complexRes.area).toBeCloseTo(2.5, 5);
+
+  const emptyTri = strips.replace(
+    /#20=COMPLEX_TRIANGULATED_FACE[^;]+;/,
+    "#20=TRIANGULATED_FACE('',#72,7,((0.,0.,-1.)),$,(),((1,2,3),(2,4,3)));"
+  );
+  const triRes = await inspectStep(page, emptyTri);
+  expect(triRes.faces[0]).toHaveLength(2);
+  expect(triRes.area).toBeCloseTo(1, 5);
+});
+
+test('Creo/AP203 经由 MAPPED_ITEM 连接的装配实例按变换矩阵展开显示', async ({page}) => {
+  // 在四面体基础上构造无 CONTEXT_DEPENDENT_SHAPE_REPRESENTATION 的 Creo/AP203 MAPPED_ITEM 装配。
+  const creoMapped = tetrahedron
+    .replace("FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));", "FILE_SCHEMA(('CONFIG_CONTROL_DESIGN'));")
+    .replace('ENDSEC;\nEND-ISO', `#100=PRODUCT('ASM','ASM','',(#2));
+#101=PRODUCT_DEFINITION_FORMATION('','',#100);
+#102=PRODUCT_DEFINITION('design','',#101,#5);
+#103=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','inst1','',#102,#6,$);
+#104=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','inst2','',#102,#6,$);
+#105=PRODUCT_DEFINITION_SHAPE('','',#103);
+#106=PRODUCT_DEFINITION_SHAPE('','',#104);
+#107=REPRESENTATION_MAP(#54,#9);
+#108=CARTESIAN_POINT('',(20.,0.,0.));
+#109=AXIS2_PLACEMENT_3D('',#108,#58,#62);
+#110=MAPPED_ITEM('',#107,#54);
+#111=MAPPED_ITEM('',#107,#109);
+#112=SHAPE_REPRESENTATION('',(#110),#11);
+#113=SHAPE_REPRESENTATION('',(#111),#11);
+#114=SHAPE_DEFINITION_REPRESENTATION(#105,#112);
+#115=SHAPE_DEFINITION_REPRESENTATION(#106,#113);
+ENDSEC;
+END-ISO`);
+  const {bounds} = await inspectStep(page, creoMapped);
+  const xs = bounds.map(b => Math.round(b.max[0])).sort((a, b) => a - b);
+  expect(xs).toEqual([10, 30]);
+});
+
+test('STEP 混合实体与开放壳体曲面时各自保持独立颜色而不串色', async ({page}) => {
+  // 同一表示中同时包含橙色 FACETED_BREP 与青色 SHELL_BASED_SURFACE_MODEL（OPEN_SHELL）。
+  const hybrid = tetrahedron
+    .replace("#9=FACETED_BREP_SHAPE_REPRESENTATION('',(#10),#11);", "#9=SHAPE_REPRESENTATION('',(#10,#80),#11);")
+    .replace('#32=MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION(\'\',(#33,#41),#11);',
+      '#32=MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION(\'\',(#33,#95),#11);')
+    .replace("#41=STYLED_ITEM('',(#42),#20);\n", '')
+    .replace('ENDSEC;\nEND-ISO', `#80=SHELL_BASED_SURFACE_MODEL('',(#81));
+#81=OPEN_SHELL('',(#82));
+#82=ADVANCED_FACE('',(#83),#84,.T.);
+#83=FACE_OUTER_BOUND('',#85,.T.);
+#84=PLANE('',#86);
+#85=EDGE_LOOP('',(#87,#88,#89));
+#86=AXIS2_PLACEMENT_3D('',#90,#58,#62);
+#87=ORIENTED_EDGE('',*,*,#91,.T.);
+#88=ORIENTED_EDGE('',*,*,#92,.T.);
+#89=ORIENTED_EDGE('',*,*,#93,.T.);
+#90=CARTESIAN_POINT('',(20.,0.,0.));
+#901=CARTESIAN_POINT('',(30.,0.,0.));
+#902=CARTESIAN_POINT('',(20.,10.,0.));
+#903=VERTEX_POINT('',#90);
+#904=VERTEX_POINT('',#901);
+#905=VERTEX_POINT('',#902);
+#906=DIRECTION('',(1.,0.,0.));
+#907=DIRECTION('',(-1.,1.,0.));
+#908=DIRECTION('',(0.,-1.,0.));
+#909=VECTOR('',#906,1.);
+#910=VECTOR('',#907,1.);
+#911=VECTOR('',#908,1.);
+#912=LINE('',#90,#909);
+#913=LINE('',#901,#910);
+#914=LINE('',#902,#911);
+#91=EDGE_CURVE('',#903,#904,#912,.T.);
+#92=EDGE_CURVE('',#904,#905,#913,.T.);
+#93=EDGE_CURVE('',#905,#903,#914,.T.);
+#95=STYLED_ITEM('',(#42),#80);
+ENDSEC;
+END-ISO`);
+  const {faces} = await inspectStep(page, hybrid);
+  const colors = faces.map(f => f[0]);
+  expect(colors).toEqual(expect.arrayContaining([[255, 153, 0, 1], [5, 204, 255, 1]]));
+});
