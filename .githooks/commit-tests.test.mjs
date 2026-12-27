@@ -1,9 +1,27 @@
 //////////////////////////////////////////////////////////////////////////
-//Desc:  验证提交测试门禁能够拦截跳过修饰符、空跑与异常测试统计。
+//Desc:  验证提交检查范围，以及跳过修饰符、空跑与异常测试统计的拦截。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {checkSldprtTests, checkSource, passedPlaywright, rustNames} from './commit-tests.mjs';
+import {commitScope} from './commit-inputs.mjs';
+
+test('只对纯文档提交免跑构建，代码混入或移出源码目录仍需完整检查', () => {
+  assert.equal(commitScope(['AGENTS.md', 'docs/外部 接口.md'], ['source/viewer.js']), 'docs');
+  assert.equal(commitScope(['LICENSE.md', 'source/viewer.js'], []), 'full');
+  assert.equal(commitScope(['source/viewer.js', 'docs/viewer.md'], []), 'full');
+  assert.equal(commitScope(['tests/fixtures/data.md'], []), 'full');
+  assert.equal(commitScope([], []), 'full');
+});
+
+test('未暂存的说明和独立采集工具不阻止代码提交，编译和测试输入必须一致', () => {
+  const staged = ['source/viewer.js'];
+  assert.equal(commitScope(staged, ['AGENTS.md', 'docs/a.md', 'tools/model-visual/inventor/capture.mjs']), 'full');
+  for (const path of ['vendor/cadmpeg/container/Cargo.toml', 'tools/model-visual/compare.mjs',
+    'tools/model-visual/inventor/new.test.mjs', 'tests/fixtures/a.step', 'libs/part/swz_solidworks_bg.wasm.gz']) {
+    assert.throws(() => commitScope(staged, [path]), error => error.message.includes(path));
+  }
+});
 
 test('checkSource 允许正常用例并拒绝跳过与独占修饰符', () => {
   checkSource('ok.test.mjs', 'import test from "node:test"; test("normal", () => { const s = "test.skip in string"; });');

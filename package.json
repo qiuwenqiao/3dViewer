@@ -12,7 +12,7 @@
     "lint:visual": "node tools/model-visual/lint.mjs",
     "test:unit": "node --test tests/unit/*.test.mjs tools/model-visual/*.test.mjs",
     "test:e2e": "playwright test --config=playwright.commit.config.ts",
-    "test:commit": "node --test .githooks/commit-tests.test.mjs && npm run lint:test-skips && npm run lint:visual && npm run build:wasm && npm run build:web && node .githooks/commit-tests.mjs rust && node .githooks/commit-tests.mjs node-test && node .githooks/commit-tests.mjs playwright test --config=playwright.commit.config.ts",
+    "test:commit": "node --test .githooks/commit-tests.test.mjs && node .githooks/commit-tests.mjs lint-and-test-rust && npm run lint:visual && npm run build:wasm && npm run build:web && node .githooks/commit-tests.mjs node-test && node .githooks/commit-tests.mjs playwright test --config=playwright.commit.config.ts",
     "collect:models": "node tools/model-visual/capture.mjs",
     "replay:models": "npm run build:web && node tools/model-visual/replay.mjs",
     "audit:models": "node tools/model-visual/audit.mjs"

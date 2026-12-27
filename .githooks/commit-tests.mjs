@@ -177,9 +177,10 @@ function playwrightReport(args) {
 
 if (import.meta.main) {
   const [mode, ...args] = process.argv.slice(2);
-  if (mode === 'lint') {
+  if (mode === 'lint' || mode === 'lint-and-test-rust') {
     lintSources();
-    rustTests(false);
+    // 提交时沿用本次收集的清单核对执行结果，独立 lint 只收集用例。
+    rustTests(mode === 'lint-and-test-rust');
     playwrightReport(['test', '--config=playwright.commit.config.ts', '--list']);
   } else if (mode === 'rust') {
     rustTests(true);
