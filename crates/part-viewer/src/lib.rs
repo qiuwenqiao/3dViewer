@@ -294,7 +294,7 @@ fn read_part(codec: &dyn Codec, bytes: &[u8]) -> Result<DecodeResult, DecodeFail
 //Result: 没有可用的显示三角形时返回空网格。
 fn display_mesh(ir: &CadIr, display: &sldprt::Display) -> PartMesh {
     let mut result = PartMesh::default();
-    display_groups(ir, display, &[], &[], std::slice::from_mut(&mut result));
+    display_groups(ir, display, &[], &[], None, std::slice::from_mut(&mut result));
     result
 }
 
@@ -304,18 +304,106 @@ fn display_mesh(ir: &CadIr, display: &sldprt::Display) -> PartMesh {
 //        [IN] display 与网格配套的显示数据
 //        [IN] groups 各面所属的网格下标，独立零件传空切片
 //        [IN] colors 各组件的默认外观，独立零件传空切片
+//        [IN] stub_faces 独立面缓存装配中由主 DisplayLists 解析出的逐面外观
 //        [OUT] results 按组件排列的网格
 fn display_groups(
-    ir: &CadIr, display: &sldprt::Display, groups: &[usize],
-    colors: &[Option<Color>], results: &mut [PartMesh],
+    ir: &CadIr,
+    display: &sldprt::Display,
+    groups: &[usize],
+    colors: &[Option<Color>],
+    stub_faces: Option<&[sldprt::StubFace]>,
+    results: &mut [PartMesh],
 ) {
     let palette = ColorPalette::from_ir(ir);
     let mut threads = HashMap::new();
-    let face_colors = sldprt::face_colors(display, &ir.model.tessellations, colors.is_empty(), &mut threads);
+    let mut face_colors = HashMap::new();
+    if let Some(stubs) = stub_faces {
+        // 独立面缓存模式：主 DisplayLists 提供逐面外观与螺纹缩放，缓存流提供几何与 UV 通道。
+        let spans = display
+            .data
+            .windows(sldprt::FACE.len())
+            .position(|w| w == sldprt::FACE)
+            .map(|marker| sldprt::face_spans(&display.data, marker, &ir.model.tessellations))
+            .unwrap_or_default();
+        for (idx, &(_, end, mesh)) in spans.iter().enumerate() {
+            let Some(&stub) = stubs.get(idx) else {
+                continue;
+            };
+            let limit = spans.get(idx + 1).map_or(display.data.len(), |s| s.0);
+            let meta = display.data.get(end..limit).unwrap_or_default();
+            if let Some(vis) = stub.visual {
+                let split_thread = if vis.thread
+                    && let Some(pitch) = vis.thread_pitch.or(display.pitch)
+                    && let Some(th) = sldprt::extract_face_thread(meta, mesh.vertices().len(), pitch)
+                {
+                    let is_split = matches!(th, sldprt::FaceThread::Split(_));
+                    threads.insert(&mesh.id, th);
+                    is_split
+                } else {
+                    false
+                };
+                if split_thread {
+                    if let Some(bc) = stub.body_color {
+                        face_colors.insert(&mesh.id, bc);
+                    }
+                } else {
+                    face_colors.insert(&mesh.id, vis.color);
+                }
+            } else if let Some(bc) = stub.body_color {
+                face_colors.insert(&mesh.id, bc);
+            }
+        }
+    } else {
+        face_colors = sldprt::face_colors(
+            display,
+            &ir.model.tessellations,
+            colors.is_empty(),
+            &mut threads,
+        );
+    }
     for (i, mesh) in ir.model.tessellations.iter().enumerate() {
         let group = groups.get(i).copied().unwrap_or(0);
         let result = &mut results[group];
         if mesh.state.is_some() || mesh.triangle_count() == 0 {
+            continue;
+        }
+        let fallback_color = face_colors
+            .get(&mesh.id)
+            .copied()
+            .or_else(|| colors.get(group).copied().flatten())
+            .or_else(|| palette.resolve_mesh(mesh));
+        let face_thread = threads.remove(&mesh.id);
+        if let Some(sldprt::FaceThread::Split(split)) = face_thread {
+            let base = (result.positions.len() / 3) as u32;
+            result.positions.extend(&split.positions);
+            result.normals.extend(&split.normals);
+            if !split.unthreaded_indices.is_empty() {
+                let tri_start = (result.indices.len() / 3) as u32;
+                result
+                    .indices
+                    .extend(split.unthreaded_indices.iter().map(|&idx| base + idx));
+                let tri_end = (result.indices.len() / 3) as u32;
+                if tri_end > tri_start {
+                    push_color_range(result, tri_start, tri_end - 1, fallback_color);
+                }
+            }
+            if !split.threaded_indices.is_empty() {
+                let tri_start = (result.indices.len() / 3) as u32;
+                result
+                    .indices
+                    .extend(split.threaded_indices.iter().map(|&idx| base + idx));
+                let tri_end = (result.indices.len() / 3) as u32;
+                if tri_end > tri_start {
+                    push_color_range(result, tri_start, tri_end - 1, fallback_color);
+                    result.thread_ranges.extend([
+                        tri_start,
+                        tri_end,
+                        base,
+                        result.thread_v.len() as u32,
+                    ]);
+                    result.thread_v.extend(split.turns);
+                }
+            }
             continue;
         }
         let base = (result.positions.len() / 3) as u32;
@@ -328,10 +416,6 @@ fn display_groups(
         for n in mesh.vertex_normals() {
             result.normals.extend([n.x as f32, n.y as f32, n.z as f32]);
         }
-
-        let fallback_color = face_colors.get(&mesh.id).copied()
-            .or_else(|| colors.get(group).copied().flatten())
-            .or_else(|| palette.resolve_mesh(mesh));
         if let Some(mesh_colors) = mesh.colors() {
             for (tri_idx, triangle) in mesh.triangles().into_iter().enumerate() {
                 let global_tri = tri_start + tri_idx as u32;
@@ -375,9 +459,12 @@ fn display_groups(
                 push_color_range(result, tri_start, tri_end - 1, fallback_color);
             }
         }
-        if let Some(turns) = threads.remove(&mesh.id) {
+        if let Some(sldprt::FaceThread::Full(turns)) = face_thread {
             result.thread_ranges.extend([
-                tri_start, (result.indices.len() / 3) as u32, base, result.thread_v.len() as u32,
+                tri_start,
+                (result.indices.len() / 3) as u32,
+                base,
+                result.thread_v.len() as u32,
             ]);
             result.thread_v.extend(turns);
         }

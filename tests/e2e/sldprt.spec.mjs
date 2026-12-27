@@ -458,3 +458,278 @@ for (const state of ['压缩组件', '空虚拟件', '虚拟件缓存丢失', '�
     });
   });
 }
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  构造 MFC UTF-16LE 字符串、视觉属性记录、单三角形面表及完整原生 ZIP 容器。
+function utf16(text) {
+  const units = Buffer.from(text, 'utf16le');
+  const len = units.length / 2;
+  return len < 255
+    ? Buffer.concat([Buffer.from([0xff, 0xfe, 0xff, len]), units])
+    : Buffer.concat([Buffer.from([0xff, 0xfe, 0xff, 255, len & 0xff, len >> 8]), units]);
+}
+
+function visualRecord(rgb, tex = '', transp = 0, threadScale = null) {
+  const scalars = Buffer.from(new Float64Array([1, 1, 0.5, 0.3, transp, 0]).buffer);
+  const extra = threadScale === null
+    ? words(0)
+    : Buffer.concat([words(1), Buffer.from(new Float64Array([threadScale, threadScale]).buffer), Buffer.alloc(16)]);
+  return Buffer.concat([
+    Buffer.from([rgb[0], rgb[1], rgb[2], 0]), Buffer.alloc(8),
+    utf16(tex), utf16('Steel'), scalars, extra,
+  ]);
+}
+
+function triFaceTable(verts = [0, 0, 0, 0.01, 0, 0, 0, 0.01, 0]) {
+  return Buffer.concat([
+    words(1, 1, 4, 8, 2, 1, 3, 12, 100, 2, 3),
+    Buffer.from(new Float32Array(verts).buffer),
+    words(12, 100, 2, 0, 4, 8, 2, 0, 4, 8, 2, 1, 4, 1, 8, 2, 0),
+  ]);
+}
+
+function asmRecordHeader(path, file, overrideVis = null) {
+  return Buffer.concat([
+    utf16(path), Buffer.from([0]),
+    Buffer.from(new Float64Array([0, 0, 0, 1]).buffer),
+    Buffer.from([0]),
+    Buffer.from(new Float64Array([0, 0, 0, 1, 1, 1, 0.5, 0.5, 0.5, 1]).buffer),
+    overrideVis ? Buffer.concat([Buffer.from([1, 0x80]), overrideVis]) : Buffer.from([0, 0]),
+    utf16('Default'), Buffer.alloc(12), utf16('part'), utf16(file),
+  ]);
+}
+
+function nativeZipContainer(entries) {
+  const parts = [Buffer.from([1, 0, 0, 0, 0, 0, 0, 4])];
+  const locals = [];
+  let offset = 8;
+  for (const [name, data] of entries) {
+    const swapped = Buffer.from(name, 'utf8').map(b => ((b << 4) | (b >> 4)) & 0xff);
+    const comp = deflateSync(data);
+    const sum = crc32(data);
+    const markerOff = offset + 4;
+    const local = Buffer.concat([
+      Buffer.from('PK\x03\x04'), Buffer.from([20, 0, 6, 0, 8, 0]),
+      words(0x41, sum, comp.length, data.length, swapped.length),
+      swapped, comp,
+    ]);
+    parts.push(local);
+    locals.push({markerOff, swapped, sum, compLen: comp.length, uncompLen: data.length});
+    offset += local.length;
+  }
+  const cdStart = offset;
+  for (const {markerOff, swapped, sum, compLen, uncompLen} of locals) {
+    const cd = Buffer.concat([
+      Buffer.from('PK\x01\x02'), Buffer.from([0, 0]), Buffer.from([20, 0, 6, 0, 8, 0]),
+      words(0x41, sum, compLen, uncompLen),
+      Buffer.from([swapped.length & 0xff, swapped.length >> 8]),
+      Buffer.alloc(12), words(markerOff - 12), swapped,
+    ]);
+    parts.push(cd);
+    offset += cd.length;
+  }
+  const cdSize = offset - cdStart;
+  const eocd = Buffer.alloc(22);
+  Buffer.from('PK\x05\x06').copy(eocd, 0);
+  eocd.writeUInt16LE(locals.length, 8);
+  eocd.writeUInt16LE(locals.length, 10);
+  eocd.writeUInt32LE(cdSize, 12);
+  eocd.writeUInt32LE(cdStart - 8, 16);
+  parts.push(eocd);
+  return Buffer.concat(parts);
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  经零件工作线程导入装配文件并返回各网格的材质 RGBA、透明度与螺纹 UV 统计。
+async function readAssemblyMeshes(page, file) {
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => Boolean(window.modelViewer));
+  return page.evaluate(async bytes => {
+    const importer = new window.PartImporter();
+    const loaded = await new Promise(resolve => importer.Import('asm.sldasm', 'sldasm', new Uint8Array(bytes).buffer, {
+      getDefaultLineMaterialColor: () => new window.OV.Engine.RGBColor(0, 0, 0),
+      getDefaultMaterialColor: () => new window.OV.Engine.RGBColor(200, 200, 200),
+      onSuccess: () => resolve(true),
+      onError: () => resolve(false),
+      onComplete: () => {},
+    }));
+    if (!loaded) return null;
+    const model = importer.GetModel();
+    return Array.from({length: model.MeshCount()}, (_, m) => {
+      const mesh = model.GetMesh(m);
+      return Array.from({length: mesh.TriangleCount()}, (_, i) => {
+        const tri = mesh.GetTriangle(i);
+        const mat = model.GetMaterial(tri.mat);
+        const threadV = mat.diffuseMap?.IsValid() ? [tri.u0, tri.u1, tri.u2].map(u => mesh.GetTextureUV(u).y) : null;
+        return {
+          rgba: [mat.color.r, mat.color.g, mat.color.b, Math.round(mat.opacity * 255)],
+          threadV,
+        };
+      });
+    });
+  }, [...file]);
+}
+
+test('SLDPRT 渲染视觉缩放螺纹并拆分局部装饰螺纹的未攻丝区域', async ({page}) => {
+  const splitPos = new Float32Array([
+    0, 0.005, 0, 0.01, 0.005, 0, 0, 0.02, 0,
+    0, 0, 0, 0.01, 0, 0, 0, 0.005, 0,
+  ]);
+  const splitNorm = new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1]);
+  const dl = Buffer.concat([
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('moVisualProperties_c'),
+    visualRecord([0, 255, 255]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempBodyTessData_c'), Buffer.from([2, 0]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempFaceTessData_c'),
+    // Face 0: 整面公制螺纹 (d1=2.0 => pitch=2mm, v=0.010m => 5 圈)
+    triFaceTable(), Buffer.alloc(132), words(8, 100, 2, 3),
+    Buffer.from(new Float32Array([0, 0, 0, 0.01, 0, 0]).buffer), Buffer.alloc(48),
+    words(1, 0xffffffff), Buffer.from([1, 0x80]), visualRecord([165, 158, 150], 'Thread', 0, 2.0),
+    // Face 1: 局部装饰螺纹 (d1=4.0 => pitch=1mm)，含拆分网格 [2,0,0,0,1,0,0,0] 与单状态 VisualStates 共存
+    Buffer.from([5, 0x80]), triFaceTable([0, 0, 0, 0.01, 0, 0, 0, 0.02, 0]),
+    Buffer.alloc(132), words(8, 100, 2, 6),
+    Buffer.from(new Float32Array([0, 0.005, 0, 0.02, 0, 0.005, 0, 0, 0, 0, 0, 0]).buffer),
+    words(1, 12, 100, 2, 0, 12, 100, 2, 0, 0, 1, 2, 2, 4, 100, 2, 2, 1, 1, 4, 100, 1, 2, 1, 0, 2, 4, 8, 2, 2, 3, 3, 12, 100, 2, 6),
+    Buffer.from(splitPos.buffer), words(12, 100, 2, 6), Buffer.from(splitNorm.buffer),
+    Buffer.alloc(32), words(1, 0xffffffff), Buffer.from([1, 0x80]), visualRecord([165, 158, 150], 'Thread', 0, 4.0),
+    Buffer.from([255, 255, 1, 0, 16, 0]), Buffer.from('uoBodyPropInfo_c'), Buffer.from([0, 0]),
+  ]);
+  const vs = Buffer.concat([Buffer.from('visStateKeyData_c'), Buffer.alloc(8), words(1, 0, 1, 0)]);
+  const file = nativeZipContainer([
+    ['Contents/DisplayLists', dl],
+    ['ThirdPtyStore/VisualStates', vs],
+  ]);
+  const threads = await readFaces(page, file, 'thread');
+  const colors = await readFaces(page, file, 'rgba');
+  expect(threads).toHaveLength(3);
+  expect(Math.max(...threads[0])).toBeCloseTo(5, 3);
+  expect(threads[1]).toBeNull();
+  expect(colors[1]).toEqual([0, 255, 255, 255]);
+  expect(Math.max(...threads[2])).toBeCloseTo(20, 3);
+});
+
+test('SLDASM 兼容原生容器中的 UTF-8 非 ASCII 成员名', async ({page}) => {
+  const dl = Buffer.concat([
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('moVisualProperties_c'), visualRecord([192, 64, 32]),
+    Buffer.from([255, 255, 1, 0, 23, 0]), Buffer.from('uoTempAssemblySHDData_c'),
+    asmRecordHeader('finger-1@top', 'C:\\cad\\finger.SLDPRT'),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempPartTessData_c'), Buffer.from([1, 0]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempBodyTessData_c'), Buffer.from([1, 0]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempFaceTessData_c'),
+    triFaceTable(), Buffer.alloc(196), words(1, 0xffffffff), Buffer.from([0, 0]),
+    Buffer.from([255, 255, 1, 0, 16, 0]), Buffer.from('uoBodyPropInfo_c'), Buffer.from([0, 0]),
+    words(1, 0xffffffff), Buffer.from([1, 0x80]), visualRecord([192, 64, 32]),
+  ]);
+  const valid = nativeZipContainer([
+    ['Contents/DisplayLists', dl],
+    ['ImportedComp/Finger pad 指腹 L5325.SLDPRT', Buffer.from('imported-part-payload')],
+  ]);
+  const meshes = await readAssemblyMeshes(page, valid);
+  expect(meshes).toHaveLength(1);
+  expect(meshes[0][0].rgba).toEqual([192, 64, 32, 255]);
+
+  // 破坏中央目录中 UTF-8 成员名与本地头的一致性时，必须拒绝解码。
+  const tampered = Buffer.from(valid);
+  const needle = Buffer.from('指腹', 'utf8').map(b => ((b << 4) | (b >> 4)) & 0xff);
+  const last = tampered.lastIndexOf(needle);
+  tampered[last] ^= 0x10;
+  expect(await readAssemblyMeshes(page, tampered)).toBeNull();
+});
+
+test('SLDASM 还原独立面缓存的逐面外观、透明度与装饰螺纹', async ({page}) => {
+  const dl = Buffer.concat([
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('moVisualProperties_c'), visualRecord([192, 192, 192]),
+    Buffer.from([255, 255, 1, 0, 23, 0]), Buffer.from('uoTempAssemblySHDData_c'),
+    asmRecordHeader('clamp-1@top', 'C:\\cad\\clamp.SLDPRT'),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempPartTessData_c'), Buffer.from([1, 0]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempBodyTessData_c'), Buffer.from([2, 0]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempFaceTessData_c'),
+    words(1, 0xffffffff), Buffer.from([1, 0x80]), visualRecord([220, 40, 40]),
+    Buffer.from([9, 0x80]), words(1, 0xffffffff), Buffer.from([0, 0]),
+    Buffer.from([255, 255, 1, 0, 16, 0]), Buffer.from('uoBodyPropInfo_c'), Buffer.from([1, 0x80]), visualRecord([40, 180, 60]),
+    words(1, 0xffffffff), Buffer.from([1, 0x80]), visualRecord([202, 209, 238]),
+
+    Buffer.from([3, 0x80]), asmRecordHeader('cover-1@top', 'C:\\cad\\cover.SLDPRT'),
+    Buffer.from([5, 0x80, 1, 0, 7, 0x80, 1, 0, 9, 0x80]),
+    words(1, 0xffffffff), Buffer.from([1, 0x80]), visualRecord([128, 128, 255], '', 0.75),
+    Buffer.from([13, 0x80, 0, 0]),
+    words(1, 0xffffffff), Buffer.from([1, 0x80]), visualRecord([128, 128, 255], '', 0),
+
+    Buffer.from([3, 0x80]), asmRecordHeader('bolt-1@top', 'C:\\cad\\bolt.SLDPRT'),
+    Buffer.from([5, 0x80, 1, 0, 7, 0x80, 1, 0, 9, 0x80]),
+    words(1, 0xffffffff), Buffer.from([1, 0x80]), visualRecord([165, 158, 150], 'Thread', 0, 4.0),
+    Buffer.from([13, 0x80, 0, 0]),
+    words(1, 0xffffffff), Buffer.from([1, 0x80]), visualRecord([200, 200, 200]),
+  ]);
+  const ids = [words(0x1111, 0x2222), words(0x3333, 0x4444), words(0x5555, 0x6666)];
+  const dir = Buffer.concat([
+    utf16('clamp-1@top'), Buffer.alloc(20), ids[0], utf16('000-000-001'), Buffer.alloc(8),
+    utf16('cover-1@top'), Buffer.alloc(20), ids[1], utf16('000-000-001'), Buffer.alloc(8),
+    utf16('bolt-1@top'), Buffer.alloc(20), ids[2], utf16('000-000-001'), Buffer.alloc(8),
+  ]);
+  const cache = Buffer.concat([
+    words(0), ids[0], words(0), triFaceTable(), Buffer.alloc(196), Buffer.from([9, 0x80]), triFaceTable(), Buffer.alloc(196),
+    words(0), ids[1], words(0), triFaceTable(), Buffer.alloc(196),
+    words(0), ids[2], words(0), triFaceTable(), Buffer.alloc(132), words(8, 100, 2, 3),
+    Buffer.from(new Float32Array([0, 0, 0, 0.008, 0, 0]).buffer), Buffer.alloc(48),
+  ]);
+  const file = Buffer.concat([
+    words(1, 0x4000000),
+    block('Contents/DisplayLists', dl),
+    block('FaceTessellations/Directory', dir),
+    block('FaceTessellations/000-000-001', cache),
+  ]);
+  const meshes = await readAssemblyMeshes(page, file);
+  expect(meshes).toHaveLength(3);
+  const allTris = meshes.flat();
+  expect(allTris.some(t => t.rgba[0] === 220 && t.rgba[1] === 40 && t.rgba[2] === 40 && t.rgba[3] === 255)).toBe(true);
+  expect(allTris.some(t => t.rgba[0] === 40 && t.rgba[1] === 180 && t.rgba[2] === 60 && t.rgba[3] === 255)).toBe(true);
+  expect(allTris.some(t => t.rgba[0] === 128 && t.rgba[1] === 128 && t.rgba[2] === 255 && Math.abs(t.rgba[3] - 64) <= 2)).toBe(true);
+  const threadTri = allTris.find(t => t.threadV !== null);
+  expect(threadTri).toBeTruthy();
+  expect(Math.max(...threadTri.threadV)).toBeCloseTo(8, 3);
+});
+
+test('SLDASM 跨组件与子装配保留内联面外观引用及组件级透明覆盖', async ({page}) => {
+  const dl = Buffer.concat([
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('moVisualProperties_c'), visualRecord([192, 192, 192]),
+    Buffer.from([255, 255, 1, 0, 26, 0]), Buffer.from('uoTempSubAssemblySHDData_c'), utf16('sub-1@top'),
+    Buffer.from([255, 255, 1, 0, 23, 0]), Buffer.from('uoTempAssemblySHDData_c'),
+    asmRecordHeader('sub-1@top/wing1-1@sub', 'C:\\cad\\w1.SLDPRT'),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempPartTessData_c'), Buffer.from([1, 0]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempBodyTessData_c'), Buffer.from([2, 0]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempFaceTessData_c'),
+    // Face 0 (id=12) 定义红外观 id=13 (0x000d)，Face 1 (id=14) 继承
+    triFaceTable(), Buffer.alloc(196), words(1, 0xffffffff), Buffer.from([1, 0x80]), visualRecord([177, 25, 25]),
+    Buffer.from([11, 0x80]), triFaceTable(), Buffer.alloc(196), words(1, 0xffffffff), Buffer.from([0, 0]),
+    // uoBodyPropInfo_c class=15 (0x800f), obj=16 -> 引用 id=13，组件尾外观 id=17
+    Buffer.from([255, 255, 1, 0, 16, 0]), Buffer.from('uoBodyPropInfo_c'), Buffer.from([13, 0]),
+    words(1, 0xffffffff), Buffer.from([1, 0x80]), visualRecord([202, 209, 238]),
+
+    // 中间插入空 MirrorComponent (obj=18, empty part obj=19) 与子装配记录 (obj=20)
+    Buffer.from([5, 0x80]), asmRecordHeader('sub-1@top/Mirror-1@sub', 'C:\\cad\\m.SLDPRT'),
+    Buffer.from([0, 0, 0, 0, 0xff, 0xfe, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0x80, 0, 0]),
+    Buffer.from([3, 0x80]), utf16('sub-2@top'),
+
+    // wing2-1 (obj=21 asm, 22 part, 23 body, 24 face0 -> 跨组件引用 id=13)
+    Buffer.from([5, 0x80]), asmRecordHeader('sub-2@top/wing2-1@sub', 'C:\\cad\\w2.SLDPRT'),
+    Buffer.from([7, 0x80, 1, 0, 9, 0x80, 1, 0, 11, 0x80]),
+    triFaceTable(), Buffer.alloc(196), words(1, 0xffffffff), Buffer.from([13, 0]),
+    Buffer.from([15, 0x80, 0, 0]),
+    words(1, 0xffffffff), Buffer.from([1, 0x80]), visualRecord([127, 127, 127]),
+
+    // shell-1: 包围盒后带组件级半透明白色覆盖 (transp=0.65 => alpha≈89)
+    Buffer.from([5, 0x80]), asmRecordHeader('sub-2@top/shell-1@sub', 'C:\\cad\\shell.SLDPRT', visualRecord([255, 255, 255], '', 0.65)),
+    Buffer.from([7, 0x80, 1, 0, 9, 0x80, 1, 0, 11, 0x80]),
+    triFaceTable(), Buffer.alloc(196), words(1, 0xffffffff), Buffer.from([0, 0]),
+    Buffer.from([15, 0x80, 0, 0]),
+    words(1, 0xffffffff), Buffer.from([1, 0x80]), visualRecord([202, 209, 238]),
+  ]);
+  const file = Buffer.concat([words(1, 0x4000000), block('Contents/DisplayLists', dl)]);
+  const meshes = await readAssemblyMeshes(page, file);
+  expect(meshes).toHaveLength(3);
+  const redCount = meshes.flat().filter(t => t.rgba[0] === 177 && t.rgba[1] === 25 && t.rgba[2] === 25 && t.rgba[3] === 255).length;
+  expect(redCount).toBe(3);
+  const translucentWhite = meshes.flat().filter(t => t.rgba[0] === 255 && t.rgba[1] === 255 && t.rgba[2] === 255 && Math.abs(t.rgba[3] - 89) <= 2).length;
+  expect(translucentWhite).toBe(1);
+});

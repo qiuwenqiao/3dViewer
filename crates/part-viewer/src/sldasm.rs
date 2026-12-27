@@ -51,6 +51,7 @@ struct Record {
     config: String,
     file: String,
     matrix: Vec<f64>,
+    override_color: Option<Color>,
     cache: Option<u64>,
 }
 
@@ -163,6 +164,17 @@ fn record(offset: usize, path: String, data: &[u8]) -> Option<Record> {
         return None;
     }
 
+    // 包围盒（81 字节）后可携带组件级的装配外观覆盖，优先级高于零件默认外观。
+    let override_color = data
+        .get(size + 81..)
+        .filter(|tail| {
+            tail.get(..2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .is_some_and(|t| (0x8001..=0xfffe).contains(&t))
+        })
+        .and_then(|tail| sldprt::visual(&tail[2..]))
+        .map(|v| v.color);
+
     // 配置名与文档名之间有三个整数。组件外观会使这一组字段的位置后移。
     let mut state = ComponentState::Active;
     let mut config = String::new();
@@ -188,6 +200,7 @@ fn record(offset: usize, path: String, data: &[u8]) -> Option<Record> {
         config,
         file,
         matrix,
+        override_color,
         cache: None,
     })
 }
@@ -237,6 +250,7 @@ fn separate(
     records: &mut [Record],
     streams: &HashMap<String, Vec<u8>>,
     colors: &[Option<Color>],
+    stubs: &HashMap<usize, Vec<sldprt::StubFace>>,
     meshes: &mut [PartMesh],
 ) -> Result<(), String> {
     let Some(dir) = streams.get("FaceTessellations/Directory") else {
@@ -297,7 +311,8 @@ fn separate(
             let (part, _, _) = read_part(&SldprtCodec, &sldprt::display_block(&display.data))
                 .map_err(|e| format!("装配面网格解析失败，{e}"))?
                 .into_parts();
-            display_groups(&part, &display, &[], &colors[i..=i], &mut meshes[i..=i]);
+            let comp_stubs = stubs.get(&records[i].offset).map(Vec::as_slice);
+            display_groups(&part, &display, &[], &colors[i..=i], comp_stubs, &mut meshes[i..=i]);
         }
     }
     Ok(())
@@ -362,13 +377,21 @@ pub fn decode_assembly(bytes: &[u8]) -> Result<Assembly, String> {
         .enumerate()
         .map(|(i, start)| {
             let end = records.get(i + 1).map_or(data.len(), |r| r.offset);
-            sldprt::component_color(data.get(start..end)?).or(default_color)
+            records[i]
+                .override_color
+                .or_else(|| sldprt::component_color(data.get(start..end)?))
+                .or(default_color)
         })
         .collect();
     if !indices.is_empty() {
-        display_groups(&ir, &display, &indices, &colors, &mut meshes);
+        display_groups(&ir, &display, &indices, &colors, None, &mut meshes);
     }
-    separate(&mut records, &streams, &colors, &mut meshes)?;
+    let stubs = if streams.contains_key("FaceTessellations/Directory") {
+        sldprt::stub_face_visuals(data, display.state)
+    } else {
+        HashMap::new()
+    };
+    separate(&mut records, &streams, &colors, &stubs, &mut meshes)?;
     let components: Vec<_> = records.iter().map(|r| component(&ir, &r.path)).collect();
     let mut definitions = HashMap::new();
     let mut stored = HashMap::new();
@@ -420,4 +443,344 @@ pub fn decode_assembly(bytes: &[u8]) -> Result<Assembly, String> {
         });
     }
     Ok(Assembly { meshes, instances })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_utf16(buf: &mut Vec<u8>, text: &str) {
+        buf.extend_from_slice(&[0xff, 0xfe, 0xff]);
+        let units: Vec<u16> = text.encode_utf16().collect();
+        buf.push(units.len() as u8);
+        for u in units {
+            buf.extend_from_slice(&u.to_le_bytes());
+        }
+    }
+
+    fn make_visual(rgb: [u8; 3], tex: &str, transp: f64, thread_scale: Option<f64>) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 0]);
+        v.extend_from_slice(&[0; 8]);
+        push_utf16(&mut v, tex);
+        push_utf16(&mut v, "Steel");
+        for s in [1.0f64, 1.0, 0.5, 0.3, transp, 0.0] {
+            v.extend_from_slice(&s.to_le_bytes());
+        }
+        if let Some(scale) = thread_scale {
+            v.extend_from_slice(&1u32.to_le_bytes());
+            v.extend_from_slice(&scale.to_le_bytes());
+            v.extend_from_slice(&scale.to_le_bytes());
+            v.extend_from_slice(&[0u8; 16]);
+        } else {
+            v.extend_from_slice(&0u32.to_le_bytes());
+        }
+        v
+    }
+
+    fn make_face_table() -> Vec<u8> {
+        let mut t = Vec::new();
+        for w in [1u32, 1, 4, 8, 2, 1, 3, 12, 100, 2, 3] {
+            t.extend_from_slice(&w.to_le_bytes());
+        }
+        for v in [[0.0f32, 0.0, 0.0], [0.01, 0.0, 0.0], [0.0, 0.01, 0.0]] {
+            for c in v {
+                t.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        for w in [12u32, 100, 2, 0, 4, 8, 2, 0, 4, 8, 2, 1, 4, 1, 8, 2, 0] {
+            t.extend_from_slice(&w.to_le_bytes());
+        }
+        t
+    }
+
+    fn make_record_header(path: &str, file: &str, override_vis: Option<&[u8]>) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_utf16(&mut out, path);
+        out.push(0); // flag = 0 (translation only)
+        for v in [0.0f64, 0.0, 0.0, 1.0] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        // 81 bytes: 1-byte flag + 10 f64 bounds
+        out.push(0);
+        for v in [0.0f64, 0.0, 0.0, 1.0, 1.0, 1.0, 0.5, 0.5, 0.5, 1.0] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        if let Some(vis) = override_vis {
+            out.extend_from_slice(&[0x01, 0x80]); // inline moVisualProperties_c
+            out.extend_from_slice(vis);
+        } else {
+            out.extend_from_slice(&[0x00, 0x00]);
+        }
+        push_utf16(&mut out, "Default");
+        out.extend_from_slice(&[0u8; 12]);
+        push_utf16(&mut out, "part");
+        push_utf16(&mut out, file);
+        out
+    }
+
+    fn make_native_block(name: &str, data: &[u8]) -> Vec<u8> {
+        let comp = miniz_oxide::deflate::compress_to_vec(data, 1);
+        let mut crc = u32::MAX;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(crc & 1));
+            }
+        }
+        let crc = !crc;
+        let swapped: Vec<u8> = name.as_bytes().iter().map(|b| b.rotate_left(4)).collect();
+        let mut b = Vec::new();
+        b.extend_from_slice(&[0x14, 0x00, 0x06, 0x00, 0x08, 0x00]);
+        for w in [0x41u32, crc, comp.len() as u32, data.len() as u32, swapped.len() as u32] {
+            b.extend_from_slice(&w.to_le_bytes());
+        }
+        b.extend_from_slice(&swapped);
+        b.extend_from_slice(&comp);
+        b
+    }
+
+    fn wrap_native(blocks: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = vec![1, 0, 0, 0, 0, 0, 0, 4];
+        for &(name, data) in blocks {
+            out.extend_from_slice(&make_native_block(name, data));
+        }
+        out
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  验证内联面装配跨子装配、空零件记录与组件边界复用 MFC 外观对象。
+    #[test]
+    fn inline_assembly_tracks_cross_component_appearance_refs_and_empty_parts() {
+        // 类编号顺序：
+        // 1: moVisualProperties_c (0x8001)
+        // 2: doc visual
+        // 3: uoTempSubAssemblySHDData_c (0x8003)
+        // 4: subasm-0
+        // 5: uoTempAssemblySHDData_c (0x8005)
+        // 6: comp-0
+        // 7: uoTempPartTessData_c (0x8007)
+        // 8: part-0
+        // 9: uoTempBodyTessData_c (0x8009)
+        // 10: body-0
+        // 11: uoTempFaceTessData_c (0x800b) -> face_class = 11
+        let mut dl = Vec::new();
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00moVisualProperties_c");
+        dl.extend_from_slice(&make_visual([192, 192, 192], "", 0.0, None));
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x1a\x00uoTempSubAssemblySHDData_c");
+        push_utf16(&mut dl, "sub-1@top");
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x17\x00uoTempAssemblySHDData_c");
+        dl.extend_from_slice(&make_record_header("sub-1@top/a-1@sub", "C:\\cad\\a.SLDPRT", None));
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempPartTessData_c");
+        dl.extend_from_slice(&1u16.to_le_bytes());
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempBodyTessData_c");
+        dl.extend_from_slice(&2u16.to_le_bytes());
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempFaceTessData_c");
+        // Face 0 (id=12), Face 1 (id=13)
+        dl.extend_from_slice(&make_face_table());
+        dl.extend_from_slice(&[0u8; 196]);
+        dl.extend_from_slice(&[1, 0, 0, 0, 255, 255, 255, 255, 0, 0]);
+        dl.extend_from_slice(&[11, 0x80]);
+        dl.extend_from_slice(&make_face_table());
+        dl.extend_from_slice(&[0u8; 196]);
+        dl.extend_from_slice(&[1, 0, 0, 0, 255, 255, 255, 255, 0, 0]);
+        // uoBodyPropInfo_c: class=14 (0x800e), obj=15
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x10\x00uoBodyPropInfo_c");
+        dl.extend_from_slice(&[0, 0]);
+        // comp-0 末尾默认外观 (id=16): 浅灰 CAD1EE
+        dl.extend_from_slice(&[1, 0, 0, 0, 255, 255, 255, 255, 1, 0x80]);
+        dl.extend_from_slice(&make_visual([0xca, 0xd1, 0xee], "", 0.0, None));
+
+        // 中间插入一个空 MirrorComponent 记录（含空 uoTempPartTessData_c body_count=0）和一个子装配记录
+        // obj=17 (asm), obj=18 (empty part), obj=19 (subasm)
+        dl.extend_from_slice(&[5, 0x80]);
+        dl.extend_from_slice(&make_record_header("sub-1@top/Mirror-1@sub", "C:\\cad\\m.SLDPRT", None));
+        dl.extend_from_slice(&[0, 0, 0, 0, 0xff, 0xfe, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0x80, 0, 0]);
+        dl.extend_from_slice(&[3, 0x80]);
+        push_utf16(&mut dl, "sub-2@top");
+
+        // comp-1 (obj=20 asm, 21 part, 22 body, 23 face0, 24 red visual!)
+        dl.extend_from_slice(&[5, 0x80]);
+        dl.extend_from_slice(&make_record_header("sub-2@top/wing1-1@sub", "C:\\cad\\w1.SLDPRT", None));
+        dl.extend_from_slice(&[7, 0x80, 1, 0, 9, 0x80, 1, 0, 11, 0x80]);
+        dl.extend_from_slice(&make_face_table());
+        dl.extend_from_slice(&[0u8; 196]);
+        dl.extend_from_slice(&[1, 0, 0, 0, 255, 255, 255, 255, 1, 0x80]);
+        dl.extend_from_slice(&make_visual([0xb1, 0x19, 0x19], "", 0.0, None)); // id = 24 (0x0018)!
+        // uoBodyPropInfo_c (obj=25) + comp-1 末尾默认外观 (id=26)
+        dl.extend_from_slice(&[14, 0x80, 0, 0]);
+        dl.extend_from_slice(&[1, 0, 0, 0, 255, 255, 255, 255, 1, 0x80]);
+        dl.extend_from_slice(&make_visual([0xca, 0xd1, 0xee], "", 0.0, None));
+
+        // comp-2 (obj=27 asm, 28 part, 29 body, 30 face0 -> 引用 id=24 的红色外观!)
+        dl.extend_from_slice(&[5, 0x80]);
+        dl.extend_from_slice(&make_record_header("sub-2@top/wing2-1@sub", "C:\\cad\\w2.SLDPRT", None));
+        dl.extend_from_slice(&[7, 0x80, 1, 0, 9, 0x80, 1, 0, 11, 0x80]);
+        dl.extend_from_slice(&make_face_table());
+        dl.extend_from_slice(&[0u8; 196]);
+        dl.extend_from_slice(&[1, 0, 0, 0, 255, 255, 255, 255, 24, 0]); // ref 0x0018!
+        dl.extend_from_slice(&[14, 0x80, 0, 0]);
+        dl.extend_from_slice(&[1, 0, 0, 0, 255, 255, 255, 255, 1, 0x80]);
+        dl.extend_from_slice(&make_visual([0x7f, 0x7f, 0x7f], "", 0.0, None));
+
+        let raw = wrap_native(&[("Contents/DisplayLists", &dl)]);
+        let asm = decode_assembly(&raw).expect("内联装配应正常解码");
+        let by_name = |needle: &str| {
+            let inst = asm.instances.iter().find(|i| i.name.contains(needle)).unwrap();
+            &asm.meshes[inst.mesh.unwrap()]
+        };
+        for part in ["wing1-1", "wing2-1"] {
+            let m = by_name(part);
+            assert!(
+                m.color_values.chunks_exact(4).any(|c| c[0] > 0.65 && c[1] < 0.15 && c[2] < 0.15),
+                "{part} 应保留红色 B11919，实际: {:?}",
+                m.color_values
+            );
+        }
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  验证独立面缓存装配从 DisplayLists 占位面恢复逐面颜色、透明度与装饰螺纹。
+    #[test]
+    fn separate_cache_assembly_applies_stub_face_colors_transparency_and_threads() {
+        let mut dl = Vec::new();
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00moVisualProperties_c");
+        dl.extend_from_slice(&make_visual([192, 192, 192], "", 0.0, None));
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x17\x00uoTempAssemblySHDData_c");
+        // comp-0: 2 个面，面 0 红色 FF0000，面 1 继承默认灰 CAD1EE
+        dl.extend_from_slice(&make_record_header("clamp-1@top", "C:\\cad\\clamp.SLDPRT", None));
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempPartTessData_c");
+        dl.extend_from_slice(&1u16.to_le_bytes());
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempBodyTessData_c");
+        dl.extend_from_slice(&2u16.to_le_bytes());
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempFaceTessData_c");
+        // face_class = 9 (vis=1,2; asm=3,4; part=5,6; body=7,8; face=9)
+        dl.extend_from_slice(&[1, 0, 0, 0, 255, 255, 255, 255, 1, 0x80]);
+        dl.extend_from_slice(&make_visual([255, 0, 0], "", 0.0, None)); // id=11
+        dl.extend_from_slice(&[9, 0x80, 1, 0, 0, 0, 255, 255, 255, 255, 0, 0]);
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x10\x00uoBodyPropInfo_c");
+        dl.extend_from_slice(&[0, 0]);
+        dl.extend_from_slice(&[1, 0, 0, 0, 255, 255, 255, 255, 1, 0x80]);
+        dl.extend_from_slice(&make_visual([0xca, 0xd1, 0xee], "", 0.0, None));
+
+        // comp-1: 1 个透明面 (transp=0.75 => a=0.25)，组件末尾为不透明
+        dl.extend_from_slice(&[3, 0x80]);
+        dl.extend_from_slice(&make_record_header("cover-1@top", "C:\\cad\\cover.SLDPRT", None));
+        dl.extend_from_slice(&[5, 0x80, 1, 0, 7, 0x80, 1, 0, 9, 0x80]);
+        dl.extend_from_slice(&[1, 0, 0, 0, 255, 255, 255, 255, 1, 0x80]);
+        dl.extend_from_slice(&make_visual([0x80, 0x80, 0xff], "", 0.75, None));
+        dl.extend_from_slice(&[13, 0x80, 0, 0]);
+        dl.extend_from_slice(&[1, 0, 0, 0, 255, 255, 255, 255, 1, 0x80]);
+        dl.extend_from_slice(&make_visual([0x80, 0x80, 0xff], "", 0.0, None));
+
+        // comp-2: 1 个装饰螺纹面 (d1=4.0 => pitch=1mm)
+        dl.extend_from_slice(&[3, 0x80]);
+        dl.extend_from_slice(&make_record_header("bolt-1@top", "C:\\cad\\bolt.SLDPRT", None));
+        dl.extend_from_slice(&[5, 0x80, 1, 0, 7, 0x80, 1, 0, 9, 0x80]);
+        dl.extend_from_slice(&[1, 0, 0, 0, 255, 255, 255, 255, 1, 0x80]);
+        dl.extend_from_slice(&make_visual([165, 158, 150], "Thread", 0.0, Some(4.0)));
+        dl.extend_from_slice(&[13, 0x80, 0, 0]);
+        dl.extend_from_slice(&[1, 0, 0, 0, 255, 255, 255, 255, 1, 0x80]);
+        dl.extend_from_slice(&make_visual([200, 200, 200], "", 0.0, None));
+
+        // FaceTessellations/Directory + 000-000-001
+        let ids: [u64; 3] = [0x1111_2222_3333_4444, 0x2222_3333_4444_5555, 0x3333_4444_5555_6666];
+        let mut dir = Vec::new();
+        for (path, id) in [("clamp-1@top", ids[0]), ("cover-1@top", ids[1]), ("bolt-1@top", ids[2])] {
+            push_utf16(&mut dir, path);
+            dir.extend_from_slice(&[0u8; 20]);
+            dir.extend_from_slice(&id.to_le_bytes());
+            push_utf16(&mut dir, "000-000-001");
+            dir.extend_from_slice(&[0u8; 8]);
+        }
+        let mut cache = Vec::new();
+        // chunk 0: 2 faces
+        cache.extend_from_slice(&0u32.to_le_bytes());
+        cache.extend_from_slice(&ids[0].to_le_bytes());
+        cache.extend_from_slice(&0u32.to_le_bytes());
+        cache.extend_from_slice(&make_face_table());
+        cache.extend_from_slice(&[0u8; 196]);
+        cache.extend_from_slice(&[9, 0x80]);
+        cache.extend_from_slice(&make_face_table());
+        cache.extend_from_slice(&[0u8; 196]);
+        // chunk 1: 1 face
+        cache.extend_from_slice(&0u32.to_le_bytes());
+        cache.extend_from_slice(&ids[1].to_le_bytes());
+        cache.extend_from_slice(&0u32.to_le_bytes());
+        cache.extend_from_slice(&make_face_table());
+        cache.extend_from_slice(&[0u8; 196]);
+        // chunk 2: 1 face with UV channel (v = 0.008m => 8 turns at 1mm pitch)
+        cache.extend_from_slice(&0u32.to_le_bytes());
+        cache.extend_from_slice(&ids[2].to_le_bytes());
+        cache.extend_from_slice(&0u32.to_le_bytes());
+        cache.extend_from_slice(&make_face_table());
+        cache.extend_from_slice(&[0u8; 132]);
+        for w in [8u32, 100, 2, 3] {
+            cache.extend_from_slice(&w.to_le_bytes());
+        }
+        for uv in [[0.0f32, 0.0], [0.0, 0.008], [0.0, 0.0]] {
+            cache.extend_from_slice(&uv[0].to_le_bytes());
+            cache.extend_from_slice(&uv[1].to_le_bytes());
+        }
+        cache.extend_from_slice(&[0u8; 48]);
+
+        let raw = wrap_native(&[
+            ("Contents/DisplayLists", &dl),
+            ("FaceTessellations/Directory", &dir),
+            ("FaceTessellations/000-000-001", &cache),
+        ]);
+        let asm = decode_assembly(&raw).expect("独立面缓存装配应正常解码");
+        let by_name = |needle: &str| {
+            let inst = asm.instances.iter().find(|i| i.name.contains(needle)).unwrap();
+            &asm.meshes[inst.mesh.unwrap()]
+        };
+        let clamp = by_name("clamp-1");
+        assert!(
+            clamp.color_values.chunks_exact(4).any(|c| c[0] > 0.95 && c[1] < 0.05 && c[2] < 0.05),
+            "clamp-1 面 0 应恢复红色，实际: {:?}",
+            clamp.color_values
+        );
+        let cover = by_name("cover-1");
+        assert!(
+            cover.color_values.chunks_exact(4).any(|c| (c[3] - 0.25).abs() < 0.03),
+            "cover-1 应保留透明 alpha=0.25，实际: {:?}",
+            cover.color_values
+        );
+        let bolt = by_name("bolt-1");
+        assert_eq!(bolt.thread_ranges.len(), 4, "bolt-1 应恢复装饰螺纹");
+        assert!((bolt.thread_v[1] - 8.0).abs() < 1e-3, "bolt-1 螺纹应为 8 圈");
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  验证组件包围盒之后的装配级外观覆盖（含透明度）优先于零件默认不透明色。
+    #[test]
+    fn component_post_bounds_override_preserves_transparency() {
+        let mut dl = Vec::new();
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00moVisualProperties_c");
+        dl.extend_from_slice(&make_visual([192, 192, 192], "", 0.0, None));
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x17\x00uoTempAssemblySHDData_c");
+        let ov = make_visual([255, 255, 255], "", 0.65, None);
+        dl.extend_from_slice(&make_record_header("shell-1@top", "C:\\cad\\shell.SLDPRT", Some(&ov)));
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempPartTessData_c");
+        dl.extend_from_slice(&1u16.to_le_bytes());
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempBodyTessData_c");
+        dl.extend_from_slice(&1u16.to_le_bytes());
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempFaceTessData_c");
+        dl.extend_from_slice(&make_face_table());
+        dl.extend_from_slice(&[0u8; 196]);
+        dl.extend_from_slice(&[1, 0, 0, 0, 255, 255, 255, 255, 0, 0]);
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x10\x00uoBodyPropInfo_c");
+        dl.extend_from_slice(&[0, 0]);
+        dl.extend_from_slice(&[1, 0, 0, 0, 255, 255, 255, 255, 1, 0x80]);
+        dl.extend_from_slice(&make_visual([0xca, 0xd1, 0xee], "", 0.0, None));
+
+        let raw = wrap_native(&[("Contents/DisplayLists", &dl)]);
+        let asm = decode_assembly(&raw).expect("带组件透明覆盖的装配应正常解码");
+        let m = &asm.meshes[asm.instances[0].mesh.unwrap()];
+        assert!(
+            m.color_values.chunks_exact(4).any(|c| c[0] > 0.95 && (c[3] - 0.35).abs() < 0.03),
+            "shell-1 应保留装配级半透明白色覆盖 (a=0.35)，实际: {:?}",
+            m.color_values
+        );
+    }
 }

@@ -434,8 +434,8 @@ fn length(bytes: &[u8]) -> Option<usize> {
 #[derive(Default)]
 pub(super) struct Display {
     pub data: Vec<u8>,
-    state: Option<usize>,
-    pitch: Option<f32>,
+    pub(super) state: Option<usize>,
+    pub(super) pitch: Option<f32>,
     pub empty_graphics_folder: Option<bool>,
 }
 
@@ -549,6 +549,37 @@ pub(super) fn prepare(bytes: &[u8]) -> (Cow<'_, [u8]>, Display) {
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  解码并校验原生容器中的半字节交换成员名，支持合法 UTF-8 非 ASCII 名称。
+//Params: [IN] raw 半字节交换后的原始成员名字节
+//Result: 返回解码后的 UTF-8 字节及是否含非 ASCII 字节，含控制字符或非法 UTF-8 时返回 None。
+fn valid_member_name(raw: &[u8]) -> Option<(Vec<u8>, bool)> {
+    if raw.is_empty() {
+        return None;
+    }
+    let decoded: Vec<u8> = raw.iter().map(|b| b.rotate_left(4)).collect();
+    if std::str::from_utf8(&decoded).is_err() {
+        return None;
+    }
+    if !decoded.iter().all(|&b| b >= 0x80 || (32..127).contains(&b)) {
+        return None;
+    }
+    let has_non_ascii = decoded.iter().any(|&b| b >= 0x80);
+    Some((decoded, has_non_ascii))
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  保持字节长度不变，将成员名中超过 ASCII 范围的字节原地替换为下划线，
+//       使 cadmpeg 0.7.10 的 ASCII 成员名校验能正常通过。
+fn sanitize_non_ascii_name(raw: &mut [u8]) {
+    let replacement = b'_'.rotate_left(4);
+    for b in raw {
+        if b.rotate_left(4) >= 0x80 {
+            *b = replacement;
+        }
+    }
+}
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  校验并展开原生显示记录，装配体还需要读取独立存储的面网格。
 //Params: [IN] bytes 原文件字节
 //        [OUT] faces 装配体面网格目录及数据流，独立零件不读取
@@ -563,6 +594,7 @@ pub(super) fn prepare_sections<'a>(
     let mut states = HashMap::new();
     let mut configs = Vec::new();
     let mut corrected = HashMap::new();
+    let mut renamed = HashMap::new();
     let mut cursor = 8;
     while let Some(rest) = bytes.get(cursor..) {
         let Some(offset) = rest.windows(BLOCK.len()).position(|w| w == BLOCK) else {
@@ -579,17 +611,44 @@ pub(super) fn prepare_sections<'a>(
             .get(at + 36..)
             .and_then(length)
             .and_then(|n| n.checked_add(12))
-            && let Some(&(used, moved)) = corrected.get(&local)
             && bytes.get(local..local + 26) == Some(header)
         {
-            input.to_mut()[at + 14..at + 18].copy_from_slice(&u32::to_le_bytes(used));
-            input.to_mut()[at + 36..at + 40].copy_from_slice(&u32::to_le_bytes(moved));
-            continue;
+            let mut matched = false;
+            if let Some(&(used, moved)) = corrected.get(&local) {
+                input.to_mut()[at + 14..at + 18].copy_from_slice(&u32::to_le_bytes(used));
+                input.to_mut()[at + 36..at + 40].copy_from_slice(&u32::to_le_bytes(moved));
+                matched = true;
+            }
+            if let Some(&name_len) = renamed.get(&local)
+                && bytes.get(at + 40..at + 40 + name_len)
+                    == bytes.get(local + 26..local + 26 + name_len)
+            {
+                sanitize_non_ascii_name(&mut input.to_mut()[at + 40..at + 40 + name_len]);
+                matched = true;
+            }
+            if matched {
+                continue;
+            }
         }
         let compressed = length(&header[14..]).unwrap();
         let size = length(&header[18..]).unwrap();
         let prefix = length(&header[22..]).unwrap();
         let tail = &bytes[at + 26..];
+        // 缓存单元也使用块标记；若其成员名含合法 UTF-8 非 ASCII 字节则保持等长转写。
+        if size > 0
+            && size <= MAX_PAYLOAD
+            && compressed == size / 2
+            && length(&header[10..]) == Some(size * 2)
+        {
+            if let Some(name_len) = tag(&header[22..]).map(usize::from)
+                && tag(&header[24..]) == Some(0)
+                && let Some(cell_name) = tail.get(..name_len)
+                && valid_member_name(cell_name).is_some_and(|(_, non_ascii)| non_ascii)
+            {
+                sanitize_non_ascii_name(&mut input.to_mut()[at + 26..at + 26 + name_len]);
+            }
+            continue;
+        }
         let Some(name) = tail.get(..prefix) else {
             continue;
         };
@@ -597,20 +656,23 @@ pub(super) fn prepare_sections<'a>(
             continue;
         };
         // 目录和缓存单元也使用块标记，只有带有效流名的本地成员才可能需要调整。
-        if size == 0
-            || size > MAX_PAYLOAD
-            || name.is_empty()
-            || !name.iter().all(|b| (32..127).contains(&b.rotate_left(4)))
-            || (compressed == size / 2 && length(&header[10..]) == Some(size * 2))
-        {
+        let Some((path, has_non_ascii)) = valid_member_name(name) else {
+            continue;
+        };
+        if size == 0 || size > MAX_PAYLOAD {
             continue;
         }
-        let path: Vec<_> = name.iter().map(|b| b.rotate_left(4)).collect();
         let config = path
             .strip_prefix(b"Contents/Config-")
             .and_then(|v| std::str::from_utf8(v).ok()?.parse::<usize>().ok());
         let cache = faces.is_some() && path.starts_with(b"FaceTessellations/") && size <= remaining;
-        if !cache && path != DISPLAY && path != STATES && config.is_none() && raw.last() != Some(&0) {
+        if !has_non_ascii
+            && !cache
+            && path != DISPLAY
+            && path != STATES
+            && config.is_none()
+            && raw.last() != Some(&0)
+        {
             continue;
         }
         let mut decoded = vec![0; size];
@@ -624,7 +686,7 @@ pub(super) fn prepare_sections<'a>(
         if status != TINFLStatus::Done || written != size || raw[used..].iter().any(|&b| b != 0) {
             continue;
         }
-        if used != compressed {
+        let moved = if used != compressed {
             let moved = at + compressed - used;
             let view = input.to_mut();
             view[at..at + 26 + prefix + compressed].rotate_right(compressed - used);
@@ -632,6 +694,13 @@ pub(super) fn prepare_sections<'a>(
             if at >= 12 {
                 corrected.insert(at, (used as u32, (moved - 12) as u32));
             }
+            moved
+        } else {
+            at
+        };
+        if has_non_ascii && length(&header[10..]) == Some(crc32(&decoded) as usize) {
+            sanitize_non_ascii_name(&mut input.to_mut()[moved + 26..moved + 26 + prefix]);
+            renamed.insert(at, prefix);
         }
         if cache && let Some(store) = &mut faces && length(&header[10..]) == Some(crc32(&decoded) as usize) {
             remaining -= size;
@@ -672,9 +741,35 @@ fn tag(bytes: &[u8]) -> Option<u16> {
 }
 
 #[derive(Clone, Copy)]
-struct Visual {
-    color: Color,
-    thread: bool,
+pub(super) struct Visual {
+    pub(super) color: Color,
+    pub(super) thread: bool,
+    pub(super) thread_pitch: Option<f32>,
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  局部装饰螺纹面拆分后的攻丝与未攻丝子网格，坐标已换算为毫米。
+pub(super) struct SplitThreadMesh {
+    pub(super) positions: Vec<f32>,
+    pub(super) normals: Vec<f32>,
+    pub(super) threaded_indices: Vec<u32>,
+    pub(super) unthreaded_indices: Vec<u32>,
+    pub(super) turns: Vec<f32>,
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  装饰螺纹面的纹理坐标信息，区分整面攻丝与局部拆分攻丝。
+pub(super) enum FaceThread {
+    Full(Vec<f32>),
+    Split(SplitThreadMesh),
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  独立面缓存装配体中每个占位面对应的外观与实体继承色。
+#[derive(Clone, Copy)]
+pub(super) struct StubFace {
+    pub(super) visual: Option<Visual>,
+    pub(super) body_color: Option<Color>,
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -705,10 +800,10 @@ pub(super) fn component_color(data: &[u8]) -> Option<Color> {
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  读取显示外观的 COLORREF、纹理类型和同一条记录中的透明度。
+//Desc:  读取显示外观的 COLORREF、纹理类型、螺纹缩放和同一条记录中的透明度。
 //Params: [IN] bytes 从颜色字段开始的外观记录
-//Result: 返回 sRGB 和不透明度，字符串或属性不完整时返回 None。
-fn visual(bytes: &[u8]) -> Option<Visual> {
+//Result: 返回 sRGB、不透明度与螺纹螺距，字符串或属性不完整时返回 None。
+pub(super) fn visual(bytes: &[u8]) -> Option<Visual> {
     let &[r, g, b, 0] = bytes.first_chunk::<4>()? else {
         return None;
     };
@@ -727,11 +822,23 @@ fn visual(bytes: &[u8]) -> Option<Visual> {
     if !(0.0..=1.0).contains(&transparency) {
         return None;
     }
+    // SolidWorks 的 Thread 纹理缩放系数存放在 6 个材质标量后的 flag=1 记录首项（f64），
+    // 一个纹理周期对应 4 mm 基准，因此真实螺距（米）为 0.004 / scale。
+    let thread_pitch = if thread && fields.get(48..52) == Some(&[1, 0, 0, 0]) {
+        fields
+            .get(52..60)
+            .map(|b| f64::from_le_bytes(b.try_into().unwrap()))
+            .filter(|&s| s.is_finite() && s > 1e-4 && s < 1e4)
+            .map(|s| (0.004 / s) as f32)
+    } else {
+        None
+    };
     // 基础材质与渲染外观可以分别设色。材质标量之后有普通、带纹理变换的
     // 不同版本，只有完整的外观头、非空名称和 COLORREF 同时存在才取覆盖色。
     let [r, g, b] = fields.get(48..).and_then(render_color).unwrap_or([r, g, b]);
     Some(Visual {
         thread,
+        thread_pitch,
         color: Color::from_rgba8(r, g, b, ((1.0 - transparency) * 255.0).round() as u8),
     })
 }
@@ -837,10 +944,12 @@ fn face_appearance(
     next: &mut usize,
     objects: &mut HashMap<usize, Visual>,
 ) -> Appearance {
-    // 前面的附加通道描述也包含 1 和 -1，不能将其当成外观数量和状态编号。
+    // 前面的附加通道、UV 数据以及局部装饰螺纹拆分网格均可能包含 [2,0,0,0,1,0,0,0] 等整数序列，
+    // 必须跳过 UV 与拆分网格后再定位外观数量与状态标记。
     const SINGLE: [u8; 8] = [1, 0, 0, 0, 255, 255, 255, 255];
     const PAIR: [u8; 8] = [2, 0, 0, 0, 1, 0, 0, 0];
-    let Some(fields) = meta.get(192..) else {
+    let start = face_appearance_start(meta);
+    let Some(fields) = meta.get(start..) else {
         return Appearance::Unknown;
     };
     let Some(pos) = fields
@@ -868,6 +977,101 @@ fn face_appearance(
     let a = appearance(first, next, objects);
     let b = appearance(second, next, objects);
     if state == Some(2) { b } else { a }
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  计算面元数据中外观记录搜索起点，跳过 UV 通道与局部装饰螺纹拆分网格载荷。
+fn face_appearance_start(meta: &[u8]) -> usize {
+    let mut start = 192usize;
+    if let Some(channel) = meta.get(132..)
+        && channel.starts_with(&[8, 0, 0, 0, 100, 0, 0, 0, 2, 0, 0, 0])
+        && let Some(count) = length(channel.get(12..).unwrap_or_default())
+        && let Some(uv_end) = count.checked_mul(8).and_then(|n| 148usize.checked_add(n))
+        && uv_end <= meta.len()
+    {
+        let extra = if count > 0 {
+            split_thread_mesh_len(&meta[uv_end..], count).unwrap_or(0)
+        } else {
+            0
+        };
+        start = start.max(uv_end.saturating_add(extra));
+    }
+    start
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  校验局部装饰螺纹拆分网格头并返回其完整字节长度，避免外层扫描误入网格载荷。
+fn split_thread_mesh_len(data: &[u8], uv_count: usize) -> Option<usize> {
+    if uv_count == 0
+        || u32_at(data, 0) != Some(1)
+        || data.get(4..36)
+            != Some(
+                &[
+                    12, 0, 0, 0, 100, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 12, 0, 0, 0, 100, 0, 0, 0,
+                    2, 0, 0, 0, 0, 0, 0, 0,
+                ][..],
+            )
+        || u32_at(data, 36) != Some(0)
+        || u32_at(data, 40) != Some(1)
+    {
+        return None;
+    }
+    let group_count = u32_at(data, 48)? as usize;
+    if !(1..=8).contains(&group_count) {
+        return None;
+    }
+    let mut pos = 52usize;
+    if u32_at(data, pos) != Some(4)
+        || u32_at(data, pos + 4) != Some(100)
+        || u32_at(data, pos + 8) != Some(2)
+        || u32_at(data, pos + 12) != Some(group_count as u32)
+    {
+        return None;
+    }
+    pos += 16;
+    let mut strip_sum = 0usize;
+    for _ in 0..group_count {
+        strip_sum = strip_sum.checked_add(u32_at(data, pos)? as usize)?;
+        pos += 4;
+    }
+    if u32_at(data, pos) != Some(4)
+        || u32_at(data, pos + 4) != Some(100)
+        || u32_at(data, pos + 8) != Some(1)
+        || u32_at(data, pos + 12) != Some(group_count as u32)
+    {
+        return None;
+    }
+    pos = pos.checked_add(16)?.checked_add(group_count.checked_mul(4)?)?;
+    let total_strips = u32_at(data, pos)? as usize;
+    pos += 4;
+    if total_strips != strip_sum {
+        return None;
+    }
+    if u32_at(data, pos) != Some(4)
+        || u32_at(data, pos + 4) != Some(8)
+        || u32_at(data, pos + 8) != Some(2)
+        || u32_at(data, pos + 12) != Some(total_strips as u32)
+    {
+        return None;
+    }
+    pos = pos.checked_add(16)?.checked_add(total_strips.checked_mul(4)?)?;
+    if u32_at(data, pos) != Some(12)
+        || u32_at(data, pos + 4) != Some(100)
+        || u32_at(data, pos + 8) != Some(2)
+        || u32_at(data, pos + 12) != Some(uv_count as u32)
+    {
+        return None;
+    }
+    pos = pos.checked_add(16)?.checked_add(uv_count.checked_mul(12)?)?;
+    if u32_at(data, pos) != Some(12)
+        || u32_at(data, pos + 4) != Some(100)
+        || u32_at(data, pos + 8) != Some(2)
+        || u32_at(data, pos + 12) != Some(uv_count as u32)
+    {
+        return None;
+    }
+    let end = pos.checked_add(16)?.checked_add(uv_count.checked_mul(12)?)?;
+    (end <= data.len()).then_some(end)
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -914,17 +1118,304 @@ pub(super) fn face_spans<'a>(
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  读取小端 u32，数据不足时返回 None。
+fn u32_at(bytes: &[u8], offset: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?))
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  解析局部装饰螺纹在 UV 通道之后附带的攻丝/未攻丝拆分三角带子网格。
+//Params: [IN] data 紧接在 UV 通道之后的字节
+//        [IN] uv_count UV 顶点数，与拆分网格顶点/法线数一致
+//        [IN] turns 已按螺距换算的逐顶点轴向圈数
+//Result: 结构完整且包含有效三角形时返回拆分网格，否则返回 None。
+fn parse_split_thread_mesh(data: &[u8], uv_count: usize, turns: &[f32]) -> Option<SplitThreadMesh> {
+    if uv_count == 0 || uv_count != turns.len() {
+        return None;
+    }
+    if u32_at(data, 0) != Some(1)
+        || data.get(4..36)
+            != Some(
+                &[
+                    12, 0, 0, 0, 100, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 12, 0, 0, 0, 100, 0, 0, 0,
+                    2, 0, 0, 0, 0, 0, 0, 0,
+                ][..],
+            )
+        || u32_at(data, 36) != Some(0)
+        || u32_at(data, 40) != Some(1)
+    {
+        return None;
+    }
+    let group_count = u32_at(data, 48)? as usize;
+    if !(1..=8).contains(&group_count) {
+        return None;
+    }
+    let mut pos = 52;
+    if u32_at(data, pos) != Some(4)
+        || u32_at(data, pos + 4) != Some(100)
+        || u32_at(data, pos + 8) != Some(2)
+        || u32_at(data, pos + 12) != Some(group_count as u32)
+    {
+        return None;
+    }
+    pos += 16;
+    let mut group_strips = Vec::with_capacity(group_count);
+    for _ in 0..group_count {
+        group_strips.push(u32_at(data, pos)? as usize);
+        pos += 4;
+    }
+    if u32_at(data, pos) != Some(4)
+        || u32_at(data, pos + 4) != Some(100)
+        || u32_at(data, pos + 8) != Some(1)
+        || u32_at(data, pos + 12) != Some(group_count as u32)
+    {
+        return None;
+    }
+    pos += 16;
+    let mut group_flags = Vec::with_capacity(group_count);
+    for _ in 0..group_count {
+        group_flags.push(u32_at(data, pos)?);
+        pos += 4;
+    }
+    let total_strips = u32_at(data, pos)? as usize;
+    pos += 4;
+    if total_strips != group_strips.iter().sum::<usize>() {
+        return None;
+    }
+    if u32_at(data, pos) != Some(4)
+        || u32_at(data, pos + 4) != Some(8)
+        || u32_at(data, pos + 8) != Some(2)
+        || u32_at(data, pos + 12) != Some(total_strips as u32)
+    {
+        return None;
+    }
+    pos += 16;
+    let mut strip_lens = Vec::with_capacity(total_strips);
+    let mut vert_sum = 0usize;
+    for _ in 0..total_strips {
+        let len = u32_at(data, pos)? as usize;
+        vert_sum = vert_sum.checked_add(len)?;
+        strip_lens.push(len);
+        pos += 4;
+    }
+    if vert_sum != uv_count {
+        return None;
+    }
+    if u32_at(data, pos) != Some(12)
+        || u32_at(data, pos + 4) != Some(100)
+        || u32_at(data, pos + 8) != Some(2)
+        || u32_at(data, pos + 12) != Some(uv_count as u32)
+    {
+        return None;
+    }
+    pos += 16;
+    let pos_bytes = data.get(pos..pos.checked_add(uv_count.checked_mul(12)?)?)?;
+    pos += pos_bytes.len();
+    if u32_at(data, pos) != Some(12)
+        || u32_at(data, pos + 4) != Some(100)
+        || u32_at(data, pos + 8) != Some(2)
+        || u32_at(data, pos + 12) != Some(uv_count as u32)
+    {
+        return None;
+    }
+    pos += 16;
+    let norm_bytes = data.get(pos..pos.checked_add(uv_count.checked_mul(12)?)?)?;
+
+    let mut positions = Vec::with_capacity(uv_count * 3);
+    for chunk in pos_bytes.chunks_exact(4) {
+        let v = f32::from_le_bytes(chunk.try_into().unwrap()) * 1000.0;
+        if !v.is_finite() {
+            return None;
+        }
+        positions.push(v);
+    }
+    let mut normals = Vec::with_capacity(uv_count * 3);
+    for chunk in norm_bytes.chunks_exact(4) {
+        let v = f32::from_le_bytes(chunk.try_into().unwrap());
+        if !v.is_finite() {
+            return None;
+        }
+        normals.push(v);
+    }
+
+    let mut threaded_indices = Vec::new();
+    let mut unthreaded_indices = Vec::new();
+    let mut strip_idx = 0usize;
+    let mut v_base = 0usize;
+    for (&strips_in_group, &flag) in group_strips.iter().zip(&group_flags) {
+        let target = if flag != 0 {
+            &mut threaded_indices
+        } else {
+            &mut unthreaded_indices
+        };
+        for _ in 0..strips_in_group {
+            let len = strip_lens[strip_idx];
+            strip_idx += 1;
+            for t in 0..len.saturating_sub(2) {
+                let a = v_base + t;
+                let (mut b, mut c) = if t % 2 == 0 {
+                    (v_base + t + 1, v_base + t + 2)
+                } else {
+                    (v_base + t + 2, v_base + t + 1)
+                };
+                let pa = [positions[a * 3], positions[a * 3 + 1], positions[a * 3 + 2]];
+                let pb = [positions[b * 3], positions[b * 3 + 1], positions[b * 3 + 2]];
+                let pc = [positions[c * 3], positions[c * 3 + 1], positions[c * 3 + 2]];
+                let ab = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+                let ac = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
+                let cross = [
+                    ab[1] * ac[2] - ab[2] * ac[1],
+                    ab[2] * ac[0] - ab[0] * ac[2],
+                    ab[0] * ac[1] - ab[1] * ac[0],
+                ];
+                let area2 = cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2];
+                if area2 <= 0.0 {
+                    continue;
+                }
+                let n_sum = [
+                    normals[a * 3] + normals[b * 3] + normals[c * 3],
+                    normals[a * 3 + 1] + normals[b * 3 + 1] + normals[c * 3 + 1],
+                    normals[a * 3 + 2] + normals[b * 3 + 2] + normals[c * 3 + 2],
+                ];
+                if cross[0] * n_sum[0] + cross[1] * n_sum[1] + cross[2] * n_sum[2] < 0.0 {
+                    std::mem::swap(&mut b, &mut c);
+                }
+                target.extend([a as u32, b as u32, c as u32]);
+            }
+            v_base += len;
+        }
+    }
+    if threaded_indices.is_empty() && unthreaded_indices.is_empty() {
+        return None;
+    }
+    Some(SplitThreadMesh {
+        positions,
+        normals,
+        threaded_indices,
+        unthreaded_indices,
+        turns: turns.to_vec(),
+    })
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  从面元数据（紧接六通道表后）提取装饰螺纹的逐顶点轴向圈数或局部拆分网格。
+//Params: [IN] meta 六通道表之后的面附加数据
+//        [IN] vertex_count 主显示网格的顶点数
+//        [IN] pitch 螺距（米）
+//Result: 成功返回整面或拆分螺纹信息，缺少通道或数据非法时返回 None。
+pub(super) fn extract_face_thread(meta: &[u8], vertex_count: usize, pitch: f32) -> Option<FaceThread> {
+    if !pitch.is_finite() || pitch <= 0.0 {
+        return None;
+    }
+    let channel = meta.get(132..)?;
+    if !channel.starts_with(&[8, 0, 0, 0, 100, 0, 0, 0, 2, 0, 0, 0]) {
+        return None;
+    }
+    let count = length(channel.get(12..)?)?;
+    let uv = channel.get(16..16usize.checked_add(count.checked_mul(8)?)?)?;
+    let turns: Vec<_> = uv
+        .chunks_exact(8)
+        .map(|p| f32::from_le_bytes(p[4..].try_into().unwrap()) / pitch)
+        .collect();
+    if !turns.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let after_uv = channel.get(16 + count * 8..)?;
+    if let Some(split) = parse_split_thread_mesh(after_uv, count, &turns) {
+        return Some(FaceThread::Split(split));
+    }
+    (count == vertex_count).then_some(FaceThread::Full(turns))
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  读取带前缀的 UTF-16LE 字符串并返回内容及结束偏移。
+fn read_utf16(bytes: &[u8]) -> Option<(String, usize)> {
+    let tail = bytes.strip_prefix(&[255, 254, 255])?;
+    let (&n, mut rest) = tail.split_first()?;
+    let mut consumed = 4usize;
+    let count = if n == 255 {
+        let size = u16::from_le_bytes(rest.get(..2)?.try_into().ok()?);
+        rest = &rest[2..];
+        consumed += 2;
+        usize::from(size)
+    } else {
+        usize::from(n)
+    };
+    let byte_len = count.checked_mul(2)?;
+    let units: Vec<_> = rest
+        .get(..byte_len)?
+        .chunks_exact(2)
+        .map(|v| u16::from_le_bytes([v[0], v[1]]))
+        .collect();
+    Some((String::from_utf16(&units).ok()?, consumed + byte_len))
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  检查路径字符串是否为合法的装配体组件/子装配实例路径（每段均为 name@owner）。
+fn is_instance_path(path: &str) -> bool {
+    path.contains('@')
+        && path.split('/').all(|seg| {
+            seg.rsplit_once('@')
+                .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty())
+        })
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  收集显示列表中由 0x80xx 类标记引出的所有装配组件与子装配记录偏移。
+fn tagged_record_offsets(bytes: &[u8]) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut i = 2;
+    while i + 4 <= bytes.len() {
+        if bytes[i] == 255 && bytes[i + 1] == 254 && bytes[i + 2] == 255 {
+            if let Some(pt) = tag(&bytes[i - 2..])
+                && (0x8001..=0xfffe).contains(&pt)
+                && let Some((s, used)) = read_utf16(&bytes[i..])
+                && is_instance_path(&s)
+            {
+                out.push(i);
+                i += used;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  读取装配记录包围盒之后可选的内联组件外观覆盖。
+fn post_bounds_visual(bytes: &[u8], rec_offset: usize) -> Option<Visual> {
+    let (_, used) = read_utf16(bytes.get(rec_offset..)?)?;
+    let after = bytes.get(rec_offset + used..)?;
+    let (&flag, rest) = after.split_first()?;
+    if flag > 1 {
+        return None;
+    }
+    let mat_size = 32 + 72 * usize::from(flag);
+    let m15 = f64::from_le_bytes(rest.get(mat_size - 8..mat_size)?.try_into().ok()?);
+    if m15 != 1.0 {
+        return None;
+    }
+    let ov = rest.get(mat_size + 81..)?;
+    if matches!(tag(ov), Some(0x8001..=0xfffe)) {
+        visual(&ov[2..])
+    } else {
+        None
+    }
+}
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  在已解码网格之间定位面外观，按存档对象序号还原复用的外观。
 //Params: [IN] display 当前显示列表和配置
 //        [IN] meshes 解码器输出的网格
 //        [IN] use_part 独立零件允许继承文档外观，装配体使用各自组件的颜色
-//        [OUT] threads 带装饰螺纹的显示面及其逐顶点纹理重复次数
+//        [OUT] threads 带装饰螺纹的显示面及其纹理坐标或局部拆分网格
 //Result: 以网格标识索引的面颜色。无法确认归属的面沿用原有绑定。
 pub(super) fn face_colors<'a>(
     display: &Display,
     meshes: &'a [Tessellation],
     use_part: bool,
-    threads: &mut HashMap<&'a TessellationId, Vec<f32>>,
+    threads: &mut HashMap<&'a TessellationId, FaceThread>,
 ) -> HashMap<&'a TessellationId, Color> {
     let bytes = &display.data;
     let state = display.state;
@@ -956,6 +1447,12 @@ pub(super) fn face_colors<'a>(
         .map(usize::from)
         .unwrap_or(spans.len());
     let mut property_class = None;
+    let mut part_tag: Option<u16> = None;
+    let asm_records = if !use_part {
+        tagged_record_offsets(bytes)
+    } else {
+        Vec::new()
+    };
     let mut inherited = Vec::new();
     for (i, &(_, end, mesh)) in spans.iter().enumerate() {
         let limit = spans.get(i + 1).map_or(bytes.len(), |s| s.0 - header - 2);
@@ -968,7 +1465,7 @@ pub(super) fn face_colors<'a>(
             None
         } else if let Some(id) = property_class {
             meta.windows(2)
-                .rposition(|w| w == u16::to_le_bytes(id))
+                .position(|w| w == u16::to_le_bytes(id))
                 .map(|p| (p, p + 2))
         } else {
             meta.windows(PROP.len())
@@ -978,24 +1475,23 @@ pub(super) fn face_colors<'a>(
         let face = &meta[..property.map_or(meta.len(), |(p, _)| p)];
         match face_appearance(face, state, &mut next, &mut objects) {
             Appearance::Explicit(c) => {
-                colors.insert(&mesh.id, c.color);
                 // Thread 是系统装饰纹理，UV 的 V 分量为轴向距离（米）。
-                // 仅在逐顶点通道和规格同时有效时按真实螺距重复，保留圆柱网格。
-                if c.thread
-                    && let Some(pitch) = display.pitch
-                    && let Some(channel) = face.get(132..)
-                    && channel.starts_with(&[8, 0, 0, 0, 100, 0, 0, 0, 2, 0, 0, 0])
-                    && let Some(count) = channel.get(12..).and_then(length)
-                    && count == mesh.vertices().len()
-                    && let Some(uv) = channel[16..].get(..count * 8)
+                // 优先读取外观记录中的真实缩放螺距，缺失时回退配置螺距。
+                let split_thread = if c.thread
+                    && let Some(pitch) = c.thread_pitch.or(display.pitch)
+                    && let Some(th) = extract_face_thread(face, mesh.vertices().len(), pitch)
                 {
-                    let turns: Vec<_> = uv
-                        .chunks_exact(8)
-                        .map(|p| f32::from_le_bytes(p[4..].try_into().unwrap()) / pitch)
-                        .collect();
-                    if turns.iter().all(|v| v.is_finite()) {
-                        threads.insert(&mesh.id, turns);
-                    }
+                    let is_split = matches!(th, FaceThread::Split(_));
+                    threads.insert(&mesh.id, th);
+                    is_split
+                } else {
+                    false
+                };
+                if split_thread {
+                    // 局部装饰螺纹的未攻丝部分应继承实体/零件颜色，而非螺纹外观默认灰。
+                    inherited.push(&mesh.id);
+                } else {
+                    colors.insert(&mesh.id, c.color);
                 }
             }
             Appearance::Inherit => inherited.push(&mesh.id),
@@ -1031,15 +1527,307 @@ pub(super) fn face_colors<'a>(
         let Some(tail) = meta.last_chunk::<4>() else {
             break;
         };
-        if property.is_none()
-            || tag(tail) != class.and_then(|c| c.checked_sub(2)).map(|c| c | 0x8000)
-        {
+        let body_tag = class.and_then(|c| c.checked_sub(2)).map(|c| c | 0x8000);
+        if property.is_none() || tag(tail) != body_tag {
             break;
+        }
+        // 装配体跨组件边界时，在 uoBodyPropInfo_c 与下一个 uoTempBodyTessData_c 之间还存在：
+        // 组件末尾默认外观、后续组件/子装配记录、可选包围盒后外观覆盖、空零件记录以及新组件的 uoTempPartTessData_c。
+        // 逐一推进 MFC 对象序号，保证跨组件复用同一外观对象 ID 时不发生偏移。
+        if !use_part {
+            let gap_start = end + property.map_or(0, |(_, p)| p + 2);
+            let gap_end = limit.saturating_sub(4);
+            if gap_end > gap_start {
+                let first_rec = asm_records.partition_point(|&r| r < gap_start);
+                let end_rec = asm_records.partition_point(|&r| r < gap_end);
+                let recs_in_gap = &asm_records[first_rec..end_rec];
+                if !recs_in_gap.is_empty() {
+                    if part_tag.is_none() && limit >= 8 {
+                        if let Some(cand) = tag(&bytes[limit - 8..])
+                            && (0x8001..=0xfffe).contains(&cand)
+                        {
+                            part_tag = Some(cand);
+                        }
+                    }
+                    const SINGLE: [u8; 8] = [1, 0, 0, 0, 255, 255, 255, 255];
+                    if let Some(comp_tail) = bytes.get(gap_start..recs_in_gap[0])
+                        && let Some(cv) = comp_tail.windows(8).position(|w| w == SINGLE)
+                        && let Some(vis_tail) = comp_tail.get(cv + 8..)
+                        && matches!(tag(vis_tail), Some(0x8001..=0xfffe))
+                        && let Some(v) = visual(&vis_tail[2..])
+                    {
+                        objects.insert(next, v);
+                        next += 1;
+                    }
+                    for &rec_off in recs_in_gap {
+                        next += 1;
+                        if let Some(v) = post_bounds_visual(bytes, rec_off) {
+                            objects.insert(next, v);
+                            next += 1;
+                        }
+                    }
+                    if let Some(pt) = part_tag {
+                        let [lo, hi] = pt.to_le_bytes();
+                        let empty_part = [
+                            0, 0, 0, 0, 255, 254, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, lo, hi, 0, 0,
+                        ];
+                        if let Some(gap_buf) = bytes.get(recs_in_gap[0]..gap_end) {
+                            let mut ep = 0;
+                            while let Some(rel) = gap_buf[ep..]
+                                .windows(empty_part.len())
+                                .position(|w| w == empty_part)
+                            {
+                                next += 1;
+                                ep += rel + empty_part.len();
+                            }
+                        }
+                        if limit >= 8 && tag(&bytes[limit - 8..]) == Some(pt) {
+                            next += 1;
+                        }
+                    }
+                }
+            }
         }
         body_end += usize::from(tag(&tail[2..]).unwrap());
         next += 1;
     }
     colors
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  解析独立面缓存装配体 DisplayLists 中的占位面表，按组件记录偏移返回逐面外观与实体色。
+//Params: [IN] bytes 装配体 DisplayLists 流
+//        [IN] state 选中显示状态
+//Result: 组件记录偏移 -> 按原始面序排列的 StubFace 列表
+pub(super) fn stub_face_visuals(bytes: &[u8], state: Option<usize>) -> HashMap<usize, Vec<StubFace>> {
+    const PART: &[u8] = b"uoTempPartTessData_c";
+    const BODY: &[u8] = b"uoTempBodyTessData_c";
+    const PROP: &[u8] = b"uoBodyPropInfo_c";
+    const SINGLE: [u8; 8] = [1, 0, 0, 0, 255, 255, 255, 255];
+    const PAIR: [u8; 8] = [2, 0, 0, 0, 1, 0, 0, 0];
+
+    let mut result = HashMap::new();
+    let Some(f0) = bytes.windows(FACE.len()).position(|w| w == FACE) else {
+        return result;
+    };
+    let Some(p0) = bytes.windows(PART.len()).position(|w| w == PART) else {
+        return result;
+    };
+    let Some(b0) = bytes.windows(BODY.len()).position(|w| w == BODY) else {
+        return result;
+    };
+    if !(p0 < b0 && b0 < f0) {
+        return result;
+    }
+    // 独立面缓存模式下，DisplayLists 中首张占位面紧接 FACE 之后直接为外观标记，不含六通道几何表。
+    let first_stub = f0 + FACE.len();
+    if bytes.get(first_stub..first_stub + 8) != Some(&SINGLE)
+        && bytes.get(first_stub..first_stub + 8) != Some(&PAIR)
+    {
+        return result;
+    }
+    // 查找第二个占位面的类标记 face_class（紧接在 [1,0,0,0,ff,ff,ff,ff] 之前且不构成内联 visual）。
+    let face_class = (first_stub + 10..bytes.len().saturating_sub(10)).find_map(|i| {
+        if bytes.get(i + 2..i + 10) != Some(&SINGLE) {
+            return None;
+        }
+        let t = tag(&bytes[i..])?;
+        if (0x8005..=0x8fff).contains(&t) && visual(&bytes[i + 2..]).is_none() {
+            Some(t & 0x7fff)
+        } else {
+            None
+        }
+    });
+    let Some(face_class) = face_class else {
+        return result;
+    };
+    let Some(body_class) = face_class.checked_sub(2) else {
+        return result;
+    };
+    let Some(part_class) = face_class.checked_sub(4) else {
+        return result;
+    };
+    let face_tag = (face_class | 0x8000).to_le_bytes();
+    let body_tag = (body_class | 0x8000).to_le_bytes();
+    let part_tag = (part_class | 0x8000).to_le_bytes();
+
+    // 收集所有组件与子装配记录（包括首个不含 0x80xx 前缀的声明记录）。
+    let mut rec_offsets = Vec::new();
+    let mut scan = 2usize;
+    while scan + 4 <= bytes.len() {
+        if bytes[scan] == 255 && bytes[scan + 1] == 254 && bytes[scan + 2] == 255 {
+            if let Some((s, used)) = read_utf16(&bytes[scan..])
+                && is_instance_path(&s)
+            {
+                let pre = tag(&bytes[scan - 2..]).unwrap_or(0);
+                if (0x8001..=0xfffe).contains(&pre)
+                    || bytes[..scan].ends_with(b"uoTempAssemblySHDData_c")
+                    || bytes[..scan].ends_with(b"uoTempSubAssemblySHDData_c")
+                {
+                    rec_offsets.push((scan, (0x8001..=0xfffe).contains(&pre)));
+                    scan += used;
+                    continue;
+                }
+            }
+        }
+        scan += 1;
+    }
+    if rec_offsets.is_empty() {
+        return result;
+    }
+    let first_part_rec = rec_offsets
+        .partition_point(|&(off, _)| off < p0)
+        .checked_sub(1);
+    let Some(first_part_rec) = first_part_rec else {
+        return result;
+    };
+
+    let mut next = usize::from(face_class) + 1;
+    let mut prop_class: Option<u16> = None;
+    let mut objects = HashMap::new();
+
+    for r in first_part_rec..rec_offsets.len() {
+        let (start, has_tag) = rec_offsets[r];
+        let end = rec_offsets.get(r + 1).map_or(bytes.len(), |&(o, _)| o);
+        let sl = &bytes[start..end];
+        if r > first_part_rec && has_tag {
+            next += 1;
+            if let Some(v) = post_bounds_visual(bytes, start) {
+                objects.insert(next, v);
+                next += 1;
+            }
+        }
+        let mut cur = if r == first_part_rec {
+            let Some(pp) = sl.windows(PART.len()).position(|w| w == PART) else {
+                continue;
+            };
+            pp + PART.len()
+        } else if let Some(pp) = sl.windows(2).position(|w| w == part_tag) {
+            next += 1;
+            pp + 2
+        } else {
+            continue;
+        };
+        let Some(body_count) = sl.get(cur..).and_then(tag).map(usize::from) else {
+            continue;
+        };
+        cur += 2;
+        if body_count == 0 {
+            continue;
+        }
+        let mut comp_faces = Vec::new();
+        for b in 0..body_count {
+            let face_count = if r == first_part_rec && b == 0 {
+                let Some(bp) = sl[cur..].windows(BODY.len()).position(|w| w == BODY) else {
+                    break;
+                };
+                cur += bp + BODY.len();
+                let Some(fc) = sl.get(cur..).and_then(tag).map(usize::from) else {
+                    break;
+                };
+                cur += 2;
+                fc
+            } else {
+                let Some(bp) = sl[cur..].windows(2).position(|w| w == body_tag) else {
+                    break;
+                };
+                next += 1;
+                cur += bp + 2;
+                let Some(fc) = sl.get(cur..).and_then(tag).map(usize::from) else {
+                    break;
+                };
+                cur += 2;
+                fc
+            };
+            let body_start = comp_faces.len();
+            for f in 0..face_count {
+                if r == first_part_rec && b == 0 && f == 0 {
+                    let Some(fp) = sl[cur..].windows(FACE.len()).position(|w| w == FACE) else {
+                        break;
+                    };
+                    cur += fp + FACE.len();
+                } else {
+                    let Some(fp) = sl[cur..].windows(2).position(|w| w == face_tag) else {
+                        break;
+                    };
+                    cur += fp + 2;
+                }
+                next += 1;
+                let vis = if sl[cur..].starts_with(&SINGLE) {
+                    let app = appearance(&sl[cur + 8..], &mut next, &mut objects);
+                    cur += 10;
+                    match app {
+                        Appearance::Explicit(v) => Some(v),
+                        _ => None,
+                    }
+                } else if matches!(state, Some(1 | 2)) && sl[cur..].starts_with(&PAIR) {
+                    let first_slot = &sl[cur + 8..];
+                    let second_slot = if tag(first_slot).is_some_and(|v| v >= 0x8000) {
+                        first_slot
+                            .windows(8)
+                            .position(|w| w == [255, 255, 255, 255, 2, 0, 0, 0])
+                            .map(|p| &first_slot[p + 8..])
+                    } else {
+                        first_slot.get(2..).and_then(|s| s.strip_prefix(&[2, 0, 0, 0]))
+                    };
+                    let app = if let Some(sec) = second_slot {
+                        let a = appearance(first_slot, &mut next, &mut objects);
+                        let b_app = appearance(sec, &mut next, &mut objects);
+                        if state == Some(2) { b_app } else { a }
+                    } else {
+                        Appearance::Unknown
+                    };
+                    cur += 10;
+                    match app {
+                        Appearance::Explicit(v) => Some(v),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                comp_faces.push(StubFace {
+                    visual: vis,
+                    body_color: None,
+                });
+            }
+            let prop_off = if let Some(pc) = prop_class {
+                let pt = pc.to_le_bytes();
+                sl[cur..].windows(2).position(|w| w == pt).map(|p| cur + p + 2)
+            } else {
+                sl[cur..]
+                    .windows(PROP.len())
+                    .position(|w| w == PROP)
+                    .map(|p| {
+                        prop_class = Some(next as u16 | 0x8000);
+                        next += 1;
+                        cur + p + PROP.len()
+                    })
+            };
+            if let Some(po) = prop_off {
+                next += 1;
+                if let Appearance::Explicit(bc) = appearance(&sl[po..], &mut next, &mut objects) {
+                    for sf in &mut comp_faces[body_start..] {
+                        sf.body_color = Some(bc.color);
+                    }
+                }
+                cur = (po + 2).min(sl.len());
+            }
+        }
+        // 组件末尾默认外观同样占用 MFC 对象序号。
+        if let Some(tv) = sl[cur..].windows(8).position(|w| w == SINGLE) {
+            let vt = &sl[cur + tv + 8..];
+            if matches!(tag(vt), Some(0x8001..=0xfffe))
+                && let Some(v) = visual(&vt[2..])
+            {
+                objects.insert(next, v);
+                next += 1;
+            }
+        }
+        if !comp_faces.is_empty() {
+            result.insert(start, comp_faces);
+        }
+    }
+    result
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -1809,5 +2597,230 @@ mod tests {
         let expected = std::f64::consts::TAU * 9.5 * (24.4 - 5.0 * 0.5) - 74.0;
         assert!((area - expected).abs() < 2.0, "外壁面积 {area}");
         assert_eq!(mesh.warning, "");
+    }
+
+    fn push_utf16(buf: &mut Vec<u8>, text: &str) {
+        buf.extend_from_slice(&[0xff, 0xfe, 0xff]);
+        let units: Vec<u16> = text.encode_utf16().collect();
+        if units.len() < 255 {
+            buf.push(units.len() as u8);
+        } else {
+            buf.push(255);
+            buf.extend_from_slice(&(units.len() as u16).to_le_bytes());
+        }
+        for u in units {
+            buf.extend_from_slice(&u.to_le_bytes());
+        }
+    }
+
+    fn make_visual(rgb: [u8; 3], tex: &str, mat: &str, transp: f64, thread_scale: Option<f64>) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 0]);
+        v.extend_from_slice(&[0; 8]);
+        push_utf16(&mut v, tex);
+        push_utf16(&mut v, mat);
+        for s in [1.0f64, 1.0, 0.7, 0.3125, transp, 0.0] {
+            v.extend_from_slice(&s.to_le_bytes());
+        }
+        if let Some(scale) = thread_scale {
+            v.extend_from_slice(&1u32.to_le_bytes());
+            v.extend_from_slice(&scale.to_le_bytes());
+            v.extend_from_slice(&scale.to_le_bytes());
+            v.extend_from_slice(&[0u8; 16]);
+        } else {
+            v.extend_from_slice(&0u32.to_le_bytes());
+        }
+        v
+    }
+
+    fn make_face_table(verts: &[[f32; 3]]) -> Vec<u8> {
+        let mut t = Vec::new();
+        for w in [1u32, 1, 4, 8, 2, 1, verts.len() as u32, 12, 100, 2, verts.len() as u32] {
+            t.extend_from_slice(&w.to_le_bytes());
+        }
+        for v in verts {
+            for c in v {
+                t.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        for w in [12u32, 100, 2, 0, 4, 8, 2, 0, 4, 8, 2, 1, 4, 1, 8, 2, 0] {
+            t.extend_from_slice(&w.to_le_bytes());
+        }
+        t
+    }
+
+    fn native_zip_with_blocks(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = vec![1, 0, 0, 0, 0, 0, 0, 4];
+        let mut locals = Vec::new();
+        for &(name, data) in entries {
+            let local_off = out.len();
+            let comp = miniz_oxide::deflate::compress_to_vec(data, 1);
+            let crc = super::crc32(data);
+            let swapped: Vec<u8> = name.as_bytes().iter().map(|b| b.rotate_left(4)).collect();
+            out.extend_from_slice(b"PK\x03\x04");
+            let marker_off = out.len();
+            out.extend_from_slice(super::BLOCK);
+            for w in [0x41u32, crc, comp.len() as u32, data.len() as u32, swapped.len() as u32] {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            out.extend_from_slice(&swapped);
+            out.extend_from_slice(&comp);
+            locals.push((local_off, marker_off, swapped, crc, comp.len() as u32, data.len() as u32));
+        }
+        let cd_start = out.len();
+        for (local_off, marker_off, swapped, crc, comp_len, uncomp_len) in &locals {
+            out.extend_from_slice(b"PK\x01\x02");
+            out.extend_from_slice(&[0x00, 0x00]); // version made by (native_layout requires 0)
+            out.extend_from_slice(super::BLOCK);
+            for w in [0x41u32, *crc, *comp_len, *uncomp_len] {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            out.extend_from_slice(&(swapped.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra
+            out.extend_from_slice(&0u16.to_le_bytes()); // comment
+            out.extend_from_slice(&0u16.to_le_bytes()); // disk
+            out.extend_from_slice(&0u16.to_le_bytes()); // internal
+            out.extend_from_slice(&0u32.to_le_bytes()); // external
+            // native_layout: local = relative + outer_hdr(8) + 4 => relative = marker_off - 12
+            let _ = local_off;
+            out.extend_from_slice(&((*marker_off - 12) as u32).to_le_bytes());
+            out.extend_from_slice(swapped);
+        }
+        let cd_size = (out.len() - cd_start) as u32;
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(locals.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(locals.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&(cd_start as u32 - 8).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  验证原生容器含 UTF-8 非 ASCII 成员名（如中文虚拟件）时可正常解码，且名不匹配时仍拒绝。
+    #[test]
+    fn non_ascii_utf8_member_name_decodes_with_matching_directory() {
+        let mut dl = Vec::new();
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00moVisualProperties_c");
+        dl.extend_from_slice(&make_visual([200, 100, 50], "", "Steel", 0.0, None));
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempBodyTessData_c");
+        dl.extend_from_slice(&1u16.to_le_bytes());
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempFaceTessData_c");
+        dl.extend_from_slice(&make_face_table(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]));
+        dl.extend_from_slice(&[0u8; 196]);
+        dl.extend_from_slice(&[1, 0, 0, 0, 255, 255, 255, 255, 0, 0]);
+        let valid = native_zip_with_blocks(&[
+            ("Contents/DisplayLists", &dl),
+            ("ImportedComp/Finger pad \u{6307}\u{8179} L5325.SLDPRT", b"dummy-imported-part"),
+        ]);
+        let mesh = decode("sldprt", &valid).expect("含 UTF-8 中文成员名的原生容器应正常解码");
+        assert_eq!(mesh.indices.len(), 3);
+
+        // 篡改中央目录中中文成员名的其中一个字节，破坏本地头与目录一致性，解码器必须继续拒绝。
+        let mut tampered = valid.clone();
+        let needle: Vec<u8> = "\u{6307}\u{8179}".as_bytes().iter().map(|b| b.rotate_left(4)).collect();
+        let last = tampered.windows(needle.len()).rposition(|w| w == needle.as_slice()).unwrap();
+        tampered[last] ^= 0x10;
+        assert!(decode("sldprt", &tampered).is_err(), "本地头与中央目录名不一致时不得放行");
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  验证视觉记录中的公制螺纹缩放与局部装饰螺纹拆分网格，未攻丝区域继承实体青色。
+    #[test]
+    fn metric_and_partial_cosmetic_threads_preserve_unthreaded_color() {
+        let mut dl = Vec::new();
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00moVisualProperties_c");
+        dl.extend_from_slice(&make_visual([0, 255, 255], "", "Steel", 0.0, None));
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempBodyTessData_c");
+        dl.extend_from_slice(&2u16.to_le_bytes());
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempFaceTessData_c");
+
+        // Face 0: 全长公制装饰螺纹 (d1=2.0 => pitch=2mm=0.002m, v=0.010m => 5.0 turns)
+        dl.extend_from_slice(&make_face_table(&[[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.0, 0.01, 0.0]]));
+        dl.extend_from_slice(&[0u8; 132]);
+        for w in [8u32, 100, 2, 3] {
+            dl.extend_from_slice(&w.to_le_bytes());
+        }
+        for uv in [[0.0f32, 0.0], [0.0, 0.01], [0.0, 0.0]] {
+            dl.extend_from_slice(&uv[0].to_le_bytes());
+            dl.extend_from_slice(&uv[1].to_le_bytes());
+        }
+        dl.extend_from_slice(&[0u8; 48]);
+        dl.extend_from_slice(&[1, 0, 0, 0, 255, 255, 255, 255, 1, 0x80]);
+        dl.extend_from_slice(&make_visual([165, 158, 150], "Thread", "Steel", 0.0, Some(2.0)));
+
+        // Face 1: 局部装饰螺纹 (d1=4.0 => pitch=1mm=0.001m)，附带 2 组拆分网格：组 0 攻丝，组 1 未攻丝
+        dl.extend_from_slice(&[5, 0x80]);
+        dl.extend_from_slice(&make_face_table(&[[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.0, 0.02, 0.0]]));
+        dl.extend_from_slice(&[0u8; 132]);
+        for w in [8u32, 100, 2, 6] {
+            dl.extend_from_slice(&w.to_le_bytes());
+        }
+        // 组 0 (3 顶点): v=0.005..0.020m (5..20 turns)；组 1 (3 顶点): v=0
+        for uv in [[0.0f32, 0.005], [0.0, 0.020], [0.0, 0.005], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]] {
+            dl.extend_from_slice(&uv[0].to_le_bytes());
+            dl.extend_from_slice(&uv[1].to_le_bytes());
+        }
+        // 拆分网格头与数据
+        for w in [
+            1u32, 12, 100, 2, 0, 12, 100, 2, 0, 0,
+            1, 2, 2,
+            4, 100, 2, 2, 1, 1,
+            4, 100, 1, 2, 1, 0,
+            2,
+            4, 8, 2, 2, 3, 3,
+            12, 100, 2, 6,
+        ] {
+            dl.extend_from_slice(&w.to_le_bytes());
+        }
+        let split_pos = [
+            [0.0f32, 0.005, 0.0], [0.01, 0.005, 0.0], [0.0, 0.020, 0.0],
+            [0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.0, 0.005, 0.0],
+        ];
+        for p in &split_pos {
+            for c in p {
+                dl.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        for w in [12u32, 100, 2, 6] {
+            dl.extend_from_slice(&w.to_le_bytes());
+        }
+        for _ in 0..6 {
+            for c in [0.0f32, 0.0, 1.0] {
+                dl.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        dl.extend_from_slice(&[0u8; 32]);
+        dl.extend_from_slice(&[1, 0, 0, 0, 255, 255, 255, 255, 1, 0x80]);
+        dl.extend_from_slice(&make_visual([165, 158, 150], "Thread", "Steel", 0.0, Some(4.0)));
+
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x10\x00uoBodyPropInfo_c");
+        dl.extend_from_slice(&[0, 0]);
+
+        // 带单显示状态 VisualStates (state=1) 时，拆分网格头中的 [2,0,0,0,1,0,0,0] 不能被误判为双状态 PAIR。
+        let mut vs = Vec::new();
+        vs.extend_from_slice(b"visStateKeyData_c");
+        vs.extend_from_slice(&[0u8; 8]);
+        for w in [1u32, 0, 1, 0] {
+            vs.extend_from_slice(&w.to_le_bytes());
+        }
+        let raw = native_zip_with_blocks(&[
+            ("Contents/DisplayLists", &dl),
+            ("ThirdPtyStore/VisualStates", &vs),
+        ]);
+        let mesh = decode("sldprt", &raw).expect("公制及局部装饰螺纹零件应正常解码");
+        // Face 0 (1 攻丝三角形) + Face 1 (1 未攻丝三角形 + 1 攻丝三角形) = 3 个三角形
+        assert_eq!(mesh.indices.len(), 9, "应输出 3 个三角形");
+        assert_eq!(mesh.thread_ranges.len(), 8, "应包含 2 个装饰螺纹区间");
+        assert!((mesh.thread_v[1] - 5.0).abs() < 1e-3, "Face 0 螺距应按 2mm 计算为 5 圈");
+        let max_v1 = mesh.thread_v[3..].iter().copied().fold(0.0f32, f32::max);
+        assert!((max_v1 - 20.0).abs() < 1e-3, "Face 1 螺距应按 1mm 计算为 20 圈");
+        // 未攻丝三角形应继承零件青色 (0, 1, 1, 1)，而不是螺纹默认的钢灰色 A59E96
+        let has_cyan = mesh.color_values.chunks_exact(4).any(|rgba| {
+            rgba[0] < 0.05 && rgba[1] > 0.95 && rgba[2] > 0.95 && rgba[3] > 0.95
+        });
+        assert!(has_cyan, "局部装饰螺纹的未攻丝区域应继承青色，实际颜色: {:?}", mesh.color_values);
     }
 }

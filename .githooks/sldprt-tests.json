@@ -1,5 +1,8 @@
 {
   "rust": [
+    "sldasm::tests::component_post_bounds_override_preserves_transparency",
+    "sldasm::tests::inline_assembly_tracks_cross_component_appearance_refs_and_empty_parts",
+    "sldasm::tests::separate_cache_assembly_applies_stub_face_colors_transparency_and_threads",
     "sldprt::ruled::thread_runout_preserves_notch",
     "sldprt::tests::blade_tip_normals_follow_surface",
     "sldprt::tests::cylindrical_rims_reach_preview_accuracy",
@@ -10,6 +13,8 @@
     "sldprt::tests::helical_slot_leaves_one_inner_wall",
     "sldprt::tests::helical_slot_leaves_one_outer_wall",
     "sldprt::tests::meridian_crossing_pole_does_not_fold",
+    "sldprt::tests::metric_and_partial_cosmetic_threads_preserve_unthreaded_color",
+    "sldprt::tests::non_ascii_utf8_member_name_decodes_with_matching_directory",
     "sldprt::tests::reversed_surface_edges_close_the_connector",
     "sldprt::tests::ruled_slot_respects_normal_limit",
     "sldprt::tests::sketch_only_reports_no_3d_part",
@@ -22,6 +27,9 @@
     "tests::merges_adjacent_same_color_ranges"
   ],
   "playwright": [
+    "SLDASM 兼容原生容器中的 UTF-8 非 ASCII 成员名",
+    "SLDASM 还原独立面缓存的逐面外观、透明度与装饰螺纹",
+    "SLDASM 跨组件与子装配保留内联面外观引用及组件级透明覆盖",
     "SLDASM 缺网格告警区分组件状态 压缩组件",
     "SLDASM 缺网格告警区分组件状态 空虚拟件",
     "SLDASM 缺网格告警区分组件状态 虚拟件缓存丢失",
@@ -30,6 +38,7 @@
     "SLDASM 复用同配置网格并按绝对位姿放置嵌套实例 inline",
     "SLDASM 复用同配置网格并按绝对位姿放置嵌套实例 separate",
     "SLDASM 复用同配置网格并按绝对位姿放置嵌套实例 external",
+    "SLDPRT 渲染视觉缩放螺纹并拆分局部装饰螺纹的未攻丝区域",
     "SLDPRT 不透明面保留原始 sRGB，复用外观与带纹理名称的透明材质分开绑定",
     "SLDPRT 螺纹只作用于带纹理坐标的面，按当前配置的 40 牙每英寸重复",
     "SLDPRT 接受压缩流后的零填充并继续检查 CRC 和尾部数据",
