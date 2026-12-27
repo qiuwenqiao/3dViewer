@@ -796,24 +796,29 @@ fn tag(bytes: &[u8]) -> Option<u16> {
 pub(super) struct Visual {
     pub(super) color: Color,
     pub(super) thread: bool,
+    texture: bool,
     pub(super) thread_pitch: Option<f32>,
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  局部装饰螺纹面拆分后的攻丝与未攻丝子网格，坐标已换算为毫米。
-pub(super) struct SplitThreadMesh {
+//Desc:  局部纹理拆分后的覆盖与未覆盖子网格，坐标已换算为毫米。
+pub(super) struct SplitTextureMesh {
     pub(super) positions: Vec<f32>,
     pub(super) normals: Vec<f32>,
-    pub(super) threaded_indices: Vec<u32>,
-    pub(super) unthreaded_indices: Vec<u32>,
-    pub(super) turns: Vec<f32>,
+    pub(super) textured_indices: Vec<u32>,
+    pub(super) plain_indices: Vec<u32>,
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  装饰螺纹面的纹理坐标信息，区分整面攻丝与局部拆分攻丝。
-pub(super) enum FaceThread {
+//Desc:  整面装饰螺纹或按纹理区域拆分的面。普通纹理使用面色，螺纹使用轴向圈数。
+pub(super) enum FaceTexture {
     Full(Vec<f32>),
-    Split(SplitThreadMesh),
+    Split(SplitTextureMesh, SurfaceTexture),
+}
+
+pub(super) enum SurfaceTexture {
+    Color(Color),
+    Thread(Vec<f32>),
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -861,6 +866,7 @@ pub(super) fn visual(bytes: &[u8]) -> Option<Visual> {
     };
     // 两个连续的 MFC 字符串依次是纹理名和材质名，纹理名并不总是空串。
     let mut fields = bytes.get(12..)?;
+    let texture = fields.starts_with(b"\xff\xfe\xff\x07t\0e\0x\0t\0u\0r\0e\0");
     let thread = fields.starts_with(b"\xff\xfe\xff\x06T\0h\0r\0e\0a\0d\0");
     for _ in 0..2 {
         fields = fields.strip_prefix(&[255, 254, 255])?;
@@ -890,6 +896,7 @@ pub(super) fn visual(bytes: &[u8]) -> Option<Visual> {
     let [r, g, b] = fields.get(48..).and_then(render_color).unwrap_or([r, g, b]);
     Some(Visual {
         thread,
+        texture,
         thread_pitch,
         color: Color::from_rgba8(r, g, b, ((1.0 - transparency) * 255.0).round() as u8),
     })
@@ -1076,6 +1083,7 @@ fn state_appearance(
             (Appearance::Inherit, Appearance::Inherit) => Appearance::Inherit,
             (Appearance::Explicit(va), Appearance::Explicit(vb))
                 if va.color == vb.color
+                    && va.texture == vb.texture
                     && va.thread == vb.thread
                     && va.thread_pitch == vb.thread_pitch =>
             {
@@ -1231,13 +1239,12 @@ fn u32_at(bytes: &[u8], offset: usize) -> Option<u32> {
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  解析局部装饰螺纹在 UV 通道之后附带的攻丝/未攻丝拆分三角带子网格。
+//Desc:  解析 UV 通道之后按纹理有无分组的三角带，保留分界处的附加顶点。
 //Params: [IN] data 紧接在 UV 通道之后的字节
 //        [IN] uv_count UV 顶点数，与拆分网格顶点/法线数一致
-//        [IN] turns 已按螺距换算的逐顶点轴向圈数
 //Result: 结构完整且包含有效三角形时返回拆分网格，否则返回 None。
-fn parse_split_thread_mesh(data: &[u8], uv_count: usize, turns: &[f32]) -> Option<SplitThreadMesh> {
-    if uv_count == 0 || uv_count != turns.len() {
+fn parse_split_texture_mesh(data: &[u8], uv_count: usize) -> Option<SplitTextureMesh> {
+    if uv_count == 0 {
         return None;
     }
     if u32_at(data, 0) != Some(1)
@@ -1345,15 +1352,15 @@ fn parse_split_thread_mesh(data: &[u8], uv_count: usize, turns: &[f32]) -> Optio
         normals.push(v);
     }
 
-    let mut threaded_indices = Vec::new();
-    let mut unthreaded_indices = Vec::new();
+    let mut textured_indices = Vec::new();
+    let mut plain_indices = Vec::new();
     let mut strip_idx = 0usize;
     let mut v_base = 0usize;
     for (&strips_in_group, &flag) in group_strips.iter().zip(&group_flags) {
         let target = if flag != 0 {
-            &mut threaded_indices
+            &mut textured_indices
         } else {
-            &mut unthreaded_indices
+            &mut plain_indices
         };
         for _ in 0..strips_in_group {
             let len = strip_lens[strip_idx];
@@ -1392,26 +1399,28 @@ fn parse_split_thread_mesh(data: &[u8], uv_count: usize, turns: &[f32]) -> Optio
             v_base += len;
         }
     }
-    if threaded_indices.is_empty() && unthreaded_indices.is_empty() {
+    if textured_indices.is_empty() && plain_indices.is_empty() {
         return None;
     }
-    Some(SplitThreadMesh {
+    Some(SplitTextureMesh {
         positions,
         normals,
-        threaded_indices,
-        unthreaded_indices,
-        turns: turns.to_vec(),
+        textured_indices,
+        plain_indices,
     })
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  从面元数据（紧接六通道表后）提取装饰螺纹的逐顶点轴向圈数或局部拆分网格。
+//Desc:  读取整面装饰螺纹或局部纹理，普通纹理只在有覆盖标记的三角带上着色。
 //Params: [IN] meta 六通道表之后的面附加数据
 //        [IN] vertex_count 主显示网格的顶点数
-//        [IN] pitch 螺距（米）
-//Result: 成功返回整面或拆分螺纹信息，缺少通道或数据非法时返回 None。
-pub(super) fn extract_face_thread(meta: &[u8], vertex_count: usize, pitch: f32) -> Option<FaceThread> {
-    if !pitch.is_finite() || pitch <= 0.0 {
+//        [IN] visual 当前面指定的外观
+//        [IN] pitch 配置中的螺距（米），缺失时仅使用面上的螺距
+//Result: 可单独绘制的纹理数据。无拆分的普通面或通道非法时返回 None。
+pub(super) fn face_texture(
+    meta: &[u8], vertex_count: usize, visual: Visual, pitch: Option<f32>,
+) -> Option<FaceTexture> {
+    if !visual.thread && !visual.texture {
         return None;
     }
     let channel = meta.get(132..)?;
@@ -1420,6 +1429,11 @@ pub(super) fn extract_face_thread(meta: &[u8], vertex_count: usize, pitch: f32) 
     }
     let count = length(channel.get(12..)?)?;
     let uv = channel.get(16..16usize.checked_add(count.checked_mul(8)?)?)?;
+    let split = parse_split_texture_mesh(&channel[16 + uv.len()..], count);
+    if visual.texture {
+        return Some(FaceTexture::Split(split?, SurfaceTexture::Color(visual.color)));
+    }
+    let pitch = visual.thread_pitch.or(pitch).filter(|p| p.is_finite() && *p > 0.)?;
     let turns: Vec<_> = uv
         .chunks_exact(8)
         .map(|p| f32::from_le_bytes(p[4..].try_into().unwrap()) / pitch)
@@ -1427,11 +1441,10 @@ pub(super) fn extract_face_thread(meta: &[u8], vertex_count: usize, pitch: f32) 
     if !turns.iter().all(|v| v.is_finite()) {
         return None;
     }
-    let after_uv = channel.get(16 + count * 8..)?;
-    if let Some(split) = parse_split_thread_mesh(after_uv, count, &turns) {
-        return Some(FaceThread::Split(split));
+    if let Some(split) = split {
+        return Some(FaceTexture::Split(split, SurfaceTexture::Thread(turns)));
     }
-    (count == vertex_count).then_some(FaceThread::Full(turns))
+    (count == vertex_count).then_some(FaceTexture::Full(turns))
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -1567,13 +1580,13 @@ fn component_appearances(
 //Params: [IN] display 当前显示列表和配置
 //        [IN] meshes 解码器输出的网格
 //        [OUT] part_mesh 独立零件接收文档显示状态，装配体传 None 并使用各自组件的颜色
-//        [OUT] threads 带装饰螺纹的显示面及其纹理坐标或局部拆分网格
+//        [OUT] textures 装饰螺纹的纹理坐标或局部纹理的拆分网格
 //Result: 以网格标识索引的面颜色。无法确认归属的面沿用原有绑定。
 pub(super) fn face_colors<'a>(
     display: &Display,
     meshes: &'a [Tessellation],
     part_mesh: Option<&mut crate::PartMesh>,
-    threads: &mut HashMap<&'a TessellationId, FaceThread>,
+    textures: &mut HashMap<&'a TessellationId, FaceTexture>,
 ) -> HashMap<&'a TessellationId, Color> {
     let bytes = &display.data;
     let mut state = display.state;
@@ -1654,20 +1667,13 @@ pub(super) fn face_colors<'a>(
         let face = &meta[..property.map_or(meta.len(), |(p, _)| p)];
         match face_appearance(face, state, &mut next, &mut objects) {
             Appearance::Explicit(c) => {
-                // Thread 是系统装饰纹理，UV 的 V 分量为轴向距离（米）。
-                // 优先读取外观记录中的真实缩放螺距，缺失时回退配置螺距。
-                let split_thread = if c.thread
-                    && let Some(pitch) = c.thread_pitch.or(display.pitch)
-                    && let Some(th) = extract_face_thread(face, mesh.vertices().len(), pitch)
-                {
-                    let is_split = matches!(th, FaceThread::Split(_));
-                    threads.insert(&mesh.id, th);
-                    is_split
-                } else {
-                    false
-                };
-                if split_thread {
-                    // 局部装饰螺纹的未攻丝部分应继承实体/零件颜色，而非螺纹外观默认灰。
+                let texture = face_texture(face, mesh.vertices().len(), c, display.pitch);
+                let split = matches!(texture, Some(FaceTexture::Split(..)));
+                if let Some(texture) = texture {
+                    textures.insert(&mesh.id, texture);
+                }
+                if split {
+                    // 拆分面未覆盖的部分继承实体或零件色，即使另一组指定了普通纹理。
                     inherited.push(&mesh.id);
                 } else {
                     colors.insert(&mesh.id, c.color);
@@ -2903,7 +2909,7 @@ mod tests {
     }
 
     //////////////////////////////////////////////////////////////////////////
-    //Desc:  验证视觉记录中的公制螺纹缩放与局部装饰螺纹拆分网格，未攻丝区域继承实体青色。
+    //Desc:  验证公制螺纹缩放和局部纹理拆分，未覆盖区域继承实体青色。
     #[test]
     fn metric_and_partial_cosmetic_threads_preserve_unthreaded_color() {
         let mut dl = Vec::new();
@@ -2970,7 +2976,9 @@ mod tests {
         }
         dl.extend_from_slice(&[0u8; 32]);
         dl.extend_from_slice(&[1, 0, 0, 0, 255, 255, 255, 255, 1, 0x80]);
+        let split_visual = dl.len();
         dl.extend_from_slice(&make_visual([165, 158, 150], "Thread", "Steel", 0.0, Some(4.0)));
+        let split_end = dl.len();
 
         dl.extend_from_slice(b"\xff\xff\x01\x00\x10\x00uoBodyPropInfo_c");
         dl.extend_from_slice(&[0, 0]);
@@ -2998,6 +3006,20 @@ mod tests {
             rgba[0] < 0.05 && rgba[1] > 0.95 && rgba[2] > 0.95 && rgba[3] > 0.95
         });
         assert!(has_cyan, "局部装饰螺纹的未攻丝区域应继承青色，实际颜色: {:?}", mesh.color_values);
+
+        // 同一拆分结构也可指定普通纹理。仅有纹理的分组使用橙色，另一组保持青色且不产生螺纹。
+        dl.splice(split_visual..split_end, make_visual([255, 134, 45], "texture", "Steel", 0., Some(4.)));
+        let raw = native_zip_with_blocks(&[
+            ("Contents/DisplayLists", &dl),
+            ("ThirdPtyStore/VisualStates", &vs),
+        ]);
+        let mesh = decode("sldprt", &raw).unwrap();
+        assert_eq!(mesh.indices.len(), 9, "局部纹理不能覆盖整张面");
+        assert_eq!(mesh.thread_ranges.len(), 4);
+        assert_eq!(&mesh.color_values[4..8], &[0., 1., 1., 1.]);
+        assert_eq!(&mesh.color_values[8..], &[1., 134. / 255., 45. / 255., 1.]);
+        assert_eq!(mesh.positions[mesh.indices[3] as usize * 3 + 1], 0.);
+        assert_eq!(mesh.positions[mesh.indices[6] as usize * 3 + 1], 5.);
     }
 
     //////////////////////////////////////////////////////////////////////////

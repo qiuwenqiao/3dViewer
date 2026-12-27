@@ -58,7 +58,7 @@ pub struct PartLabel {
 }
 
 #[wasm_bindgen(getter_with_clone)]
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct PartMesh {
     pub positions: Vec<f32>,
     pub normals: Vec<f32>,
@@ -346,7 +346,7 @@ fn read_part(codec: &dyn Codec, bytes: &[u8]) -> Result<DecodeResult, DecodeFail
 #[cfg(feature = "solidworks")]
 fn display_mesh(ir: &CadIr, display: &sldprt::Display) -> PartMesh {
     let mut result = PartMesh::default();
-    display_groups(ir, display, &[], &[], &[], None, std::slice::from_mut(&mut result));
+    display_groups(ir, display, &[], &[], None, std::slice::from_mut(&mut result));
     result
 }
 
@@ -356,7 +356,6 @@ fn display_mesh(ir: &CadIr, display: &sldprt::Display) -> PartMesh {
 //        [IN] display 与网格配套的显示数据
 //        [IN] groups 各面所属的网格下标，独立零件传空切片
 //        [IN] colors 各组件的默认外观，独立零件传空切片
-//        [IN] overrides 各组件在装配级显式指定的外观覆盖，优先于零件内部面/体色
 //        [IN] stub_faces 独立面缓存装配中由主 DisplayLists 解析出的逐面外观
 //        [OUT] results 按组件排列的网格
 #[cfg(feature = "solidworks")]
@@ -365,12 +364,11 @@ fn display_groups(
     display: &sldprt::Display,
     groups: &[usize],
     colors: &[Option<Color>],
-    overrides: &[Option<Color>],
     stub_faces: Option<&[sldprt::StubFace]>,
     results: &mut [PartMesh],
 ) {
     let palette = ColorPalette::from_ir(ir);
-    let mut threads = HashMap::new();
+    let mut textures = HashMap::new();
     let mut face_colors = HashMap::new();
     if let Some(stubs) = stub_faces {
         // 独立面缓存模式：主 DisplayLists 提供逐面外观与螺纹缩放，缓存流提供几何与 UV 通道。
@@ -387,17 +385,12 @@ fn display_groups(
             let limit = spans.get(idx + 1).map_or(display.data.len(), |s| s.0);
             let meta = display.data.get(end..limit).unwrap_or_default();
             if let Some(vis) = stub.visual {
-                let split_thread = if vis.thread
-                    && let Some(pitch) = vis.thread_pitch.or(display.pitch)
-                    && let Some(th) = sldprt::extract_face_thread(meta, mesh.vertices().len(), pitch)
-                {
-                    let is_split = matches!(th, sldprt::FaceThread::Split(_));
-                    threads.insert(&mesh.id, th);
-                    is_split
-                } else {
-                    false
-                };
-                if split_thread {
+                let texture = sldprt::face_texture(meta, mesh.vertices().len(), vis, display.pitch);
+                let split = matches!(texture, Some(sldprt::FaceTexture::Split(..)));
+                if let Some(texture) = texture {
+                    textures.insert(&mesh.id, texture);
+                }
+                if split {
                     if let Some(bc) = stub.body_color {
                         face_colors.insert(&mesh.id, bc);
                     }
@@ -413,7 +406,7 @@ fn display_groups(
             display,
             &ir.model.tessellations,
             if colors.is_empty() { results.first_mut() } else { None },
-            &mut threads,
+            &mut textures,
         );
     }
     for (i, mesh) in ir.model.tessellations.iter().enumerate() {
@@ -423,51 +416,50 @@ fn display_groups(
             continue;
         }
         let component = colors.get(group).copied().flatten();
-        let fallback_color = overrides
-            .get(group)
-            .copied()
-            .flatten()
-            .or_else(|| {
-                let mut face = face_colors.get(&mesh.id).copied()?;
-                // 装配中的面色和实体色可以只改变色相，不能让半透明外壳遮住内部构件。
-                // 已指定透明度的面保留自身外观，装配级显式覆盖仍优先于整个零件。
-                if face.a.get() == 1. && let Some(color) = component {
-                    face.a = color.a;
-                }
-                Some(face)
-            })
+        // 组件的默认透明度也作用于独立面色。装配的实例覆盖要等共享网格解析完后再应用。
+        let surface_color = |mut face: Color| {
+            if face.a.get() == 1. && let Some(color) = component {
+                face.a = color.a;
+            }
+            face
+        };
+        let fallback_color = face_colors.get(&mesh.id).copied().map(surface_color)
             .or(component)
             .or_else(|| palette.resolve_mesh(mesh));
-        let face_thread = threads.remove(&mesh.id);
-        if let Some(sldprt::FaceThread::Split(split)) = face_thread {
+        let face_texture = textures.remove(&mesh.id);
+        if let Some(sldprt::FaceTexture::Split(split, texture)) = face_texture {
             let base = (result.positions.len() / 3) as u32;
             result.positions.extend(&split.positions);
             result.normals.extend(&split.normals);
-            if !split.unthreaded_indices.is_empty() {
+            if !split.plain_indices.is_empty() {
                 let tri_start = (result.indices.len() / 3) as u32;
                 result
                     .indices
-                    .extend(split.unthreaded_indices.iter().map(|&idx| base + idx));
+                    .extend(split.plain_indices.iter().map(|&idx| base + idx));
                 let tri_end = (result.indices.len() / 3) as u32;
                 if tri_end > tri_start {
                     push_color_range(result, tri_start, tri_end - 1, fallback_color);
                 }
             }
-            if !split.threaded_indices.is_empty() {
+            if !split.textured_indices.is_empty() {
                 let tri_start = (result.indices.len() / 3) as u32;
                 result
                     .indices
-                    .extend(split.threaded_indices.iter().map(|&idx| base + idx));
+                    .extend(split.textured_indices.iter().map(|&idx| base + idx));
                 let tri_end = (result.indices.len() / 3) as u32;
                 if tri_end > tri_start {
-                    push_color_range(result, tri_start, tri_end - 1, fallback_color);
-                    result.thread_ranges.extend([
-                        tri_start,
-                        tri_end,
-                        base,
-                        result.thread_v.len() as u32,
-                    ]);
-                    result.thread_v.extend(split.turns);
+                    match texture {
+                        sldprt::SurfaceTexture::Color(c) => {
+                            push_color_range(result, tri_start, tri_end - 1, Some(surface_color(c)));
+                        }
+                        sldprt::SurfaceTexture::Thread(turns) => {
+                            push_color_range(result, tri_start, tri_end - 1, fallback_color);
+                            result.thread_ranges.extend([
+                                tri_start, tri_end, base, result.thread_v.len() as u32,
+                            ]);
+                            result.thread_v.extend(turns);
+                        }
+                    }
                 }
             }
             continue;
@@ -475,7 +467,7 @@ fn display_groups(
         let base = (result.positions.len() / 3) as u32;
         let tri_start = (result.indices.len() / 3) as u32;
         append_mesh(result, mesh, &palette, fallback_color);
-        if let Some(sldprt::FaceThread::Full(turns)) = face_thread {
+        if let Some(sldprt::FaceTexture::Full(turns)) = face_texture {
             result.thread_ranges.extend([
                 tri_start,
                 (result.indices.len() / 3) as u32,

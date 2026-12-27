@@ -306,7 +306,6 @@ fn separate(
     records: &mut [Record],
     streams: &HashMap<String, Vec<u8>>,
     colors: &[Option<Color>],
-    overrides: &[Option<Color>],
     stubs: &HashMap<usize, Vec<sldprt::StubFace>>,
     meshes: &mut [PartMesh],
 ) -> Result<(), String> {
@@ -374,7 +373,6 @@ fn separate(
                 &display,
                 &[],
                 &colors[i..=i],
-                &overrides[i..=i],
                 comp_stubs,
                 &mut meshes[i..=i],
             );
@@ -469,27 +467,23 @@ pub(super) fn assemble(
             .collect::<Result<Vec<_>, _>>()?;
     }
     let default_color = sldprt::document_color(data);
-    let overrides: Vec<_> = records.iter().map(|r| r.override_color).collect();
     let colors: Vec<_> = tails
         .into_iter()
         .enumerate()
         .map(|(i, start)| {
             let end = records.get(i + 1).map_or(data.len(), |r| r.offset);
-            records[i]
-                .override_color
-                .or_else(|| sldprt::component_color(data.get(start..end)?))
-                .or(default_color)
+            sldprt::component_color(data.get(start..end)?).or(default_color)
         })
         .collect();
     if !indices.is_empty() {
-        display_groups(&ir, &display, &indices, &colors, &overrides, None, &mut meshes);
+        display_groups(&ir, &display, &indices, &colors, None, &mut meshes);
     }
     let stubs = if streams.contains_key("FaceTessellations/Directory") {
         sldprt::stub_face_visuals(&display)
     } else {
         HashMap::new()
     };
-    separate(&mut records, &streams, &colors, &overrides, &stubs, &mut meshes)?;
+    separate(&mut records, &streams, &colors, &stubs, &mut meshes)?;
     let components: Vec<_> = records.iter().map(|r| component(&ir, r)).collect();
     let mut definitions = HashMap::new();
     let mut stored = HashMap::new();
@@ -509,6 +503,7 @@ pub(super) fn assemble(
         }
     }
     let mut instances = Vec::new();
+    let mut variants = HashMap::new();
     for (i, r) in records.iter().enumerate().rev() {
         let mesh = if !meshes[i].indices.is_empty() {
             Some(i)
@@ -527,6 +522,20 @@ pub(super) fn assemble(
         {
             continue;
         }
+        // 首件的装配外观只属于该实例。内联面、独立缓存和配置原型均先取未覆盖的零件，
+        // 同色实例继续共享，只有不同外观才占用别名记录的空网格。
+        let mesh = mesh.map(|source| {
+            if records[source].override_color == r.override_color {
+                return source;
+            }
+            let rgba = r.override_color.map(|c| {
+                [c.r, c.g, c.b, c.a].map(|v| v.get().to_bits())
+            });
+            *variants.entry((source, rgba)).or_insert_with(|| {
+                meshes[i] = meshes[source].clone();
+                i
+            })
+        });
         let name = r
             .path
             .split('/')
@@ -539,6 +548,15 @@ pub(super) fn assemble(
             matrix: r.matrix.clone(),
             mesh,
         });
+    }
+    // 所有复用关系确定后再覆盖整件面色，避免后面的别名复制到已经着色的原型。
+    for (record, mesh) in records.iter().zip(&mut meshes) {
+        if let Some(color) = record.override_color && !mesh.indices.is_empty() {
+            let last = (mesh.indices.len() / 3 - 1) as u32;
+            mesh.color_ranges.clear();
+            mesh.color_values.clear();
+            push_color_range(mesh, 0, last, Some(color));
+        }
     }
     // 顶层显示列表中的可见曲线已经位于装配坐标系，不能随共享零件重复变换。
     let mut sketch = PartMesh::default();
@@ -1024,7 +1042,7 @@ mod tests {
     }
 
     //////////////////////////////////////////////////////////////////////////
-    //Desc:  验证装配级组件外观覆盖（包围盒之后）优先于零件内部逐面/体颜色（如绿色卡簧被装配统一覆盖为银灰）。
+    //Desc:  验证装配覆盖只优先于当前实例的面色，使用同一面缓存的其他实例仍可保留零件颜色。
     #[test]
     fn component_post_bounds_override_beats_part_face_color() {
         let mut dl = Vec::new();
@@ -1057,6 +1075,23 @@ mod tests {
         push_utf16(&mut dir, "000-000-001");
         dir.extend_from_slice(&[0u8; 8]);
 
+        // 四个实例共享面缓存。首件和第三件为银灰，第二件沿用绿色，第四件为半透明红色。
+        let red = make_visual([255, 0, 0], "", 0.5, None);
+        for (path, appearance) in [
+            ("ring-2@top", None),
+            ("ring-3@top", Some(ov.as_slice())),
+            ("ring-4@top", Some(red.as_slice())),
+        ] {
+            dl.extend_from_slice(&[3, 0x80]);
+            dl.extend_from_slice(&make_record_header(path, "C:\\cad\\ring.SLDPRT", appearance));
+            push_utf16(&mut dir, path);
+            dir.extend_from_slice(&[0u8; 12]);
+            dir.extend_from_slice(&id.to_le_bytes());
+            dir.extend_from_slice(&[0u8; 8]);
+            push_utf16(&mut dir, "");
+            dir.extend_from_slice(&[0u8; 8]);
+        }
+
         let mut cache = Vec::new();
         cache.extend_from_slice(&0u32.to_le_bytes());
         cache.extend_from_slice(&id.to_le_bytes());
@@ -1074,12 +1109,20 @@ mod tests {
         ]);
         let asm = decode_assembly(&raw).expect("带装配级颜色覆盖的独立缓存装配应正常解码");
         crate::preview::tests::check_assembly(&raw, &asm);
-        let m = &asm.meshes[asm.instances[0].mesh.unwrap()];
+        let index = |name: &str| asm.instances.iter().find(|i| i.name == name).unwrap().mesh.unwrap();
+        assert_eq!(index("ring-1"), index("ring-3"));
+        let m = &asm.meshes[index("ring-1")];
         let is_silver = m.color_values.chunks_exact(4).all(|c| {
             (c[0] - 188.0 / 255.0).abs() < 0.02
                 && (c[1] - 193.0 / 255.0).abs() < 0.02
                 && (c[2] - 201.0 / 255.0).abs() < 0.02
         });
         assert!(is_silver && !m.color_values.is_empty(), "装配级覆盖 #BCC1C9 应覆盖零件面绿色，实际: {:?}", m.color_values);
+        let green = &asm.meshes[index("ring-2")];
+        assert_eq!(green.color_values, [0., 1., 0., 1.], "共享缓存不能继承首件的银灰色");
+        let red = &asm.meshes[index("ring-4")];
+        assert_eq!(red.color_values, [1., 0., 0., 128. / 255.]);
+        assert_eq!(m.indices, green.indices);
+        assert_eq!(m.positions, red.positions);
     }
 }
