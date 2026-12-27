@@ -3,6 +3,7 @@
     "sldasm::tests::component_post_bounds_override_beats_part_face_color",
     "sldasm::tests::component_post_bounds_override_preserves_transparency",
     "sldasm::tests::inline_assembly_tracks_cross_component_appearance_refs_and_empty_parts",
+    "sldasm::tests::late_subassembly_preserves_shared_face_color",
     "sldasm::tests::separate_cache_assembly_applies_stub_face_colors_transparency_and_threads",
     "sldprt::ruled::thread_runout_preserves_notch",
     "sldprt::tests::blade_tip_normals_follow_surface",

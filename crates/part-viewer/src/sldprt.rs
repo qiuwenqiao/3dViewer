@@ -1466,14 +1466,18 @@ fn is_instance_path(path: &str) -> bool {
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  收集显示列表中首次声明和复用类标记的装配组件与子装配记录偏移。
+//Desc:  收集内联面和独立面缓存共用的装配组件、子装配记录。
+//Params: [IN] bytes 文档显示列表
+//Result: 按文件顺序排列的实例路径起点，包括首次声明类的记录。
 fn tagged_record_offsets(bytes: &[u8]) -> Vec<usize> {
     let mut out = Vec::new();
     let mut i = 2;
     while i + 4 <= bytes.len() {
         if bytes[i] == 255 && bytes[i + 1] == 254 && bytes[i + 2] == 255 {
             if let Some(pt) = tag(&bytes[i - 2..])
-                && ((0x8001..=0xfffe).contains(&pt) || bytes[..i].ends_with(b"uoTempAssemblySHDData_c"))
+                && ((0x8001..=0xfffe).contains(&pt)
+                    || bytes[..i].ends_with(b"uoTempAssemblySHDData_c")
+                    || bytes[..i].ends_with(b"uoTempSubAssemblySHDData_c"))
                 && let Some((s, used)) = read_utf16(&bytes[i..])
                 && is_instance_path(&s)
             {
@@ -1506,6 +1510,23 @@ fn post_bounds_visual(bytes: &[u8], rec_offset: usize) -> Option<Visual> {
         visual(&ov[2..])
     } else {
         None
+    }
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  将组件实例及其新建外观计入显示列表的对象表。
+//Params: [IN] bytes 装配显示列表
+//        [IN] offset 已确认的实例路径起点
+//        [IN/OUT] next 下一个存档对象编号
+//        [IN/OUT] objects 供后续面引用的外观表
+fn register_component(
+    bytes: &[u8], offset: usize, next: &mut usize, objects: &mut HashMap<usize, Visual>,
+) {
+    // 首个子装配可能出现在顶层零件之后。首次声明类时，类和实例各占一个编号。
+    *next += if matches!(tag(&bytes[offset - 2..]), Some(0x8001..=0xfffe)) { 1 } else { 2 };
+    if let Some(v) = post_bounds_visual(bytes, offset) {
+        objects.insert(*next, v);
+        *next += 1;
     }
 }
 
@@ -1704,26 +1725,23 @@ pub(super) fn face_colors<'a>(
                         component_appearances(comp_tail, property_class, &mut next, &mut objects);
                     }
                     for &rec_off in recs_in_gap {
-                        next += 1;
-                        if let Some(v) = post_bounds_visual(bytes, rec_off) {
-                            objects.insert(next, v);
-                            next += 1;
-                        }
+                        register_component(bytes, rec_off, &mut next, &mut objects);
                     }
                     if let Some(pt) = part_tag {
                         let [lo, hi] = pt.to_le_bytes();
+                        // 空零件仍占一个对象号。两种头均以零实体数结束，旧版头在
+                        // 类标记前还有值为 1 的字段，不能只按全零尾部判断。
                         let empty_part = [
                             0, 0, 0, 0, 255, 254, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, lo, hi, 0, 0,
                         ];
+                        let flagged_empty_part = [
+                            255, 254, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, lo, hi, 0, 0,
+                        ];
                         if let Some(gap_buf) = bytes.get(recs_in_gap[0]..gap_end) {
-                            let mut ep = 0;
-                            while let Some(rel) = gap_buf[ep..]
+                            next += gap_buf
                                 .windows(empty_part.len())
-                                .position(|w| w == empty_part)
-                            {
-                                next += 1;
-                                ep += rel + empty_part.len();
-                            }
+                                .filter(|&w| w == empty_part || w == flagged_empty_part)
+                                .count();
                         }
                         if limit >= 8 && tag(&bytes[limit - 8..]) == Some(pt) {
                             next += 1;
@@ -1795,32 +1813,9 @@ pub(super) fn stub_face_visuals(display: &Display) -> HashMap<usize, Vec<StubFac
     let body_tag = (body_class | 0x8000).to_le_bytes();
     let part_tag = (part_class | 0x8000).to_le_bytes();
 
-    // 收集所有组件与子装配记录（包括首个不含 0x80xx 前缀的声明记录）。
-    let mut rec_offsets = Vec::new();
-    let mut scan = 2usize;
-    while scan + 4 <= bytes.len() {
-        if bytes[scan] == 255 && bytes[scan + 1] == 254 && bytes[scan + 2] == 255 {
-            if let Some((s, used)) = read_utf16(&bytes[scan..])
-                && is_instance_path(&s)
-            {
-                let pre = tag(&bytes[scan - 2..]).unwrap_or(0);
-                if (0x8001..=0xfffe).contains(&pre)
-                    || bytes[..scan].ends_with(b"uoTempAssemblySHDData_c")
-                    || bytes[..scan].ends_with(b"uoTempSubAssemblySHDData_c")
-                {
-                    rec_offsets.push((scan, (0x8001..=0xfffe).contains(&pre)));
-                    scan += used;
-                    continue;
-                }
-            }
-        }
-        scan += 1;
-    }
-    if rec_offsets.is_empty() {
-        return result;
-    }
+    let rec_offsets = tagged_record_offsets(bytes);
     let first_part_rec = rec_offsets
-        .partition_point(|&(off, _)| off < p0)
+        .partition_point(|&off| off < p0)
         .checked_sub(1);
     let Some(first_part_rec) = first_part_rec else {
         return result;
@@ -1831,16 +1826,12 @@ pub(super) fn stub_face_visuals(display: &Display) -> HashMap<usize, Vec<StubFac
     let mut objects = HashMap::new();
 
     for r in first_part_rec..rec_offsets.len() {
-        let (start, has_tag) = rec_offsets[r];
-        let end = rec_offsets.get(r + 1).map_or(bytes.len(), |&(o, _)| o);
+        let start = rec_offsets[r];
+        let end = rec_offsets.get(r + 1).copied().unwrap_or(bytes.len());
         let sl = &bytes[start..end];
         let state = display.component_state(sl);
-        if r > first_part_rec && has_tag {
-            next += 1;
-            if let Some(v) = post_bounds_visual(bytes, start) {
-                objects.insert(next, v);
-                next += 1;
-            }
+        if r > first_part_rec {
+            register_component(bytes, start, &mut next, &mut objects);
         }
         let mut cur = if r == first_part_rec {
             let Some(pp) = sl.windows(PART.len()).position(|w| w == PART) else {

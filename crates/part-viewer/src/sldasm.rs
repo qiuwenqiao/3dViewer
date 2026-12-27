@@ -683,6 +683,7 @@ mod tests {
         // obj=17 (asm), obj=18 (empty part), obj=19 (subasm)
         dl.extend_from_slice(&[5, 0x80]);
         dl.extend_from_slice(&make_record_header("sub-1@top/Mirror-1@sub", "C:\\cad\\m.SLDPRT", None));
+        let empty_header = dl.len();
         dl.extend_from_slice(&[0, 0, 0, 0, 0xff, 0xfe, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0x80, 0, 0]);
         dl.extend_from_slice(&[3, 0x80]);
         push_utf16(&mut dl, "sub-2@top");
@@ -728,6 +729,18 @@ mod tests {
             );
         }
 
+        // 另一种空零件头在类标记前有两个零字段和一个值为 1 的字段。
+        // 这个空零件仍占用对象 18，后面的复用面必须绑定对象 24，不能退回灰色。
+        let mut alternate = dl.clone();
+        alternate.splice(empty_header..empty_header + 16, [
+            0xff, 0xfe, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+        ]);
+        let alternate = wrap_native(&[("Contents/DisplayLists", &alternate)]);
+        let restored = decode_assembly(&alternate).unwrap();
+        let wing = restored.instances.iter().find(|i| i.name.contains("wing2-1")).unwrap();
+        assert_eq!(restored.meshes[wing.mesh.unwrap()].color_values, by_name("wing1-1").color_values);
+        crate::preview::tests::check_assembly(&alternate, &restored);
+
         // 双状态各有一个实体属性和组件外观，多出的两个对象使后续红色外观由 24 变为 26。
         let mut pair = vec![2, 0, 0, 0, 14, 0x80, 0, 0];
         pair.extend_from_slice(&[2, 0, 0, 0, 1, 0, 0, 0, 1, 0x80]);
@@ -743,6 +756,67 @@ mod tests {
         let colors = &asm.meshes[wing.mesh.unwrap()].color_values;
         assert!(colors.chunks_exact(4).any(|c| c[0] > 0.65 && c[1] < 0.15 && c[2] < 0.15),
             "跨双状态组件的复用面应保持红色，实际 {colors:?}");
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  顶层零件之后才首次声明子装配类时，内联面与独立缓存面均应复用后续红色外观。
+    #[test]
+    fn late_subassembly_preserves_shared_face_color() {
+        let mut reused = Vec::new();
+        for stub in [false, true] {
+            let mut dl = Vec::new();
+            dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00moVisualProperties_c");
+            dl.extend_from_slice(&make_visual([192, 192, 192], "", 0.0, None));
+            dl.extend_from_slice(b"\xff\xff\x01\x00\x17\x00uoTempAssemblySHDData_c");
+            dl.extend_from_slice(&make_record_header("base-1@top", "C:\\cad\\base.SLDPRT", None));
+            dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempPartTessData_c\x01\x00");
+            dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempBodyTessData_c\x02\x00");
+            dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempFaceTessData_c");
+            // 顶层的面类为 9，两张面为 10、11，实体属性类与对象为 12、13。
+            for i in 0..4 {
+                if i == 2 {
+                    dl.extend_from_slice(b"\xff\xff\x01\x00\x10\x00uoBodyPropInfo_c\x00\x00");
+                    dl.extend_from_slice(&[1, 0, 0, 0, 255, 255, 255, 255, 1, 0x80]);
+                    dl.extend_from_slice(&make_visual([127, 127, 127], "", 0.0, None));
+                    // 默认外观为 14，子装配类和实例分别占用 15、16。
+                    dl.extend_from_slice(b"\xff\xff\x01\x00\x1a\x00uoTempSubAssemblySHDData_c");
+                    push_utf16(&mut dl, "sub-1@top");
+                    dl.extend_from_slice(&[3, 0x80]);
+                    dl.extend_from_slice(&make_record_header("sub-1@top/wing-1@sub", "C:\\cad\\wing.SLDPRT", None));
+                    dl.extend_from_slice(&[5, 0x80, 1, 0, 7, 0x80, 2, 0]);
+                }
+                if i > 0 {
+                    dl.extend_from_slice(&[9, 0x80]);
+                }
+                if !stub {
+                    dl.extend_from_slice(&make_face_table());
+                    dl.extend_from_slice(&[0u8; 196]);
+                }
+                dl.extend_from_slice(&[1, 0, 0, 0, 255, 255, 255, 255]);
+                match i {
+                    2 => {
+                        dl.extend_from_slice(&[1, 0x80]);
+                        dl.extend_from_slice(&make_visual([255, 0, 0], "", 0.0, None));
+                    }
+                    3 => dl.extend_from_slice(&[21, 0]),
+                    _ => dl.extend_from_slice(&[0, 0]),
+                }
+            }
+            dl.extend_from_slice(&[12, 0x80, 0, 0]);
+            if stub {
+                let mut display = sldprt::Display::default();
+                display.data = dl;
+                let faces = sldprt::stub_face_visuals(&display);
+                let wing = faces.iter().max_by_key(|(offset, _)| *offset).unwrap().1;
+                reused.push(wing[1].visual.map(|v| v.color) == Some(Color::from_rgba8(255, 0, 0, 255)));
+            } else {
+                let asm = decode_assembly(&wrap_native(&[("Contents/DisplayLists", &dl)])).unwrap();
+                let wing = asm.instances.iter().find(|i| i.name.contains("wing-1")).unwrap();
+                let mesh = &asm.meshes[wing.mesh.unwrap()];
+                reused.push(mesh.color_values == [1., 0., 0., 1.] && mesh.color_ranges == [0, 1]);
+            }
+        }
+        assert_eq!(reused, [true, true], "内联面与缓存面都应引用红色外观 21");
     }
 
     //////////////////////////////////////////////////////////////////////////
