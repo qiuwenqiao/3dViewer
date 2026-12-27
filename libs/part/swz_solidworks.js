@@ -522,7 +522,7 @@ function __wbg_get_imports() {
     };
     return {
         __proto__: null,
-        "./swz_part_viewer_bg.js": import0,
+        "./swz_solidworks_bg.js": import0,
     };
 }
 
@@ -801,7 +801,7 @@ async function __wbg_init(module_or_path) {
     }
 
     if (module_or_path === undefined) {
-        module_or_path = new URL('swz_part_viewer_bg.wasm', import.meta.url);
+        module_or_path = new URL('swz_solidworks_bg.wasm', import.meta.url);
     }
     const imports = __wbg_get_imports();
 

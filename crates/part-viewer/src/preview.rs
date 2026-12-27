@@ -41,6 +41,7 @@ impl RangeInput for File {
     }
 }
 
+#[cfg(feature = "solidworks")]
 #[derive(Default)]
 pub(super) struct Appearance {
     pub names: HashMap<(String, [u8; 3]), u8>,
@@ -48,6 +49,11 @@ pub(super) struct Appearance {
     pub segmented: bool,
 }
 
+// 只有 SolidWorks 使用额外的显示列表，IPT 外观已包含在解码结果中。
+#[cfg(not(feature = "solidworks"))]
+type Attributes = ();
+
+#[cfg(feature = "solidworks")]
 #[derive(Default)]
 struct Attributes {
     alpha: Appearance,
@@ -58,6 +64,7 @@ struct Attributes {
     remaining: usize,
 }
 
+#[cfg(feature = "solidworks")]
 impl Attributes {
     //////////////////////////////////////////////////////////////////////////
     //Desc:  在容器释放当前成员前提取显示参数和装配中另存的面片。
@@ -114,13 +121,16 @@ fn parse(
         file.byte_len() as u64,
         demand,
     )?;
-    let mut attrs = Attributes::default();
-    let (decoded, format) = match extension {
+    let (decoded, format, attrs) = match extension {
+        #[cfg(feature = "inventor")]
         "ipt" => (
             InventorCodec::preview(&ctx, file, identity)?,
             InventorCodec::FORMAT,
+            Default::default(),
         ),
+        #[cfg(feature = "solidworks")]
         "sldprt" | "sldasm" => {
+            let mut attrs = Attributes::default();
             if extension == "sldasm" {
                 attrs.remaining = sldprt::MAX_PAYLOAD;
             }
@@ -133,7 +143,7 @@ fn parse(
             } else if attrs.states.len() == 1 {
                 attrs.display.state = attrs.states.values().next().copied();
             }
-            (model, SldprtCodec::FORMAT)
+            (model, SldprtCodec::FORMAT, attrs)
         }
         _ => return Err(CodecError::malformed("不支持的零件格式").into()),
     };
@@ -178,22 +188,26 @@ fn open(
 //Params: [IN] extension 零件扩展名，[IN] drawing 已授权的密文输入
 //Result: 成功返回零件，读取失败或缺少几何时返回错误。
 pub(super) fn part(extension: &str, drawing: cad_input::Drawing) -> Result<PartMesh, String> {
-    if !matches!(extension, "sldprt" | "ipt") {
-        return Err("不支持的零件格式".into());
+    match extension {
+        #[cfg(feature = "inventor")]
+        "ipt" => {
+            let (part, _) = open(extension, drawing)?;
+            finish_inventor(part)
+        }
+        #[cfg(feature = "solidworks")]
+        "sldprt" => {
+            let (part, attrs) = open(extension, drawing)?;
+            finish_sldprt(AppearanceInput::Parsed(attrs.alpha), attrs.display, part)
+        }
+        _ => Err("不支持的零件格式".into()),
     }
-    let (part, attrs) = open(extension, drawing)?;
-    finish_part(
-        extension,
-        AppearanceInput::Parsed(attrs.alpha),
-        attrs.display,
-        part,
-    )
 }
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  从受控装配生成零件实例与引用。
 //Params: [IN] drawing 已授权的装配输入
 //Result: 成功返回场景，文件或装配关系损坏时返回错误。
+#[cfg(feature = "solidworks")]
 pub(super) fn assembly(drawing: cad_input::Drawing) -> Result<sldasm::Assembly, String> {
     let (part, attrs) = open("sldasm", drawing)?;
     sldasm::assemble(
@@ -204,7 +218,7 @@ pub(super) fn assembly(drawing: cad_input::Drawing) -> Result<sldasm::Assembly, 
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "solidworks"))]
 pub(crate) mod tests {
     use super::*;
 
@@ -313,8 +327,7 @@ pub(crate) mod tests {
                 largest: Default::default(),
             };
             let (part, attrs) = parse("sldprt", &input, &[1; 32]).unwrap();
-            let mesh = finish_part(
-                "sldprt",
+            let mesh = finish_sldprt(
                 AppearanceInput::Parsed(attrs.alpha),
                 attrs.display,
                 part,

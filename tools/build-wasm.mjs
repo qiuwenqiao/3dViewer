@@ -18,35 +18,24 @@ const output = join(root, 'libs', 'part');
 const pkg = join(target, 'part-web');
 const wasm = join(target, 'wasm32-unknown-unknown', 'release', 'swz_part_viewer.wasm');
 
-execFileSync(
-  'cargo',
-  [
-    'build',
-    '--locked',
-    '--release',
-    '--target',
-    'wasm32-unknown-unknown',
-    '--manifest-path',
-    join(root, 'Cargo.toml'),
-    '-p',
-    'swz-part-viewer',
-    '--target-dir',
-    target,
-  ],
-  {stdio: 'inherit', env},
-);
-
-execFileSync(
-  'wasm-bindgen',
-  ['--target', 'web', '--no-typescript', '--remove-name-section', '--out-dir', pkg, wasm],
-  {stdio: 'inherit', env},
-);
-
-const binary = readFileSync(join(pkg, 'swz_part_viewer_bg.wasm'));
+// 两次构建共用 Cargo 缓存，每次在下一次链接覆盖产物之前生成独立的绑定和压缩包。
 mkdirSync(output, {recursive: true});
-writeFileSync(join(output, 'swz_part_viewer_bg.wasm.gz'), gzipSync(binary, {level: 9}));
-copyFileSync(join(pkg, 'swz_part_viewer.js'), join(output, 'swz_part_viewer.js'));
-console.log('Built swz_part_viewer WASM ->', output);
+for (const format of ['solidworks', 'inventor']) {
+  const name = 'swz_' + format;
+  execFileSync('cargo', [
+    'build', '--locked', '--release', '--target', 'wasm32-unknown-unknown',
+    '--manifest-path', join(root, 'Cargo.toml'), '-p', 'swz-part-viewer',
+    '--no-default-features', '--features', format, '--target-dir', target,
+  ], {stdio: 'inherit', env});
+  execFileSync('wasm-bindgen', [
+    '--target', 'web', '--no-typescript', '--remove-name-section',
+    '--out-dir', pkg, '--out-name', name, wasm,
+  ], {stdio: 'inherit', env});
+  const binary = readFileSync(join(pkg, name + '_bg.wasm'));
+  writeFileSync(join(output, name + '_bg.wasm.gz'), gzipSync(binary, {level: 9}));
+  copyFileSync(join(pkg, name + '.js'), join(output, name + '.js'));
+  console.log('Built', name, 'WASM ->', output);
+}
 
 // GLB 等导入器独立使用同一读取层，不加载零件解析器。
 const input = resolve(root, '../RustSwz/cad-input/Cargo.toml');

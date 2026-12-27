@@ -3,8 +3,11 @@
 
 use std::collections::{HashMap, HashSet};
 
+#[cfg(feature = "inventor")]
 use cadmpeg_codec_inventor::InventorCodec;
+#[cfg(feature = "solidworks")]
 use cadmpeg_codec_sldprt::SldprtCodec;
+#[cfg(feature = "solidworks")]
 use cadmpeg_container::compound::{CompoundEntry, CompoundSnapshot};
 use cadmpeg_core::decode::{
     DecodeArena, DecodeContext, DecodeDemand, DecodeDepth, DecodePolicy, NativeDemand,
@@ -21,8 +24,13 @@ use cadmpeg_ir::{CadIr, Codec, DecodeFailure, DecodeResult};
 use cadmpeg_tessellate::{Options, Tessellator};
 use wasm_bindgen::prelude::*;
 
+#[cfg(not(any(feature = "solidworks", feature = "inventor")))]
+compile_error!("请指定零件解析器 solidworks 或 inventor");
+
 mod preview;
+#[cfg(feature = "solidworks")]
 mod sldasm;
+#[cfg(feature = "solidworks")]
 mod sldprt;
 
 #[wasm_bindgen(getter_with_clone)]
@@ -291,6 +299,7 @@ fn read_part(codec: &dyn Codec, bytes: &[u8]) -> Result<DecodeResult, DecodeFail
 //Params: [IN] ir 解析得到的零件模型
 //        [IN] display SolidWorks 原生显示列表和配置，无显示列表时为空
 //Result: 没有可用的显示三角形时返回空网格。
+#[cfg(feature = "solidworks")]
 fn display_mesh(ir: &CadIr, display: &sldprt::Display) -> PartMesh {
     let mut result = PartMesh::default();
     display_groups(ir, display, &[], &[], &[], None, std::slice::from_mut(&mut result));
@@ -306,6 +315,7 @@ fn display_mesh(ir: &CadIr, display: &sldprt::Display) -> PartMesh {
 //        [IN] overrides 各组件在装配级显式指定的外观覆盖，优先于零件内部面/体色
 //        [IN] stub_faces 独立面缓存装配中由主 DisplayLists 解析出的逐面外观
 //        [OUT] results 按组件排列的网格
+#[cfg(feature = "solidworks")]
 fn display_groups(
     ir: &CadIr,
     display: &sldprt::Display,
@@ -411,57 +421,7 @@ fn display_groups(
         }
         let base = (result.positions.len() / 3) as u32;
         let tri_start = (result.indices.len() / 3) as u32;
-        for p in mesh.vertices() {
-            result
-                .positions
-                .extend([p.x as f32, p.y as f32, p.z as f32]);
-        }
-        for n in mesh.vertex_normals() {
-            result.normals.extend([n.x as f32, n.y as f32, n.z as f32]);
-        }
-        if let Some(mesh_colors) = mesh.colors() {
-            for (tri_idx, triangle) in mesh.triangles().into_iter().enumerate() {
-                let global_tri = tri_start + tri_idx as u32;
-                result.indices.extend(triangle.map(|i| base + i));
-                let color = match mesh_colors.addressing {
-                    ColorAddressing::Triangle => mesh_colors.values.get(tri_idx).copied(),
-                    ColorAddressing::Corner => mesh_colors.values.get(tri_idx * 3).copied(),
-                    ColorAddressing::Vertex => {
-                        mesh_colors.values.get(triangle[0] as usize).copied()
-                    }
-                }
-                .or(fallback_color);
-                push_color_range(result, global_tri, global_tri, color);
-            }
-        } else if !mesh.triangle_groups().is_empty() {
-            let triangles = mesh.triangles();
-            for group in mesh.triangle_groups() {
-                let group_start = (result.indices.len() / 3) as u32;
-                for &ordinal in &group.triangles {
-                    if let Some(&triangle) = triangles.get(ordinal as usize) {
-                        result.indices.extend(triangle.map(|i| base + i));
-                    }
-                }
-                let group_end = (result.indices.len() / 3) as u32;
-                if group_end > group_start {
-                    let group_color = group
-                        .source_id
-                        .as_deref()
-                        .and_then(|sid| palette.group_colors.get(&(&mesh.id, sid)).copied())
-                        .or_else(|| group.face.as_ref().and_then(|f| palette.resolve_face(f)))
-                        .or(fallback_color);
-                    push_color_range(result, group_start, group_end - 1, group_color);
-                }
-            }
-        } else {
-            for triangle in mesh.triangles() {
-                result.indices.extend(triangle.map(|i| base + i));
-            }
-            let tri_end = (result.indices.len() / 3) as u32;
-            if tri_end > tri_start {
-                push_color_range(result, tri_start, tri_end - 1, fallback_color);
-            }
-        }
+        append_mesh(result, mesh, &palette, fallback_color);
         if let Some(sldprt::FaceThread::Full(turns)) = face_thread {
             result.thread_ranges.extend([
                 tri_start,
@@ -470,6 +430,71 @@ fn display_groups(
                 result.thread_v.len() as u32,
             ]);
             result.thread_v.extend(turns);
+        }
+    }
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  将两种解码器输出的显示网格追加到零件，保留逐面与逐顶点颜色。
+//Params: [IN/OUT] result 目标网格，[IN] mesh 已解析的三角网格
+//        [IN] palette 当前模型的外观表，[IN] fallback_color 缺少局部外观时的颜色
+fn append_mesh(
+    result: &mut PartMesh,
+    mesh: &Tessellation,
+    palette: &ColorPalette<'_>,
+    fallback_color: Option<Color>,
+) {
+    let base = (result.positions.len() / 3) as u32;
+    let tri_start = (result.indices.len() / 3) as u32;
+    for p in mesh.vertices() {
+        result
+            .positions
+            .extend([p.x as f32, p.y as f32, p.z as f32]);
+    }
+    for n in mesh.vertex_normals() {
+        result.normals.extend([n.x as f32, n.y as f32, n.z as f32]);
+    }
+    if let Some(mesh_colors) = mesh.colors() {
+        for (tri_idx, triangle) in mesh.triangles().into_iter().enumerate() {
+            let global_tri = tri_start + tri_idx as u32;
+            result.indices.extend(triangle.map(|i| base + i));
+            let color = match mesh_colors.addressing {
+                ColorAddressing::Triangle => mesh_colors.values.get(tri_idx).copied(),
+                ColorAddressing::Corner => mesh_colors.values.get(tri_idx * 3).copied(),
+                ColorAddressing::Vertex => {
+                    mesh_colors.values.get(triangle[0] as usize).copied()
+                }
+            }
+            .or(fallback_color);
+            push_color_range(result, global_tri, global_tri, color);
+        }
+    } else if !mesh.triangle_groups().is_empty() {
+        let triangles = mesh.triangles();
+        for group in mesh.triangle_groups() {
+            let group_start = (result.indices.len() / 3) as u32;
+            for &ordinal in &group.triangles {
+                if let Some(&triangle) = triangles.get(ordinal as usize) {
+                    result.indices.extend(triangle.map(|i| base + i));
+                }
+            }
+            let group_end = (result.indices.len() / 3) as u32;
+            if group_end > group_start {
+                let group_color = group
+                    .source_id
+                    .as_deref()
+                    .and_then(|sid| palette.group_colors.get(&(&mesh.id, sid)).copied())
+                    .or_else(|| group.face.as_ref().and_then(|f| palette.resolve_face(f)))
+                    .or(fallback_color);
+                push_color_range(result, group_start, group_end - 1, group_color);
+            }
+        }
+    } else {
+        for triangle in mesh.triangles() {
+            result.indices.extend(triangle.map(|i| base + i));
+        }
+        let tri_end = (result.indices.len() / 3) as u32;
+        if tri_end > tri_start {
+            push_color_range(result, tri_start, tri_end - 1, fallback_color);
         }
     }
 }
@@ -564,9 +589,13 @@ fn mesh_faces(ir: &CadIr, solidworks: bool) -> PartMesh {
     let palette = ColorPalette::from_ir(ir);
     let options = Options::default();
     let mut builder = Tessellator::new(ir, options);
+    #[cfg(not(feature = "solidworks"))]
+    debug_assert!(!solidworks);
+    #[cfg(feature = "solidworks")]
     if solidworks {
         sldprt::sample_sphere_edges(ir, &mut builder);
     }
+    #[cfg(feature = "solidworks")]
     let index = std::cell::OnceCell::new();
     let mut uncertain = 0;
     let mut missing = 0;
@@ -575,6 +604,7 @@ fn mesh_faces(ir: &CadIr, solidworks: bool) -> PartMesh {
             missing += 1;
             continue;
         };
+        #[cfg(feature = "solidworks")]
         if solidworks && mesh.refinement_exhausted && mesh.deviation <= options.chord {
             let model = index.get_or_init(|| cadmpeg_ir::index::ModelIndex::new_model_only(ir));
             sldprt::mesh_band(ir, model, face, &mut mesh, options);
@@ -641,6 +671,7 @@ fn mesh_faces(ir: &CadIr, solidworks: bool) -> PartMesh {
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  从 SolidWorks 原生块或 OLE2 流中提取 moVisualProperties_c 材质透明度，补齐 cadmpeg 0.7.10 丢弃的 Alpha。
+#[cfg(feature = "solidworks")]
 fn scan_visual_payload_alphas(
     payload: &[u8],
     by_name_rgb: &mut HashMap<(String, [u8; 3]), u8>,
@@ -746,6 +777,7 @@ fn scan_visual_payload_alphas(
 //        [IN/OUT] display 显示列表和图形体目录核对结果
 //        [OUT] segmented 是否需要重新解码跨段网格
 //Result: 返回按名称及颜色索引的透明度表，分段损坏时返回错误。
+#[cfg(feature = "solidworks")]
 fn extract_sldprt_alphas(
     bytes: &[u8],
     display: &mut sldprt::Display,
@@ -833,6 +865,7 @@ fn extract_sldprt_alphas(
     Ok((by_name_rgb, by_rgb))
 }
 
+#[cfg(feature = "solidworks")]
 enum AppearanceInput<'a> {
     Local(&'a [u8]),
     Parsed(preview::Appearance),
@@ -844,6 +877,7 @@ enum AppearanceInput<'a> {
 //        [IN] source 本地文件或按流提取的透明度
 //        [IN/OUT] display 供面外观解析的完整显示列表及图形体目录核对结果
 //Result: 是否需要重新解码跨段网格，分段损坏时返回错误。
+#[cfg(feature = "solidworks")]
 fn apply_sldprt_visual_transparency(ir: &mut CadIr, source: AppearanceInput, display: &mut sldprt::Display) -> Result<bool, String> {
     let (by_name_rgb, by_rgb, segmented) = match source {
         AppearanceInput::Local(bytes) => {
@@ -908,18 +942,24 @@ fn apply_sldprt_visual_transparency(ir: &mut CadIr, source: AppearanceInput, dis
 //Result: 成功返回网格与颜色区间，不支持、文件损坏或没有三角形时返回错误。
 #[wasm_bindgen]
 pub fn decode(extension: &str, bytes: &[u8]) -> Result<PartMesh, String> {
-    let codec: &dyn Codec = match extension {
-        "ipt" => &InventorCodec,
-        "sldprt" => &SldprtCodec,
-        _ => return Err("不支持的零件格式".into()),
-    };
-    let (input, display) = if extension == "sldprt" && !bytes.starts_with(&[0xd0, 0xcf]) {
-        sldprt::prepare(bytes)
-    } else {
-        (std::borrow::Cow::Borrowed(bytes), sldprt::Display::default())
-    };
-    let part = read_part(codec, &input).map_err(|e| format!("零件解析失败，{e}"))?;
-    finish_part(extension, AppearanceInput::Local(bytes), display, part)
+    match extension {
+        #[cfg(feature = "inventor")]
+        "ipt" => {
+            let part = read_part(&InventorCodec, bytes).map_err(|e| format!("零件解析失败，{e}"))?;
+            finish_inventor(part)
+        }
+        #[cfg(feature = "solidworks")]
+        "sldprt" => {
+            let (input, display) = if bytes.starts_with(&[0xd0, 0xcf]) {
+                (std::borrow::Cow::Borrowed(bytes), sldprt::Display::default())
+            } else {
+                sldprt::prepare(bytes)
+            };
+            let part = read_part(&SldprtCodec, &input).map_err(|e| format!("零件解析失败，{e}"))?;
+            finish_sldprt(AppearanceInput::Local(bytes), display, part)
+        }
+        _ => Err("不支持的零件格式".into()),
+    }
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -939,13 +979,34 @@ pub fn decode_encrypted(
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  按零件类型恢复显示属性并生成网格。
-//Params: [IN] extension 零件扩展名，[IN] source SolidWorks 外观数据，Inventor 不需要
-//        [IN] display 显示列表，[IN] part 已解析的几何和报告
-//Result: 成功返回网格及告警，几何无效时返回错误。
-fn finish_part(extension: &str, source: AppearanceInput, mut display: sldprt::Display, part: DecodeResult) -> Result<PartMesh, String> {
+//Desc:  读取 Inventor 自带的三角网格与外观，缺少显示网格时再细分曲面。
+//Params: [IN] part 本地或受控输入解码得到的零件
+//Result: 返回可显示的网格，缺少几何时返回错误。
+#[cfg(feature = "inventor")]
+fn finish_inventor(part: DecodeResult) -> Result<PartMesh, String> {
     let (mut ir, report, _) = part.into_parts();
-    if extension == "sldprt" && apply_sldprt_visual_transparency(&mut ir, source, &mut display)? {
+    let mut result = PartMesh::default();
+    let palette = ColorPalette::from_ir(&ir);
+    for mesh in &ir.model.tessellations {
+        if mesh.state.is_none() && mesh.triangle_count() != 0 {
+            append_mesh(&mut result, mesh, &palette, palette.resolve_mesh(mesh));
+        }
+    }
+    if result.indices.is_empty() {
+        normalize_spheres(&mut ir);
+        result = mesh_faces(&ir, false);
+    }
+    finish_mesh(result, report.losses.iter().any(|loss| loss.severity >= Severity::Error))
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  恢复 SolidWorks 显示属性并生成网格。
+//Params: [IN] source 外观数据，[IN] display 显示列表，[IN] part 已解析的几何和报告
+//Result: 成功返回网格及告警，几何无效时返回错误。
+#[cfg(feature = "solidworks")]
+fn finish_sldprt(source: AppearanceInput, mut display: sldprt::Display, part: DecodeResult) -> Result<PartMesh, String> {
+    let (mut ir, report, _) = part.into_parts();
+    if apply_sldprt_visual_transparency(&mut ir, source, &mut display)? {
         // OLE 读取器只交付首段中的完整面，必须以整条流重新建表，不能追加分段网格。
         let (full, _, _) = read_part(&SldprtCodec, &sldprt::display_block(&display.data))
             .map_err(|e| format!("零件显示列表解析失败，{e}"))?.into_parts();
@@ -954,18 +1015,13 @@ fn finish_part(extension: &str, source: AppearanceInput, mut display: sldprt::Di
     let mut result = display_mesh(&ir, &display);
     let has_display = !display.data.is_empty() && !result.indices.is_empty();
     if result.indices.is_empty() {
-        if extension == "sldprt" {
-            sldprt::restore_boundaries(&mut ir);
-        }
+        sldprt::restore_boundaries(&mut ir);
         normalize_spheres(&mut ir);
-        result = mesh_faces(&ir, extension == "sldprt");
+        result = mesh_faces(&ir, true);
     }
-    if result.indices.is_empty() {
-        return Err("文件中没有可显示的三维零件。".into());
-    }
-    result.solid = extension == "sldprt" && !ir.geometry.bodies.is_empty()
+    result.solid = !ir.geometry.bodies.is_empty()
         && ir.geometry.bodies.iter().all(|body| body.kind == cadmpeg_ir::topology::BodyKind::Solid);
-    if report
+    let incomplete = report
         .losses
         .iter()
         .any(|loss| {
@@ -977,8 +1033,19 @@ fn finish_part(extension: &str, source: AppearanceInput, mut display: sldprt::Di
             loss.severity >= Severity::Error && !((has_display || empty_folder)
                 && loss.code.namespace() == "sldprt"
                 && loss.code.local_code() == "geometry.mesh-body-not-transferred")
-        })
-    {
+        });
+    finish_mesh(result, incomplete)
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  统一校验零件输出，缺失部分几何时向查看器传递告警。
+//Params: [IN] result 解码网格，[IN] incomplete 是否存在尚未处理的解析错误
+//Result: 没有三角形时返回错误，法线不完整时交给查看器重建。
+fn finish_mesh(mut result: PartMesh, incomplete: bool) -> Result<PartMesh, String> {
+    if result.indices.is_empty() {
+        return Err("文件中没有可显示的三维零件。".into());
+    }
+    if incomplete {
         result.warning.push_str("部分数据无法解析，请核对原图。");
     }
     if result.normals.len() != result.positions.len() {
@@ -1006,6 +1073,7 @@ mod tests {
 
     //////////////////////////////////////////////////////////////////////////
     //Desc:  验证外观记录中的透明度转换为玻璃材质的 alpha 通道。
+    #[cfg(feature = "solidworks")]
     #[test]
     fn decodes_sldprt_glass_and_surface_transparency() {
         let mut payload = Vec::new();
@@ -1029,6 +1097,7 @@ mod tests {
 
     //////////////////////////////////////////////////////////////////////////
     //Desc:  通过玻璃箱的显示列表、外观和配置分区校验玻璃与金属支架的透明度。
+    #[cfg(feature = "solidworks")]
     #[test]
     fn glass_box_preserves_transparent_and_opaque_faces() {
         let bytes = include_bytes!("../../../tests/fixtures/glass-box.sldprt");

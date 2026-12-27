@@ -1,26 +1,24 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  按需加载零件解码模块，将可渲染的网格交给查看器主线程。
 
-import init, {decode, decode_assembly, decode_encrypted, decode_assembly_encrypted, PreviewKey}
-    from '../libs/part/swz_part_viewer.js?v=6';
 import {protectedDrawing, requestGrant} from '../libs/phoenix/preview-key.js';
 
 class AuthorizationError extends Error {}
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  在解析零件的同一 WASM 实例内消费文件授权，明文沿用原入口。
-//Params: [IN] extension 文件扩展名，[IN] content 当前文件字节
+//Params: [IN] parser 当前格式的 WASM 绑定，[IN] extension 文件扩展名，[IN] content 当前文件字节
 //Result: 返回装配场景或单件网格，授权失败时终止导入。
-async function decodeFile(extension, content) {
+async function decodeFile(parser, extension, content) {
     const assembly = extension === 'sldasm';
     if (!protectedDrawing(content)) {
-        return assembly ? decode_assembly(content) : decode(extension, content);
+        return assembly ? parser.decode_assembly(content) : parser.decode(extension, content);
     }
-    const {key, grant} = await requestGrant(content, PreviewKey).catch(cause => {
+    const {key, grant} = await requestGrant(content, parser.PreviewKey).catch(cause => {
         throw new AuthorizationError('零件或装配预览授权失败，请检查权限后重新打开。', {cause});
     });
-    return assembly ? decode_assembly_encrypted(content, key, grant)
-        : decode_encrypted(extension, content, key, grant);
+    return assembly ? parser.decode_assembly_encrypted(content, key, grant)
+        : parser.decode_encrypted(extension, content, key, grant);
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -39,11 +37,11 @@ function readMesh(mesh, buffers) {
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  优先使用保存时的组件网格，缺失时仅向本次打开的伴随文件请求零件。
-//Params: [IN] content 装配原件
+//Params: [IN] parser 装配和引用零件共用的 SolidWorks 绑定，[IN] content 装配原件
 //        [OUT] buffers 网格缓冲区
 //Result: 局部网格、实例与未解析组件提示
-async function readAssembly(content, buffers) {
-    const scene = await decodeFile('sldasm', content);
+async function readAssembly(parser, content, buffers) {
+    const scene = await decodeFile(parser, 'sldasm', content);
     const meshes = [];
     const instances = [];
     const sources = new Map();
@@ -65,7 +63,7 @@ async function readAssembly(content, buffers) {
                     });
                     if (bytes) {
                         try {
-                            part = await decodeFile('sldprt', new Uint8Array(bytes));
+                            part = await decodeFile(parser, 'sldprt', new Uint8Array(bytes));
                         } catch (error) {
                             // 受控引用失败不能按普通缺件继续显示其余装配。
                             if (protectedDrawing(new Uint8Array(bytes))) throw error;
@@ -99,7 +97,10 @@ async function readAssembly(content, buffers) {
 self.onmessage = async ({data}) => {
     self.onmessage = null;
     try {
-        const response = await fetch(new URL('../libs/part/swz_part_viewer_bg.wasm.gz?v=6', import.meta.url));
+        // Worker 只加载当前主文件需要的解码器，授权密钥也由同一实例创建和消费。
+        const name = data.extension === 'ipt' ? 'swz_inventor' : 'swz_solidworks';
+        const parser = await import('../libs/part/' + name + '.js?v=7');
+        const response = await fetch(new URL('../libs/part/' + name + '_bg.wasm.gz?v=7', import.meta.url));
         if (!response.ok) {
             throw new Error('零件解析器加载失败，HTTP ' + response.status);
         }
@@ -107,11 +108,11 @@ self.onmessage = async ({data}) => {
         const bytes = response.headers.get('Content-Encoding') === 'gzip' ? response.body
             : response.body.pipeThrough(new DecompressionStream('gzip'));
         const module = new Response(bytes, {headers: {'Content-Type': 'application/wasm'}});
-        await init({module_or_path: module});
+        await parser.default({module_or_path: module});
         const buffers = [];
         const content = new Uint8Array(data.content);
-        const result = data.extension === 'sldasm' ? await readAssembly(content, buffers)
-            : readMesh(await decodeFile(data.extension, content), buffers);
+        const result = data.extension === 'sldasm' ? await readAssembly(parser, content, buffers)
+            : readMesh(await decodeFile(parser, data.extension, content), buffers);
         self.postMessage(result, buffers);
     } catch (error) {
         console.error(error);
