@@ -210,6 +210,10 @@ export function createViewerTestProbe(website) {
       return viewer.ApplyGltfCamera(index);
     },
 
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  固定画布和正交相机，使回放与参照软件共用同一视口。
+    //Params: [IN] spec 取景中心、朝向、每像素世界长度、像素尺寸及渲染选项
+    //Result: 实际画布边界、像素尺寸及投影参数，模型未就绪时抛出错误
     setOrthographicView(spec) {
       const {
         center,
@@ -259,6 +263,9 @@ export function createViewerTestProbe(website) {
             el.style.setProperty('background', 'transparent', 'important');
           }
         }
+        // 桌面布局在宽度超过 800 像素时会给画布加边框和上下外边距，导致宽幅回放偏移。
+        viewer.canvas.style.margin = '0';
+        viewer.canvas.style.border = '0';
         viewer.canvas.style.borderRadius = '0';
       }
 

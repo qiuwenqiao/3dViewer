@@ -1,5 +1,5 @@
 //////////////////////////////////////////////////////////////////////////
-//Desc:  验证宿主连续加载、压缩包依赖解析及切换文件后的状态隔离。
+//Desc:  验证宿主连续加载、压缩包依赖解析、正交视口及切换文件后的状态隔离。
 import {test, expect} from '@playwright/test';
 import {zipSync, strToU8} from 'fflate';
 
@@ -28,6 +28,20 @@ function triangle(width, uri = 'data:application/octet-stream;base64,' + Buffer.
 test.beforeEach(async ({page}) => {
   await page.goto('/3d/website/index.html');
   await page.waitForFunction(() => Boolean(window.modelViewer));
+});
+
+test('薄片 STL 的宽幅正交视口不受桌面画布边距和边框影响', async ({page}) => {
+  await page.setViewportSize({width: 1280, height: 512});
+  const projection = await page.evaluate(async () => {
+    const stl = ['solid Wing', 'facet normal 0 -1 0', 'outer loop',
+      'vertex 0 0 0', 'vertex 10 0 0', 'vertex 0 0 0.01', 'endloop', 'endfacet', 'endsolid Wing'].join('\n');
+    await window.modelViewer.openFile(new File([stl], 'wing.stl'));
+    return window.modelViewerTest.setOrthographicView({
+      center: [5, 0, 0.005], up: [0, 0, 1], right: [1, 0, 0], unit: 0.01, size: [1280, 512],
+    });
+  });
+  expect(projection.size).toEqual([1280, 512]);
+  expect(projection.rect).toEqual([0, 0, 1280, 512]);
 });
 
 test('同时打开两个文件时按顺序完成，标题与实际模型一致', async ({page}) => {
