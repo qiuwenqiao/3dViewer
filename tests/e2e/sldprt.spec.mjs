@@ -745,6 +745,33 @@ test('SLDASM 另存的展开视图保留活动实体并排除隐藏实例', asyn
   expect(summary.sceneBox.max[0]).toBeCloseTo(2000);
 });
 
+test('SLDASM 同色透明外部实体仅混合正面并保留内嵌显示面的双面材质', async ({page}) => {
+  const solid = readFileSync(new URL('../fixtures/smd-button.sldprt', import.meta.url));
+  const display = displayPart(Buffer.alloc(0));
+  const part = Buffer.concat([solid, display.subarray(8)]);
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => Boolean(window.modelViewer));
+  const faces = await page.evaluate(async ({bytes, part}) => {
+    const importer = new window.PartImporter();
+    const loaded = await new Promise(resolve => importer.Import('root.sldasm', 'sldasm', new Uint8Array(bytes).buffer, {
+      getDefaultLineMaterialColor: () => new window.OV.Engine.RGBColor(0, 0, 0),
+      getDefaultMaterialColor: () => new window.OV.Engine.RGBColor(200, 200, 200),
+      getFileBuffer: path => path === 'attached.SLDPRT' ? new Uint8Array(part).buffer : null,
+      onSuccess: () => resolve(true),
+      onError: () => resolve(false),
+      onComplete: () => {},
+    }));
+    if (!loaded) return importer.GetErrorMessage();
+    const model = importer.GetModel();
+    // 两个零件的末面同为半透明蓝色，只有外部原件包含封闭实体拓扑。
+    return Array.from({length: model.MeshCount()}, (_, i) => {
+      const mat = model.GetMaterial(model.GetMesh(i).GetTriangle(2).mat);
+      return [mat.color.r, mat.color.g, mat.color.b, Math.round(mat.opacity * 255), mat.doubleSided !== false];
+    });
+  }, {bytes: [...assemblyWithReference('缺失外部件')], part: [...part]});
+  expect(faces).toEqual([[48, 80, 128, 102, true], [48, 80, 128, 102, false]]);
+});
+
 test('SLDASM 外部零件随主文件打开，缺失时明确拒绝空装配', async ({page}) => {
   await page.goto('/3d/website/index.html');
   await page.waitForFunction(() => Boolean(window.modelViewer && window.modelViewerTest));

@@ -202,9 +202,15 @@
                 return super.GetMaterialIndex(source, colorToMaterial);
             }
             const rgb = OV.Engine.RGBColorFromFloatComponents(r, g, b);
-            const index = colorToMaterial.GetMaterialIndex(rgb.r, rgb.g, rgb.b, alpha === 255 ? undefined : alpha);
             // 纯不透明实体的背面会遮住孔口。透明面仅混合一次，保留其后可见的内壁。
-            if (source.solid && (alpha < 255 || !source.hasTransparentFaces)) {
+            const singleSided = source.solid && (alpha < 255 || !source.hasTransparentFaces);
+            // 同一装配的内嵌显示面和外部实体可有相同的 RGBA，单面材质不能改写双面材质。
+            if (singleSided) {
+                colorToMaterial.singleSided ??= new OV.Engine.ColorToMaterialConverter(this.model);
+                colorToMaterial = colorToMaterial.singleSided;
+            }
+            const index = colorToMaterial.GetMaterialIndex(rgb.r, rgb.g, rgb.b, alpha === 255 ? undefined : alpha);
+            if (singleSided) {
                 this.model.GetMaterial(index).doubleSided = false;
             }
             return index;
