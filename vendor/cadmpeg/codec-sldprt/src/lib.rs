@@ -172,12 +172,27 @@ impl SldprtCodec {
     //Desc:  从本地完整文件读取预览，使用与受控读取一致的显示几何策略。
     //Params: [IN] ctx 本次预览的资源与解码上下文
     //        [IN] root 原件字节视图
+    //        [IN/OUT] display 本地预读未取得主显示列表时接收已校验的数据，仅读网格时传 None
     //Result: 用于显示的模型和诊断，容器或几何读取失败时返回错误。
     //Note:  有显示网格时不派生建模边界，完整建模和写回仍应使用标准解码入口。
     /// 从完整文件读取保留实体拓扑的显示预览，不用于建模和写回。
-    pub fn preview_bytes(&self, ctx: &DecodeContext<'_>, root: View<'_>) -> Result<Decoded, CodecError> {
+    pub fn preview_bytes(
+        &self,
+        ctx: &DecodeContext<'_>,
+        root: View<'_>,
+        display: Option<&mut Vec<u8>>,
+    ) -> Result<Decoded, CodecError> {
         let _inverses = cadmpeg_parasolid::xt::emitted::inverse_cache::Scope::new();
         let mut scan = container::scan(ctx, root)?;
+        // 预读器限制辅助流的大小。主显示列表也承载组件定位，须与几何解码使用同一份有效记录。
+        if let Some(output) = display.filter(|data| data.is_empty()) {
+            if let Some(block) = scan.blocks.iter().rev()
+                .find(|block| block.section.name() == Some("Contents/DisplayLists"))
+            {
+                ctx.retain_bytes(block.payload.len() as u64, "retain SLDPRT preview display list")?;
+                output.extend_from_slice(&block.payload);
+            }
+        }
         decode::preview(ctx, &mut scan)
     }
 

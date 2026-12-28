@@ -496,7 +496,7 @@ pub fn decode_assembly_encrypted(
 #[wasm_bindgen]
 pub fn decode_assembly(bytes: &[u8]) -> Result<Assembly, String> {
     let mut streams = HashMap::new();
-    let (input, display) = if bytes.starts_with(&[0xd0, 0xcf]) {
+    let (input, mut display) = if bytes.starts_with(&[0xd0, 0xcf]) {
         (
             std::borrow::Cow::Borrowed(bytes),
             sldprt::Display::default(),
@@ -504,7 +504,8 @@ pub fn decode_assembly(bytes: &[u8]) -> Result<Assembly, String> {
     } else {
         sldprt::prepare_sections(bytes, Some(&mut streams))
     };
-    let part = read_part(&SldprtCodec, &input).map_err(|e| format!("装配解析失败，{e}"))?;
+    let part = crate::read_part_with_display(&SldprtCodec, &input, Some(&mut display.data))
+        .map_err(|e| format!("装配解析失败，{e}"))?;
     assemble(part, AppearanceInput::Local(bytes), display, streams)
 }
 
@@ -560,6 +561,47 @@ fn tree_instances(ir: &CadIr) -> Result<Vec<Instance>, String> {
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  按装配树的活动配置定位主装配显示记录，避免把替换件和重复的实例同时显示。
+//Params: [IN] data 完整显示列表，可能包含多套配置共用的面表
+//        [IN] ir 含活动配置名的装配模型
+//Result: 唯一匹配的根装配记录区间；根记录不全或配置不明确时保留原显示列表。
+fn active_display_range(data: &[u8], ir: &CadIr) -> Option<std::ops::Range<usize>> {
+    let attrs = &ir.source.as_ref()?.attributes;
+    let active = attrs.get("sw_assembly_configuration_name")?;
+    if attrs.keys().filter(|key| key.as_str().ends_with("_most_recent")).take(2).count() < 2 {
+        return None;
+    }
+    const ROOT: &[u8] = b"uoTempSubAssemblySHDData_c";
+    let start = data.windows(ROOT.len()).position(|w| w == ROOT)? + ROOT.len();
+    let (root, _) = string(&data[start..])?;
+    if root.is_empty() || root.contains('@') {
+        return None;
+    }
+    // 根记录不带实例路径。限定同一装配文件和根名称，不能按配置名截断子装配。
+    let mut roots = Vec::new();
+    for (offset, name, tail) in strings(&data[start..]) {
+        if name != root {
+            continue;
+        }
+        let Some(&flag @ 0..=1) = tail.first() else { continue };
+        let header = 1 + 32 + 72 * usize::from(flag) + 81 + 2;
+        let Some((config, fields)) = tail.get(header..).and_then(string) else { continue };
+        let Some((_, path)) = fields.get(12..).and_then(string) else { continue };
+        let Some((file, _)) = string(path) else { continue };
+        if file.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("sldasm")) {
+            roots.push((start + offset, config, file));
+        }
+    }
+    let first = roots.first()?;
+    if first.0 != start || roots.len() < 2 || roots.iter().any(|r| r.2 != first.2) {
+        return None;
+    }
+    let mut selected = roots.iter().enumerate().filter(|(_, r)| r.1 == *active);
+    let (i, root) = selected.next()?;
+    selected.next().is_none().then(|| root.0..roots.get(i + 1).map_or(data.len(), |r| r.0))
+}
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  将已解码的装配模型、显示列表及独立面片组合成场景。
 //Params: [IN] part 装配几何和报告，[IN] source 外观输入
 //        [IN] display 显示配置和面表，[IN] streams 按名称关联的面片
@@ -592,9 +634,17 @@ pub(super) fn assemble(
     } else {
         inline_part_class(data, spans.first().zip(spans.get(1)).map(|(a, b)| (a.0, b.0)))
     };
+    // 其他配置仍可能提供共享原型，但其隐藏分支和位姿不能影响当前配置。
+    let active = active_display_range(data, &ir).unwrap_or(0..data.len());
     let mut hidden_groups = HashSet::new();
     let mut records: Vec<_> = strings(data)
-        .filter_map(|(a, s, d)| record(a, s, d, inline_class, &mut hidden_groups))
+        .filter_map(|(a, s, d)| {
+            if active.contains(&a) {
+                record(a, s, d, inline_class, &mut hidden_groups)
+            } else {
+                record(a, s, d, inline_class, &mut HashSet::new())
+            }
+        })
         .collect();
     let mut meshes: Vec<_> = records.iter().map(|_| PartMesh::default()).collect();
     let mut tails: Vec<_> = records.iter().map(|r| r.offset).collect();
@@ -657,6 +707,9 @@ pub(super) fn assemble(
     let mut instances = if records.is_empty() { tree_instances(&ir)? } else { Vec::new() };
     let mut variants = HashMap::new();
     for (i, r) in records.iter().enumerate().rev() {
+        if !active.contains(&r.offset) {
+            continue;
+        }
         let mesh = if !meshes[i].indices.is_empty() {
             Some(i)
         } else if let Some(id) = r.cache {
@@ -847,6 +900,45 @@ mod tests {
     }
 
     //////////////////////////////////////////////////////////////////////////
+    //Desc:  两套显示列表各含同名底座和不同电机，切换活动配置只显示对应的实例。
+    #[test]
+    fn assembly_selects_saved_configuration() {
+        let mut dl = b"\xff\xff\x01\x00\x1a\x00uoTempSubAssemblySHDData_c".to_vec();
+        for (config, motor) in [("Drive A", "first"), ("Drive B", "second")] {
+            if config == "Drive B" {
+                dl.extend([3, 0, 54, 128]);
+            }
+            let mut root = display_record("pump", "pump.SLDASM", true);
+            let pos = root.windows(14).position(|w| w == b"D\0e\0f\0a\0u\0l\0t\0").unwrap();
+            for (dst, ch) in root[pos..pos + 14].chunks_exact_mut(2).zip(config.encode_utf16()) {
+                dst.copy_from_slice(&ch.to_le_bytes());
+            }
+            dl.extend(root);
+            dl.extend(display_record("base-1@pump", "base.SLDPRT", true));
+            dl.extend(display_record(&format!("{motor}-1@pump"), &format!("{motor}.SLDPRT"), true));
+        }
+        for (first, second, expected) in [("YES", "NO", "first-1"), ("NO", "YES", "second-1")] {
+            let tree = format!(r#"<swSolidWorks swVersion="17000">
+                <swModelList>
+                  <swModel id="2" swName="pump" swConfigurationName="Drive A"/>
+                  <swModel id="4" swName="pump" swConfigurationName="Drive B"/>
+                </swModelList>
+                <swConfigurationList>
+                  <swConfiguration id="1" swID="0" swName="Drive A" swMostRecentConfiguration="{first}" swModelRef="2"/>
+                  <swConfiguration id="3" swID="1" swName="Drive B" swMostRecentConfiguration="{second}" swModelRef="4"/>
+                </swConfigurationList>
+            </swSolidWorks>"#);
+            let raw = wrap_native(&[("Contents/DisplayLists", &dl), ("swXmlContents/COMPINSTANCETREE", tree.as_bytes())]);
+            let mut scene = decode_assembly(&raw).unwrap();
+            let mut names = Vec::new();
+            while let Some(instance) = scene.next_instance() {
+                names.push(instance.name);
+            }
+            assert_eq!(names, ["base-1", expected]);
+        }
+    }
+
+    //////////////////////////////////////////////////////////////////////////
     //Desc:  装配树缺少活动配置时不绘制隐藏实例，但其面缓存仍可供可见实例复用。
     #[test]
     fn hidden_part_retains_shared_mesh() {
@@ -965,7 +1057,10 @@ mod tests {
     //Desc:  多实体组件的隐藏实体仍占用面表和外观编号，但不能扩展可见几何的范围。
     #[test]
     fn component_hidden_body_preserves_neighbors() {
-        for separate in [false, true] {
+        for (separate, inline, empty) in [
+            (false, false, false), (true, false, false), (false, true, false), (true, true, false),
+            (false, false, true),
+        ] {
             let mut dl = b"\xff\xff\x01\x00\x14\x00moVisualProperties_c".to_vec();
             dl.extend(make_visual([192, 192, 192], "", 0., None));
             dl.extend_from_slice(b"\xff\xff\x01\x00\x17\x00uoTempAssemblySHDData_c");
@@ -982,7 +1077,19 @@ mod tests {
                 } else {
                     dl.extend([7, 128]);
                 }
-                dl.extend(2u16.to_le_bytes());
+                let empty_face = empty && body == 1;
+                dl.extend((2 + u16::from(empty_face)).to_le_bytes());
+                if empty_face {
+                    // 六通道均为空的显示面不产生三角形，但仍计入实体面数和存档编号。
+                    dl.extend([9, 128]);
+                    dl.extend([0; 8]);
+                    for (width, kind) in [(4u32, 8u32), (12, 100), (12, 100), (4, 8), (4, 8), (1, 8)] {
+                        dl.extend([width, kind, 2, 0].into_iter().flat_map(u32::to_le_bytes));
+                    }
+                    dl.extend([0; 196]);
+                    dl.extend(single);
+                    dl.extend([0, 0]);
+                }
                 for face in 0..2 {
                     if body == 0 && face == 0 {
                         dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempFaceTessData_c");
@@ -995,6 +1102,10 @@ mod tests {
                     let mut table = make_face_table();
                     table[56..60].copy_from_slice(&x.to_le_bytes());
                     table.extend([0; 196]);
+                    // 几何参数中也可能恰好出现属性类号，只应读取状态头后的真实属性。
+                    if !separate && body == 1 && face == 1 {
+                        table.extend([12, 128, 74, 255, 239, 191]);
+                    }
                     if separate {
                         cache.extend(table);
                     } else {
@@ -1009,7 +1120,12 @@ mod tests {
                 } else {
                     dl.extend([12, 128]);
                 }
-                dl.extend(2u16.to_le_bytes());
+                if inline && body < 2 {
+                    dl.extend([1, 128]);
+                    dl.extend(make_visual([127, 127, 127], "", 0., None));
+                } else {
+                    dl.extend(2u16.to_le_bytes());
+                }
                 dl.extend([u32::from(body != 1), 6, 1, 0, 0].into_iter().flat_map(u32::to_le_bytes));
                 push_utf16(&mut dl, "Boss-Extrude");
                 dl.extend([0; 4]);
@@ -1028,7 +1144,7 @@ mod tests {
             let raw = wrap_native(&blocks);
             let asm = decode_assembly(&raw).unwrap();
             let mesh = &asm.meshes[asm.instances[0].mesh.unwrap()];
-            assert_eq!(mesh.indices.len(), 12, "独立缓存 {separate}");
+            assert_eq!(mesh.indices.len(), 12, "独立缓存 {separate}，内联外观 {inline}，空面 {empty}");
             let xs: Vec<_> = mesh.positions.chunks_exact(3).map(|p| p[0]).filter(|&x| x > 0.).collect();
             assert_eq!(xs, [10., 10., 30., 30.]);
             crate::preview::tests::check_assembly(&raw, &asm);
@@ -1071,6 +1187,7 @@ mod tests {
         dl.extend_from_slice(&[0u8; 196]);
         dl.extend_from_slice(&[1, 0, 0, 0, 255, 255, 255, 255, 0, 0]);
         // uoBodyPropInfo_c: class=14 (0x800e), obj=15
+        let first_property = dl.len();
         dl.extend_from_slice(b"\xff\xff\x01\x00\x10\x00uoBodyPropInfo_c");
         dl.extend_from_slice(&[0, 0]);
         let default_start = dl.len();
@@ -1091,6 +1208,7 @@ mod tests {
         // comp-1 (obj=20 asm, 21 part, 22 body, 23 face0, 24 red visual!)
         dl.extend_from_slice(&[5, 0x80]);
         dl.extend_from_slice(&make_record_header("sub-2@top/wing1-1@sub", "C:\\cad\\w1.SLDPRT", None));
+        let wing_part = dl.len();
         dl.extend_from_slice(&[7, 0x80, 1, 0, 9, 0x80, 1, 0, 11, 0x80]);
         dl.extend_from_slice(&make_face_table());
         dl.extend_from_slice(&[0u8; 196]);
@@ -1129,6 +1247,33 @@ mod tests {
             );
         }
 
+        // 首个磁性连接管理器及其地面引用声明四组类和对象，随后每个连接点
+        // 含一个磁性连接对象及两对路径和几何引用。路径虽与组件相同，但不产生实例。
+        let mut connections = b"\xff\xff\x01\x00\x1d\x00moGraphicsConnectRefMgrData_c".to_vec();
+        connections.extend([60, 0, 0, 0, 1, 0, 0, 0]);
+        connections.extend(b"\xff\xff\x01\x00\x22\x00moGraphicsMagneticConnectRefData_c");
+        connections.extend(1u32.to_le_bytes());
+        connections.extend(b"\xff\xff\x01\x00\x17\x00moGraphicsRefWrapData_c");
+        push_utf16(&mut connections, "sub-2@top/wing1-1@sub");
+        connections.extend(b"\xff\xff\x01\x00\x0f\x00moFacetedData_c");
+        connections.extend([0; 32]);
+        push_utf16(&mut connections, "Ground Plane");
+        connections.extend([0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 23, 128, 0, 0, 0, 0]);
+        for kind in [0, 1] {
+            connections.extend([25, 128]);
+            push_utf16(&mut connections, "sub-2@top/wing1-1@sub");
+            connections.extend([27, 128, kind, 0]);
+            connections.extend([0; 32]);
+        }
+        let mut connected = dl.clone();
+        connected[reference] = 37;
+        connected.splice(wing_part..wing_part, connections);
+        let raw = wrap_native(&[("Contents/DisplayLists", &connected)]);
+        let restored = decode_assembly(&raw).unwrap();
+        let wing = restored.instances.iter().find(|i| i.name.contains("wing2-1")).unwrap();
+        assert_eq!(restored.meshes[wing.mesh.unwrap()].color_values, by_name("wing1-1").color_values);
+        crate::preview::tests::check_assembly(&raw, &restored);
+
         // 另一种空零件头在类标记前有两个零字段和一个值为 1 的字段。
         // 这个空零件仍占用对象 18，后面的复用面必须绑定对象 24，不能退回灰色。
         let mut alternate = dl.clone();
@@ -1157,6 +1302,16 @@ mod tests {
         let wing = restored.instances.iter().find(|i| i.name.contains("wing2-1")).unwrap();
         assert_eq!(restored.meshes[wing.mesh.unwrap()].color_values, by_name("wing1-1").color_values);
         crate::preview::tests::check_assembly(&raw, &restored);
+
+        // 显示状态从 3 开始时，第二份实体属性的编号为 4，仍应计入复用序号。
+        let mut numbered = dl.clone();
+        numbered[reference] = 25;
+        numbered.splice(default_start..default_start, [4, 0, 0, 0, 14, 128, 0, 0]);
+        numbered.splice(first_property..first_property, [2, 0, 0, 0, 3, 0, 0, 0]);
+        let raw = wrap_native(&[("Contents/DisplayLists", &numbered)]);
+        let restored = decode_assembly(&raw).unwrap();
+        let wing = restored.instances.iter().find(|i| i.name.contains("wing2-1")).unwrap();
+        assert_eq!(restored.meshes[wing.mesh.unwrap()].color_values, by_name("wing1-1").color_values);
 
         // 双状态各有一个实体属性和组件外观，多出的两个对象使后续红色外观由 24 变为 26。
         let mut pair = vec![2, 0, 0, 0, 14, 0x80, 0, 0];

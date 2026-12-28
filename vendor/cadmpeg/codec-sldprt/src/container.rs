@@ -2084,6 +2084,19 @@ fn scan_solidworks_envelopes<'a>(
             }
         }
         let mut configuration_attributes = BTreeMap::new();
+        // 装配树可能没有对应的 Features 清单。显示列表按根配置名分组，
+        // 只有装配树唯一指定了活动配置时，预览才能排除其他配置的实例。
+        if section.is_some_and(|name| unwrapped_name(name).ends_with("/COMPINSTANCETREE")) {
+            let mut active = document.descendants().filter(|node| {
+                node.has_tag_name("swConfiguration")
+                    && node.attribute("swMostRecentConfiguration") == Some("YES")
+            });
+            if let (Some(config), None) = (active.next(), active.next()) {
+                if let Some(name) = config.attribute("swName").filter(|name| !name.is_empty()) {
+                    configuration_attributes.insert("sw_assembly_configuration_name".to_owned(), name.to_owned());
+                }
+            }
+        }
         for ((slot, target), value) in source_attributes {
             configuration_attributes.insert(
                 format!("sw_configuration_{slot}_{target}"),

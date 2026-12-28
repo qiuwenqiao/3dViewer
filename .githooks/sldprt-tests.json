@@ -1,10 +1,12 @@
 {
   "rust": [
+    "sldasm::tests::assembly_selects_saved_configuration",
     "preview::tests::uncached_preview_tessellates_solid",
     "preview::tests::cached_preview_keeps_topology_without_rebuilding_boundaries",
     "sldasm::tests::component_hidden_body_preserves_neighbors",
     "preview::tests::range_preserves_user_texture",
     "sldprt::tests::legacy_thread_without_uv",
+    "sldprt::tests::extended_appearance_reference",
     "sldprt::tests::second_state_reuses_first_inline_color",
     "sldprt::tests::numbered_component_and_face_appearances",
     "sldprt::tests::rendered_color_on_fillet_and_housing",
@@ -64,6 +66,7 @@
     "tests::merges_adjacent_same_color_ranges"
   ],
   "playwright": [
+    "SLDASM 超过 64 MiB 的原生显示列表保留实例网格和面色",
     "SLDASM 正交回放只采集模型像素并保留缺件告警",
     "SLDPRT 长杆装饰螺纹在两档取景下保留明暗条带和间距",
     "SLDPRT 扩展面表按重复的三顶点带恢复独立三角形并校验数量",

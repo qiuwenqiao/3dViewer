@@ -1479,6 +1479,24 @@ function nativeZipContainer(entries) {
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  原生显示列表超过辅助流上限时，仍须用完整面表关联组件并还原面色。
+test('SLDASM 超过 64 MiB 的原生显示列表保留实例网格和面色', async ({page}) => {
+  const base = assemblyFile('inline');
+  const start = 8 + 26 + 'Contents/DisplayLists'.length;
+  const display = inflateRawSync(base.subarray(start, start + base.readUInt32LE(8 + 14)));
+  // 只扩充显示流尾部，保持两处实例共用的三角面、位姿和外观记录不变。
+  const large = Buffer.concat([display, Buffer.alloc(64 * 1024 * 1024)]);
+  // 全零数据会先触发容器的解压倍率保护。写入连续索引，单独验证显示列表长度。
+  for (let i = 0; i < 300000; i++) large.writeUInt32LE(i, large.length - (i + 1) * 4);
+  const file = Buffer.concat([base.subarray(0, 8), block('Contents/DisplayLists', large),
+    base.subarray(start + base.readUInt32LE(8 + 14))]);
+  const meshes = await readAssemblyMeshes(page, file);
+  expect(meshes).toHaveLength(1);
+  expect(meshes[0]).toHaveLength(3);
+  expect(meshes[0][2].rgba).toEqual([48, 80, 128, 102]);
+});
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  经零件工作线程导入装配文件并返回各网格的材质 RGBA、透明度与螺纹 UV 统计。
 async function readAssemblyMeshes(page, file) {
   await page.goto('/3d/website/index.html');

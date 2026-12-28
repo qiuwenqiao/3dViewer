@@ -347,11 +347,24 @@ fn push_color_range(result: &mut PartMesh, first: u32, last: u32, color: Option<
 //Result: 成功返回模型与解析报告，失败返回格式或资源错误。
 #[cfg(feature = "solidworks")]
 fn read_part(codec: &SldprtCodec, bytes: &[u8]) -> Result<DecodeResult, DecodeFailure> {
+    read_part_with_display(codec, bytes, None)
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  共享本地零件和装配的解码预算，按需补齐预读未取得的原生显示列表。
+//Params: [IN] codec SolidWorks 解码器
+//        [IN] bytes 原件或修正过压缩边界的容器
+//        [IN/OUT] display 组件和面外观使用的显示记录，仅读几何时为空
+//Result: 成功返回模型和报告，失败保留容器校验或资源错误。
+#[cfg(feature = "solidworks")]
+fn read_part_with_display(
+    codec: &SldprtCodec, bytes: &[u8], display: Option<&mut Vec<u8>>,
+) -> Result<DecodeResult, DecodeFailure> {
     let arena = DecodeArena::new();
     let demand = DecodeDemand::at(DecodeDepth::Geometry).with_native(NativeDemand::None);
     let policy = DecodePolicy::default();
     let (ctx, root) = DecodeContext::from_root_bytes_at(bytes, &arena, &policy, demand)?;
-    let result = ctx.with_arena(&DecodeArena::new(), |ctx| codec.preview_bytes(ctx, root))
+    let result = ctx.with_arena(&DecodeArena::new(), |ctx| codec.preview_bytes(ctx, root, display))
         .map_err(DecodeFailure::from)
         .and_then(|decoded| DecodeResult::from_decoded_with(
             &ctx, decoded, SldprtCodec::FORMAT, &Default::default(), ContentDigest::Omit,
@@ -939,6 +952,10 @@ fn extract_sldprt_alphas(
             }
         }
     } else {
+        // 大显示列表不参与下方辅助流解压，直接从容器校验过的内容读取透明度。
+        if display.data.len() > sldprt::MAX_PAYLOAD {
+            scan_visual_payload_alphas(&display.data, &mut by_name_rgb, &mut by_rgb);
+        }
         let feature_suffix = (*b"ResolvedFeatures").map(|b| b.rotate_left(4));
         let mut i = 0;
         while i + 26 <= bytes.len() {
@@ -951,7 +968,7 @@ fn extract_sldprt_alphas(
                     u32::from_le_bytes(bytes[i + 22..i + 26].try_into().unwrap()) as usize;
                 if comp_sz > 0
                     && uncomp_sz > 0
-                    && uncomp_sz <= 64 * 1024 * 1024
+                    && uncomp_sz <= sldprt::MAX_PAYLOAD
                     && let Some(start) = (i + 26).checked_add(pre_sz)
                     && let Some(end) = start.checked_add(comp_sz)
                     && end <= bytes.len()
@@ -1054,12 +1071,13 @@ pub fn decode(extension: &str, bytes: &[u8]) -> Result<PartMesh, String> {
         }
         #[cfg(feature = "solidworks")]
         "sldprt" => {
-            let (input, display) = if bytes.starts_with(&[0xd0, 0xcf]) {
+            let (input, mut display) = if bytes.starts_with(&[0xd0, 0xcf]) {
                 (std::borrow::Cow::Borrowed(bytes), sldprt::Display::default())
             } else {
                 sldprt::prepare(bytes)
             };
-            let part = read_part(&SldprtCodec, &input).map_err(|e| format!("零件解析失败，{e}"))?;
+            let part = read_part_with_display(&SldprtCodec, &input, Some(&mut display.data))
+                .map_err(|e| format!("零件解析失败，{e}"))?;
             finish_sldprt(AppearanceInput::Local(bytes), display, part)
         }
         _ => Err("不支持的零件格式".into()),
