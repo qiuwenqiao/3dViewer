@@ -142,8 +142,9 @@ fn compact_view_keeps_plane_name() {
         assert_eq!(mesh.labels.len(), 1);
         assert_eq!(mesh.labels[0].text, "X");
         assert_eq!(mesh.labels[0].color, u32::MAX);
-        for id in [33, 34] {
-            let mut group = record(60, 9, 42);
+        // 旧版基准轴使用短组头和编号 29，轴线及名称与新版相同。
+        for (size, id) in [(56, 29), (60, 33), (60, 34)] {
+            let mut group = record(size, 9, size as usize - 18);
             group[8..16].fill(255);
             group[20] = 2;
             group[30] = id;

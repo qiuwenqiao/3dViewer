@@ -94,6 +94,29 @@ test('eDrawings 能识别低不透明度外壳的保留、丢失和多画', () =
   }
 });
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  两端着色采样相差一个像素时，窄齿和中心线仍保留两侧颜色。变色和丢线必须单独检出。
+test('着色比图区分相邻分色边的采样错位和细线失色', () => {
+  const cyan = [34, 210, 210];
+  const purple = [155, 0, 155];
+  const gray = [128, 128, 128];
+  // 每个区块有多条交界线，逐像素比较会把相邻材质误认为整片失色。
+  const stripes = (shift, line, tooth) => makeSolidImage(192, 192, (x, y) => {
+    if (x < 32 || x >= 160 || y < 32 || y >= 160) return null;
+    const k = (x - shift) % 16;
+    if (k === 4) return line;
+    return k >= 8 && k < 12 ? tooth : cyan;
+  });
+  const native = stripes(0, gray, purple);
+  const shifted = stripes(1, gray, [110, 0, 110]);
+  assert.equal(compareModelImages(native, shifted).passed, true);
+  assert.ok(compareModelImages(native, shifted, {radius: 0}).findings.color);
+  for (const changed of [stripes(1, cyan, purple), stripes(1, gray, gray), stripes(1, gray, [240, 50, 0])]) {
+    assert.ok(compareModelImages(native, changed).findings.color);
+    assert.ok(compareModelImages(changed, native).findings.color);
+  }
+});
+
 test('compareModelImages 容许不同引擎的光照明暗梯度与左下角 eDrawings 坐标轴，准确捕获缺面与颜色丢失', () => {
   // 原生图：金色矩形零件（带明暗渐变）+ 左下角 eDrawings 坐标轴噪点
   const native = makeSolidImage(256, 256, (x, y) => {

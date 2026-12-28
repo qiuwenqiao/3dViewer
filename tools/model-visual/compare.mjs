@@ -3,6 +3,7 @@
 import {BACKGROUND_RGB, isEdrawingsEngine} from './formats.mjs';
 
 const TILE_SIZE = 32;
+const HUE_TOLERANCE_DEG = 32;
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  对称排除 eDrawings 导出时仍绘制的左下角坐标轴。
@@ -73,11 +74,16 @@ export function classifyForeground(image, options = {}) {
   return {mask, ink, hasAlphaBackground};
 }
 
-function rgbToHsv(r, g, b) {
+//////////////////////////////////////////////////////////////////////////
+//Desc:  将着色像素转换为色相、亮度和用于跨光照比较的颜色类别。
+//Params: [IN] r, g, b 合成背景后的红、绿、蓝通道，范围 0 至 255
+//Result: 色相以及明确彩色和中性灰的判定，深阴影和过曝高光返回 null
+function classifyShade(r, g, b) {
   const rf = r / 255;
   const gf = g / 255;
   const bf = b / 255;
   const max = Math.max(rf, gf, bf);
+  if (max < 0.14 || (r > 230 && g > 230 && b > 230)) return null;
   const min = Math.min(rf, gf, bf);
   const d = max - min;
   let h = 0;
@@ -87,7 +93,7 @@ function rgbToHsv(r, g, b) {
     else h = ((rf - gf) / d + 4) * 60;
   }
   const s = max < 1e-6 ? 0 : d / max;
-  return {h, s, v: max, chroma: max - min};
+  return {h, colored: d >= 0.12 && s >= 0.22, neutral: d < 0.05 && s < 0.10};
 }
 
 function hueDistanceDeg(h1, h2) {
@@ -241,6 +247,39 @@ export function compareModelImages(nativeImg, viewerImg, options = {}) {
     ];
   };
 
+  //////////////////////////////////////////////////////////////////////////
+  //Desc:  在交界线另一侧的对应位置核实同一色相或中性灰，过暗像素不作为匹配证据。
+  //Params: [IN] center 一张图的中心像素颜色
+  //        [IN] src 另一张图的 RGBA 数据
+  //        [IN] index 相邻像素的字节偏移
+  //Result: 邻点颜色明确且与中心颜色一致时返回 true
+  const matchesShade = (center, src, index) => {
+    const sample = classifyShade(...compositePixel(src, index));
+    return sample !== null && ((center.neutral && sample.neutral) ||
+      (center.colored && sample.colored && hueDistanceDeg(center.h, sample.h) <= HUE_TOLERANCE_DEG));
+  };
+
+  //////////////////////////////////////////////////////////////////////////
+  //Desc:  判断两张着色图中的分色边是否仅有一个像素的采样错位。
+  //Params: [IN] x, y 当前实心内部像素坐标
+  //        [IN] c1, c2 原厂图和回放图的中心颜色
+  //Result: 两侧均有锐边，且沿同一个位移能双向找回交界处的两种颜色时返回 true
+  const shiftedSeam = (x, y, c1, c2) => {
+    if (radius < 1 || !isSharpInternalSeam3x3(srcA, x, y, w) || !isSharpInternalSeam3x3(srcB, x, y, w)) {
+      return false;
+    }
+    const i = (y * w + x) * 4;
+    // 原厂点在回放中平移了一个像素，回放点就必须沿反方向在原厂图中找到。
+    // 仅凭一侧有锐边就放行会掩盖细线丢失和整条色带被替换。
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const delta = (dy * w + dx) * 4;
+        if (delta && matchesShade(c1, srcB, i + delta) && matchesShade(c2, srcA, i - delta)) return true;
+      }
+    }
+    return false;
+  };
+
   let shadedInteriorCount = 0;
   let shadedBlownOutCount = 0;
 
@@ -293,21 +332,13 @@ export function compareModelImages(nativeImg, viewerImg, options = {}) {
         }
       } else {
         // 着色图去光照色度与饱和度比对：跳过镜面高光过曝区与深背光阴影区
-        const c1 = rgbToHsv(r1, g1, b1);
-        const c2 = rgbToHsv(r2, g2, b2);
-        if (c1.v < 0.14 || c2.v < 0.14) continue;
-        if ((r1 > 230 && g1 > 230 && b1 > 230) || (r2 > 230 && g2 > 230 && b2 > 230)) continue;
+        const c1 = classifyShade(r1, g1, b1);
+        const c2 = classifyShade(r2, g2, b2);
+        if (!c1 || !c2) continue;
 
-        const colored1 = c1.chroma >= 0.12 && c1.s >= 0.22;
-        const colored2 = c2.chroma >= 0.12 && c2.s >= 0.22;
-        const neutral1 = c1.chroma < 0.05 && c1.s < 0.10;
-        const neutral2 = c2.chroma < 0.05 && c2.s < 0.10;
-
-        if ((colored1 && neutral2) || (colored2 && neutral1)) {
-          // 一侧有明确彩色而另一侧退化为纯灰（典型：零件面色/体色或材质贴图丢失）
-          addTileHit(tiles, 'color', x, y);
-        } else if (colored1 && colored2 && hueDistanceDeg(c1.h, c2.h) > 32) {
-          // 两侧均为彩色但色相偏离超过 32°（典型：通道顺序错误或材质索引错位）
+        const lostColor = (c1.colored && c2.neutral) || (c2.colored && c1.neutral);
+        const wrongHue = c1.colored && c2.colored && hueDistanceDeg(c1.h, c2.h) > HUE_TOLERANCE_DEG;
+        if ((lostColor || wrongHue) && !shiftedSeam(x, y, c1, c2)) {
           addTileHit(tiles, 'color', x, y);
         }
       }

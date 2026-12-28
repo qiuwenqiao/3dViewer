@@ -388,13 +388,14 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
         match kind {
             // 组切换后不沿用上一张草图的线色。一条线型命令可供多段折线共用。
             9 => {
-                // 装配和零件的基准轴组未另发线型时，轴线和名称均使用黑色。
-                color = if record[8..16] == [255; 8] && length(&record[20..]) == Some(2)
-                    && matches!(length(&record[30..]), Some(33 | 34))
-                {
-                    0
-                } else {
-                    u32::MAX
+                // 未另发线型时，组头的两个样式编号共同决定初始色。基准面框与名称
+                // 同为浅灰，圆弧组和基准轴用黑色。后续 12 号命令仍可显式覆盖。
+                color = match (length(&record[8..]), length(&record[12..])) {
+                    (Some(15), Some(15)) => 0xc0c0c0,
+                    (Some(48), Some(48)) => 0,
+                    _ if record[8..16] == [255; 8] && length(&record[20..]) == Some(2)
+                        && matches!(length(&record[30..]), Some(29 | 33 | 34)) => 0,
+                    _ => u32::MAX,
                 };
                 style = None;
                 chain = false;

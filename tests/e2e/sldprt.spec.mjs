@@ -683,6 +683,49 @@ for (const storage of ['inline', 'separate', 'external']) {
   });
 }
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  在实体范围外读取草图像素，检查组默认色、显式覆盖和切组后的颜色恢复。
+//Params: [IN] page 已启用查看器测试接口的浏览器页面
+test('SLDPRT 与 SLDASM 按显示组还原浅灰基准线和黑色圆弧组线色', async ({page}) => {
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => Boolean(window.modelViewerTest));
+  for (const ext of ['sldprt', 'sldasm']) {
+    const file = ext === 'sldprt' ? displayPart(Buffer.alloc(0)) : assemblyFile('inline');
+    const start = 8 + 26 + 'Contents/DisplayLists'.length;
+    const end = start + file.readUInt32LE(8 + 14);
+    const data = Buffer.concat([
+      Buffer.alloc(68), words(0xfffeff, 1, 3, 1, 9 << 16),
+      ...[[15, 0], [48, 1], [48, 3], [15, 6]].flatMap(([group, type], i) => {
+        // 线段落在像素中心，排除边缘混色。第三条线由蓝色线型覆盖分组颜色。
+        const y = (-30 + (i * 20 - 29.5) * .25) / 1000;
+        return [
+          words(60, 9, group, group, 0, type, 0), Buffer.from([128, 191]), words(99, 0, 0),
+          ...(i === 2 ? [words(78, 12, 0xff0000, 1), Buffer.from([128, 191]), words(0xffffffff, 0), utf16('CONTINUOUS')] : []),
+          words(80, 4), Buffer.from(new Float64Array([-.01, y, 0, .01, y, 0]).buffer), Buffer.alloc(1),
+        ];
+      }),
+      words(1, 1), Buffer.from([4, 0, 255, 255, 1, 0, 16, 0]), Buffer.from('moAmbientLight_c'),
+      inflateRawSync(file.subarray(start, end)),
+    ]);
+    const raw = Buffer.concat([file.subarray(0, 8), block('Contents/DisplayLists', data), file.subarray(end)]);
+    const colors = await page.evaluate(async ({bytes, ext}) => {
+      const input = new File([new Uint8Array(bytes)], 'groups.' + ext);
+      await window.modelViewer.openFile(input, input.name);
+      window.modelViewerTest.setOrthographicView({
+        center: [0, -30, 0], up: [0, 1, 0], right: [1, 0, 0], size: [128, 128],
+        unit: .25, background: [0, 0, 0, 0],
+      });
+      const gl = document.getElementById('viewer').getContext('webgl2');
+      return [34, 54, 74, 94].map(y => {
+        const pixel = new Uint8Array(4);
+        gl.readPixels(64, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+        return [...pixel];
+      });
+    }, {bytes: [...raw], ext});
+    expect.soft(colors, ext).toEqual([[192, 192, 192, 255], [0, 0, 0, 255], [0, 0, 255, 255], [192, 192, 192, 255]]);
+  }
+});
+
 test('SLDPRT 与 SLDASM 的质心标记按文档坐标显示且保留同组线段', async ({page}) => {
   await page.goto('/3d/website/index.html');
   await page.waitForFunction(() => Boolean(window.modelViewerTest));
