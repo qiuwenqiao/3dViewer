@@ -141,6 +141,10 @@
                         mesh.arrows.push({vertices, color: rgb});
                         continue;
                     }
+                    if (style >= 5 && style <= 7) {
+                        mesh.markers.push({vertex: vertices[0], color: ['#ffffff', '#ffff00', '#00ff00'][style - 5]});
+                        continue;
+                    }
                     const line = new OV.Engine.Line(vertices);
                     line.chain = style === 1;
                     if (style === 3) table++;

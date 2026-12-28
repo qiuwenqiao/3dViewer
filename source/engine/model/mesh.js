@@ -22,6 +22,7 @@ export class Mesh extends ModelObject3D
         this.lines = [];
         this.labels = [];
         this.arrows = [];
+        this.markers = [];
         this.points = [];
         this.triangles = [];
         this.renderOrder = 0;
@@ -357,6 +358,7 @@ SetNormal (index, normal)
         let cloned = new Mesh ();
         cloned.renderOrder = this.renderOrder;
         cloned.labels = this.labels.map (label => ({...label, frame : label.frame.slice ()}));
+        cloned.markers = this.markers.map (marker => ({...marker}));
         cloned.arrows = this.arrows.map (arrow => ({...arrow, vertices : [...arrow.vertices]}));
 
         cloned.SetName (this.GetName ());

@@ -2276,6 +2276,63 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 	}
 
 	//////////////////////////////////////////////////////////////////////////
+	//Desc:  将质心符号锚定在文档坐标上，旋转或缩放时保持屏幕方向和图标大小。
+	//Params: [IN] meshInstance 所属网格实例
+	//        [IN] marker 质心顶点下标和象限颜色
+	//Result: 始终显示在实体前方的点标注
+	function CreateThreeMarker (meshInstance, marker)
+	{
+		const canvas = document.createElement ('canvas');
+		canvas.width = canvas.height = 21;
+		const ctx = canvas.getContext ('2d');
+		ctx.translate (10.5, 10.5);
+		ctx.fillRect (-10.5, -0.5, 21, 1);
+		ctx.fillRect (-0.5, -10.5, 1, 21);
+		ctx.beginPath ();
+		ctx.arc (0, 0, 7, 0, 2 * Math.PI);
+		ctx.fillStyle = marker.color;
+		ctx.fill ();
+		ctx.stroke ();
+		// 象限交界保留一像素的彩色十字，黑色扇区不能覆盖中心。
+		ctx.save ();
+		ctx.clip ();
+		ctx.fillStyle = 'black';
+		ctx.fillRect (-7.5, -7.5, 7, 7);
+		ctx.fillRect (0.5, 0.5, 7, 7);
+		ctx.restore ();
+		// 带链接的彩色质心在左下方显示黄色链环。
+		if (marker.color !== '#ffffff') {
+			ctx.translate (-6, 6);
+			ctx.rotate (-Math.PI / 4);
+			for (const color of ['black', 'yellow']) {
+				ctx.strokeStyle = color;
+				ctx.lineWidth = color === 'black' ? 3 : 1;
+				for (const x of [-2, 2]) {
+					ctx.beginPath ();
+					ctx.ellipse (x, 0, 2.8, 1.6, 0, 0, 2 * Math.PI);
+					ctx.stroke ();
+				}
+			}
+		}
+		const geometry = new THREE.BufferGeometry ().setFromPoints ([meshInstance.mesh.GetVertex (marker.vertex)]);
+		// 图标只有一个像素宽的刻线，线性采样会将其与两侧的透明像素混合。
+		const map = new THREE.CanvasTexture (canvas);
+		map.minFilter = map.magFilter = THREE.NearestFilter;
+		map.generateMipmaps = false;
+		const material = new THREE.PointsMaterial ({
+			map, size : canvas.width, sizeAttenuation : false,
+			transparent : true, depthTest : false, depthWrite : false
+		});
+		const points = new THREE.Points (geometry, material);
+		points.renderOrder = 4;
+		points.userData = {
+			originalMeshInstance : meshInstance, originalMaterials : [], threeMaterials : null,
+			defaultThreeMaterials : [material], annotation : true
+		};
+		return points;
+	}
+
+	//////////////////////////////////////////////////////////////////////////
 	//Desc:  根据当前正交相机方向隐藏侧向投影为一条直线的尺寸标注。
 	//Params: [IN] renderer 当前渲染器
 	//        [IN] scene 当前场景
@@ -2574,6 +2631,9 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 			}
 		}
 
+		for (const marker of meshInstance.mesh.markers) {
+			threeObject.add (CreateThreeMarker (meshInstance, marker));
+		}
 		for (const arrow of meshInstance.mesh.arrows) {
 			const vertices = arrow.vertices.map (index => meshInstance.mesh.GetVertex (index));
 			const geometry = new THREE.BufferGeometry ().setFromPoints (vertices);

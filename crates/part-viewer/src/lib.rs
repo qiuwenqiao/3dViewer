@@ -69,7 +69,7 @@ pub struct PartMesh {
     /// 每条曲线的 COLORREF，未指定线色时沿用查看器默认线材质。
     #[cfg(feature = "solidworks")]
     pub line_colors: Vec<u32>,
-    /// 显示列表中的图元样式，0 为实线，1 为长短交替中心线，2 为实心三角形，3、4 为表格首线和续线。
+    /// 显示列表中的图元样式，0 为实线，1 为长短交替中心线，2 为实心三角形，3、4 为表格首线和续线，5 至 7 为黑白、黄、绿单点质心标记。
     #[cfg(feature = "solidworks")]
     pub line_styles: Vec<u8>,
     /// 每条尺寸线的标注平面单位法向量，普通草图用零向量，没有标注时整表为空。

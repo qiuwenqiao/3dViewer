@@ -679,6 +679,57 @@ for (const storage of ['inline', 'separate', 'external']) {
   });
 }
 
+test('SLDPRT 与 SLDASM 的质心标记按文档坐标显示且保留同组线段', async ({page}) => {
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => Boolean(window.modelViewerTest));
+  for (const ext of ['sldprt', 'sldasm']) {
+    const file = ext === 'sldprt' ? displayPart(Buffer.alloc(0)) : assemblyFile('inline');
+    const start = 8 + 26 + 'Contents/DisplayLists'.length;
+    const end = start + file.readUInt32LE(8 + 14);
+    const data = Buffer.concat([
+      Buffer.alloc(68), words(0xfffeff, 1, 3, 1, (ext === 'sldprt' ? 4 : 3) << 16),
+      ...[0, 2, 4].map((style, i) => Buffer.concat([
+        words(80, 33), Buffer.from(new Float64Array([(i - 1) * .024, -.03, 0]).buffer),
+        words(style), Buffer.from(new Float64Array([1]).buffer), words(0), Buffer.from(new Float64Array([.1]).buffer),
+      ])),
+      // 零件追加一条普通草图，装配仅有标记也必须能独立显示。
+      ...(ext === 'sldprt' ? [words(80, 4), Buffer.from(new Float64Array([0, 0, 0, 0, .01, 0]).buffer), Buffer.alloc(1)] : []),
+      words(1, 1), Buffer.from([4, 0, 255, 255, 1, 0, 16, 0]), Buffer.from('moAmbientLight_c'),
+      inflateRawSync(file.subarray(start, end)),
+    ]);
+    const raw = Buffer.concat([file.subarray(0, 8), block('Contents/DisplayLists', data), file.subarray(end)]);
+    const result = await page.evaluate(async ({bytes, ext}) => {
+      const input = new File([new Uint8Array(bytes)], 'center.' + ext);
+      await window.modelViewer.openFile(input, input.name);
+      const gl = document.getElementById('viewer').getContext('webgl2');
+      const {triangleCount, lineCount} = window.modelViewerTest.getModelSummary();
+      const views = [1, -1].map(sign => {
+        window.modelViewerTest.setOrthographicView({
+          center: [0, -30, 0], up: [0, 1, 0], right: [sign, 0, 0], size: [256, 128],
+          unit: .25, background: [0, 0, 0, 0], unlit: true,
+        });
+        return [32, 128, 224].map(x => {
+          const rgba = new Uint8Array(24 * 24 * 4);
+          gl.readPixels(x - 12, 52, 24, 24, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+          let white = 0, yellow = 0, green = 0;
+          for (let i = 0; i < rgba.length; i += 4) {
+            if (rgba[i + 3] < 128 || rgba[i + 1] < 180) continue;
+            if (rgba[i + 2] > 180) white++;
+            else if (rgba[i] > 180) yellow++;
+            else green++;
+          }
+          return white > 30 ? 'white' : green > 30 ? 'green' : yellow > 30 ? 'yellow' : 'missing';
+        });
+      });
+      return {triangleCount, lineCount, views};
+    }, {bytes: [...raw], ext});
+    expect.soft(result).toEqual({
+      triangleCount: ext === 'sldprt' ? 3 : 6, lineCount: ext === 'sldprt' ? 1 : 0,
+      views: [['white', 'yellow', 'green'], ['green', 'yellow', 'white']],
+    });
+  }
+});
+
 test('SLDPRT 宋体基准面名称保留首字上沿及末尾数字的完整跨度', async ({page}) => {
   const file = displayPart(Buffer.alloc(0));
   const start = 8 + 26 + 'Contents/DisplayLists'.length;

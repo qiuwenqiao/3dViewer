@@ -4,9 +4,13 @@
 import { CrossVector3D, SubCoord3D } from '../geometry/coord3d.js';
 import { Transformation } from '../geometry/transformation.js';
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  判断网格是否缺少可显示的图元，保留只含质心标记的装配标注层。
+//Params: [IN] mesh 原始网格或模型中的网格实例
+//Result: 没有可显示的图元时返回 true。
 export function IsEmptyMesh (mesh)
 {
-    return mesh.LineCount () === 0 && mesh.TriangleCount () === 0 && mesh.PointSetCount () === 0;
+    return mesh.LineCount () === 0 && mesh.TriangleCount () === 0 && mesh.PointSetCount () === 0 && !(mesh.mesh ?? mesh).markers.length;
 }
 
 export function CalculateTriangleNormal (v0, v1, v2)

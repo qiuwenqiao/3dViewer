@@ -318,6 +318,7 @@ fn record_size(data: &[u8], kind: usize) -> Option<usize> {
         (29, _) => dimension_size(data, size),
         (30, 56) => Some(36),
         (31, _) => size.checked_sub(54),
+        (33, 80) => Some(56),
         _ => None,
     }
 }
@@ -466,6 +467,12 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
                 curves.push((2, &children[8..108], color, None, 0));
                 curves.push((4, &children[116..], color, None, 0));
             }
+            33 if !hidden_dimension => {
+                // 质心符号只存一个文档坐标。保留已知的黑白、黄色及绿色样式，未知样式不影响后续草图。
+                if let Some(style @ (0 | 2 | 4)) = length(&record[32..]) {
+                    curves.push((kind, &record[8..], color, None, 5 + style as u8 / 2));
+                }
+            }
             2..=6 if !hidden_dimension => {
                 // 同为多段线命令，只有带填充标志的三顶点图元表示实心箭头。
                 let filled = kind == 6 && length(&record[8..]) == Some(1)
@@ -485,7 +492,10 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
     mesh.line_start = (mesh.positions.len() / 3) as u32;
     for (kind, payload, color, normal, line_style) in curves {
         points.clear();
-        if kind == 2 {
+        if kind == 33 {
+            let Some(position) = point(payload) else { continue };
+            points.push(position);
+        } else if kind == 2 {
             if arc(payload, line_style == 1, &mut points).is_none() {
                 continue;
             }

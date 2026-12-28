@@ -401,7 +401,7 @@ export class PartMesh {
         return ret >>> 0;
     }
     /**
-     * 显示列表中的图元样式，0 为实线，1 为长短交替中心线，2 为实心三角形，3、4 为表格首线和续线。
+     * 显示列表中的图元样式，0 为实线，1 为长短交替中心线，2 为实心三角形，3、4 为表格首线和续线，5 至 7 为黑白、黄、绿单点质心标记。
      * @returns {Uint8Array}
      */
     get line_styles() {
@@ -547,7 +547,7 @@ export class PartMesh {
         wasm.__wbg_set_partmesh_line_start(this.__wbg_ptr, arg0);
     }
     /**
-     * 显示列表中的图元样式，0 为实线，1 为长短交替中心线，2 为实心三角形，3、4 为表格首线和续线。
+     * 显示列表中的图元样式，0 为实线，1 为长短交替中心线，2 为实心三角形，3、4 为表格首线和续线，5 至 7 为黑白、黄、绿单点质心标记。
      * @param {Uint8Array} arg0
      */
     set line_styles(arg0) {
