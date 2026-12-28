@@ -2200,9 +2200,10 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		const up = new THREE.Vector3 ().fromArray (label.frame, 6);
 		const normal = new THREE.Vector3 ().crossVectors (right, up).normalize ();
 
-		// eDrawings 正交图中，128 像素字框的宋体全角字距为 144 像素。
+		// eDrawings 正交图中，128 像素字框对应 144 像素宋体或长仿宋，后者数字间距约 50 像素。
 		// 其余字体沿用 Century Gothic 的比例，大写字母约占字高的 3/4。
-		const em = /^(宋体|SimSun)$/i.test (label.font) ? 144 : 134;
+		const longFangSong = label.font === '汉仪长仿宋体';
+		const em = longFangSong || /^(宋体|SimSun)$/i.test (label.font) ? 144 : 134;
 		const canvas = document.createElement ('canvas');
 		const ctx = canvas.getContext ('2d');
 		const font = em + 'px ' + JSON.stringify (label.font) + ', sans-serif';
@@ -2210,7 +2211,11 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		const metrics = ctx.measureText (label.text);
 		const width = 128 * right.length () / up.length ();
 		const advance = width * em / 128;
-		const scale = metrics.width > 0 ? advance / metrics.width : 1;
+		// 长仿宋的窄数字和西文字体回退的中韩文字形均按实际字距排版，
+		// 强制套用整行宽度会压扁字形。表格和普通西文标注仍遵循文档指定的宽度。
+		const mixedScript = /^Century Gothic$/i.test (label.font) && /[\p{Script=Han}\p{Script=Hangul}]/u.test (label.text);
+		const fitWidth = label.table || !(longFangSong || mixedScript);
+		const scale = fitWidth && metrics.width > 0 ? advance / metrics.width : 1;
 		const extent = Math.max (width, metrics.actualBoundingBoxRight * scale);
 		// 汉字顶部和字母降部都可能超出字框。扩大纹理时同步移动平面，保留文档基线。
 		const baseline = 128 * (1 - label.baseline);

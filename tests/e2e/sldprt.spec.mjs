@@ -813,20 +813,31 @@ test('SLDPRT 与 SLDASM 的质心标记按文档坐标显示且保留同组线�
   }
 });
 
-test('SLDPRT 宋体基准面名称保留首字上沿及末尾数字的完整跨度', async ({page}) => {
+//////////////////////////////////////////////////////////////////////////
+//Desc:  在实体外渲染一行标注，用实际像素检查首字上沿和末字右缘。
+//Params: [IN] page 查看器页面
+//        [IN] font 显示列表字体名
+//        [IN] text 包括两端空格的原文
+//        [IN] widths 文档逐字宽度，单位为米
+//        [IN] dimension 为真时使用物理字高的尺寸，否则使用 12 点基准面名称
+//Result: 字框高为 128 像素、左下角为 (32, 64) 时的墨迹边界
+async function labelBounds(page, font, text, widths, dimension = false) {
   const file = displayPart(Buffer.alloc(0));
   const start = 8 + 26 + 'Contents/DisplayLists'.length;
-  const em = 12 * 0.0254 / 72;
+  const em = dimension ? .0035 * 4 / 3 : 12 * .0254 / 72;
+  const style = dimension ? .0035 : -1;
   const data = Buffer.concat([
     Buffer.from(new Float64Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]).buffer),
     Buffer.alloc(26), Buffer.from(new Float64Array([1]).buffer), Buffer.alloc(1),
     words(0xfffeff, 1, 3, 1, 3 << 16),
     words(60, 9, 15, 15), Buffer.alloc(26),
-    words(102, 10), Buffer.from(new Float64Array([-1]).buffer), words(12), Buffer.alloc(20),
-    utf16('宋体'), Buffer.from(new Float64Array([1, 0]).buffer),
-    // 在实体之外单独观察 12 点名称，原件给三个全角字和一个半角数字。
-    words(186, 18), Buffer.from(new Float64Array([0, -.03, 0]).buffer), Buffer.alloc(16),
-    utf16('基准面4'), Buffer.from([1, 0]), words(4), Buffer.from(new Float32Array([em, em, em, em / 2]).buffer),
+    words(98 + font.length * 2, 10), Buffer.from(new Float64Array([style]).buffer), words(dimension ? 0 : 12), Buffer.alloc(20),
+    utf16(font), Buffer.from(new Float64Array([1, 0]).buffer),
+    // 尺寸带有自己的坐标系，基准面名称沿保存视图排版。
+    words(146 + text.length * 10, 18), Buffer.from(new Float64Array([0, -.03, 0]).buffer),
+    ...(dimension ? [words(1), Buffer.from([1]),
+      Buffer.from(new Float64Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]).buffer), Buffer.alloc(13)] : [Buffer.alloc(16)]),
+    utf16(text), Buffer.from([1, 0]), words(text.length), Buffer.from(new Float32Array(widths).buffer),
     words(0), Buffer.from(new Float64Array([1]).buffer),
     words(1, 1), Buffer.from([4, 0, 255, 255, 1, 0, 16, 0]), Buffer.from('moAmbientLight_c'),
     inflateRawSync(file.subarray(start)),
@@ -834,7 +845,7 @@ test('SLDPRT 宋体基准面名称保留首字上沿及末尾数字的完整跨�
   const raw = Buffer.concat([file.subarray(0, 8), block('Contents/DisplayLists', data)]);
   await page.goto('/3d/website/index.html');
   await page.waitForFunction(() => Boolean(window.modelViewerTest));
-  const bounds = await page.evaluate(async ({bytes, height}) => {
+  return page.evaluate(async ({bytes, height}) => {
     const input = new File([new Uint8Array(bytes)], 'plane.sldprt');
     await window.modelViewer.openFile(input, input.name);
     // 字框原点位于左下角起算的 (32, 64)，一个字框高占 128 像素。
@@ -853,10 +864,30 @@ test('SLDPRT 宋体基准面名称保留首字上沿及末尾数字的完整跨�
     }
     return {top, right};
   }, {bytes: [...raw], height: em * 1000});
+}
+
+test('SLDPRT 宋体基准面名称保留首字上沿及末尾数字的完整跨度', async ({page}) => {
+  const em = 12 * 0.0254 / 72;
+  const bounds = await labelBounds(page, '宋体', '基准面4', [em, em, em, em / 2]);
   expect.soft(bounds.top).toBeGreaterThanOrEqual(206);
   expect.soft(bounds.top).toBeLessThanOrEqual(214);
   expect.soft(bounds.right).toBeGreaterThanOrEqual(529);
   expect(bounds.right).toBeLessThanOrEqual(537);
+});
+
+test('SLDPRT 韩文基准面名称末尾数字保留混排字距', async ({page}) => {
+  // Century Gothic 的数字与回退字体的韩文字形共用一条基线。
+  const bounds = await labelBounds(page, 'Century Gothic', '평면2', [.0037747, .0037747, .002346]);
+  expect(bounds.right).toBeGreaterThanOrEqual(365);
+  expect(bounds.right).toBeLessThanOrEqual(373);
+});
+
+test('SLDPRT 长仿宋尺寸保留正负号两侧字距及小数末位', async ({page}) => {
+  const space = .00153125, digit = .0015361;
+  const bounds = await labelBounds(page, '汉仪长仿宋体', ' 40 ±0.50 ',
+    [space, digit, digit, space, space * 2, digit, space, digit, digit, space], true);
+  expect(bounds.right).toBeGreaterThanOrEqual(525);
+  expect(bounds.right).toBeLessThanOrEqual(535);
 });
 
 test('SLDASM 无引线多行注释在正视右视及俯视时均保持朝向和行距', async ({page}) => {

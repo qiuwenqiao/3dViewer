@@ -252,6 +252,11 @@ fn legacy_dimension_keeps_sketch_and_text() {
             assert_eq!(mesh.line_ends, [2, 4]);
             assert!(mesh.line_normals.is_empty());
             assert_eq!(mesh.labels[0].text, "10");
+            if assembly {
+                // 装配尺寸已按文档给出 4 mm 的宽度与字框高度，半比例保存不能再放大。
+                assert_eq!(&mesh.labels[0].frame[3..], &[4., 0., 0., 0., 4., 0.]);
+                assert_eq!(mesh.labels[0].baseline, 0.22);
+            }
         }
     }
 }

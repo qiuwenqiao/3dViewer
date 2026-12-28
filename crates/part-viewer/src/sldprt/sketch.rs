@@ -179,7 +179,9 @@ fn label(record: &[u8], style: &(String, f64, bool), view: &[u8], color: u32, no
         let zoom = f64::from_le_bytes(bytes.try_into().ok()?);
         // 明细表的行列间距和多行注释的行距已由文档坐标确定，放大字框会导致串行串列。
         // 旧版文字的宽度表已按文档尺寸保存，不能再乘以纸面缩放。
-        let document_size = note || table || layout == 74 || (assembly && reference);
+        // 装配中带独立尺寸坐标的物理字号和字宽同样按文档保存，不能随视图缩小而放大。
+        let physical_dimension = offset != 48 && style.2;
+        let document_size = note || table || layout == 74 || (assembly && (reference || physical_dimension));
         if !document_size && zoom > 0. && zoom < 1. {
             scale = 1. / zoom;
         }
