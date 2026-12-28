@@ -166,6 +166,8 @@
             // Thread 是系统纹理名称，文件没有嵌入位图。一个灰度周期表示牙底、牙侧和牙顶。
             const map = new OV.Engine.TextureMap();
             map.name = 'Thread.svg';
+            // 贴图只含一个牙型，远视时最小 mip 层会把整圈平均成纯灰。仅对装饰螺纹直接线性采样。
+            map.minFilter = 9729; // GL_LINEAR
             map.mimeType = 'image/svg+xml';
             map.buffer = new TextEncoder().encode(
                 '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="64">' +

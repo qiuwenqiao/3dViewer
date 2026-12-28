@@ -1,7 +1,11 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  用最小 SolidWorks 显示列表验证实际 WASM 解码、面外观和查看器材质。
 import {test, expect} from '@playwright/test';
-import {readFileSync} from 'node:fs';
+import {readFileSync, writeFileSync} from 'node:fs';
+import {PNG} from 'pngjs';
+import {replayModel} from '../../tools/model-visual/replay.mjs';
+import {ENGINES} from '../../tools/model-visual/formats.mjs';
+import {sha256Bytes} from '../../tools/model-visual/library.mjs';
 import {deflateSync} from 'fflate';
 import {crc32, deflateSync as zlib, inflateRawSync} from 'node:zlib';
 
@@ -1083,6 +1087,64 @@ async function readAssemblyMeshes(page, file) {
   }, [...file]);
 }
 
+test('SLDASM 正交回放只采集模型像素并保留缺件告警', async ({page, baseURL}, testInfo) => {
+  const file = testInfo.outputPath('partial.sldasm');
+  const data = assemblyWithReference('缺失外部件');
+  writeFileSync(file, data);
+  const sha256 = sha256Bytes(data);
+  // 合成取景让三角形位于画面中央，告警条在上方的空白区，与几何互不重叠。
+  const view = {view: 'front', center: [0, 0, 0], up: [0, 1, 0], right: [1, 0, 0],
+    unit: .01, size: [512, 512], unlitPng: true};
+  const result = await replayModel(page, baseURL, {file, sha256},
+    {engine: ENGINES.EDRAWINGS, frames: [{view}]}, testInfo.outputDir);
+  expect(result.summary.warning).toContain('1 个组件缺少可用网格');
+  await expect(page.locator('#part_warning')).toBeVisible();
+  for (const name of ['front.png', 'front.unlit.png']) {
+    const image = PNG.sync.read(readFileSync(testInfo.outputPath('viewer', 'primary', sha256, name)));
+    const alpha = image.data.filter((_, i) => i % 4 === 3);
+    expect.soft(alpha.subarray(0, 512 * 128).some(a => a > 0)).toBe(false);
+    expect(alpha.subarray(512 * 128).some(a => a > 0)).toBe(true);
+  }
+});
+
+test('SLDPRT 长杆装饰螺纹在两档取景下保留明暗条带和间距', async ({page}) => {
+  // 取液压缸拉杆的长度和面纹理缩放，单个长三角面即可观察轴向条带。
+  const dl = Buffer.concat([
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('moVisualProperties_c'),
+    visualRecord([165, 158, 150]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempBodyTessData_c'), Buffer.from([1, 0]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempFaceTessData_c'),
+    triFaceTable([0, 0, 0, .02, 0, 0, 0, .534, 0]), Buffer.alloc(132), words(8, 100, 2, 3),
+    Buffer.from(new Float32Array([0, 0, 0, 0, 0, .534]).buffer), Buffer.alloc(48),
+    words(1, 0xffffffff), Buffer.from([1, 0x80]), visualRecord([165, 158, 150], 'Thread', 0, 2.3622047244),
+    Buffer.from([255, 255, 1, 0, 16, 0]), Buffer.from('uoBodyPropInfo_c'), Buffer.from([0, 0]),
+  ]);
+  const file = nativeZipContainer([['Contents/DisplayLists', dl]]);
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => Boolean(window.modelViewerTest));
+  const bands = await page.evaluate(async bytes => {
+    await window.modelViewer.openFile(new File([new Uint8Array(bytes)], 'rod.sldprt'));
+    const gl = document.getElementById('viewer').getContext('webgl2');
+    return [2.223365, .555841].map(unit => {
+      window.modelViewerTest.setOrthographicView({
+        center: [3, 220, 0], up: [0, 1, 0], right: [1, 0, 0],
+        size: [64, 160], unit, background: [0, 0, 0, 0],
+      });
+      const pixels = new Uint8Array(160 * 4);
+      gl.readPixels(32, 0, 1, 160, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      const values = pixels.filter((_, i) => i % 4 === 0);
+      const min = Math.min(...values), max = Math.max(...values), mid = (min + max) / 2;
+      const peaks = values.filter((v, i) => i && values[i - 1] < mid && v >= mid).length;
+      return {contrast: max - min, peaks};
+    });
+  }, [...file]);
+  // 同一拉杆在原厂全景缩采样后约每 4.15 像素出现一个亮带，放大后周期约 3.22 像素。
+  for (const [i, expected] of [39, 50].entries()) {
+    expect.soft(bands[i].contrast).toBeGreaterThan(55);
+    expect.soft(Math.abs(bands[i].peaks - expected)).toBeLessThanOrEqual(1);
+  }
+});
+
 test('SLDPRT 渲染视觉缩放螺纹并拆分局部装饰螺纹的未攻丝区域', async ({page}) => {
   const splitPos = new Float32Array([
     0, 0.005, 0, 0.01, 0.005, 0, 0, 0.02, 0,
@@ -1094,11 +1156,11 @@ test('SLDPRT 渲染视觉缩放螺纹并拆分局部装饰螺纹的未攻丝区�
     visualRecord([0, 255, 255]),
     Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempBodyTessData_c'), Buffer.from([2, 0]),
     Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempFaceTessData_c'),
-    // Face 0: 整面公制螺纹 (d1=2.0 => pitch=2mm, v=0.010m => 5 圈)
+    // Face 0: 整面装饰螺纹，缩放系数为 2，轴向长度 10 毫米。
     triFaceTable(), Buffer.alloc(132), words(8, 100, 2, 3),
     Buffer.from(new Float32Array([0, 0, 0, 0.01, 0, 0]).buffer), Buffer.alloc(48),
     words(1, 0xffffffff), Buffer.from([1, 0x80]), visualRecord([165, 158, 150], 'Thread', 0, 2.0),
-    // Face 1: 局部装饰螺纹 (d1=4.0 => pitch=1mm)，含拆分网格 [2,0,0,0,1,0,0,0] 与单状态 VisualStates 共存
+    // Face 1: 局部装饰螺纹，缩放系数为 4，含拆分网格 [2,0,0,0,1,0,0,0] 与单状态 VisualStates 共存
     Buffer.from([5, 0x80]), triFaceTable([0, 0, 0, 0.01, 0, 0, 0, 0.02, 0]),
     Buffer.alloc(132), words(8, 100, 2, 6),
     Buffer.from(new Float32Array([0, 0.005, 0, 0.02, 0, 0.005, 0, 0, 0, 0, 0, 0]).buffer),
@@ -1115,10 +1177,10 @@ test('SLDPRT 渲染视觉缩放螺纹并拆分局部装饰螺纹的未攻丝区�
   const threads = await readFaces(page, file, 'thread');
   const colors = await readFaces(page, file, 'rgba');
   expect(threads).toHaveLength(3);
-  expect(Math.max(...threads[0])).toBeCloseTo(5, 3);
+  expect(Math.max(...threads[0])).toBeCloseTo(4.7267, 3);
   expect(threads[1]).toBeNull();
   expect(colors[1]).toEqual([0, 255, 255, 255]);
-  expect(Math.max(...threads[2])).toBeCloseTo(20, 3);
+  expect(Math.max(...threads[2])).toBeCloseTo(18.9067, 3);
 });
 
 test('SLDASM 兼容原生容器中的 UTF-8 非 ASCII 成员名', async ({page}) => {
@@ -1200,7 +1262,7 @@ test('SLDASM 还原独立面缓存的逐面外观、透明度与装饰螺纹', a
   expect(allTris.some(t => t.rgba[0] === 128 && t.rgba[1] === 128 && t.rgba[2] === 255 && Math.abs(t.rgba[3] - 64) <= 2)).toBe(true);
   const threadTri = allTris.find(t => t.threadV !== null);
   expect(threadTri).toBeTruthy();
-  expect(Math.max(...threadTri.threadV)).toBeCloseTo(8, 3);
+  expect(Math.max(...threadTri.threadV)).toBeCloseTo(7.5627, 3);
 
   // 组件默认外观设为半透明时，面和实体各自保留原色，同时应能透过它们看到内部构件。
   const transparent = Buffer.from(dl);

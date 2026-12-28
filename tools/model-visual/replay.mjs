@@ -196,11 +196,14 @@ export async function replayModel(page, origin, item, ref, outDir, tierLabel = '
     );
     verifyProjection(targetView, projection, unitScale, effectiveSpace);
 
-    const shadedBytes = await page.screenshot({
+    // 宿主浮层会遮挡模型并被误判为额外几何。仅截图期间移除其像素，完整性检查仍读取 summary.warning。
+    const screenshot = {
       type: 'png',
       omitBackground: true,
       clip: {x: 0, y: 0, width, height},
-    });
+      style: '#part_warning { visibility: hidden !important; }',
+    };
+    const shadedBytes = await page.screenshot(screenshot);
     writeFileSync(join(modelOutDir, `${view.view}.png`), shadedBytes);
 
     let unlitHash = null;
@@ -219,11 +222,7 @@ export async function replayModel(page, origin, item, ref, outDir, tierLabel = '
           unlit: true,
         },
       );
-      const unlitBytes = await page.screenshot({
-        type: 'png',
-        omitBackground: true,
-        clip: {x: 0, y: 0, width, height},
-      });
+      const unlitBytes = await page.screenshot(screenshot);
       writeFileSync(join(modelOutDir, `${view.view}.unlit.png`), unlitBytes);
       unlitHash = sha256Bytes(unlitBytes);
     }

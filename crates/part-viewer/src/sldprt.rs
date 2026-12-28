@@ -892,14 +892,15 @@ pub(super) fn visual(bytes: &[u8]) -> Option<Visual> {
     if !(0.0..=1.0).contains(&transparency) {
         return None;
     }
-    // SolidWorks 的 Thread 纹理缩放系数存放在 6 个材质标量后的 flag=1 记录首项（f64），
-    // 一个纹理周期对应 4 mm 基准，因此真实螺距（米）为 0.004 / scale。
+    // Thread 的缩放值作用于装饰纹理，不是机械螺距。用 eDrawings 2027 正交图测得
+    // 拉杆、螺柱及螺栓的条带间距乘以缩放值约为 4.2313 毫米。没有缩放记录时仍按配置牙数换算。
+    const THREAD_PERIOD_METERS: f64 = 0.004_231_3;
     let thread_pitch = if thread && fields.get(48..52) == Some(&[1, 0, 0, 0]) {
         fields
             .get(52..60)
             .map(|b| f64::from_le_bytes(b.try_into().unwrap()))
             .filter(|&s| s.is_finite() && s > 1e-4 && s < 1e4)
-            .map(|s| (0.004 / s) as f32)
+            .map(|s| (THREAD_PERIOD_METERS / s) as f32)
     } else {
         None
     };
@@ -950,8 +951,8 @@ fn render_color(data: &[u8]) -> Option<[u8; 3]> {
         if count == 0 || count == 255 {
             continue;
         }
-        // 旧版材质的渲染覆盖也使用标记 6，后面的 COLORREF 同样优先于基础材质。
-        if let [2 | 3 | 6, r, g, b, 0, ..] = name.get(1 + count * 2..)? {
+        // 已核对的渲染外观使用标记 2 至 6，名称后的 COLORREF 均优先于基础材质。
+        if let [2..=6, r, g, b, 0, ..] = name.get(1 + count * 2..)? {
             return Some([*r, *g, *b]);
         }
     }
@@ -2932,7 +2933,7 @@ mod tests {
         dl.extend_from_slice(&2u16.to_le_bytes());
         dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempFaceTessData_c");
 
-        // Face 0: 全长公制装饰螺纹 (d1=2.0 => pitch=2mm=0.002m, v=0.010m => 5.0 turns)
+        // Face 0: 全长装饰螺纹，缩放系数为 2，轴向长度 10 毫米。
         dl.extend_from_slice(&make_face_table(&[[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.0, 0.01, 0.0]]));
         dl.extend_from_slice(&[0u8; 132]);
         for w in [8u32, 100, 2, 3] {
@@ -2946,7 +2947,7 @@ mod tests {
         dl.extend_from_slice(&[1, 0, 0, 0, 255, 255, 255, 255, 1, 0x80]);
         dl.extend_from_slice(&make_visual([165, 158, 150], "Thread", "Steel", 0.0, Some(2.0)));
 
-        // Face 1: 局部装饰螺纹 (d1=4.0 => pitch=1mm=0.001m)，附带 2 组拆分网格：组 0 攻丝，组 1 未攻丝
+        // Face 1: 局部装饰螺纹，缩放系数为 4，附带 2 组拆分网格：组 0 攻丝，组 1 未攻丝
         dl.extend_from_slice(&[5, 0x80]);
         dl.extend_from_slice(&make_face_table(&[[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.0, 0.02, 0.0]]));
         dl.extend_from_slice(&[0u8; 132]);
@@ -3011,9 +3012,9 @@ mod tests {
         // Face 0 (1 攻丝三角形) + Face 1 (1 未攻丝三角形 + 1 攻丝三角形) = 3 个三角形
         assert_eq!(mesh.indices.len(), 9, "应输出 3 个三角形");
         assert_eq!(mesh.thread_ranges.len(), 8, "应包含 2 个装饰螺纹区间");
-        assert!((mesh.thread_v[1] - 5.0).abs() < 1e-3, "Face 0 螺距应按 2mm 计算为 5 圈");
+        assert!((mesh.thread_v[1] - 4.7267).abs() < 1e-3, "全长面应覆盖约 4.73 个纹理周期");
         let max_v1 = mesh.thread_v[3..].iter().copied().fold(0.0f32, f32::max);
-        assert!((max_v1 - 20.0).abs() < 1e-3, "Face 1 螺距应按 1mm 计算为 20 圈");
+        assert!((max_v1 - 18.9067).abs() < 1e-3, "拆分面的终点应在第 19 个纹理周期内");
         // 未攻丝三角形应继承零件青色 (0, 1, 1, 1)，而不是螺纹默认的钢灰色 A59E96
         let has_cyan = mesh.color_values.chunks_exact(4).any(|rgba| {
             rgba[0] < 0.05 && rgba[1] > 0.95 && rgba[2] > 0.95 && rgba[3] > 0.95
@@ -3033,6 +3034,25 @@ mod tests {
         assert_eq!(&mesh.color_values[8..], &[1., 134. / 255., 45. / 255., 1.]);
         assert_eq!(mesh.positions[mesh.indices[3] as usize * 3 + 1], 0.);
         assert_eq!(mesh.positions[mesh.indices[6] as usize * 3 + 1], 5.);
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  圆角和壳体的渲染外观可以分别使用标记 4 和 5，不能退回镀铬或钢材的基础色。
+    #[test]
+    fn rendered_color_on_fillet_and_housing() {
+        for (tag, offset, id, name, base, rgb) in [
+            (4, 158, 12, "chromiumplate", [229; 3], [255, 255, 0]),
+            (5, 154, 10, "brushedsteel", [199, 194, 189], [64; 3]),
+        ] {
+            let mut data = make_visual(base, "", "", 0., Some(1.0));
+            // 纹理标志和变换参数已占 36 字节，两种记录的外观头相差 4 字节。
+            data.resize(data.len() + offset - 36, 0);
+            data.extend([255, 254, 255, 0, 1, 0, 0, 0, 1, 0, 0, 0, id, 0, 0, 0, 0, 0, 0, 0]);
+            push_utf16(&mut data, name);
+            let [r, g, b] = rgb;
+            data.extend([tag, r, g, b, 0]);
+            assert_eq!(super::visual(&data).unwrap().color, super::Color::from_rgba8(r, g, b, 255));
+        }
     }
 
     //////////////////////////////////////////////////////////////////////////

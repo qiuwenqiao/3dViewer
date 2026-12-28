@@ -1016,7 +1016,7 @@ mod tests {
         dl.extend_from_slice(&[1, 0, 0, 0, 255, 255, 255, 255, 1, 0x80]);
         dl.extend_from_slice(&make_visual([0x80, 0x80, 0xff], "", 0.0, None));
 
-        // comp-2: 1 个装饰螺纹面 (d1=4.0 => pitch=1mm)
+        // comp-2: 1 个缩放系数为 4 的装饰螺纹面
         dl.extend_from_slice(&[3, 0x80]);
         dl.extend_from_slice(&make_record_header("bolt-1@top", "C:\\cad\\bolt.SLDPRT", None));
         dl.extend_from_slice(&[5, 0x80, 1, 0, 7, 0x80, 1, 0, 9, 0x80]);
@@ -1092,7 +1092,7 @@ mod tests {
         );
         let bolt = by_name("bolt-1");
         assert_eq!(bolt.thread_ranges.len(), 4, "bolt-1 应恢复装饰螺纹");
-        assert!((bolt.thread_v[1] - 8.0).abs() < 1e-3, "bolt-1 螺纹应为 8 圈");
+        assert!((bolt.thread_v[1] - 7.5627).abs() < 1e-3, "bolt-1 应覆盖约 7.56 个纹理周期");
 
         // 根装配的状态为 1，cover 实例选中它自身的状态 2，不能把根状态号套到子零件。
         let mut states = b"visStateKeyData_c".to_vec();

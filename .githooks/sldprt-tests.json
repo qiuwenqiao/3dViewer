@@ -1,5 +1,6 @@
 {
   "rust": [
+    "sldprt::tests::rendered_color_on_fillet_and_housing",
     "sldprt::sketch::tests::assembly_reference_label_scale",
     "sldprt::sketch::tests::reference_axis_cap_height",
     "sldprt::sketch::tests::legacy_origin_arrows",
@@ -44,6 +45,8 @@
     "tests::merges_adjacent_same_color_ranges"
   ],
   "playwright": [
+    "SLDASM 正交回放只采集模型像素并保留缺件告警",
+    "SLDPRT 长杆装饰螺纹在两档取景下保留明暗条带和间距",
     "SLDPRT 扩展面表按重复的三顶点带恢复独立三角形并校验数量",
     "SLDASM 组件尾部双显示状态带零尾标时保留两种状态共用的蓝色",
     "SLDPRT 零件显示状态的透明度作用于独立着色面和复用面",
