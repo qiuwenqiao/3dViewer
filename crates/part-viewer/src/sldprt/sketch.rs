@@ -218,6 +218,12 @@ fn reference_state(data: &[u8]) -> Option<usize> {
 //        [IN] size 文件声明的内存长度
 //Result: 从命令头到下一条命令的字节数，未知布局或字段不完整时返回 None。
 fn dimension_size(data: &[u8], size: usize) -> Option<usize> {
+    // 旧版尺寸头只写入尺寸类型和标注类别。16 字节后已是下一条命令，不能再读引用数量。
+    if size == 32 && matches!(length(data.get(8..)?), Some(200..=202))
+        && length(data.get(12..)?) == Some(1)
+    {
+        return Some(16);
+    }
     let count = length(data.get(16..)?)?;
     let empty = [255, 254, 255, 0];
     let extra = match count {
@@ -311,6 +317,8 @@ fn record_size(data: &[u8], kind: usize) -> Option<usize> {
             Some(base + 26 + 108 + 57)
         }
         // 表格和标注的范围记录与绘制线段的曲线命令分开存储。
+        // 无格式串的明细表头只写三个整数字段和表名。
+        (23, 94) => Some(20 + read_utf16(data.get(20..)?)?.1),
         (23, 134) => Some(94),
         (25 | 26, 28) => Some(12),
         (27, 24) => Some(8),
@@ -374,6 +382,7 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
     let mut dimension_start = None;
     let mut label_start = 0;
     let mut table_start = None;
+    let mut hidden_table = false;
     for _ in 0..count {
         let Some(kind) = rest.get(4..).and_then(length) else {
             return;
@@ -424,7 +433,7 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
                 screen_note = note && record.len() == 40;
                 hidden_dimension = length(&record[16..]) == Some(1)
                     && reference_state(record).and_then(|at| length(&record[at..])) == Some(2);
-                dimension_start = Some(curves.len());
+                dimension_start = Some((curves.len(), record.len() == 16));
                 label_start = labels.len();
             }
             // 锚点位于对应文字之后。正反两面共用锚点，文字起点不一定是尺寸中心。
@@ -436,13 +445,23 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
                 }
                 label_start = labels.len();
             }
-            // 明细表跨多个线色组。只有起止标识一致的网格线才参与确定底板范围。
+            // 隐藏表也存有完整的表格范围和绘图命令，必须读到对应的结束标识。
+            23 => hidden_table = length(&record[12..]) == Some(0),
             25 => table_start = Some((&record[8..], curves.len(), labels.len())),
             26 => {
                 if let Some((id, first_line, first_label)) = table_start.take()
                     && id == &record[8..]
-                    && curves[first_line..].iter().all(|&(kind, _, _, _, _)| kind == 4)
                 {
+                    if hidden_table {
+                        curves.truncate(first_line);
+                        labels.truncate(first_label);
+                        hidden_table = false;
+                        continue;
+                    }
+                    // 只有网格线才能参与确定明细表底板范围。
+                    if !curves[first_line..].iter().all(|&(kind, _, _, _, _)| kind == 4) {
+                        continue;
+                    }
                     for (i, curve) in curves[first_line..].iter_mut().enumerate() {
                         curve.4 = if i == 0 { 3 } else { 4 };
                     }
@@ -452,8 +471,11 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
                 }
             }
             30 => {
-                // 标注结束记录才给出平面方向。尺寸线、圆弧及引线按同一平面一起显隐。
-                if let (Some(start), Some(n)) = (dimension_start.take(), point(&record[8..]).and_then(|p| p.unit())) {
+                // 旧版短头尺寸在各个标注平面的结束记录里都写固定 Z 方向，侧视时仍绘制投影。
+                // 完整引用布局才按结束记录的实际平面法线统一控制尺寸线、圆弧及引线显隐。
+                if let Some((start, false)) = dimension_start.take()
+                    && let Some(n) = point(&record[8..]).and_then(|p| p.unit())
+                {
                     for (_, _, _, normal, _) in &mut curves[start..] {
                         *normal = Some(n);
                     }

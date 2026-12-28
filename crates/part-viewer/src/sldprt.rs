@@ -1560,6 +1560,23 @@ fn register_component(
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  登记实体的第二份显示状态属性，维持后续面引用的存档序号。
+//Params: [IN] tail 第一份属性的外观标记之后至下一实体或组件的记录
+//        [IN] property_class 实体属性的存档类标记
+//        [IN/OUT] next 下一个存档对象序号
+//        [IN/OUT] objects 供后续面复用的外观
+//Note:  多实体组件的中间实体没有组件默认外观，第二份属性仍占用独立序号。
+fn register_second_property(
+    tail: &[u8], property_class: Option<u16>, next: &mut usize, objects: &mut HashMap<usize, Visual>,
+) {
+    let Some([lo, hi]) = property_class.map(u16::to_le_bytes) else { return };
+    if let Some(pos) = tail.windows(6).position(|w| w == [2, 0, 0, 0, lo, hi]) {
+        *next += 1;
+        appearance(&tail[pos + 6..], next, objects);
+    }
+}
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  登记组件末尾的默认外观及第二显示状态的实体属性，保持后续组件的外观引用编号。
 //Params: [IN] tail 首个实体属性之后、下一组件之前的记录
 //        [IN] property_class 实体属性的存档类标记
@@ -1568,6 +1585,7 @@ fn register_component(
 fn component_appearances(
     tail: &[u8], property_class: Option<u16>, next: &mut usize, objects: &mut HashMap<usize, Visual>,
 ) {
+    register_second_property(tail, property_class, next, objects);
     // 属性内也可出现数量和状态号，只有紧跟合法内联外观的记录才分配新序号。
     for (i, field) in tail.windows(8).enumerate() {
         let pair = field == [2, 0, 0, 0, 1, 0, 0, 0];
@@ -1578,15 +1596,20 @@ fn component_appearances(
         if !matches!(tag(first), Some(0x8001..=0xfffe)) || visual(&first[2..]).is_none() {
             continue;
         }
-        if pair && let Some(class) = property_class {
-            let [lo, hi] = class.to_le_bytes();
-            if tail[..i].windows(6).any(|w| w == [2, 0, 0, 0, lo, hi]) {
-                *next += 1;
-            }
-        }
         state_appearance(&tail[i..], None, next, objects);
         break;
     }
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  识别旧版显示面固定的空 UV 和两个空三维通道。
+//Params: [IN] meta 轮廓表之后的面属性
+//Result: 三组通道的类型、步长和数量均匹配时返回 true。
+fn legacy_empty_channels(meta: &[u8]) -> bool {
+    meta.get(136..192).is_some_and(|channels| {
+        channels.chunks_exact(4).filter_map(length)
+            .eq([1, 8, 100, 2, 0, 1, 12, 100, 2, 0, 12, 100, 2, 0])
+    })
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -1634,15 +1657,12 @@ pub(super) fn face_colors<'a>(
         .unwrap_or(spans.len());
     // 旧版单实体在轮廓表后保存通道，没有 uoBodyPropInfo 或逐面状态表。
     // 一种布局在偏移 104 开始，另一种在偏移 136 写入空 UV 和两个空三维通道。
-    // 由显示网格的边界确认版本后沿用文档色，不借用其他配置的 B-rep 颜色。
+    // 由显示网格的边界确认版本后，未指定外观的面沿用文档色，不借用其他配置的 B-rep 颜色。
     let legacy_body = use_part && body_end == spans.len()
         && !bytes[marker..].windows(16).any(|w| w == b"uoBodyPropInfo_c")
-        && bytes.get(spans[0].1 + 104..).is_some_and(|tail| {
-            tail.starts_with(&[4, 0, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0])
-                || tail.get(32..88).is_some_and(|channels| {
-                    channels.chunks_exact(4).filter_map(length)
-                        .eq([1, 8, 100, 2, 0, 1, 12, 100, 2, 0, 12, 100, 2, 0])
-                })
+        && bytes.get(spans[0].1..).is_some_and(|meta| {
+            meta.get(104..116) == Some(&[4, 0, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0])
+                || legacy_empty_channels(meta)
         });
     let mut property_class = None;
     let mut part_tag: Option<u16> = None;
@@ -1679,7 +1699,13 @@ pub(super) fn face_colors<'a>(
                 .map(|p| (p, p + PROP.len()))
         };
         let face = &meta[..property.map_or(meta.len(), |(p, _)| p)];
-        match face_appearance(face, state, &mut next, &mut objects) {
+        // 旧版空通道之后的零字段直接跟外观对象，没有显示状态数量和编号。
+        let color = if legacy_body && legacy_empty_channels(face) && length(&face[192..]) == Some(0) {
+            appearance(&face[196..], &mut next, &mut objects)
+        } else {
+            face_appearance(face, state, &mut next, &mut objects)
+        };
+        match color {
             Appearance::Explicit(c) => {
                 let texture = face_texture(face, mesh.vertices().len(), c, display.pitch);
                 let split = matches!(texture, Some(FaceTexture::Split(..)));
@@ -1744,14 +1770,16 @@ pub(super) fn face_colors<'a>(
         // 装配体跨组件边界时，在 uoBodyPropInfo_c 与下一个 uoTempBodyTessData_c 之间还存在：
         // 组件末尾默认外观、后续组件/子装配记录、可选包围盒后外观覆盖、空零件记录以及新组件的 uoTempPartTessData_c。
         // 逐一推进 MFC 对象序号，保证跨组件复用同一外观对象 ID 时不发生偏移。
-        if !use_part {
+        {
             let gap_start = end + property.map_or(0, |(_, p)| p + 2);
             let gap_end = limit.saturating_sub(4);
             if gap_end > gap_start {
                 let first_rec = asm_records.partition_point(|&r| r < gap_start);
                 let end_rec = asm_records.partition_point(|&r| r < gap_end);
                 let recs_in_gap = &asm_records[first_rec..end_rec];
-                if !recs_in_gap.is_empty() {
+                if recs_in_gap.is_empty() {
+                    register_second_property(&bytes[gap_start..gap_end], property_class, &mut next, &mut objects);
+                } else {
                     if part_tag.is_none() && limit >= 8 {
                         if let Some(cand) = tag(&bytes[limit - 8..])
                             && (0x8001..=0xfffe).contains(&cand)
@@ -1905,6 +1933,8 @@ pub(super) fn stub_face_visuals(display: &Display) -> HashMap<usize, Vec<StubFac
                 let Some(bp) = sl[cur..].windows(2).position(|w| w == body_tag) else {
                     break;
                 };
+                // 当前实体之前仍可能有上一实体的第二份状态属性。
+                register_second_property(&sl[cur..cur + bp], prop_class, &mut next, &mut objects);
                 next += 1;
                 cur += bp + 2;
                 let Some(fc) = sl.get(cur..).and_then(tag).map(usize::from) else {
@@ -2803,7 +2833,7 @@ mod tests {
     }
 
     //////////////////////////////////////////////////////////////////////////
-    //Desc:  旧版带空纹理坐标和两个空附加通道的单实体，所有面应沿用文档蓝色。
+    //Desc:  旧版带空纹理坐标和两个空附加通道的单实体，未指定外观的面沿用文档蓝色，独立面色优先。
     #[test]
     fn legacy_empty_channels_keep_part_color() {
         let mut dl = b"\xff\xff\x01\x00\x14\x00moVisualProperties_c".to_vec();
@@ -2825,6 +2855,13 @@ mod tests {
         assert_eq!(mesh.indices.len(), 6);
         assert_eq!(mesh.color_ranges, [0, 1]);
         assert_eq!(mesh.color_values, [128. / 255., 128. / 255., 1., 1.]);
+
+        dl.truncate(dl.len() - 2);
+        dl.extend(0x8023u16.to_le_bytes());
+        dl.extend(make_visual([255, 0, 0], "", "", 0., None));
+        let mesh = decode("sldprt", &super::display_block(&dl)).unwrap();
+        assert_eq!(mesh.color_ranges, [0, 0, 1, 1]);
+        assert_eq!(mesh.color_values, [128. / 255., 128. / 255., 1., 1., 1., 0., 0., 1.]);
     }
 
     fn make_face_table(verts: &[[f32; 3]]) -> Vec<u8> {

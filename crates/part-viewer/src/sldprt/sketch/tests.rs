@@ -138,6 +138,20 @@ fn compact_view_keeps_plane_name() {
             assert_eq!(table.labels[0].baseline, 0.22);
             assert!(!table.labels[1].table);
             assert_eq!(&table.labels[1].frame[3..], &[4., 0., 0., 0., 6., 0.]);
+
+            // 隐藏的明细表仍保留全部文字和网格，不能画出表格或丢掉前后的独立图元。
+            let mut header = record(94, 23, 20);
+            header[8] = 1;
+            header[16] = 1;
+            header.extend([255, 254, 255, 18]);
+            header.extend("Bill of Materials1".encode_utf16().flat_map(u16::to_le_bytes));
+            let hidden = read_document(&[
+                record(80, 4, 57), header, record(28, 25, 12), record(80, 4, 57),
+                font.clone(), name.clone(), record(28, 26, 12), name.clone(),
+            ], true);
+            assert_eq!(hidden.line_ends, [2]);
+            assert_eq!(hidden.labels.len(), 1);
+            assert!(!hidden.labels[0].table);
         }
         assert_eq!(mesh.labels.len(), 1);
         assert_eq!(mesh.labels[0].text, "X");
@@ -209,6 +223,37 @@ fn reference_axis_cap_height() {
     assert!((axis.frame[7] * 0.75 - 6.35).abs() < 1e-5);
     assert!((axis.frame[3] - 4.065764).abs() < 1e-5);
     assert_eq!(axis.baseline, 0.22);
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  旧版尺寸头没有引用数组，不能把下一条字体记录的长度误读为引用数并丢弃整组草图。
+#[test]
+fn legacy_dimension_keeps_sketch_and_text() {
+    // 引线沿 Z 方向延伸，结束记录的固定 Z 向量并非该尺寸的平面法线。
+    let mut edge = record(80, 4, 57);
+    edge[48..56].copy_from_slice(&0.010f64.to_le_bytes());
+    let mut font = record(126, 10, 40);
+    font[8..16].copy_from_slice(&0.003f64.to_le_bytes());
+    font.extend_from_slice(b"\xff\xfe\xff\x0e");
+    font.extend("Century Gothic".encode_utf16().flat_map(u16::to_le_bytes));
+    font.extend([0; 16]);
+    let mut text = record(134, 18, 82);
+    text.extend_from_slice(b"\xff\xfe\xff\x021\x000\x00\x01\x00\x02\x00\x00\x00");
+    text.extend([0.002f32; 2].into_iter().flat_map(f32::to_le_bytes));
+    let mut end = record(56, 30, 36);
+    end[24..32].copy_from_slice(&1f64.to_le_bytes());
+    for kind in 200..=202 {
+        let mut start = record(32, 29, 16);
+        start[8] = kind;
+        start[12] = 1;
+        let commands = [edge.clone(), start, font.clone(), text.clone(), edge.clone(), end.clone()];
+        for assembly in [false, true] {
+            let mesh = read_document(&commands, assembly);
+            assert_eq!(mesh.line_ends, [2, 4]);
+            assert!(mesh.line_normals.is_empty());
+            assert_eq!(mesh.labels[0].text, "10");
+        }
+    }
 }
 
 //////////////////////////////////////////////////////////////////////////

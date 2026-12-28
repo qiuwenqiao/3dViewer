@@ -475,6 +475,57 @@ pub fn decode_assembly(bytes: &[u8]) -> Result<Assembly, String> {
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  装配未保存组件显示记录时，从活动装配树恢复可由伴随零件提供网格的实例。
+//Params: [IN] ir 已解码的装配树，节点变换为毫米制局部位姿
+//Result: 外部零件的放置列表，变换无效或共享子装配展开超限时返回错误
+fn tree_instances(ir: &CadIr) -> Result<Vec<Instance>, String> {
+    use cadmpeg_ir::{products::Storage, transform::Transform};
+
+    let model = &ir.model;
+    let mut instances = Vec::new();
+    let Some(root) = model.product_definitions.iter().find(|d| d.is_root()) else {
+        return Ok(instances);
+    };
+    let definitions: HashMap<_, _> = model.product_definitions.iter().map(|d| (&d.id, d)).collect();
+    let occurrences: HashMap<_, _> = model.occurrences.iter().map(|o| (&o.id, o)).collect();
+    let mut stack = vec![(root, Transform::identity(), String::new())];
+    // 同一原型可能被多次放置，展开后的实例与名称也计入显示数据预算。
+    let mut remaining = sldprt::MAX_PAYLOAD;
+    while let Some((parent, world, prefix)) = stack.pop() {
+        for id in &parent.occurrences {
+            let Some(&occ) = occurrences.get(id) else { continue };
+            if occ.visible == Some(false) || occ.suppressed == Some(true) {
+                continue;
+            }
+            let Some(&child) = definitions.get(&occ.prototype) else { continue };
+            let local = occ.transform.ok_or("装配组件缺少位姿")?;
+            let placement = world.compose(local).map_err(|_| "装配组件位姿无效")?;
+            let name = occ.name.as_deref().unwrap_or_default();
+            let path = if prefix.is_empty() { name.to_owned() } else { format!("{prefix}/{name}") };
+            let file = match &child.storage {
+                Storage::External(doc) => doc.path.as_ref().map(|p| p.as_str()),
+                _ => None,
+            };
+            remaining = remaining
+                .checked_sub(16 * 8 + path.len() + file.map_or(0, str::len))
+                .ok_or("装配树展开超出显示数据限制")?;
+            if !child.occurrences.is_empty() {
+                stack.push((child, placement, path));
+            } else if let Some(file) = file
+                && file.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("sldprt"))
+            {
+                // IR 按行存储列向量矩阵，查看器按列读取。平移已由解码器换算为毫米。
+                let rows = placement.rows();
+                let matrix = (0..16).map(|i| rows[i % 4][i / 4]).collect();
+                instances.push(Instance { name: path, file: file.into(), matrix, mesh: None });
+            }
+        }
+    }
+    instances.reverse();
+    Ok(instances)
+}
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  将已解码的装配模型、显示列表及独立面片组合成场景。
 //Params: [IN] part 装配几何和报告，[IN] source 外观输入
 //        [IN] display 显示配置和面表，[IN] streams 按名称关联的面片
@@ -568,7 +619,8 @@ pub(super) fn assemble(
             sources.insert((&r.file, &r.config), i);
         }
     }
-    let mut instances = Vec::new();
+    // 有显示记录时继续以保存的显示状态和绝对位姿为准，避免重复实例或重新显示隐藏件。
+    let mut instances = if records.is_empty() { tree_instances(&ir)? } else { Vec::new() };
     let mut variants = HashMap::new();
     for (i, r) in records.iter().enumerate().rev() {
         let mesh = if !meshes[i].indices.is_empty() {
@@ -820,6 +872,7 @@ mod tests {
         dl.extend_from_slice(b"\xff\xff\x01\x00\x17\x00uoTempAssemblySHDData_c");
         dl.extend_from_slice(&make_record_header("sub-1@top/a-1@sub", "C:\\cad\\a.SLDPRT", None));
         dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempPartTessData_c");
+        let body_count = dl.len();
         dl.extend_from_slice(&1u16.to_le_bytes());
         dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempBodyTessData_c");
         dl.extend_from_slice(&2u16.to_le_bytes());
@@ -902,6 +955,23 @@ mod tests {
         let wing = restored.instances.iter().find(|i| i.name.contains("wing2-1")).unwrap();
         assert_eq!(restored.meshes[wing.mesh.unwrap()].color_values, by_name("wing1-1").color_values);
         crate::preview::tests::check_assembly(&alternate, &restored);
+
+        // 同一组件内连续两个实体各有两份属性，中间没有组件默认外观来分隔。
+        // 首个实体的第二份属性、新实体、面及两份属性将后续红色外观从 24 推至 29。
+        let mut multiple = dl.clone();
+        multiple[body_count] = 2;
+        multiple[reference] = 29;
+        let mut body = vec![2, 0, 0, 0, 14, 0x80, 0, 0, 9, 0x80, 1, 0, 11, 0x80];
+        body.extend(make_face_table());
+        body.extend([0; 196]);
+        body.extend([1, 0, 0, 0, 255, 255, 255, 255, 0, 0]);
+        body.extend([14, 0x80, 0, 0, 2, 0, 0, 0, 14, 0x80, 0, 0]);
+        multiple.splice(default_start..default_start, body);
+        let raw = wrap_native(&[("Contents/DisplayLists", &multiple)]);
+        let restored = decode_assembly(&raw).unwrap();
+        let wing = restored.instances.iter().find(|i| i.name.contains("wing2-1")).unwrap();
+        assert_eq!(restored.meshes[wing.mesh.unwrap()].color_values, by_name("wing1-1").color_values);
+        crate::preview::tests::check_assembly(&raw, &restored);
 
         // 双状态各有一个实体属性和组件外观，多出的两个对象使后续红色外观由 24 变为 26。
         let mut pair = vec![2, 0, 0, 0, 14, 0x80, 0, 0];

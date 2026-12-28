@@ -2333,18 +2333,24 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 	}
 
 	//////////////////////////////////////////////////////////////////////////
-	//Desc:  根据当前正交相机方向隐藏侧向投影为一条直线的尺寸标注。
+	//Desc:  按正交视向隐藏侧向尺寸标注，保留独立箭头退化为线的投影。
 	//Params: [IN] renderer 当前渲染器
 	//        [IN] scene 当前场景
 	//        [IN] camera 当前视角的相机
-	//        [IN/OUT] geometry 共用同一标注平面的线段几何
+	//        [IN/OUT] geometry 尺寸线段或箭头几何
+	//        [IN/OUT] material 当前图元的绘制材质
 	//Note:  相机或装配实例旋转后重新计算相机空间法线，恢复正视时须重置绘制范围。
-	function UpdateDimensionRange (renderer, scene, camera, geometry)
+	function UpdateAnnotationProjection (renderer, scene, camera, geometry, material)
 	{
 		const modelView = new THREE.Matrix4 ().multiplyMatrices (camera.matrixWorldInverse, this.matrixWorld);
 		const normal = this.userData.planeNormal.clone ().applyNormalMatrix (new THREE.Matrix3 ().getNormalMatrix (modelView));
 		const edgeOn = camera.isOrthographicCamera && Math.abs (normal.z) < 1e-6;
-		geometry.setDrawRange (0, edgeOn ? 0 : Infinity);
+		if (this.userData.independentArrow) {
+			// 正交侧视时三角形投影面积为零，绘制三条边才能保留完整线段。
+			material.wireframe = edgeOn;
+		} else {
+			geometry.setDrawRange (0, edgeOn ? 0 : Infinity);
+		}
 	}
 
 	//////////////////////////////////////////////////////////////////////////
@@ -2499,7 +2505,7 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		};
 		if (planeNormal) {
 			threeLine.userData.planeNormal = new THREE.Vector3 ().fromArray (planeNormal);
-			threeLine.onBeforeRender = UpdateDimensionRange;
+			threeLine.onBeforeRender = UpdateAnnotationProjection;
 		}
 		return threeLine;
 	}
@@ -2637,7 +2643,12 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		for (const arrow of meshInstance.mesh.arrows) {
 			const vertices = arrow.vertices.map (index => meshInstance.mesh.GetVertex (index));
 			const geometry = new THREE.BufferGeometry ().setFromPoints (vertices);
-			threeObject.add (CreateThreeAnnotation (meshInstance, geometry, arrow.color, null));
+			const mesh = CreateThreeAnnotation (meshInstance, geometry, arrow.color, null);
+			mesh.userData.independentArrow = !arrow.planeNormal;
+			mesh.userData.planeNormal = arrow.planeNormal ? new THREE.Vector3 ().fromArray (arrow.planeNormal) :
+				THREE.Triangle.getNormal (vertices[0], vertices[1], vertices[2], new THREE.Vector3 ());
+			mesh.onBeforeRender = UpdateAnnotationProjection;
+			threeObject.add (mesh);
 		}
 		for (const label of meshInstance.mesh.labels) {
 			threeObject.add (CreateThreeLabel (meshInstance, label));

@@ -456,7 +456,7 @@ for (const [name, lower, upper] of [
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  构造同配置的两个实例，一个嵌套在子装配中，另一个旋转平移并复用首件。
-//Params: [IN] storage 面网格位于显示列表、独立缓存或外部零件
+//Params: [IN] storage 网格来自内联表、独立缓存、外部零件或仅由装配树引用的零件
 //        [IN] exploded 是否模拟另存前的展开显示记录与压缩装配树并存
 //Result: 含共享原型及绝对位姿的装配文件
 function assemblyFile(storage, exploded = false) {
@@ -475,7 +475,7 @@ function assemblyFile(storage, exploded = false) {
   ]));
   const data = inflateRawSync(displayPart(Buffer.alloc(0)).subarray(8 + 26 + 'Contents/DisplayLists'.length));
   const chunks = [];
-  if (storage === 'inline') {
+  if (storage === 'inline' || storage === 'tree') {
     // 另存后子装配的显示记录仍使用旧路径，装配树中两个实例指向同一个配置。
     const tree = `<?xml version="1.0" encoding="UTF-8"?>
     <swSolidWorks swVersion="17000" xmlns="http://www.solidworks.com/sw2003/schema">
@@ -500,6 +500,8 @@ function assemblyFile(storage, exploded = false) {
       </swConfigurationList>
     </swSolidWorks>`;
     chunks.push(block('swXmlContents/COMPINSTANCETREE', Buffer.from(tree)));
+    // 部分装配仅保存组件树，两个可见放置应从同一伴随零件恢复。
+    if (storage === 'tree') return Buffer.concat([words(1, 0x4000000), ...chunks]);
     // 显示记录夹有空表和只有三个通道的辅助数据，都不占用三角面序号。
     const next = data.indexOf(Buffer.from([5, 128]), data.indexOf('uoTempFaceTessData_c') + 20);
     const empty = words(4, 8, 2, 0, 12, 100, 2, 0, 12, 100, 2, 0, 4, 8, 2, 0, 4, 8, 2, 0, 1, 8, 2, 0);
@@ -562,7 +564,7 @@ for (const ext of ['sldprt', 'sldasm']) {
       // 保存视图的横轴为 Z、纵轴为 Y，视图比例 1:2 时，12 毫米的面名从 Z=50 向外延伸 24 毫米。
       Buffer.from(new Float64Array([0, 0, -1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1]).buffer), Buffer.alloc(26),
       Buffer.from(new Float64Array([0.5]).buffer), Buffer.alloc(1),
-      words(0xfffeff, 1, 3, ext === 'sldprt' ? 0 : 1, 26 << 16),
+      words(0xfffeff, 1, 3, ext === 'sldprt' ? 0 : 1, 27 << 16),
       words(56, 9, 15, 15), Buffer.alloc(22),
       words(126, 10), Buffer.from(new Float64Array([-1]).buffer), words(12), Buffer.alloc(20), utf16('Century Gothic'),
       Buffer.from(new Float64Array([1, 0]).buffer),
@@ -591,8 +593,12 @@ for (const ext of ['sldprt', 'sldasm']) {
       // 带填充标志的三个点组成实心箭头，不能当成两条普通线段。
       words(120, 6, 1, 3), Buffer.from(new Float64Array([0, .001, 0, -.001, 0, 0, .001, 0, 0]).buffer),
       words(56, 30), Buffer.from(new Float64Array([0, 0, 1]).buffer), words(1),
+      // 尺寸结束后的独立箭头即使沿标注平面观察，也应保留底边投影。
+      words(120, 6, 1, 3), Buffer.from(new Float64Array([-.010, .004, 0, -.012, 0, 0, -.008, 0, 0]).buffer),
       // 明细表的横竖线分段存储，底板应覆盖整个表格，不能盖住表格后的独立草图。
-      words(134, 23, 1, 1, 1), utf16('Bill of Materials1'), words(199, 0), utf16(';<1.000000>'),
+      // 旧版表头在表名之后直接进入表格范围，没有格式串。
+      ...(ext === 'sldasm' ? [words(94, 23, 1, 1, 1), utf16('Bill of Materials1')] :
+        [words(134, 23, 1, 1, 1), utf16('Bill of Materials1'), words(199, 0), utf16(';<1.000000>')]),
       words(28, 25, 42),
       ...[[0, 0, 0, 0, .01, 0], [.02, 0, 0, .02, .01, 0], [0, 0, 0, .02, 0, 0], [0, .01, 0, .02, .01, 0]]
         .flatMap(coords => [words(80, 4), Buffer.from(new Float64Array(coords).buffer), Buffer.alloc(1)]),
@@ -634,7 +640,22 @@ for (const ext of ['sldprt', 'sldasm']) {
     expect.soft(views[2].dimensionY).toBeCloseTo(20);
     expect.soft(views[3].dimensionY).toBeCloseTo(0);
     const annotations = views[1];
-    expect.soft(annotations.arrows).toBe(1);
+    expect.soft(annotations.arrows).toBe(2);
+    const coverage = await page.evaluate(() => {
+      const gl = document.getElementById('viewer').getContext('webgl2');
+      return [[0, 0, -1], [0, 1, 0]].map(up => {
+        window.modelViewerTest.setOrthographicView({
+          center: [-10, 0, 0], up, right: [1, 0, 0], size: [128, 128],
+          unit: .05, background: [0, 0, 0, 0],
+        });
+        const pixels = new Uint8Array(64 * 40 * 4);
+        gl.readPixels(32, 62, 64, 40, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+        return pixels.filter((alpha, i) => i % 4 === 3 && alpha > 0).length;
+      });
+    });
+    expect(coverage[0]).toBeGreaterThanOrEqual(64);
+    expect(coverage[0]).toBeLessThanOrEqual(128);
+    expect(coverage[1]).toBeGreaterThan(1800);
     expect(annotations.chainLengths).toHaveLength(2);
     expect(annotations.chainLengths[0]).toBeCloseTo(4 * Math.PI);
     expect(annotations.chainLengths[1]).toBeCloseTo(20);
@@ -651,7 +672,8 @@ for (const ext of ['sldprt', 'sldasm']) {
   });
 }
 
-for (const storage of ['inline', 'separate', 'external']) {
+for (const storage of ['inline', 'separate', 'external', 'tree']) {
+  const external = storage === 'external' || storage === 'tree';
   test('SLDASM 复用同配置网格并按绝对位姿放置嵌套实例 ' + storage, async ({page}) => {
     await page.goto('/3d/website/index.html');
     await page.waitForFunction(() => Boolean(window.modelViewer));
@@ -673,12 +695,12 @@ for (const storage of ['inline', 'separate', 'external']) {
       const color = model.GetMaterial(model.GetMesh(0).GetTriangle(2).mat).color;
       const warning = document.getElementById('part_warning').textContent;
       return [model.MeshCount(), model.TriangleCount(), [...vertices].sort(), [color.r, color.g, color.b], warning];
-    }, {bytes: [...assemblyFile(storage)], part: storage === 'external' ? [...displayPart(Buffer.alloc(0))] : null});
+    }, {bytes: [...assemblyFile(storage)], part: external ? [...displayPart(Buffer.alloc(0))] : null});
     expect(result).toEqual([
       1, 6, ['0,0,10', '0,1000,10', '1000,0,0', '1000,0,10', '2000,0,0', '2000,1000,0'],
       storage === 'separate' ? [107, 140, 183] : [48, 80, 128],
       // 外部样本只有显示列表，保留独立零件解码器对缺失分区的告警。
-      storage === 'external' ? '部分数据无法解析，请核对原图。' : '',
+      external ? '部分数据无法解析，请核对原图。' : '',
     ]);
   });
 }

@@ -135,10 +135,12 @@
                     const vertices = Array.from({length: end - start}, (_, i) => start + i);
                     const rgb = source.lineColors?.[index];
                     const style = source.lineStyles?.[index];
+                    const normal = source.lineNormals?.subarray(index * 3, index * 3 + 3);
+                    const planeNormal = normal?.some(value => value !== 0) ? Array.from(normal) : null;
                     start = end;
                     // 填充标记独立于实体和折线，不应参与零件的三角面计数和测量。
                     if (style === 2) {
-                        mesh.arrows.push({vertices, color: rgb});
+                        mesh.arrows.push({vertices, color: rgb, planeNormal});
                         continue;
                     }
                     if (style >= 5 && style <= 7) {
@@ -152,10 +154,7 @@
                     if (rgb <= 0xffffff) {
                         line.SetMaterial(colorToMaterial.GetMaterialIndex(rgb & 255, (rgb >> 8) & 255, rgb >> 16));
                     }
-                    if (source.lineNormals?.length) {
-                        const normal = source.lineNormals.subarray(index * 3, index * 3 + 3);
-                        if (normal.some(value => value !== 0)) line.planeNormal = Array.from(normal);
-                    }
+                    if (planeNormal) line.planeNormal = planeNormal;
                     mesh.AddLine(line);
                 }
             }
