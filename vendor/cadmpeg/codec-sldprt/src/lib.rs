@@ -168,6 +168,19 @@ struct SourceRecord<'a> {
 }
 
 impl SldprtCodec {
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  从本地完整文件读取预览，使用与受控读取一致的显示几何策略。
+    //Params: [IN] ctx 本次预览的资源与解码上下文
+    //        [IN] root 原件字节视图
+    //Result: 用于显示的模型和诊断，容器或几何读取失败时返回错误。
+    //Note:  有显示网格时不派生建模边界，完整建模和写回仍应使用标准解码入口。
+    /// 从完整文件读取保留实体拓扑的显示预览，不用于建模和写回。
+    pub fn preview_bytes(&self, ctx: &DecodeContext<'_>, root: View<'_>) -> Result<Decoded, CodecError> {
+        let _inverses = cadmpeg_parasolid::xt::emitted::inverse_cache::Scope::new();
+        let mut scan = container::scan(ctx, root)?;
+        decode::preview(ctx, &mut scan)
+    }
+
     /// 读取经过授权的预览源。外观读取借用解析中的记录，不保存输入或重建文件。
     pub fn preview(ctx: &DecodeContext<'_>, source: &dyn cadmpeg_container::compound::RangeInput,
                    identity: &[u8], inspect: &mut dyn FnMut(&str, &[u8]) -> Result<(), CodecError>)

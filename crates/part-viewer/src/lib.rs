@@ -21,7 +21,7 @@ use cadmpeg_ir::report::Severity;
 use cadmpeg_ir::tessellation::{ColorAddressing, Meshed, Tessellation, TessellationId};
 use cadmpeg_ir::topology::{Color, Sense};
 #[cfg(feature = "solidworks")]
-use cadmpeg_ir::Codec;
+use cadmpeg_ir::codec::CodecBackend;
 use cadmpeg_ir::{CadIr, DecodeFailure, DecodeResult};
 use cadmpeg_tessellate::{Options, Tessellator};
 use wasm_bindgen::prelude::*;
@@ -346,12 +346,16 @@ fn push_color_range(result: &mut PartMesh, first: u32, last: u32, color: Option<
 //        [IN] bytes 原文件字节
 //Result: 成功返回模型与解析报告，失败返回格式或资源错误。
 #[cfg(feature = "solidworks")]
-fn read_part(codec: &dyn Codec, bytes: &[u8]) -> Result<DecodeResult, DecodeFailure> {
+fn read_part(codec: &SldprtCodec, bytes: &[u8]) -> Result<DecodeResult, DecodeFailure> {
     let arena = DecodeArena::new();
     let demand = DecodeDemand::at(DecodeDepth::Geometry).with_native(NativeDemand::None);
     let policy = DecodePolicy::default();
     let (ctx, root) = DecodeContext::from_root_bytes_at(bytes, &arena, &policy, demand)?;
-    let result = codec.decode_with_context(&ctx, root, &Default::default(), ContentDigest::Omit);
+    let result = ctx.with_arena(&DecodeArena::new(), |ctx| codec.preview_bytes(ctx, root))
+        .map_err(DecodeFailure::from)
+        .and_then(|decoded| DecodeResult::from_decoded_with(
+            &ctx, decoded, SldprtCodec::FORMAT, &Default::default(), ContentDigest::Omit,
+        ));
     ctx.finish_session()?;
     result
 }

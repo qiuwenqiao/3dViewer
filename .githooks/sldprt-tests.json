@@ -1,5 +1,7 @@
 {
   "rust": [
+    "preview::tests::uncached_preview_tessellates_solid",
+    "preview::tests::cached_preview_keeps_topology_without_rebuilding_boundaries",
     "sldasm::tests::component_hidden_body_preserves_neighbors",
     "preview::tests::range_preserves_user_texture",
     "sldprt::tests::legacy_thread_without_uv",

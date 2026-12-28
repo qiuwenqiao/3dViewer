@@ -321,6 +321,40 @@ pub(crate) mod tests {
     const PART: &[u8] = include_bytes!("../../../tests/fixtures/smd-button.sldprt");
 
     //////////////////////////////////////////////////////////////////////////
+    //Desc:  显示网格已覆盖全部面时，两种预览入口均保留拓扑和网格，不再派生建模用的参数边界。
+    #[test]
+    fn cached_preview_keeps_topology_without_rebuilding_boundaries() {
+        let bytes = include_bytes!("../../../tests/fixtures/new900/rob-12107.sldprt");
+        let (input, _) = sldprt::prepare(bytes);
+        let local = read_part(&SldprtCodec, &input).unwrap();
+        let source = Probe { bytes, forbidden: 0..0, largest: Default::default() };
+        let (ranged, _) = parse("sldprt", &source, &[1; 32]).unwrap();
+        for part in [local, ranged] {
+            let ir = part.ir();
+            assert_eq!(ir.geometry.bodies.len(), 1);
+            assert_eq!(ir.geometry.faces.len(), 16);
+            assert_eq!(ir.model.tessellations.len(), 16);
+            assert!(ir.geometry.pcurves.is_empty(), "额外生成了 {} 条参数边界", ir.geometry.pcurves.len());
+        }
+        let mesh = decode("sldprt", bytes).unwrap();
+        assert!(mesh.solid && mesh.warning.is_empty());
+        assert_eq!(mesh.indices.len(), 1788 * 3);
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  缺少显示网格的零件仍需补齐参数边界，保证能从实体生成完整三角面。
+    #[test]
+    fn uncached_preview_tessellates_solid() {
+        let source = Probe { bytes: PART, forbidden: 0..0, largest: Default::default() };
+        let (part, attrs) = parse("sldprt", &source, &[1; 32]).unwrap();
+        assert!(part.ir().model.tessellations.is_empty());
+        assert!(!part.ir().geometry.pcurves.is_empty());
+        let mesh = finish_sldprt(AppearanceInput::Parsed(attrs.alpha), attrs.display, part).unwrap();
+        assert!(mesh.solid && mesh.warning.is_empty());
+        assert_eq!(mesh.indices.len(), 1270 * 3);
+    }
+
+    //////////////////////////////////////////////////////////////////////////
     //Desc:  受控范围读取与明文读取都应按完整路径关联内嵌图片，图片可以位于名称表之前。
     #[test]
     fn range_preserves_user_texture() {

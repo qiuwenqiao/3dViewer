@@ -164,7 +164,7 @@ impl Mesh {
     }
 
     /// Number of triangles the strips expand to.
-    fn triangle_count(&self) -> usize {
+    pub(crate) fn triangle_count(&self) -> usize {
         self.mesh.triangle_count()
     }
 

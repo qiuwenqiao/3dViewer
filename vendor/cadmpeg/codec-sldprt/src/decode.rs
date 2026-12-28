@@ -83,15 +83,17 @@ pub(crate) fn decode_without_digests(
     root: View<'_>,
 ) -> Result<Decoded, CodecError> {
     let mut scan = container::scan(ctx, root)?;
-    preview(ctx, &mut scan)
+    let (decoded, _) = decode_scanned(ctx, ScannedPart::Owned(&mut scan))?;
+    Ok(decoded)
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  对已经扫描的容器复用原有几何解码过程。
+//Desc:  预览时先校验并保留显示面表，避免重复解析和无用的边界求解。
 //Params: [IN] ctx 解析上下文，[IN/OUT] scan 当前模型的记录
 //Result: 返回几何与诊断，失败时保留原始解码错误。
 pub(crate) fn preview(ctx: &DecodeContext<'_>, scan: &mut crate::container::ContainerScan<'_>) -> Result<Decoded, CodecError> {
-    let (decoded, _) = decode_scanned(ctx, ScannedPart::Owned(scan))?;
+    let faces = collect_display_sections(ctx, scan)?.into_iter().map(|(_, faces)| faces).collect();
+    let (decoded, _) = decode_scanned(ctx, ScannedPart::Preview(scan, faces))?;
     Ok(decoded)
 }
 
@@ -148,6 +150,7 @@ pub(crate) fn decode_retained(
 
 enum ScannedPart<'s, 'a> {
     Owned(&'s mut ContainerScan<'a>),
+    Preview(&'s mut ContainerScan<'a>, Vec<Vec<crate::tessellation::DisplayFace>>),
     Retained(&'s crate::writer::RetainedImage<'a>),
 }
 
@@ -156,7 +159,7 @@ impl<'a> std::ops::Deref for ScannedPart<'_, 'a> {
 
     fn deref(&self) -> &Self::Target {
         match self {
-            Self::Owned(scan) => scan,
+            Self::Owned(scan) | Self::Preview(scan, _) => scan,
             Self::Retained(source) => &source.scan,
         }
     }
@@ -165,7 +168,7 @@ impl<'a> std::ops::Deref for ScannedPart<'_, 'a> {
 impl ScannedPart<'_, '_> {
     fn property_reads(&self) -> Option<&crate::metadata::PropertyReads> {
         match self {
-            Self::Owned(_) => None,
+            Self::Owned(_) | Self::Preview(..) => None,
             Self::Retained(source) => Some(&source.properties),
         }
     }
@@ -302,7 +305,7 @@ fn decode_scan_with_workers(
         (None, None)
     } else {
         ctx.charge_entities(u64_from_index(streams.len()), "admit SLDPRT body streams")?;
-        if max_workers > 1 && should_overlap_prefix(&scan) {
+        if max_workers > 1 && !matches!(scan, ScannedPart::Preview(..)) && should_overlap_prefix(&scan) {
             let checkpoint = ctx.checkpoint();
             let container_scan: &ContainerScan<'_> = &scan;
             let (decoded_res, overlapped) = std::thread::scope(|scope| {
@@ -1599,6 +1602,10 @@ fn try_decode_brep(
         sites.entry(stream.site_key()).or_default().push(index);
     }
     let active_site = container::select_active_parasolid_site(scan).map(|site| site.site_key());
+    // 只有预览调用可消费原件自带的网格。按原有解析器校验过的面表判断，
+    // 不能凭流名、文件大小或类标记省略没有网格时所需的曲面边界。
+    let cached_display = matches!(scan, ScannedPart::Preview(_, sections)
+        if sections.iter().flatten().any(|face| face.mesh.triangle_count() > 0));
     let solves = ReplaySolves::default();
     let mut decoded_sites = Vec::new();
     for (site, indices) in &sites {
@@ -1627,6 +1634,7 @@ fn try_decode_brep(
                 &bodies,
                 streams[first].source_stream(),
                 replayed.then_some(&solves),
+                cached_display,
             )
         };
         match ctx.run_part(decode)? {
@@ -3023,7 +3031,12 @@ fn build_ir(
         (display_sections, stage1.histories, stage1.lanes)
     } else {
         overlapped_active = false;
-        let display_sections = collect_display_sections(ctx, scan)?;
+        let display_sections = if let ScannedPart::Preview(_, faces) = scan {
+            let faces = std::mem::take(faces);
+            scan.sections().zip(faces).collect()
+        } else {
+            collect_display_sections(ctx, scan)?
+        };
         let mut history_given_up = Vec::new();
         let mut histories = crate::history::histories(
             ctx,
@@ -4043,7 +4056,7 @@ fn build_ir(
     }
     if solid {
         match scan {
-            ScannedPart::Owned(scan) => {
+            ScannedPart::Owned(scan) | ScannedPart::Preview(scan, _) => {
                 for source_block in &mut scan.blocks {
                     let member = container::Section::Block(source_block);
                     if geometry_only {

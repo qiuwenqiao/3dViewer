@@ -146,7 +146,7 @@ pub(crate) fn decode_bodies(
     bodies: &[BodyStream<'_>],
     stream: &StreamName,
 ) -> Result<Brep, CodecError> {
-    decode_bodies_with_solves(ctx, bodies, stream, None)
+    decode_bodies_with_solves(ctx, bodies, stream, None, false)
 }
 
 /// Outcome of decoding a written state transmit after a single reframing check.
@@ -190,7 +190,7 @@ pub(crate) fn decode_written_with_solves(
         };
         drop(written);
         match prefix {
-            Ok(prefix) => match decode_site_suffix(ctx, stream, Some(solves), prefix) {
+            Ok(prefix) => match decode_site_suffix(ctx, stream, Some(solves), prefix, false) {
                 Ok(brep) => Ok(WrittenDecode::Decoded(Ok(Box::new(brep)))),
                 Err(error @ CodecError::ResourceLimit(_)) => Err(error),
                 Err(error) => Ok(WrittenDecode::Decoded(Err(error.to_string()))),
@@ -226,17 +226,31 @@ pub(crate) fn decode_bodies_for_sketch(
         {
             return Ok(Brep::from_site(prefix.decode, prefix.extras, None));
         }
-        decode_site_suffix(ctx, stream, None, prefix)
+        decode_site_suffix(ctx, stream, None, prefix, false)
     })
 }
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  解码当前模型分区并按预览需要决定是否补算边界。
+//Params: [IN] ctx 解析上下文
+//        [IN] bodies 当前分区的实体流
+//        [IN] stream 分区流名称
+//        [IN] solves 可复用的求解结果，没有时使用本次投影缓存
+//        [IN] cached_display 预览已经读到有效显示三角面
+//Result: 实体、拓扑和解析诊断，资源或解析失败时返回错误。
 pub(crate) fn decode_bodies_with_solves(
     ctx: &DecodeContext<'_>,
     bodies: &[BodyStream<'_>],
     stream: &StreamName,
     solves: Option<&ReplaySolves>,
+    cached_display: bool,
 ) -> Result<Brep, CodecError> {
-    let decode = || decode_site(ctx, bodies, stream, solves, None);
+    let decode = || {
+        match decode_site_prefix(ctx, bodies, stream, solves, None, false)? {
+            Ok(prefix) => decode_site_suffix(ctx, stream, solves, prefix, cached_display),
+            Err(refused) => Ok(refused),
+        }
+    };
     match solves {
         Some(solves) => solves.with_projections(decode),
         None => Arc::new(Projections::default()).scope(decode),
@@ -263,21 +277,6 @@ struct DecodedSitePrefix {
     attribute_annotations: Option<AnnotationBuilder>,
     facts: entity::Facts,
     face_heads: BTreeMap<u32, BTreeSet<u32>>,
-}
-
-/// Framed records select the stored-state identity and projection rules.
-/// Current sites supply their body streams directly.
-fn decode_site<'a>(
-    ctx: &DecodeContext<'_>,
-    bodies: &[BodyStream<'a>],
-    stream: &StreamName,
-    solves: Option<&ReplaySolves>,
-    records: Option<cadmpeg_parasolid::records::PrimaryRecords<'a>>,
-) -> Result<Brep, CodecError> {
-    match decode_site_prefix(ctx, bodies, stream, solves, records, false)? {
-        Ok(prefix) => decode_site_suffix(ctx, stream, solves, prefix),
-        Err(refused) => Ok(refused),
-    }
 }
 
 fn decode_site_prefix<'a>(
@@ -388,11 +387,20 @@ fn decode_site_prefix<'a>(
     }))
 }
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  汇总实体、外观及解码损失，仅在需要建模边界时派生曲面交线。
+//Params: [IN] ctx 解析上下文
+//        [IN] stream 来源流
+//        [IN] solves 共享求解结果，可为空
+//        [IN] prefix 已经读取的模型和属性
+//        [IN] cached_display 是否使用已校验的预览面表
+//Result: 当前分区的实体及诊断，解析失败时返回错误。
 fn decode_site_suffix(
     ctx: &DecodeContext<'_>,
     stream: &StreamName,
     solves: Option<&ReplaySolves>,
     prefix: DecodedSitePrefix,
+    cached_display: bool,
 ) -> Result<Brep, CodecError> {
     let DecodedSitePrefix {
         mut decode,
@@ -405,7 +413,10 @@ fn decode_site_suffix(
     let body_linear_precision = held_body_linear_precision(&decode);
     release_retained_streams(&mut decode);
     prune_unreferenced_carriers(ctx, &mut decode, &mut extras)?;
-    derive_boundaries(ctx, solves, &mut decode, stream, &mut extras)?;
+    // 显示面表直接提供三角形和法向，不需要为再次三角化求解交线、接缝和参数曲线。
+    if !cached_display {
+        derive_boundaries(ctx, solves, &mut decode, stream, &mut extras)?;
+    }
     cadmpeg_parasolid::xt::project::retain_live_annotations(
         &decode.ir,
         &decode.unknowns,
