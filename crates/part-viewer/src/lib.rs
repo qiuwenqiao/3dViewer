@@ -388,6 +388,7 @@ fn display_groups(
     let palette = ColorPalette::from_ir(ir);
     let mut textures = HashMap::new();
     let mut face_colors = HashMap::new();
+    let mut hidden = HashSet::new();
     if let Some(stubs) = stub_faces {
         // 独立面缓存模式：主 DisplayLists 提供逐面外观与螺纹缩放，缓存流提供几何与 UV 通道。
         let spans = display
@@ -400,6 +401,10 @@ fn display_groups(
             let Some(stub) = stubs.get(idx) else {
                 continue;
             };
+            if stub.hidden {
+                hidden.insert(&mesh.id);
+                continue;
+            }
             let limit = spans.get(idx + 1).map_or(display.data.len(), |s| s.0);
             let meta = display.data.get(end..limit).unwrap_or_default();
             if let Some(vis) = &stub.visual {
@@ -425,12 +430,13 @@ fn display_groups(
             &ir.model.tessellations,
             if colors.is_empty() { results.first_mut() } else { None },
             &mut textures,
+            &mut hidden,
         );
     }
     for (i, mesh) in ir.model.tessellations.iter().enumerate() {
         let group = groups.get(i).copied().unwrap_or(0);
         let result = &mut results[group];
-        if mesh.state.is_some() || mesh.triangle_count() == 0 {
+        if mesh.state.is_some() || mesh.triangle_count() == 0 || hidden.contains(&mesh.id) {
             continue;
         }
         let component = colors.get(group).copied().flatten();

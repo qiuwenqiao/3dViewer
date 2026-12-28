@@ -1,5 +1,6 @@
 {
   "rust": [
+    "sldasm::tests::component_hidden_body_preserves_neighbors",
     "preview::tests::range_preserves_user_texture",
     "sldprt::tests::legacy_thread_without_uv",
     "sldprt::tests::second_state_reuses_first_inline_color",

@@ -918,11 +918,12 @@ pub(super) enum SurfaceTexture {
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  独立面缓存装配体中每个占位面对应的外观与实体继承色。
+//Desc:  独立面缓存装配体中占位面的外观、实体继承色与显隐标记。
 #[derive(Clone)]
 pub(super) struct StubFace {
     pub(super) visual: Option<Visual>,
     pub(super) body_color: Option<Color>,
+    pub(super) hidden: bool,
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -1837,17 +1838,36 @@ fn legacy_appearance(meta: &[u8]) -> Option<&[u8]> {
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  判断单显示状态下使用外观引用的实体是否明确隐藏。
+//Params: [IN] prefix 实体属性类标记前的记录，末尾为显示状态表头
+//        [IN] fields 类标记后的外观引用及实体属性
+//Result: 仅识别到完整的隐藏属性和实体名称时返回 true。
+//Note:  双状态表的另一份属性可能不可见，不能据此隐藏当前状态的实体。
+fn hidden_body(prefix: &[u8], fields: &[u8]) -> bool {
+    prefix.ends_with(&[1, 0, 0, 0, 255, 255, 255, 255])
+        && matches!(tag(fields), Some(0..=0x7fff))
+        && length(&fields[2..]) == Some(0)
+        && length(&fields[6..]) == Some(6)
+        && matches!(length(&fields[10..]), Some(0 | 1))
+        && matches!(length(&fields[14..]), Some(0 | 1))
+        && length(&fields[18..]) == Some(0)
+        && read_utf16(&fields[22..]).is_some()
+}
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  在已解码网格之间定位面外观，按存档对象序号还原复用的外观。
 //Params: [IN] display 当前显示列表和配置
 //        [IN] meshes 解码器输出的网格
 //        [OUT] part_mesh 独立零件接收文档显示状态，装配体传 None 并使用各自组件的颜色
 //        [OUT] textures 装饰螺纹的纹理坐标或局部纹理的拆分网格
+//        [OUT] hidden 明确属于隐藏实体的面标识
 //Result: 以网格标识索引的面颜色。无法确认归属的面沿用原有绑定。
 pub(super) fn face_colors<'a>(
     display: &Display,
     meshes: &'a [Tessellation],
     part_mesh: Option<&mut crate::PartMesh>,
     textures: &mut HashMap<&'a TessellationId, FaceTexture>,
+    hidden: &mut HashSet<&'a TessellationId>,
 ) -> HashMap<&'a TessellationId, Color> {
     let bytes = &display.data;
     let mut state = display.state;
@@ -1873,6 +1893,7 @@ pub(super) fn face_colors<'a>(
         .map(|v| v & 0x7fff);
     let mut next = usize::from(class.unwrap_or(0)) + 1;
     let mut objects = HashMap::new();
+    let mut body_start = 0;
     let mut body_end = marker
         .checked_sub(8)
         .filter(|&p| bytes[..p].ends_with(b"uoTempBodyTessData_c"))
@@ -1957,7 +1978,11 @@ pub(super) fn face_colors<'a>(
             continue;
         }
         // 实体外观保存在最后一张面的后面，面、实体、零件依次优先。
-        let color = if let Some((_, p)) = property {
+        let color = if let Some((at, p)) = property {
+            // 隐藏实体的面和外观仍占用对象序号，只在输出网格时排除。
+            if hidden_body(&meta[..at], &meta[p..]) {
+                hidden.extend(spans[body_start..body_end].iter().map(|s| &s.2.id));
+            }
             if property_class.is_none() {
                 property_class = Some(next as u16 | 0x8000);
                 next += 1;
@@ -2068,6 +2093,7 @@ pub(super) fn face_colors<'a>(
                 }
             }
         }
+        body_start = body_end;
         body_end += usize::from(tag(&tail[2..]).unwrap());
         next += 1;
     }
@@ -2221,8 +2247,10 @@ pub(super) fn stub_face_visuals(display: &Display) -> HashMap<usize, Vec<StubFac
                 comp_faces.push(StubFace {
                     visual: vis,
                     body_color: None,
+                    hidden: false,
                 });
             }
+            let prop_header = if prop_class.is_some() { 2 } else { 6 + PROP.len() };
             let prop_off = if let Some(pc) = prop_class {
                 let pt = pc.to_le_bytes();
                 sl[cur..].windows(2).position(|w| w == pt).map(|p| cur + p + 2)
@@ -2238,8 +2266,11 @@ pub(super) fn stub_face_visuals(display: &Display) -> HashMap<usize, Vec<StubFac
             };
             if let Some(po) = prop_off {
                 next += 1;
-                if let Appearance::Explicit(bc) = appearance(&sl[po..], &mut next, &mut objects) {
-                    for sf in &mut comp_faces[body_start..] {
+                let hidden = po >= prop_header && hidden_body(&sl[..po - prop_header], &sl[po..]);
+                let color = appearance(&sl[po..], &mut next, &mut objects);
+                for sf in &mut comp_faces[body_start..] {
+                    sf.hidden = hidden;
+                    if let Appearance::Explicit(bc) = &color {
                         sf.body_color = Some(bc.color);
                     }
                 }

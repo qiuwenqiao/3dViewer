@@ -961,6 +961,80 @@ mod tests {
 
     //////////////////////////////////////////////////////////////////////////
     //Desc:  验证内联面装配跨子装配、空零件记录与组件边界复用 MFC 外观对象。
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  多实体组件的隐藏实体仍占用面表和外观编号，但不能扩展可见几何的范围。
+    #[test]
+    fn component_hidden_body_preserves_neighbors() {
+        for separate in [false, true] {
+            let mut dl = b"\xff\xff\x01\x00\x14\x00moVisualProperties_c".to_vec();
+            dl.extend(make_visual([192, 192, 192], "", 0., None));
+            dl.extend_from_slice(b"\xff\xff\x01\x00\x17\x00uoTempAssemblySHDData_c");
+            dl.extend(make_record_header("key-1@top", "C:\\cad\\key.SLDPRT", None));
+            dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempPartTessData_c\x03\0");
+            let id = 0x1111_2222_3333_4444u64.to_le_bytes();
+            let mut cache = vec![0; 4];
+            cache.extend(id);
+            cache.extend([0; 4]);
+            let single = [1, 0, 0, 0, 255, 255, 255, 255];
+            for (body, x) in [0.01f32, 0.25, 0.03].into_iter().enumerate() {
+                if body == 0 {
+                    dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempBodyTessData_c");
+                } else {
+                    dl.extend([7, 128]);
+                }
+                dl.extend(2u16.to_le_bytes());
+                for face in 0..2 {
+                    if body == 0 && face == 0 {
+                        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempFaceTessData_c");
+                    } else {
+                        dl.extend([9, 128]);
+                        if separate {
+                            cache.extend([9, 128]);
+                        }
+                    }
+                    let mut table = make_face_table();
+                    table[56..60].copy_from_slice(&x.to_le_bytes());
+                    table.extend([0; 196]);
+                    if separate {
+                        cache.extend(table);
+                    } else {
+                        dl.extend(table);
+                    }
+                    dl.extend(single);
+                    dl.extend([0, 0]);
+                }
+                dl.extend(single);
+                if body == 0 {
+                    dl.extend_from_slice(b"\xff\xff\x01\x00\x10\x00uoBodyPropInfo_c");
+                } else {
+                    dl.extend([12, 128]);
+                }
+                dl.extend(2u16.to_le_bytes());
+                dl.extend([u32::from(body != 1), 6, 1, 0, 0].into_iter().flat_map(u32::to_le_bytes));
+                push_utf16(&mut dl, "Boss-Extrude");
+                dl.extend([0; 4]);
+            }
+            let mut dir = Vec::new();
+            push_utf16(&mut dir, "key-1@top");
+            dir.extend([0; 20]);
+            dir.extend(id);
+            push_utf16(&mut dir, "000-000-001");
+            dir.extend([0; 8]);
+            let mut blocks = vec![("Contents/DisplayLists", dl.as_slice())];
+            if separate {
+                blocks.push(("FaceTessellations/Directory", &dir));
+                blocks.push(("FaceTessellations/000-000-001", &cache));
+            }
+            let raw = wrap_native(&blocks);
+            let asm = decode_assembly(&raw).unwrap();
+            let mesh = &asm.meshes[asm.instances[0].mesh.unwrap()];
+            assert_eq!(mesh.indices.len(), 12, "独立缓存 {separate}");
+            let xs: Vec<_> = mesh.positions.chunks_exact(3).map(|p| p[0]).filter(|&x| x > 0.).collect();
+            assert_eq!(xs, [10., 10., 30., 30.]);
+            crate::preview::tests::check_assembly(&raw, &asm);
+        }
+    }
+
     #[test]
     fn inline_assembly_tracks_cross_component_appearance_refs_and_empty_parts() {
         // 类编号顺序：
