@@ -54,6 +54,8 @@ pub struct PartLabel {
     pub view_axes: Vec<f32>,
     /// 尺寸关联标注视图的文档法向，未指定视图时为空。
     pub view_normal: Vec<f32>,
+    /// 旧版基准面未保存逐字宽度，使用字体本身的字距。
+    pub natural_width: bool,
     pub table: bool,
     pub color: u32,
     /// 左下角、整行宽度向量、字高向量，均为文档坐标中的三个分量。
@@ -61,13 +63,15 @@ pub struct PartLabel {
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  同一网格中共享一张内嵌图片的三角面与纹理坐标。
+//Desc:  内嵌图片及其三角面纹理坐标或屏幕显示范围。
 #[cfg(feature = "solidworks")]
 #[wasm_bindgen(getter_with_clone)]
 #[derive(Clone)]
 pub struct PartImage {
     name: String,
     pub bytes: Vec<u8>,
+    /// 屏幕中心为原点的左、上、右、下坐标，以视口短边为单位。实体纹理为空。
+    pub screen_rect: Vec<f32>,
     /// 每段依次为三角形起止（右开）、首顶点和首个 UV 对序号。
     pub ranges: Vec<u32>,
     pub uv: Vec<f32>,
@@ -88,6 +92,9 @@ pub struct PartMesh {
     /// 显示列表中的图元样式，0 为实线，1 为长短交替中心线，2 为实心三角形，3、4 为表格首线和续线，5 至 7 为黑白、黄、绿单点质心标记，8 为基准轴长点划线。
     #[cfg(feature = "solidworks")]
     pub line_styles: Vec<u8>,
+    /// 按折线编号保存装饰焊缝半径（毫米），普通线为零，末尾连续零省略。
+    #[cfg(feature = "solidworks")]
+    pub weld_radii: Vec<f32>,
     /// 每条尺寸线的标注平面单位法向量，普通草图用零向量，没有标注时整表为空。
     #[cfg(feature = "solidworks")]
     pub line_normals: Vec<f32>,
@@ -1156,7 +1163,7 @@ fn finish_sldprt(source: AppearanceInput, mut display: sldprt::Display, part: De
     // 显示状态可只保留原点或草图。仅在实体表明确为空且命令完整时尊重它，
     // 缓存缺失、损坏或未识别时仍从建模分区构造三角面并保留告警。
     if result.indices.is_empty() && !ir.geometry.bodies.is_empty() && !incomplete && display.has_empty_body_table() {
-        sldprt::sketch::append(&display.data, &mut result, false);
+        sldprt::sketch::append(&display.data, &mut result, false, display.picture.take());
         if !result.line_ends.is_empty() {
             return Ok(result);
         }
@@ -1169,7 +1176,7 @@ fn finish_sldprt(source: AppearanceInput, mut display: sldprt::Display, part: De
     result.solid = !ir.geometry.bodies.is_empty()
         && ir.geometry.bodies.iter().all(|body| body.kind == cadmpeg_ir::topology::BodyKind::Solid);
     if result.indices.is_empty() && ir.geometry.bodies.is_empty() && ir.geometry.faces.is_empty() {
-        sldprt::sketch::append(&display.data, &mut result, false);
+        sldprt::sketch::append(&display.data, &mut result, false, display.picture.take());
         if !result.line_ends.is_empty() {
             return Ok(result);
         }
@@ -1179,7 +1186,7 @@ fn finish_sldprt(source: AppearanceInput, mut display: sldprt::Display, part: De
     }
     // 正常面网格的法线只对应三角面顶点，在添加额外的折线顶点之前检查。
     let mut result = finish_mesh(result, incomplete)?;
-    sldprt::sketch::append(&display.data, &mut result, false);
+    sldprt::sketch::append(&display.data, &mut result, false, display.picture.take());
     Ok(result)
 }
 

@@ -439,7 +439,19 @@ pub(super) struct Display {
     component_states: HashMap<String, Option<(String, usize)>>,
     pub(super) pitch: Option<f32>,
     pub images: std::sync::Arc<HashMap<String, Vec<u8>>>,
+    /// 原始屏幕矩形及其内嵌 PNG，不参与零件材质查找。
+    pub(super) picture: Option<(Vec<u8>, Vec<u8>)>,
     pub empty_graphics_folder: Option<bool>,
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  只接收文档内的纹理成员和单图 OLE 显示数据，完整和范围解析共用同一范围。
+//Params: [IN] path 已还原的容器成员名
+//Result: 是否需要按图片预算读取该成员。
+pub(super) fn image_member(path: &[u8]) -> bool {
+    path.starts_with(b"UserTextures/Texture")
+        || path == b"OleItemInformation/OLE_Item_Data"
+        || path == b"OleItemInformation/OLE_Item_Image_0"
 }
 
 impl Display {
@@ -449,6 +461,10 @@ impl Display {
     //        [IN/OUT] members 容器成员，取走名称表及对应图片，保留独立面缓存
     //Note:  图片可能先于名称表出现。路径只在文件内部匹配，不能访问原机文件。
     pub(super) fn read_images(&mut self, members: &mut HashMap<String, Vec<u8>>) {
+        // OLE 图片另存矩形与预览，不能把模型缩略图或嵌入对象的可执行内容装作贴图。
+        self.picture = members.remove("OleItemInformation/OLE_Item_Data")
+            .zip(members.remove("OleItemInformation/OLE_Item_Image_0"))
+            .filter(|(_, png)| png.starts_with(b"\x89PNG\r\n\x1a\n"));
         let Some(names) = members.remove("UserTextures/TextureNameMap") else { return };
         let Some(count) = length(&names) else { return };
         let mut rest = &names[4..];
@@ -468,7 +484,7 @@ impl Display {
     //////////////////////////////////////////////////////////////////////////
     //Desc:  核对文档外观之后的零实体计数，区分仅显示草图的零件与缺失网格的零件。
     //Params: [IN] self 当前零件的显示缓存
-    //Result: 实体表为空且紧跟有效的单状态外观时返回 true。
+    //Result: 实体表为空且有完整旧版尾部或有效的单状态外观时返回 true。
     pub(super) fn has_empty_body_table(&self) -> bool {
         // 两个单位比例及三个空字符串结束文档外观，随后是两字节实体数和显示状态表。
         const EMPTY: &[u8] = &[
@@ -477,6 +493,16 @@ impl Display {
         ];
         let Some(at) = self.data.windows(VISUAL.len()).position(|w| w == VISUAL) else { return false };
         let rest = &self.data[at + VISUAL.len()..];
+        // 无状态表的旧版在两个名称和六个双精度外观参数后直接写实体数。
+        // 同时核对零计数和文档结束标志，截断或缺缓存不能据此隐藏建模实体。
+        if visual(rest).is_some()
+            && let Some(names) = rest.get(12..)
+            && let Some((_, a)) = read_utf16(names)
+            && let Some((_, b)) = read_utf16(&names[a..])
+            && names.get(a + b + 48..) == Some(&[0, 0, 0, 0, 0, 0, 0, 0, 224, 241, 158, 37, 0, 0, 0, 0])
+        {
+            return true;
+        }
         !rest.windows(FACE.len()).any(|w| w == FACE)
             && rest.windows(EMPTY.len()).position(|w| w == EMPTY).is_some_and(|pos| {
                 let state = &rest[pos + EMPTY.len()..];
@@ -727,7 +753,7 @@ pub(super) fn prepare_sections<'a>(
             .strip_prefix(b"Contents/Config-")
             .and_then(|v| std::str::from_utf8(v).ok()?.parse::<usize>().ok());
         let cache = faces.is_some() && path.starts_with(b"FaceTessellations/") && size <= remaining;
-        let image = path.starts_with(b"UserTextures/Texture") && size <= remaining;
+        let image = image_member(&path) && size <= remaining;
         if !has_non_ascii
             && !image
             && !cache
@@ -876,7 +902,7 @@ impl ImageMapping {
         }
         let id = mesh.images.iter().position(|image| image.name == self.name).unwrap_or_else(|| {
             mesh.images.push(crate::PartImage {
-                name: self.name.clone(), bytes: bytes.clone(), ranges: Vec::new(), uv: Vec::new(),
+                name: self.name.clone(), bytes: bytes.clone(), screen_rect: Vec::new(), ranges: Vec::new(), uv: Vec::new(),
             });
             mesh.images.len() - 1
         });
@@ -1901,10 +1927,25 @@ fn component_appearances(
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  跳过旧版面的 UV 坐标和两个空三维通道，定位直接保存的面外观。
+//Desc:  跳过旧版面的轮廓表或 UV 与附加通道，定位直接保存的面外观。
 //Params: [IN] meta 轮廓表之后的面属性
 //Result: 外观对象标记及后续数据，通道不完整或另有布局时返回 None。
 fn legacy_appearance(meta: &[u8]) -> Option<&[u8]> {
+    // 更早的版本先写两组可变长的轮廓坐标，再写边界参数和轮廓索引。
+    // 必须按元素数跳过通道，不能在坐标或索引中搜索外观对象号。
+    if meta.starts_with(&12u32.to_le_bytes()) {
+        let mut tail = meta;
+        for stride in [12, 8] {
+            if length(tail)? != stride || length(tail.get(8..)?)? != 2 {
+                return None;
+            }
+            let bytes = length(tail.get(12..)?)?.checked_mul(stride)?;
+            tail = tail.get(16..)?.get(bytes..)?;
+        }
+        let indices = tail.get(108..)?.strip_prefix(&[4, 0, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0])?;
+        let bytes = length(indices)?.checked_mul(4)?;
+        return indices.get(4..)?.get(bytes..)?.strip_prefix(&1u32.to_le_bytes());
+    }
     let uv = meta.get(136..)?;
     if !uv.chunks_exact(4).take(4).filter_map(length).eq([1, 8, 100, 2]) {
         return None;
@@ -3413,6 +3454,49 @@ pub(crate) mod tests {
         let mesh = decode("sldprt", &super::display_block(&dl)).unwrap();
         assert_eq!(mesh.color_ranges, [0, 0, 1, 1]);
         assert_eq!(mesh.color_values, [128. / 255., 128. / 255., 1., 1., 1., 0., 0., 1.]);
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  旧版零件没有显示状态表，只有完整外观和零实体计数才表示有意隐藏全部实体。
+    #[test]
+    fn compact_empty_body_table() {
+        let mut data = b"moVisualProperties_c".to_vec();
+        data.extend([240, 172, 30, 0, 0, 0, 0, 0, 192, 192, 192, 0]);
+        data.extend_from_slice(b"\xff\xfe\xff\x05S\0t\0e\0e\0l\0\xff\xfe\xff\x05S\0t\0e\0e\0l\0");
+        data.extend([1f64, 0.95, 0.6, 0.02, 0., 0.].into_iter().flat_map(f64::to_le_bytes));
+        data.extend([0; 8]);
+        data.extend([224, 241, 158, 37, 0, 0, 0, 0]);
+        let mut display = super::Display { data, ..Default::default() };
+        assert!(display.has_empty_body_table());
+        display.data.pop();
+        assert!(!display.has_empty_body_table());
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  两个旧式轮廓通道之后按面恢复颜色，空引用继承零件色，独立面保留覆盖色。
+    #[test]
+    fn compact_face_colors() {
+        let mut dl = b"\xff\xff\x01\x00\x14\x00moVisualProperties_c".to_vec();
+        dl.extend(make_visual([255, 128, 0], "Steel", "Steel", 0., None));
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempBodyTessData_c\x02\0");
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempFaceTessData_c");
+        for z in [0., 0.01] {
+            if z > 0. {
+                dl.extend_from_slice(&[5, 128]);
+            }
+            dl.extend(make_face_table(&[[0., 0., z], [0.01, 0., z], [0., 0.01, z]]));
+            dl.extend([12u32, 10, 2, 1, 0, 0, 0, 8, 10, 2, 1, 0, 0].into_iter().flat_map(u32::to_le_bytes));
+            dl.extend([0; 108]);
+            dl.extend([4u32, 8, 1, 1, 0, 1].into_iter().flat_map(u32::to_le_bytes));
+            if z == 0. {
+                dl.extend([0; 2]);
+            } else {
+                dl.extend(0x8018u16.to_le_bytes());
+                dl.extend(make_visual([0, 255, 0], "", "", 0., None));
+            }
+        }
+        let mesh = decode("sldprt", &super::display_block(&dl)).unwrap();
+        assert_eq!(mesh.color_values, [1., 128. / 255., 0., 1., 0., 1., 0., 1.]);
     }
 
     fn make_face_table(verts: &[[f32; 3]]) -> Vec<u8> {

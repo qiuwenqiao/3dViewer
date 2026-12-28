@@ -102,7 +102,7 @@ impl Attributes {
             self.configs.push((id, sldprt::thread_pitch(data, id)));
         } else if path == "ThirdPtyStore/VisualStates" {
             sldprt::read_states(data, &mut self.states, &mut self.display);
-        } else if ((assembly && path.starts_with("FaceTessellations/")) || path.starts_with("UserTextures/Texture"))
+        } else if ((assembly && path.starts_with("FaceTessellations/")) || sldprt::image_member(path.as_bytes()))
             && data.len() <= self.remaining
         {
             self.remaining -= data.len();
@@ -370,6 +370,8 @@ pub(crate) mod tests {
         names.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
         let bytes = sldprt::tests::native_zip_with_blocks(&[
             ("Contents/DisplayLists", &[]),
+            ("OleItemInformation/OLE_Item_Image_0", &png),
+            ("OleItemInformation/OLE_Item_Data", &[1, 0, 0, 0]),
             ("UserTextures/Texture_0", &png),
             ("UserTextures/TextureNameMap", &names),
         ]);
@@ -378,6 +380,8 @@ pub(crate) mod tests {
         assert_eq!(local.images.get(name).unwrap(), &png);
         let (_, attrs) = parse("sldprt", &input, &[1; 32]).unwrap();
         assert_eq!(attrs.display.images, local.images);
+        assert_eq!(local.picture.as_ref().unwrap().1, png);
+        assert_eq!(attrs.display.picture, local.picture);
     }
 
     //////////////////////////////////////////////////////////////////////////

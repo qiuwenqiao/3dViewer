@@ -172,6 +172,16 @@ export class PartImage {
         return v1;
     }
     /**
+     * 屏幕中心为原点的左、上、右、下坐标，以视口短边为单位。实体纹理为空。
+     * @returns {Float32Array}
+     */
+    get screen_rect() {
+        const ret = wasm.__wbg_get_partimage_screen_rect(this.__wbg_ptr);
+        var v1 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
+    }
+    /**
      * @returns {Float32Array}
      */
     get uv() {
@@ -196,6 +206,15 @@ export class PartImage {
         const ptr0 = passArray32ToWasm0(arg0, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
         wasm.__wbg_set_partimage_ranges(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
+     * 屏幕中心为原点的左、上、右、下坐标，以视口短边为单位。实体纹理为空。
+     * @param {Float32Array} arg0
+     */
+    set screen_rect(arg0) {
+        const ptr0 = passArrayF32ToWasm0(arg0, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.__wbg_set_partimage_screen_rect(this.__wbg_ptr, ptr0, len0);
     }
     /**
      * @param {Float32Array} arg0
@@ -277,6 +296,14 @@ export class PartLabel {
         var v1 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
         wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
         return v1;
+    }
+    /**
+     * 旧版基准面未保存逐字宽度，使用字体本身的字距。
+     * @returns {boolean}
+     */
+    get natural_width() {
+        const ret = wasm.__wbg_get_partlabel_natural_width(this.__wbg_ptr);
+        return ret !== 0;
     }
     /**
      * 背向观察时文字围绕此尺寸锚点翻转。普通标签为空。
@@ -365,6 +392,13 @@ export class PartLabel {
         const ptr0 = passArrayF32ToWasm0(arg0, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
         wasm.__wbg_set_partlabel_frame(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
+     * 旧版基准面未保存逐字宽度，使用字体本身的字距。
+     * @param {boolean} arg0
+     */
+    set natural_width(arg0) {
+        wasm.__wbg_set_partlabel_natural_width(this.__wbg_ptr, arg0);
     }
     /**
      * 背向观察时文字围绕此尺寸锚点翻转。普通标签为空。
@@ -592,6 +626,16 @@ export class PartMesh {
         }
     }
     /**
+     * 按折线编号保存装饰焊缝半径（毫米），普通线为零，末尾连续零省略。
+     * @returns {Float32Array}
+     */
+    get weld_radii() {
+        const ret = wasm.__wbg_get_partmesh_weld_radii(this.__wbg_ptr);
+        var v1 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
+    }
+    /**
      * 连续同色三角形闭区间 [first0, last0, first1, last1, ...]，对应 Online3DViewer brep_faces。
      * @param {Uint32Array} arg0
      */
@@ -731,6 +775,15 @@ export class PartMesh {
         const ptr0 = passStringToWasm0(arg0, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
         wasm.__wbg_set_partmesh_warning(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
+     * 按折线编号保存装饰焊缝半径（毫米），普通线为零，末尾连续零省略。
+     * @param {Float32Array} arg0
+     */
+    set weld_radii(arg0) {
+        const ptr0 = passArrayF32ToWasm0(arg0, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.__wbg_set_partmesh_weld_radii(this.__wbg_ptr, ptr0, len0);
     }
 }
 if (Symbol.dispose) PartMesh.prototype[Symbol.dispose] = PartMesh.prototype.free;

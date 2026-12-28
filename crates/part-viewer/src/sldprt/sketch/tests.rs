@@ -25,7 +25,7 @@ fn read_document(records: &[Vec<u8>], assembly: bool) -> PartMesh {
     data.extend(records.concat());
     data.extend_from_slice(b"\x01\0\0\0\x01\0\0\0\x04\0\xff\xff\x01\0\x10\0moAmbientLight_c");
     let mut mesh = PartMesh::default();
-    append(&data, &mut mesh, assembly);
+    append(&data, &mut mesh, assembly, None);
     mesh
 }
 
@@ -250,13 +250,17 @@ fn reference_axis_cap_height() {
     let mut name = record(156, 18, 48);
     name.extend_from_slice(b"\xff\xfe\xff\x01Z\0\x01\0\x01\0\0\0");
     name.extend(0.004065764f32.to_le_bytes());
-    name.extend(1u32.to_le_bytes());
-    name.extend(1f64.to_le_bytes());
-    let mesh = read_document(&[group, font, name], true);
-    let axis = &mesh.labels[0];
-    assert!((axis.frame[7] * 0.75 - 6.35).abs() < 1e-5);
-    assert!((axis.frame[3] - 4.065764).abs() < 1e-5);
-    assert_eq!(axis.baseline, 0.22);
+    // 独立零件可把宽度表后的标志保存为 0，轴组的物理字高仍表示大写字高。
+    for (assembly, flag, scale) in [(true, 1u32, 1.), (false, 0, 2.)] {
+        let mut label = name.clone();
+        label.extend(flag.to_le_bytes());
+        label.extend(1f64.to_le_bytes());
+        let mesh = read_document(&[group.clone(), font.clone(), label], assembly);
+        let axis = &mesh.labels[0];
+        assert!((axis.frame[7] * 0.75 - 6.35 * scale).abs() < 1e-5, "轴字框高度 {}", axis.frame[7]);
+        assert!((axis.frame[3] - 4.065764 * scale).abs() < 1e-5);
+        assert_eq!(axis.baseline, 0.22 / scale);
+    }
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -409,6 +413,21 @@ fn diameter_child_curves_keep_dimension_normal() {
         assert_eq!(mesh.positions[122 * 3 + 1], 5.);
         assert_eq!(mesh.line_normals, [0., 0., 1.].repeat(3));
     }
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  角焊缝标记在引线上方保留闭合的直角三角形，不能将其他焊缝类型画成角焊缝。
+#[test]
+fn fillet_weld_symbol() {
+    let mut weld = record(164, 19, 86);
+    weld[8..16].copy_from_slice(&0.02f64.to_le_bytes());
+    weld[78..86].copy_from_slice(&0.01f64.to_le_bytes());
+    weld.extend_from_slice(b"\xff\xfe\xff\x04W\0E\0L\0D\0\xff\xfe\xff\x04F\0I\0L\0L\0\0\0\0\0");
+    let mut other = weld.clone();
+    other[102] = b'X';
+    let mesh = read_document(&[weld, other], true);
+    assert_eq!(mesh.line_ends, [4]);
+    assert_eq!(mesh.positions, [21.8, 1., 0., 21.8, 8.2, 0., 28.2, 1., 0., 21.8, 1., 0.]);
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -572,4 +591,53 @@ fn localized_hidden_table_preserves_sketch() {
     let mesh = read_document(&[line.clone(), table, record(28, 25, 12), grid, record(28, 26, 12), line], true);
     assert_eq!(mesh.line_ends, [2, 4]);
     assert_eq!(mesh.positions, [0., 0., 0., 10., 0., 0.].repeat(2));
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  短组头的旧文档仍要保留原点轴、实心箭头和后续的基准面轮廓。
+#[test]
+fn compact_origin_group() {
+    let mut data = [1f64, 0., 0., 0., 1., 0., 0., 0., 1.].into_iter().flat_map(f64::to_le_bytes).collect::<Vec<_>>();
+    data.resize(139, 0);
+    data.extend([1, 0, 0, 0, 3, 0, 0, 0, 0, 0, 6, 0]);
+    let mut style = record(32, 9, 32);
+    style[8] = 15;
+    style[12] = 15;
+    data.extend(style);
+    let mut line = record(64, 4, 60);
+    line[32..40].copy_from_slice(&0.005f64.to_le_bytes());
+    data.extend(line);
+    let mut arrow = record(92, 6, 88);
+    arrow[8] = 1;
+    arrow[12] = 3;
+    arrow[16..24].copy_from_slice(&0.005f64.to_le_bytes());
+    arrow[40..48].copy_from_slice(&0.004f64.to_le_bytes());
+    arrow[64..72].copy_from_slice(&0.004f64.to_le_bytes());
+    arrow[72..80].copy_from_slice(&0.001f64.to_le_bytes());
+    data.extend(arrow);
+    let mut plane = record(116, 6, 112);
+    plane[12] = 4;
+    plane[40..48].copy_from_slice(&0.01f64.to_le_bytes());
+    plane[72..80].copy_from_slice(&0.02f64.to_le_bytes());
+    data.extend(plane);
+    let mut font = record(94, 14, 40);
+    font[8..16].copy_from_slice(&(-1f64).to_le_bytes());
+    font[16] = 12;
+    font.extend_from_slice(b"\xff\xfe\xff\x0e");
+    font.extend("Century Gothic".encode_utf16().flat_map(u16::to_le_bytes));
+    font.extend(1f64.to_le_bytes());
+    data.extend(font);
+    let mut name = record(102, 15, 56);
+    name.extend_from_slice(b"\xff\xfe\xff\x06P\0l\0a\0n\0e\0\x31\0");
+    name.extend([0; 20]);
+    data.extend(name);
+    data.extend_from_slice(b"\x01\0\0\0\x01\0\0\0\x02\0\xff\xff\x01\0\x10\0moAmbientLight_c");
+    let mut mesh = PartMesh::default();
+    append(&data, &mut mesh, false, None);
+    assert_eq!(mesh.line_styles, [0, 2, 0]);
+    assert_eq!(&mesh.positions[3..6], &[5., 0., 0.]);
+    assert_eq!(mesh.positions[18], 10.);
+    assert_eq!(mesh.line_ends, [2, 5, 10]);
+    assert_eq!(mesh.labels[0].text, "Plane1");
+    assert!((mesh.labels[0].frame[1] + 4.233).abs() < 0.001);
 }

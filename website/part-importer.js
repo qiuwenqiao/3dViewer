@@ -85,6 +85,7 @@
                 lineColors: data.lineColors,
                 lineNormals: data.lineNormals,
                 lineStyles: data.lineStyles,
+                weldRadii: data.weldRadii,
                 labels: data.labels,
                 images: data.images,
                 displayOpacity: data.displayOpacity,
@@ -149,6 +150,7 @@
                         continue;
                     }
                     const line = new OV.Engine.Line(vertices);
+                    line.weldRadius = source.weldRadii?.[index] ?? 0;
                     // 普通 CHAIN 长划为 0.25 英寸，基准轴及其平面边框长划为 0.6 英寸。
                     line.chainDash = style === 8 ? 15.24 : style === 1 ? 6.35 : 0;
                     if (style === 3) table++;
@@ -167,6 +169,11 @@
                 map.name = 'Texture_' + id + (png ? '.png' : '.jpg');
                 map.mimeType = png ? 'image/png' : 'image/jpeg';
                 map.buffer = image.bytes.buffer;
+                // OLE 图片固定在保存视图上，不占用实体的三角面、UV 或测量范围。
+                if (image.screenRect?.length === 4) {
+                    mesh.screenImages.push({map, rect: image.screenRect});
+                    continue;
+                }
                 const material = new OV.Engine.PhongMaterial();
                 material.name = map.name;
                 material.color = new OV.Engine.RGBColor(255, 255, 255);

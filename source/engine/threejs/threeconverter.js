@@ -2217,7 +2217,7 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		const mixedScript = gothic && /[\p{Script=Han}\p{Script=Hangul}]/u.test (label.text);
 		// 单个工程符号的字框用于定位，按字体的自然宽度绘制，避免把求和符号或链接标记拉满字框。
 		const symbol = (label.font === 'Symbol' || label.font === 'SWLink') && label.text.length === 1;
-		const fitWidth = label.table || !(longFangSong || mixedScript || symbol);
+		const fitWidth = label.table || !(longFangSong || mixedScript || symbol || label.naturalWidth);
 		const scale = fitWidth && metrics.width > 0 ? advance / metrics.width : 1;
 		const extent = Math.max (width, metrics.actualBoundingBoxRight * scale);
 		// 汉字顶部和字母降部都可能超出字框。扩大纹理时同步移动平面，保留文档基线。
@@ -2284,6 +2284,92 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 			originalMeshInstance : meshInstance, originalMaterials : [], threeMaterials : null,
 			defaultThreeMaterials : [material], annotation : true
 		};
+		return mesh;
+	}
+
+	//////////////////////////////////////////////////////////////////////////
+	//Desc:  将装饰焊缝的短节合批绘制，沿三维路径遮挡，不增加实体面数。
+	//Params: [IN] meshInstance 路径所属的零件或装配实例
+	//        [IN] lines 保留焊脚半径和有序采样点的折线
+	//Result: 共享单位圆柱的装饰标注
+	function CreateThreeWelds (meshInstance, lines)
+	{
+		const capacity = lines.reduce ((n, line) => n + Math.floor ((line.vertices.length - 1) / 2), 0);
+		const material = new THREE.MeshBasicMaterial ({color : 0x000000});
+		// 查看器统一遍历材质数组。端盖与侧壁共用一个组，也要避免默认的端盖组引用不存在的材质。
+		const geometry = new THREE.CylinderGeometry (1, 1, 1, 16);
+		geometry.clearGroups ();
+		geometry.addGroup (0, geometry.index.count, 0);
+		const mesh = new THREE.InstancedMesh (geometry, [material], capacity);
+		const axis = new THREE.Vector3 (0, 1, 0);
+		const matrix = new THREE.Matrix4 ();
+		let count = 0;
+		for (const line of lines) {
+			// 第一对点之间是空隙，之后交替绘制短节。每段长度由实际采样间距决定。
+			const r = line.weldRadius;
+			for (let i = 1; i + 1 < line.vertices.length; i += 2) {
+				const a = meshInstance.mesh.GetVertex (line.vertices[i]);
+				const b = meshInstance.mesh.GetVertex (line.vertices[i + 1]);
+				const direction = new THREE.Vector3 ().subVectors (b, a);
+				const length = direction.length ();
+				if (length === 0) continue;
+				const rotation = new THREE.Quaternion ().setFromUnitVectors (axis, direction.normalize ());
+				const center = new THREE.Vector3 ().addVectors (a, b).multiplyScalar (0.5);
+				mesh.setMatrixAt (count++, matrix.compose (center, rotation, new THREE.Vector3 (r, length, r)));
+			}
+		}
+		mesh.count = count;
+		mesh.userData = {
+			originalMeshInstance : meshInstance, originalMaterials : [], threeMaterials : null,
+			defaultThreeMaterials : [material], annotation : true
+		};
+		return mesh;
+	}
+
+	//////////////////////////////////////////////////////////////////////////
+	//Desc:  显示固定于视口的嵌入图片，切换模型视角时保留其屏幕位置和比例。
+	//Params: [IN] meshInstance 图片所属零件实例
+	//        [IN] image 内嵌纹理和以视口短边为单位的矩形
+	//        [IN] materialHandler 统一跟踪纹理解码和资源释放的材质处理器
+	//Result: 图片加载完成后可见的屏幕标注
+	function CreateScreenImage (meshInstance, image, materialHandler)
+	{
+		const [left, top, right, bottom] = image.rect;
+		const geometry = new THREE.PlaneGeometry (2 * (right - left), 2 * (top - bottom));
+		geometry.translate (left + right, top + bottom, 0);
+		const mesh = CreateThreeAnnotation (meshInstance, geometry, 0xffffff, null);
+		const material = mesh.material[0];
+		material.depthWrite = material.depthTest = false;
+		material.transparent = true;
+		material.visible = false;
+		mesh.frustumCulled = false;
+		mesh.renderOrder = 4;
+		mesh.raycast = () => {};
+		// 屏幕矩形已在裁剪空间，不能再乘零件或相机的变换矩阵。
+		const scale = new THREE.Vector2 ();
+		const viewport = new THREE.Vector4 ();
+		mesh.onBeforeRender = renderer => {
+			renderer.getCurrentViewport (viewport);
+			const size = Math.min (viewport.z, viewport.w);
+			scale.set (size / viewport.z, size / viewport.w);
+		};
+		material.onBeforeCompile = shader => {
+			shader.uniforms.screenScale = { value : scale };
+			shader.vertexShader = 'uniform vec2 screenScale;\n' + shader.vertexShader.replace (
+				'#include <project_vertex>', 'vec4 mvPosition = vec4(position.xy * screenScale, 0., 1.); gl_Position = mvPosition;'
+			);
+			// OLE 对象在白色底板上合成，透明像素不能穿透到模型。黑色边框宽一个屏幕像素。
+			shader.fragmentShader = shader.fragmentShader.replace ('#include <map_fragment>', `
+				#include <map_fragment>
+				vec2 border = min(vMapUv, 1.0 - vMapUv);
+				vec3 paper = mix(vec3(1.0), diffuseColor.rgb, diffuseColor.a);
+				diffuseColor = vec4(any(lessThan(border, fwidth(vMapUv))) ? vec3(0.0) : paper, 1.0);
+			`);
+		};
+		materialHandler.LoadFaceTexture (material, image.map, texture => {
+			material.map = texture;
+			material.visible = true;
+		});
 		return mesh;
 	}
 
@@ -2631,14 +2717,22 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		}
 
 		// 普通草图始终合批，标注按平面法向分组，以便转动相机时独立显隐。
+		const welds = [];
 		const lineGroups = new Map ();
 		for (let i = 0; i < meshInstance.mesh.LineCount (); i++) {
 			const line = meshInstance.mesh.GetLine (i);
+			if (line.weldRadius > 0) {
+				welds.push (line);
+				continue;
+			}
 			const key = line.table ? 'table' + line.table : line.chainDash + '/' + (line.planeNormal?.join (',') ?? '');
 			if (!lineGroups.has (key)) {
 				lineGroups.set (key, []);
 			}
 			lineGroups.get (key).push (i);
+		}
+		if (welds.length > 0) {
+			threeObject.add (CreateThreeWelds (meshInstance, welds));
 		}
 		for (const indices of lineGroups.values ()) {
 			const lineMesh = CreateThreeLineMesh (meshInstance, materialHandler, indices);
@@ -2664,6 +2758,9 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 				THREE.Triangle.getNormal (vertices[0], vertices[1], vertices[2], new THREE.Vector3 ());
 			mesh.onBeforeRender = UpdateAnnotationProjection;
 			threeObject.add (mesh);
+		}
+		for (const image of meshInstance.mesh.screenImages) {
+			threeObject.add (CreateScreenImage (meshInstance, image, materialHandler));
 		}
 		for (const label of meshInstance.mesh.labels) {
 			threeObject.add (CreateThreeLabel (meshInstance, label));

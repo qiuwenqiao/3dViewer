@@ -39,7 +39,7 @@ impl Assembly {
 #[derive(PartialEq)]
 enum ComponentState {
     Active,
-    VisibleWithBounds,
+    VisibleWithBounds { empty_import: bool },
     Hidden,
     Suppressed,
     VirtualWithoutBounds,
@@ -132,7 +132,13 @@ fn component_state(bounds: &[u8], fields: &[u8]) -> ComponentState {
         // 未指定最近配置时装配树不能提供显隐状态。只在完整的组件属性中识别隐藏位，
         // 避免把短记录后紧跟的零填充误读成隐藏指令。
         match field(20) {
-            Some(1) => return ComponentState::VisibleWithBounds,
+            Some(1) => {
+                // 虚拟导入件可从草图继承非空范围。只有原型、零实体表和独立面目录
+                // 一致时才能判空；保留可见状态供装配树核对共享网格。
+                let empty_import = field(56) == Some(1) && field(36) == Some(33)
+                    && fields.get(60..).and_then(empty_imported_part) == Some(true);
+                return ComponentState::VisibleWithBounds { empty_import };
+            }
             Some(0) if matches!(field(36), Some(1 | 33)) => return ComponentState::Hidden,
             _ => {}
         }
@@ -369,7 +375,7 @@ fn component<'a>(ir: &'a CadIr, record: &Record) -> (bool, Option<&'a ProductDef
             return (false, None);
         };
         // 只能用当前零件的显示记录核实叶节点，不能借此改变父装配的隐藏状态。
-        let displayed = segments.peek().is_none() && record.state == ComponentState::VisibleWithBounds;
+        let displayed = segments.peek().is_none() && matches!(record.state, ComponentState::VisibleWithBounds { .. });
         if !displayed && (o.suppressed == Some(true) || o.visible == Some(false)) {
             return (true, None);
         }
@@ -427,7 +433,9 @@ fn separate(
                 .or_default()
                 .insert(id, i);
         } else if id != 0
-            && matches!(records[i].state, ComponentState::VirtualWithoutBounds | ComponentState::ImportedWithoutBodies)
+            && matches!(records[i].state, ComponentState::VirtualWithoutBounds
+                | ComponentState::ImportedWithoutBodies
+                | ComponentState::VisibleWithBounds { empty_import: true })
             && tail.starts_with(&u32::MAX.to_le_bytes())
         {
             // 目录明确给出空文件名和无效块号，且没有指向共享网格的别名。
@@ -768,7 +776,7 @@ pub(super) fn assemble(
     }
     // 顶层显示列表中的可见曲线已经位于装配坐标系，不能随共享零件重复变换。
     let mut sketch = PartMesh::default();
-    sldprt::sketch::append(data, &mut sketch, true);
+    sldprt::sketch::append(data, &mut sketch, true, None);
     if !sketch.line_ends.is_empty() {
         instances.insert(0, Instance {
             name: "草图与参考几何".into(),

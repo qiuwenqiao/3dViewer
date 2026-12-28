@@ -29,18 +29,18 @@ async function decodeFile(parser, extension, content) {
 function readMesh(mesh, buffers) {
     const {positions, normals, indices, color_ranges: colorRanges, color_values: colorValues, solid, display_opacity: displayOpacity, warning} = mesh;
     const {thread_ranges: threadRanges, thread_v: threadV, line_start: lineStart, line_ends: lineEnds,
-        line_colors: lineColors, line_normals: lineNormals, line_styles: lineStyles} = mesh;
+        line_colors: lineColors, line_normals: lineNormals, line_styles: lineStyles, weld_radii: weldRadii} = mesh;
     // 标注含字符串和局部坐标，转成普通数据后再释放各自的 WASM 句柄。
     const labels = mesh.labels?.map(label => {
-        const {text, font, bold, color, frame, baseline, pivot, table, view_axes: viewAxes, view_normal: viewNormal} = label;
+        const {text, font, bold, color, frame, baseline, pivot, table, natural_width: naturalWidth, view_axes: viewAxes, view_normal: viewNormal} = label;
         label.free();
-        return {text, font, bold, color, frame, baseline, pivot, table, viewAxes, viewNormal};
+        return {text, font, bold, color, frame, baseline, pivot, table, naturalWidth, viewAxes, viewNormal};
     });
     const images = mesh.images?.map(image => {
-        const {bytes, ranges, uv} = image;
+        const {bytes, ranges, uv, screen_rect: screenRect} = image;
         image.free();
         buffers.push(bytes.buffer, ranges.buffer, uv.buffer);
-        return {bytes, ranges, uv};
+        return {bytes, ranges, uv, screenRect};
     });
     mesh.free();
     buffers.push(positions.buffer, normals.buffer, indices.buffer, colorRanges.buffer, colorValues.buffer,
@@ -49,7 +49,8 @@ function readMesh(mesh, buffers) {
     if (lineColors) buffers.push(lineColors.buffer);
     if (lineNormals) buffers.push(lineNormals.buffer);
     if (lineStyles) buffers.push(lineStyles.buffer);
-    return {positions, normals, indices, colorRanges, colorValues, threadRanges, threadV, solid, displayOpacity, warning, lineStart, lineEnds, lineColors, lineNormals, lineStyles, labels, images};
+    if (weldRadii) buffers.push(weldRadii.buffer);
+    return {positions, normals, indices, colorRanges, colorValues, threadRanges, threadV, solid, displayOpacity, warning, lineStart, lineEnds, lineColors, lineNormals, lineStyles, weldRadii, labels, images};
 }
 
 //////////////////////////////////////////////////////////////////////////

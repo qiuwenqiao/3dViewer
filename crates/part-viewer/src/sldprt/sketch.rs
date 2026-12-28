@@ -121,14 +121,16 @@ struct LabelFont {
     name: String,
     height: f64,
     physical: bool,
+    axis_group: bool,
     bold: bool,
 }
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  从显示列表字体命令读取字高，点数按每英寸 72 点换算。
 //Params: [IN] record 完整字体命令
+//        [IN] axis_group 当前样式组是否为基准轴
 //Result: 包含米制字高、字号来源和字重的字体样式，无效时返回 None。
-fn font(record: &[u8]) -> Option<LabelFont> {
+fn font(record: &[u8], axis_group: bool) -> Option<LabelFont> {
     let (name, _) = read_utf16(record.get(40..)?)?;
     let mut height = f64::from_le_bytes(record[8..16].try_into().ok()?);
     let physical = height != -1.;
@@ -137,7 +139,7 @@ fn font(record: &[u8]) -> Option<LabelFont> {
     }
     // 同一行标注在字体标志 0x08 下使用粗体，字宽仍由后续文字记录给出。
     let bold = length(record.get(36..)?)? & 8 != 0;
-    (height.is_finite() && height > 0.).then_some(LabelFont { name, height, physical, bold })
+    (height.is_finite() && height > 0.).then_some(LabelFont { name, height, physical, axis_group, bold })
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -149,6 +151,7 @@ fn font(record: &[u8]) -> Option<LabelFont> {
 //        [IN] note 是否为按文档物理尺寸排版的注释
 //        [IN] table 是否为与表格线共用文档尺寸的单元格文字
 //        [IN] assembly 是否读取装配体的显示列表
+//        [IN] picture 文档内单图 OLE 对象的布局和 PNG 字节，无图片时为空
 //Result: 可绘制的文字及其文档坐标，位置、字宽或方向无效时返回 None。
 fn label(record: &[u8], style: &LabelFont, view: &[u8], color: u32, note: bool, table: bool, assembly: bool) -> Option<PartLabel> {
     let offset = text_offset(record)?;
@@ -202,7 +205,8 @@ fn label(record: &[u8], style: &LabelFont, view: &[u8], color: u32, note: bool, 
     }
     // 尺寸和基准轴直接指定的物理字高是大写字高。CreateThreeLabel 的字形占字框的
     // 3/4，换算到完整字框后，保留文件逐字指定的宽度。点数本身表示字框高度。
-    let axis = reference && length(&widths[4 + count * 4..]) == Some(1);
+    // 零件中的轴名称可能没有逐条标志，仍可从基准轴样式组识别。相邻的管路连接点另用点数。
+    let axis = reference && (style.axis_group || length(&widths[4 + count * 4..]) == Some(1));
     let height = if (offset != 48 || axis) && style.physical { style.height * 4. / 3. } else { style.height };
     // 单字符符号的非米制宽度表保存整数字距。给字形保留一个字框，实际笔画宽度由字体决定。
     let intrinsic = matches!(style.name.as_str(), "Symbol" | "SWLink") && count == 1
@@ -214,7 +218,7 @@ fn label(record: &[u8], style: &LabelFont, view: &[u8], color: u32, note: bool, 
         .flat_map(|v| [v.x, v.y, v.z]).map(|v| (v * 1000.) as f32).collect();
     frame.iter().all(|v| v.is_finite()).then(|| PartLabel {
         text, font: style.name.clone(), bold: style.bold, color, frame, baseline: (0.22 / scale) as f32,
-        pivot: Vec::new(), table: false, view_normal: Vec::new(),
+        pivot: Vec::new(), natural_width: false, table: false, view_normal: Vec::new(),
         view_axes: if note && offset == 48 {
             [x.x, x.y, x.z, y.x, y.y, y.z].map(|v| v as f32).to_vec()
         } else {
@@ -224,12 +228,19 @@ fn label(record: &[u8], style: &LabelFont, view: &[u8], color: u32, note: bool, 
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  还原未附带圆和斜线子命令的直径符号。
+//Desc:  在标注平面展开没有子图元的直径或角焊缝符号。
 //Params: [IN] record 完整符号命令
-//        [OUT] points 与完整符号子命令一致的圆周折线
-//Result: 独立的斜线端点，其他符号或无效尺寸返回 None。
-fn diameter_symbol(record: &[u8], points: &mut Vec<Vector3>) -> Option<[Vector3; 2]> {
-    record.strip_suffix(b"\xff\xfe\xff\x03M\0O\0D\0\xff\xfe\xff\x04D\0I\0A\0M\0")?;
+//        [OUT] points 圆周或闭合三角形的折线顶点
+//Result: 直径符号另返回一条独立斜线。未知符号和无效尺寸不输出图元。
+fn dimension_symbol(record: &[u8], points: &mut Vec<Vector3>) -> Option<[Vector3; 2]> {
+    let weld = if record.ends_with(b"\xff\xfe\xff\x04W\0E\0L\0D\0\xff\xfe\xff\x04F\0I\0L\0L\0\0\0\0\0") {
+        Some((0.18, 0.64, 0.72))
+    } else if record.ends_with(b"\xff\xfe\xff\x04A\0W\0L\0D\0\xff\xfe\xff\x04F\0I\0L\0L\0\0\0\0\0") {
+        Some((0.1, 1., 1.))
+    } else {
+        record.strip_suffix(b"\xff\xfe\xff\x03M\0O\0D\0\xff\xfe\xff\x04D\0I\0A\0M\0")?;
+        None
+    };
     let origin = point(&record[8..])?;
     let (x, y, at) = if record[36] == 1 {
         (point(&record[37..])?, point(&record[61..])?, 142)
@@ -238,6 +249,16 @@ fn diameter_symbol(record: &[u8], points: &mut Vec<Vector3>) -> Option<[Vector3;
     };
     let (sin, cos) = f64::from_le_bytes(record.get(at..at + 8)?.try_into().ok()?).sin_cos();
     let size = f64::from_le_bytes(record.get(at + 8..at + 16)?.try_into().ok()?);
+    if let Some((left, width, height)) = weld {
+        // 同一引线两侧的焊缝尺寸符号相反，只翻转竖向，避免下侧标记压到左边的文字。
+        let right = (x.scale(cos) + y.scale(sin)).scale(size.abs());
+        let up = (y.scale(cos) - x.scale(sin)).scale(size);
+        let corner = origin + right.scale(left) + up.scale(0.1);
+        if size != 0. && right.is_finite() && up.is_finite() {
+            points.extend([corner, corner + up.scale(height), corner + right.scale(width), corner]);
+        }
+        return None;
+    }
     let right = (x.scale(cos) + y.scale(sin)).scale(size);
     let up = (y.scale(cos) - x.scale(sin)).scale(size);
     if size <= 0. || !right.is_finite() || !up.is_finite() {
@@ -414,6 +435,10 @@ fn record_size(data: &[u8], kind: usize, legacy: bool) -> Option<usize> {
         (2, 112 | 120 | 128) => Some(108),
         (3, 160) => Some(144),
         (4, 64 | 72 | 80) => Some(57),
+        (6, 116) if legacy && length(data.get(12..)?) == Some(4) => Some(112),
+        // 旧基准面的字体与名称均带变长 UTF-16 字符串，名称后没有逐字宽度表。
+        (14, _) if legacy => Some(48 + read_utf16(data.get(40..)?)?.1),
+        (15, _) if legacy => Some(76 + read_utf16(data.get(56..)?)?.1),
         (6, 92 | 140) => Some(size - 4),
         (6, 100 | 104) if length(data.get(12..)?) == Some(3) => Some(88),
         (6, 148) if length(data.get(12..)?) == Some(5) => Some(136),
@@ -482,12 +507,82 @@ fn record_size(data: &[u8], kind: usize, legacy: bool) -> Option<usize> {
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  旧基准面从左上角排字，字距由字体决定，两个方向来自保存时的视图。
+//Params: [IN] record 名称命令
+//        [IN] style 名称使用的字体和字高
+//        [IN] view 完整保存视图
+//        [IN] color 基准面边框颜色
+//Result: 有效的名称标注，缺少文字或旋转矩阵时返回 None。
+fn plane_name(record: &[u8], style: &LabelFont, view: &[u8], color: u32) -> Option<PartLabel> {
+    let (text, _) = read_utf16(record.get(56..)?)?;
+    if text.is_empty() || view.len() != 139 {
+        return None;
+    }
+    let a = point(view)?;
+    let b = point(&view[24..])?;
+    let c = point(&view[48..])?;
+    let right = Vector3::new(a.x, b.x, c.x).scale(style.height);
+    let up = Vector3::new(a.y, b.y, c.y).scale(style.height);
+    let origin = point(&record[8..])? - up;
+    let frame: Vec<_> = [origin, right, up].into_iter()
+        .flat_map(|v| [v.x, v.y, v.z]).map(|v| (v * 1000.) as f32).collect();
+    frame.iter().all(|v| v.is_finite()).then(|| PartLabel {
+        text, font: style.name.clone(), bold: style.bold, color, frame, baseline: 0.,
+        pivot: Vec::new(), natural_width: true, table: false, view_normal: Vec::new(), view_axes: Vec::new(),
+    })
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  将单图 OLE 对象换算到保存视角的屏幕矩形，旋转实体时不再变换该图片。
+//Params: [IN] data 对象计数、名称和两个对角点
+//        [IN] view 保存视图，完整视图含旋转矩阵，紧凑视图省略单位矩阵
+//        [IN] positions 可见几何的毫米坐标，包含参与初始取景的草图线
+//Result: 相对于视口中心的左上角和右下角，未知布局及无有效范围时返回 None。
+fn picture_rect(data: &[u8], view: &[u8], positions: &[f32]) -> Option<Vec<f32>> {
+    let rect = data.strip_prefix(b"\x01\0\0\0\xff\xfe\xff\0\xff\xfe\xff\0")?.strip_suffix(&[1, 0, 0])?;
+    if rect.len() != 48 || positions.is_empty() {
+        return None;
+    }
+    let a = point(rect)?.scale(1000.);
+    let b = point(&rect[24..])?.scale(1000.);
+    if a.x >= b.x || a.y <= b.y {
+        return None;
+    }
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    for v in positions.chunks_exact(3) {
+        for i in 0..3 {
+            min[i] = min[i].min(f64::from(v[i]));
+            max[i] = max[i].max(f64::from(v[i]));
+        }
+    }
+    // 按保存矩阵投影包围盒的三条边，较大跨度另留 5% 的适配余量。
+    let span = Vector3::new(max[0] - min[0], max[1] - min[1], max[2] - min[2]);
+    let extent = match view.len() {
+        139 => {
+            let projected = |v: Vector3| v.x.abs() * span.x + v.y.abs() * span.y + v.z.abs() * span.z;
+            projected(point(view)?).max(projected(point(&view[24..])?))
+        }
+        67 => span.x.max(span.y),
+        _ => return None,
+    };
+    if !extent.is_finite() || extent <= 0. {
+        return None;
+    }
+    let x = (min[0] + max[0]) / 2.;
+    let y = (min[1] + max[1]) / 2.;
+    let screen = [a.x - x, a.y - y, b.x - x, b.y - y].map(|v| (v / (extent * 1.05)) as f32);
+    screen.iter().all(|v| v.is_finite()).then(|| screen.to_vec())
+}
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  只提取显示列表中实际绘制的曲线，避免将隐藏的建模草图带入预览。
 //Params: [IN] data 完整显示列表
 //        [IN/OUT] mesh 文档网格，曲线顶点追加在三角面顶点之后
 //        [IN] assembly 是否读取装配体的显示列表
+//        [IN] picture 文档内单图 OLE 对象的布局和 PNG 字节，无图片时为空
 //Note:  先核对命令数量和灯光段边界。未知记录不能按字节搜索下一条，否则可能把标注内容当成坐标。
-pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
+pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, picture: Option<(Vec<u8>, Vec<u8>)>) {
     const LIGHT: &[u8] = b"\xff\xff\x01\x00\x10\x00moAmbientLight_c";
     let Some(end) = data.windows(LIGHT.len()).position(|w| w == LIGHT) else {
         return;
@@ -506,17 +601,24 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
     });
     // 早期显示组没有 UTF-16 空组名。须同时匹配组头、非零命令数和首条样式命令，
     // 防止将保存视图或几何中的普通整数序列当作命令流。
-    let (start, legacy) = if let Some(at) = named {
-        (at, false)
+    let (start, header) = if let Some(at) = named {
+        (at, 18)
     } else if let Some(at) = prefix.windows(24).rposition(|w| {
         w[..8] == [1, 0, 0, 0, 3, 0, 0, 0] && w[8] <= 1 && w[9..14] == [0; 5]
             && w[14..16] != [0, 0] && w[16..] == [32, 0, 0, 0, 9, 0, 0, 0]
     }) {
-        (at, true)
+        (at, 14)
+    } else if let Some(at) = prefix.windows(20).rposition(|w| {
+        // 更早的原点组没有最后四字节保留位，命令计数紧跟两字节开关。
+        w[..8] == [1, 0, 0, 0, 3, 0, 0, 0] && w[8] <= 1 && w[9] == 0
+            && w[10..12] != [0, 0] && w[12..] == [32, 0, 0, 0, 9, 0, 0, 0]
+    }) {
+        (at, 10)
     } else {
         return;
     };
-    let group = &prefix[start + if legacy { 14 } else { 18 }..];
+    let legacy = header != 18;
+    let group = &prefix[start + header..];
     let Some(count) = tag(group) else { return };
     let mut rest = &group[2..];
     // 单位旋转可省去九个矩阵元素。完整矩阵的最后一个元素也可能为零，
@@ -533,6 +635,7 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
     };
     let mut labels = Vec::new();
     let mut style = None;
+    let mut axis_group = false;
     let mut chain_style = 0;
     let mut curves = Vec::new();
     let mut color = u32::MAX;
@@ -571,6 +674,8 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
                     _ => u32::MAX,
                 };
                 style = None;
+                axis_group = record[8..16] == [255; 8] && length(&record[20..]) == Some(2)
+                    && length(&record[30..]) == Some(34);
                 // 参考轴及同组的平面框共用长点划线。显式线型可覆盖组默认值。
                 // 旧版中心线仅在样式头指定线型 6，未附加 CHAIN 名称。
                 chain_style = if length(record) == Some(36) && length(&record[20..]) == Some(6) {
@@ -583,8 +688,13 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
                     0
                 };
             }
-            10 => style = font(record),
-            19 if !hidden_dimension && length(record) == Some(146) => {
+            10 | 14 => style = font(record, axis_group),
+            15 => {
+                if let Some(name) = style.as_ref().and_then(|f| plane_name(record, f, view, color)) {
+                    labels.push(name);
+                }
+            }
+            19 if !hidden_dimension && matches!(length(record), Some(146 | 164)) => {
                 curves.push((kind, record, color, None, 0));
             }
             18 if !hidden_dimension => {
@@ -680,6 +790,7 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
                 curves.push((2, &children[8..108], color, None, 0));
                 curves.push((4, &children[116..], color, None, 0));
             }
+            31 if !hidden_dimension => curves.push((kind, record, 0, None, 0)),
             33 if !hidden_dimension => {
                 // 质心符号只存一个文档坐标。保留已知的黑白、黄色及绿色样式，未知样式不影响后续草图。
                 if let Some(style @ (0 | 2 | 4)) = length(&record[32..]) {
@@ -706,9 +817,24 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
     for (kind, payload, color, normal, line_style) in curves {
         points.clear();
         let mut slash = None;
+        let mut weld_radius = None;
         if kind == 19 {
-            let Some(line) = diameter_symbol(payload, &mut points) else { continue };
-            slash = Some(line);
+            slash = dimension_symbol(payload, &mut points);
+            if points.is_empty() { continue; }
+        } else if kind == 31 {
+            // 装饰焊缝依次存放路径采样点、同数目的切向量和特征名。
+            // 切向量不是下一段坐标，不能参与包围盒或作为折线延伸到原点。
+            let Some(n) = length(&payload[8..]).filter(|&n| n >= 3 && n <= payload.len() / 48) else { continue };
+            let Some(name) = payload.get(24 + n * 48..) else { continue };
+            if !read_utf16(name).is_some_and(|(_, used)| used == name.len()) {
+                continue;
+            }
+            let radius = (f64::from_le_bytes(payload[12..20].try_into().unwrap()) * 1000.) as f32;
+            points.extend(payload[24..24 + n * 24].chunks_exact(24).filter_map(point));
+            if !radius.is_finite() || radius <= 0. || points.len() != n {
+                continue;
+            }
+            weld_radius = Some(radius);
         } else if kind == 33 {
             let Some(position) = point(payload) else { continue };
             points.push(position);
@@ -738,6 +864,10 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
                 continue;
             }
         }
+        // 旧式基准面只保存四个角点，最后一条边由查看器闭合。
+        if legacy && kind == 6 && payload.len() == 104 && length(payload) == Some(0) {
+            points.push(points[0]);
+        }
         for stroke in std::iter::once(points.as_slice()).chain(slash.as_ref().map(|s| s.as_slice())) {
             if stroke.iter().any(|p| !p.is_finite() || p.norm() * 1000. > f32::MAX as f64) {
                 continue;
@@ -752,9 +882,20 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
             } else if !mesh.line_normals.is_empty() {
                 mesh.line_normals.extend([0.; 3]);
             }
+            if let Some(radius) = weld_radius {
+                mesh.weld_radii.resize(mesh.line_ends.len(), 0.);
+                mesh.weld_radii.push(radius);
+            }
             mesh.line_colors.push(color);
             mesh.line_styles.push(line_style);
             mesh.line_ends.push((mesh.positions.len() / 3) as u32);
         }
+    }
+    if let Some((data, bytes)) = picture
+        && let Some(screen_rect) = picture_rect(&data, view, &mesh.positions)
+    {
+        mesh.images.push(crate::PartImage {
+            name: String::new(), bytes, screen_rect, ranges: Vec::new(), uv: Vec::new(),
+        });
     }
 }

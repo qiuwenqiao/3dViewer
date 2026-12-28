@@ -1309,7 +1309,7 @@ test('SLDASM 外部零件随主文件打开，缺失时明确拒绝空装配', a
 });
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  构造改名子装配中的压缩实例，或没有几何范围的虚拟件、导入件和外部引用。
+//Desc:  构造改名子装配中的压缩实例，或不同几何范围和面缓存状态的虚拟件、导入件和外部引用。
 //Params: [IN] state 指定保存的组件状态
 //Result: 两个可见实例外加待检查记录的装配文件
 function assemblyWithReference(state) {
@@ -1320,12 +1320,13 @@ function assemblyWithReference(state) {
   const suppressed = state === '压缩组件';
   const bounded = state.startsWith('有范围');
   const external = state.endsWith('外部件网格丢失');
-  const imported = state.startsWith('导入');
-  const partTable = bounded || state === '内联无实体零件' || state === '内联零件网格丢失';
+  const virtualImport = state.startsWith('有范围虚拟导入');
+  const imported = virtualImport || state.startsWith('导入');
+  const partTable = (bounded && !imported) || state === '内联无实体零件' || state === '内联零件网格丢失';
   const extended = state.startsWith('扩展字段');
   const configured = state.startsWith('带配置名');
   const inline = extended || configured || state === '内联空虚拟件' || state === '内联虚拟件网格丢失';
-  const virtual = inline || state === '空虚拟件' || state === '虚拟件缓存丢失';
+  const virtual = virtualImport || inline || state === '空虚拟件' || state === '虚拟件缓存丢失';
   const name = virtual ? 'unused^sub' : 'attached';
   const path = 'old-1@root/' + name + '-1@old';
   const record = Buffer.concat([
@@ -1340,8 +1341,8 @@ function assemblyWithReference(state) {
       Buffer.from([Number(state.endsWith('网格丢失')), 0]), words(1, 0xffffffff, 0)] : []),
     // 导入记录比外部引用多出原型、来源和显示状态名。目录为空时仍须核对实体数。
     ...(imported ? [text(''), text(''), text(name), text('默认'), words(0, 1), text(name + '.Part'), words(1),
-      text('C:\\cad\\motor.stp'), words(0, 1, 0, 0, 0, 0, 1, 3, 0, 0), Buffer.alloc(2), text(''), words(0, 0, 0),
-      text('<默认>_显示状态 1'), Buffer.from([64, 128, Number(state === '导入件实体网格丢失'), 0]), words(1, 0xffffffff, 0)] : []),
+      text(virtualImport ? 'front.Part' : 'C:\\cad\\motor.stp'), words(0, 1, 0, 0, 0, 0, 1, 3, 0, 0), Buffer.alloc(2), text(''), words(0, 0, 0),
+      text('<默认>_显示状态 1'), Buffer.from([64, 128, Number(state.endsWith('实体网格丢失')), 0]), words(1, 0xffffffff, 0)] : []),
     // 外部图形体可能只有原件保存了三角面，空目录和零实体占位表不能免除缺件告警。
     ...(external ? [text(''), text(''), text(name), text('默认'), words(0, 0, 0, 1, 0, 0, 0, 0, 1, 3, 0),
       Buffer.alloc(6), text(''), words(0, 0, 0), text('<默认>_显示状态 1'), Buffer.alloc(5),
@@ -1367,7 +1368,7 @@ function assemblyWithReference(state) {
     Buffer.from(configured ? [1, 0] : [0, 0, 45, 128, 1, 0]), display.subarray(body)]) : display;
   const directory = Buffer.concat([
     words(2, 1, 1, 1), text(path), words(102, 0, 0, 0, 0, 12, 34),
-    ...(state === '空虚拟件' || state === '独立缓存外部件网格丢失' || (imported && state !== '导入件有块名网格丢失')
+    ...(state === '空虚拟件' || state === '独立缓存外部件网格丢失' || (imported && !state.endsWith('有块名网格丢失'))
       ? [text(''), words(0xffffffff, 0)] : [text('000-000-001'), words(0, 0)]),
   ]);
   return Buffer.concat([
@@ -1379,6 +1380,7 @@ function assemblyWithReference(state) {
 
 for (const state of ['压缩组件', '空虚拟件', '虚拟件缓存丢失', '内联空虚拟件', '内联虚拟件网格丢失', '内联无实体零件', '内联零件网格丢失', '缺失外部件',
   '扩展字段空虚拟件', '扩展字段虚拟件网格丢失', '带配置名空虚拟件', '带配置名虚拟件网格丢失',
+  '有范围虚拟导入空零件', '有范围虚拟导入件实体网格丢失', '有范围虚拟导入件有块名网格丢失',
   '导入空零件', '导入件实体网格丢失', '导入件有块名网格丢失',
   '有范围草图零件', '有范围零件网格丢失', '独立缓存外部件网格丢失', '有块名外部件网格丢失']) {
   test('SLDASM 缺网格告警区分组件状态 ' + state, async ({page}) => {
@@ -1582,6 +1584,91 @@ test('SLDPRT 长杆装饰螺纹在两档取景下保留明暗条带和间距', a
   for (const [i, expected] of [39, 50].entries()) {
     expect.soft(bands[i].contrast).toBeGreaterThan(55);
     expect.soft(Math.abs(bands[i].peaks - expected)).toBeLessThanOrEqual(1);
+  }
+});
+
+test('SLDPRT 装饰焊缝保留直径和短节间隙', async ({page}) => {
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const points = [0, 0.002, 0.004, 0.006, 0.008].flatMap(x => [x, 0.012, 0]);
+  const tangents = points.map((_, i) => i % 3 === 0 ? 1 : 0);
+  const weld = Buffer.concat([words(0, 31, 5), Buffer.from(new Float64Array([0.001]).buffer), words(99),
+    Buffer.from(new Float64Array([...points, ...tangents]).buffer), utf16('Fillet Weld')]);
+  weld.writeUInt32LE(weld.length + 54);
+  const dl = Buffer.concat([
+    utf16(''), words(1, 3), Buffer.alloc(6), Buffer.from([1, 0]), weld,
+    words(1, 1), Buffer.from([2, 0, 255, 255, 1, 0, 16, 0]), Buffer.from('moAmbientLight_c'),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('moVisualProperties_c'), visualRecord([192, 192, 192]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempBodyTessData_c'), Buffer.from([1, 0]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempFaceTessData_c'), triFaceTable(),
+  ]);
+  const file = nativeZipContainer([['Contents/DisplayLists', dl]]);
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => Boolean(window.modelViewerTest));
+  const pixels = await page.evaluate(async bytes => {
+    const input = new File([new Uint8Array(bytes)], 'weld.sldprt');
+    await window.modelViewer.openFile(input, input.name);
+    const gl = document.getElementById('viewer').getContext('webgl2');
+    window.modelViewerTest.setOrthographicView({
+      center: [4, 12, 0], up: [0, 1, 0], right: [1, 0, 0], size: [128, 128], unit: 0.1, background: [0, 0, 0, 0],
+    });
+    // 两段的中轴分别在第 54、94 列，半径 10 像素，不能跨越中间的间隔。
+    return [[54, 64], [54, 72], [54, 76], [74, 64], [94, 64]].map(([x, y]) => {
+      const rgba = new Uint8Array(4);
+      gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+      return rgba[3];
+    });
+  }, [...file]);
+  expect(errors).toEqual([]);
+  expect(pixels).toEqual([255, 255, 0, 0, 255]);
+});
+
+test('SLDPRT 内嵌 OLE 图片在切换视角后仍固定在屏幕原位', async ({page}) => {
+  const png = Buffer.from(await page.evaluate(() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 8;
+    const context = canvas.getContext('2d');
+    context.fillStyle = '#ff0000';
+    context.fillRect(2, 2, 4, 4);
+    return canvas.toDataURL().split(',')[1];
+  }), 'base64');
+  const dl = Buffer.concat([
+    Buffer.from(new Float64Array([1, 0, 0, 0, 1, 0, 0, 0, 1]).buffer), Buffer.alloc(67),
+    utf16(''), words(1, 3), Buffer.alloc(8), words(1, 1), Buffer.from([2, 0, 255, 255, 1, 0, 16, 0]),
+    Buffer.from('moAmbientLight_c'),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('moVisualProperties_c'), visualRecord([192, 192, 192]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempBodyTessData_c'), Buffer.from([1, 0]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempFaceTessData_c'), triFaceTable(),
+  ]);
+  // 图片位于 10 毫米零件的右上角。旋转到侧视图时实体退化为线，图片仍以原取景为准。
+  // 让左边框落在整像素边界，避免多重采样把覆盖率混入底板颜色。
+  const left = 0.005 + 24 * 0.0105 / 128;
+  const file = nativeZipContainer([
+    ['Contents/DisplayLists', dl],
+    ['OleItemInformation/OLE_Item_Image_0', png],
+    ['OleItemInformation/OLE_Item_Data', Buffer.concat([words(1), utf16(''), utf16(''),
+      Buffer.from(new Float64Array([left, 0.009, 0, 0.009, 0.007, 0]).buffer), Buffer.from([1, 0, 0])])],
+  ]);
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => Boolean(window.modelViewerTest));
+  const pixels = await page.evaluate(async bytes => {
+    const input = new File([new Uint8Array(bytes)], 'picture.sldprt');
+    await window.modelViewer.openFile(input, input.name);
+    const gl = document.getElementById('viewer').getContext('webgl2');
+    return [[1, 0, 0], [0, 0, -1]].map(right => {
+      window.modelViewerTest.setOrthographicView({
+        center: [5, 5, 0], up: [0, 1, 0], right, size: [128, 128], unit: 0.2, background: [0, 0, 0, 0],
+      });
+      const rgba = new Uint8Array(4);
+      // 图片中心为红色，透明留白应显示在不透明的白色底板上，边缘有黑框。
+      return [101, 91, 88].map(x => {
+        gl.readPixels(x, 101, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+        return [...rgba];
+      });
+    });
+  }, [...file]);
+  for (const view of pixels) {
+    expect(view).toEqual([[255, 0, 0, 255], [255, 255, 255, 255], [0, 0, 0, 255]]);
   }
 });
 
