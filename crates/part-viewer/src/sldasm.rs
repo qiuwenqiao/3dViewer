@@ -108,6 +108,19 @@ fn component_state(bounds: &[u8], fields: &[u8]) -> ComponentState {
             .get(at..at + 4)
             .map(|v| u32::from_le_bytes(v.try_into().unwrap()))
     };
+    // 链条等装配的引导草图可能有真实包围球，零件表中的实体数比范围更可靠。
+    // 仅凭空范围或外部文件名不能排除真正缺少网格的组件。
+    if field(24) == Some(0) && field(36) == Some(33) && field(56) == Some(0)
+        && let Some((_, tail)) = fields.get(60..).and_then(string)
+        && let Some((_, tail)) = string(tail)
+        && let Some((_, tail)) = string(tail)
+        && let Some((_, tail)) = string(tail)
+        && tail.get(46..).is_some_and(|table| {
+            table.starts_with(b"\xff\xff\x01\x00\x14\x00uoTempPartTessData_c\0\0\x01\0\0\0\xff\xff\xff\xff")
+        })
+    {
+        return ComponentState::EmptyPart;
+    }
     // 另存的展开视图可能仍带有压缩配置的装配树。显示记录自身须同时有
     // 有效包围球、可见标志、未压缩标志和活动配置，才能确认当前实例参与显示。
     let radius = f64::from_le_bytes(range[72..80].try_into().unwrap());
@@ -126,18 +139,6 @@ fn component_state(bounds: &[u8], fields: &[u8]) -> ComponentState {
     // 另存后子装配的旧实例名可能已不在当前树里。压缩记录同时没有活动配置。
     if field(24) == Some(1) && field(32) == Some(u32::MAX) {
         ComponentState::Suppressed
-    } else if field(24) == Some(0) && field(36) == Some(33) && field(56) == Some(0)
-        && let Some((_, tail)) = fields.get(60..).and_then(string)
-        && let Some((_, tail)) = string(tail)
-        && let Some((_, tail)) = string(tail)
-        && let Some((_, tail)) = string(tail)
-        && tail.get(46..).is_some_and(|table| {
-            table.starts_with(b"\xff\xff\x01\x00\x14\x00uoTempPartTessData_c\0\0\x01\0\0\0\xff\xff\xff\xff")
-        })
-    {
-        // 仅供装配约束使用的草图也有外部零件路径。配置名后的内联零件表
-        // 明确声明零实体，才可排除缺件；声明非零或没有表时仍需查找原件。
-        ComponentState::EmptyPart
     } else if field(56) == Some(1) {
         ComponentState::VirtualWithoutBounds
     } else {
@@ -146,20 +147,56 @@ fn component_state(bounds: &[u8], fields: &[u8]) -> ComponentState {
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  从首个实体表前的零件引用读取当前存档实际分配的零件类标记。
+//Desc:  从零件表或首个实体的面表推导内联零件类标记。
 //Params: [IN] data 内联装配显示列表
-//Result: 已声明的零件类标记，首个实体前没有复用记录时返回 None。
-fn inline_part_class(data: &[u8]) -> Option<u16> {
+//        [IN] faces 前两张已校验的三角面通道起点，面数不足时为空
+//Result: 返回当前存档的零件类标记，无法核对声明次序时返回 None。
+fn inline_part_class(data: &[u8], faces: Option<(usize, usize)>) -> Option<u16> {
     const PART: &[u8] = b"uoTempPartTessData_c";
     const BODY: &[u8] = b"\xff\xff\x01\x00\x14\x00uoTempBodyTessData_c";
     let body = data.windows(BODY.len()).position(|w| w == BODY)?;
-    let prefix = data.get(..body.checked_sub(4)?)?;
+    let prefix = data.get(..body.checked_sub(2)?)?;
     if !prefix.windows(PART.len()).any(|w| w == PART) {
         return None;
     }
-    let header = data.get(body - 4..body)?;
+    if prefix.ends_with(PART) {
+        // 首件直接声明实体时没有零件类引用。零件、实体、面连续声明，
+        // 每次声明都占用类和实例两个序号，因此第二张面的类号比零件类大 4。
+        let count = body + BODY.len();
+        let face = count + 2;
+        let declaration = b"\xff\xff\x01\x00\x14\x00uoTempFaceTessData_c";
+        let (first, second) = faces?;
+        let header = first.checked_sub(face + declaration.len())?;
+        if u16::from_le_bytes(data.get(count..face)?.try_into().ok()?) < 2
+            || !data[face..].starts_with(declaration) || !matches!(header, 8 | 40)
+        {
+            return None;
+        }
+        let at = second.checked_sub(header + 2)?;
+        let class = u16::from_le_bytes(data.get(at..at + 2)?.try_into().ok()?);
+        return (0x8005..=0xfffe).contains(&class).then(|| class - 4);
+    }
+    let header = data.get(body.checked_sub(4)?..body)?;
     let class = u16::from_le_bytes([header[0], header[1]]);
     ((0x8001..=0xfffe).contains(&class) && header[2..] != [0, 0]).then_some(class)
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  核对空范围虚拟件的内联实体表，区分零实体与声明了实体但缺少面缓存的组件。
+//Params: [IN] tail 虚拟件名称之后的配置和表头字段
+//        [IN] class 已核实的零件类标记
+//Result: 仅在明确声明零实体且紧随单显示状态表时返回 true。
+fn empty_virtual_part(tail: &[u8], class: u16) -> bool {
+    let empty = |table: &[u8]| {
+        table.starts_with(&class.to_le_bytes())
+            && table[2..].starts_with(&[0, 0, 1, 0, 0, 0, 255, 255, 255, 255])
+    };
+    // 无配置名时有短表头和多三个整数字段的扩展表头。带配置名时还有一个字符串。
+    tail.get(12..).is_some_and(empty)
+        || (tail.get(12..24) == Some(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+            && empty(&tail[24..]))
+        || string(tail).and_then(|(_, fields)| string(fields.get(50..)?))
+            .and_then(|(_, fields)| fields.get(8..)).is_some_and(empty)
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -235,9 +272,7 @@ fn record(offset: usize, path: String, data: &[u8], inline_class: Option<u16>) -
                 && let Some((_, tail)) = string(tail)
                 && let Some((_, tail)) = string(tail)
                 && let Some((_, tail)) = string(tail)
-                && let Some(table) = tail.get(12..)
-                && table.starts_with(&class.to_le_bytes())
-                && table[2..].starts_with(&[0, 0, 1, 0, 0, 0, 255, 255, 255, 255])
+                && empty_virtual_part(tail, class)
             {
                 state = ComponentState::EmptyPart;
             }
@@ -433,10 +468,19 @@ pub(super) fn assemble(
         ir.model.tessellations = full.model.tessellations;
     }
     let data = &display.data;
+    let spans = if ir.model.tessellations.is_empty() {
+        Vec::new()
+    } else {
+        let marker = data
+            .windows(sldprt::FACE.len())
+            .position(|w| w == sldprt::FACE)
+            .ok_or("没有装配面表")?;
+        sldprt::face_spans(data, marker, &ir.model.tessellations)
+    };
     let inline_class = if streams.contains_key("FaceTessellations/Directory") {
         None
     } else {
-        inline_part_class(data)
+        inline_part_class(data, spans.first().zip(spans.get(1)).map(|(a, b)| (a.0, b.0)))
     };
     let mut records: Vec<_> = strings(data)
         .filter_map(|(a, s, d)| record(a, s, d, inline_class))
@@ -445,11 +489,6 @@ pub(super) fn assemble(
     let mut tails: Vec<_> = records.iter().map(|r| r.offset).collect();
     let mut indices = Vec::new();
     if !ir.model.tessellations.is_empty() {
-        let marker = data
-            .windows(sldprt::FACE.len())
-            .position(|w| w == sldprt::FACE)
-            .ok_or("没有装配面表")?;
-        let spans = sldprt::face_spans(data, marker, &ir.model.tessellations);
         let mut groups = HashMap::new();
         for (start, end, mesh) in spans {
             let index = records
@@ -472,7 +511,8 @@ pub(super) fn assemble(
         .enumerate()
         .map(|(i, start)| {
             let end = records.get(i + 1).map_or(data.len(), |r| r.offset);
-            sldprt::component_color(data.get(start..end)?).or(default_color)
+            let state = display.component_state(&data[records[i].offset..end]);
+            sldprt::component_color(data.get(start..end)?, state).or(default_color)
         })
         .collect();
     if !indices.is_empty() {

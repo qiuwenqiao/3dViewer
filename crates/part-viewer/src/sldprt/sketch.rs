@@ -259,18 +259,21 @@ fn record_size(data: &[u8], kind: usize) -> Option<usize> {
     let size = length(data)?;
     match (kind, size) {
         // 旧版头部的内存长度不同，流中坐标仍为双精度。
-        (1, 40 | 56) => Some(40),
+        (1, 40 | 48 | 56) => Some(40),
         (2, 128) => Some(108),
         (3, 160) => Some(144),
-        (4, 64 | 80) => Some(57),
+        (4, 64 | 72 | 80) => Some(57),
         (6, 92 | 140) => Some(size - 4),
+        (6, 100) if length(data.get(12..)?) == Some(3) => Some(88),
         (5 | 6, _) => size.checked_sub(32),
-        (9, 36) => Some(36),
+        (9, 36 | 44) => Some(36),
         (9, 56 | 60) => Some(size - 18),
         // 同一声明长度也用于新版短字体名，按 UTF-16 字符数区分。
         (10, 102) if data.get(40..44)? == [255, 254, 255, 14] => Some(88),
         (10, _) => size.checked_sub(38),
         (12, 54) => Some(48),
+        // 旧版 CONTINUOUS 名称从 24 开始，新版短线型也可能声明 62 字节。
+        (12, 62) if data.get(24..28)? == [255, 254, 255, 10] => Some(48),
         (12, _) => size.checked_sub(28),
         (18, _) => {
             let offset = text_offset(data)?;
@@ -399,7 +402,7 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh) {
             }
             12 => {
                 color = length(&record[8..]).map_or(u32::MAX, |n| n as u32);
-                let offset = if length(record) == Some(54) { 24 } else { 26 };
+                let offset = if record.get(24..27) == Some(&[255, 254, 255]) { 24 } else { 26 };
                 chain = record.get(offset..).and_then(read_utf16).is_some_and(|(name, _)| name == "CHAIN");
             }
             // 单引用尺寸的状态 2 保留编辑用引线，但当前视图不显示。

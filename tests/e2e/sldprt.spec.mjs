@@ -39,8 +39,9 @@ function block(path, data, padding = Buffer.alloc(0), corrupt = false) {
 //        [IN] multiple 是否包含两个实体和两个显示状态
 //        [IN] legacy 旧版面记录的附加数据比新版本少四个字节
 //        [IN] thread 是否为第一个面设置带轴向纹理坐标的英制装饰螺纹
+//        [IN] transparency 默认材质的透明度，0 表示完全不透明
 //Result: SLDPRT 文件字节
-function displayPart(padding, corrupt = false, multiple = false, legacy = false, thread = false) {
+function displayPart(padding, corrupt = false, multiple = false, legacy = false, thread = false, transparency = 0.6) {
   const table = Buffer.concat([
     words(1, 1, 4, 8, 2, 1, 3, 12, 100, 2, 3),
     Buffer.from(new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]).buffer),
@@ -57,7 +58,7 @@ function displayPart(padding, corrupt = false, multiple = false, legacy = false,
   const data = Buffer.concat([
     Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('moVisualProperties_c'),
     words(0x805030, 0, 0, 0x07fffeff), Buffer.from('texture', 'utf16le'), words(0xfffeff),
-    Buffer.from(new Float64Array([1, 1, 0.5, 0.3, 0.6, 0]).buffer),
+    Buffer.from(new Float64Array([1, 1, 0.5, 0.3, transparency, 0]).buffer),
     Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempBodyTessData_c'), Buffer.from([multiple ? 2 : 3, 0]),
     // 类和对象共享序号。面类为 5，首面为 6，首面定义的外观为 7。
     Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempFaceTessData_c'),
@@ -278,11 +279,47 @@ test('SLDPRT 面继承所在实体的颜色，跨实体复用外观并读取当�
   expect(faces).toEqual([[192, 0, 0, 255], [192, 0, 0, 255], [255, 0, 0, 255], [255, 0, 0, 255], [48, 80, 128, 102]]);
 });
 
-test('SLDPRT 封闭实体的透明材质只混合正面，独立显示面保留双面', async ({page}) => {
+test('SLDPRT 不透明封闭实体剔除背面，独立显示面保留双面', async ({page}) => {
   const display = displayPart(Buffer.alloc(0));
   const solid = readFileSync(new URL('../fixtures/smd-button.sldprt', import.meta.url));
   expect(await readFaces(page, display, 'sides')).toEqual([true, true, true]);
+  const opaque = displayPart(Buffer.alloc(0), false, false, false, false, 0);
+  expect(await readFaces(page, Buffer.concat([solid, opaque.subarray(8)]), 'sides')).toEqual([false, false, false]);
+  // 混合材质中透明面只混合一次，另两个不透明面可以透过它看到。
   expect(await readFaces(page, Buffer.concat([solid, display.subarray(8)]), 'sides')).toEqual([true, true, false]);
+});
+
+test('SLDPRT 透明前盖保留后方不透明内壁的颜色和遮挡', async ({page}) => {
+  const solid = readFileSync(new URL('../fixtures/smd-button.sldprt', import.meta.url));
+  const dl = Buffer.concat([
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('moVisualProperties_c'), visualRecord([192, 192, 192]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempBodyTessData_c'), Buffer.from([2, 0]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempFaceTessData_c'),
+    // 从正面看，红色内壁是背向相机的三角形，前方覆盖半透明蓝色面。
+    triFaceTable([0, 0, 0, 0, 0.01, 0, 0.01, 0, 0]),
+    Buffer.alloc(196), words(1, 0xffffffff), Buffer.from([1, 128]), visualRecord([255, 0, 0]),
+    Buffer.from([5, 128]), triFaceTable([0, 0, 0.002, 0.01, 0, 0.002, 0, 0.01, 0.002]),
+    Buffer.alloc(196), words(1, 0xffffffff), Buffer.from([1, 128]), visualRecord([0, 0, 255], '', 0.4),
+    Buffer.from([255, 255, 1, 0, 16, 0]), Buffer.from('uoBodyPropInfo_c'), Buffer.from([0, 0]), words(1, 6),
+  ]);
+  const file = Buffer.concat([solid, block('Contents/DisplayLists', dl)]);
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => Boolean(window.modelViewerTest));
+  const pixel = await page.evaluate(async bytes => {
+    const input = new File([new Uint8Array(bytes)], 'cover.sldprt');
+    await window.modelViewer.openFile(input, input.name);
+    const gl = document.getElementById('viewer').getContext('webgl2');
+    window.modelViewerTest.setOrthographicView({
+      center: [2, 2, 1], up: [0, 1, 0], right: [1, 0, 0], size: [128, 128],
+      unit: 0.1, background: [0, 0, 0, 0], unlit: true,
+    });
+    const rgba = new Uint8Array(4);
+    gl.readPixels(64, 64, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+    return [...rgba];
+  }, [...file]);
+  expect(pixel[3]).toBe(255);
+  expect(pixel[0]).toBeGreaterThan(0);
+  expect(pixel[2]).toBeGreaterThan(pixel[0]);
 });
 
 //////////////////////////////////////////////////////////////////////////
@@ -479,6 +516,23 @@ function assemblyFile(storage, exploded = false) {
   }
   return Buffer.concat([words(1, 0x4000000), block('Contents/DisplayLists', Buffer.concat(entries)), ...chunks]);
 }
+
+test('SLDPRT 扩展面表按重复的三顶点带恢复独立三角形并校验数量', async ({page}) => {
+  const part = count => Buffer.concat([words(1, 0x4000000), block('Contents/DisplayLists', Buffer.concat([
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempBodyTessData_c'), Buffer.from([1, 0]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempFaceTessData_c'),
+    // 形式 3 的表头给出总带数，第一通道只保存一次带长 3。
+    words(count, count, 3, 0, 0, 0x120894, 0, 0, 0, 0, 4, 8, 2, 1, 3, 12, 100, 2, 6),
+    Buffer.from(new Float32Array([0, 0, 0, 0.001, 0, 0, 0, 0.001, 0, 0.002, 0, 0, 0.003, 0, 0, 0.002, 0.001, 0]).buffer),
+    words(12, 100, 2, 6), Buffer.from(new Float32Array(Array(6).fill([0, 0, 1]).flat()).buffer),
+    words(4, 8, 2, 0, 4, 8, 2, 0, 1, 8, 2, 0), Buffer.alloc(196),
+  ]))]);
+  const geometry = await readFaces(page, part(2), 'geometry');
+  expect(geometry).toMatchObject({edges: 6, unpaired: 6, min: [0, 0, 0]});
+  expect(geometry.max[0]).toBeCloseTo(3);
+  expect(geometry.max[1]).toBeCloseTo(1);
+  expect(await readFaces(page, part(3), 'geometry')).toBeNull();
+});
 
 test('SLDPRT 空显示列表区分无几何与文件损坏', async ({page}) => {
   const data = Buffer.concat([words(0xfffeff, 1, 3, 1, 0), words(1, 1),
@@ -721,41 +775,62 @@ function assemblyWithReference(state) {
   const start = 8 + 26 + 'Contents/DisplayLists'.length;
   const display = inflateRawSync(base.subarray(start, start + base.readUInt32LE(8 + 14)));
   const suppressed = state === '压缩组件';
-  const partTable = state === '内联无实体零件' || state === '内联零件网格丢失';
-  const inline = state === '内联空虚拟件' || state === '内联虚拟件网格丢失';
+  const bounded = state.startsWith('有范围');
+  const external = state.endsWith('外部件网格丢失');
+  const partTable = bounded || state === '内联无实体零件' || state === '内联零件网格丢失';
+  const extended = state.startsWith('扩展字段');
+  const configured = state.startsWith('带配置名');
+  const inline = extended || configured || state === '内联空虚拟件' || state === '内联虚拟件网格丢失';
   const virtual = inline || state === '空虚拟件' || state === '虚拟件缓存丢失';
   const name = virtual ? 'unused^sub' : 'attached';
   const path = 'old-1@root/' + name + '-1@old';
   const record = Buffer.concat([
     text(path), Buffer.from([0]), Buffer.from(new Float64Array([0, 0, 0, 1]).buffer),
-    Buffer.from([0]), Buffer.from(new Float64Array([0, 0, 0, -1, -1, -1, 1, 1, 1, -2]).buffer), Buffer.alloc(2),
+    Buffer.from([0]), Buffer.from(new Float64Array([0, 0, 0, -1, -1, -1, 1, 1, 1, bounded ? 2 : -2]).buffer), Buffer.alloc(2),
     text('Default'), Buffer.alloc(12), text(name), text('C:\\cad\\' + name + '.SLDPRT'),
     words(0, 0, 6), Buffer.from(new Float64Array([1000]).buffer),
-    words(1, Number(suppressed), 1, suppressed ? 0xffffffff : 0, suppressed ? 1 : 33, 0, 0, 32, 0xffffffff, Number(virtual)),
+    words(1, Number(suppressed), 1, suppressed ? 0xffffffff : 0, suppressed || external ? 1 : 33, 0, 0, 32, 0xffffffff, Number(virtual)),
     // 草图零件没有实体，仍有外部路径和配置名。声明了实体但网格缺失时应继续告警。
     ...(partTable ? [text(''), text(''), text(name), text('Default'), words(0, 0, 0, 1, 0, 0, 0, 0, 1, 4, 0),
       Buffer.from([0, 0, 255, 255, 1, 0, 20, 0]), Buffer.from('uoTempPartTessData_c'),
-      Buffer.from([Number(state === '内联零件网格丢失'), 0]), words(1, 0xffffffff, 0)] : []),
-    ...(inline ? [text(''), text(''), text(name), words(0, 0, 0),
-      Buffer.from([45, 128, Number(state === '内联虚拟件网格丢失'), 0]), words(1, 0xffffffff, 0)] : []),
+      Buffer.from([Number(state.endsWith('网格丢失')), 0]), words(1, 0xffffffff, 0)] : []),
+    // 外部图形体可能只有原件保存了三角面，空目录和零实体占位表不能免除缺件告警。
+    ...(external ? [text(''), text(''), text(name), text('默认'), words(0, 0, 0, 1, 0, 0, 0, 0, 1, 3, 0),
+      Buffer.alloc(6), text(''), words(0, 0, 0), text('<默认>_显示状态 1'), Buffer.alloc(5),
+      Buffer.from([59, 128, 0, 0]), words(1, 0xffffffff, 0)] : []),
+    ...(inline ? [text(''), text(''), text(name),
+      ...(configured ? [text('Default'), words(0, 0, 0, 1, 0, 0, 0, 0, 1, 3, 0), Buffer.alloc(6), text(''), words(0, 0)]
+        : extended ? [words(0, 0, 0, 1, 0, 0)] : [words(0, 0, 0)]),
+      Buffer.from([45, 128, Number(state.endsWith('网格丢失')), 0]), words(1, 0xffffffff, 0)] : []),
   ]);
-  // 首个空零件声明类，首个有实体的零件复用该类并声明实体类。
+  // 配置名布局中首个实体紧邻零件类声明，第二张面复用的类号比零件类大 4。
+  if (configured) {
+    let at = display.indexOf('uoTempFaceTessData_c') + 20;
+    for (let i = 0; i < 2; i++) {
+      at = display.indexOf(Buffer.from([5, 128]), at);
+      display[at] = 49;
+      at += 2;
+    }
+  }
+  // 另一种布局先声明空零件，首个有实体的零件再复用该类。
   const body = display.indexOf('uoTempBodyTessData_c') - 6;
   const table = inline ? Buffer.concat([display.subarray(0, body),
     Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempPartTessData_c'),
-    Buffer.from([0, 0, 45, 128, 1, 0]), display.subarray(body)]) : display;
+    Buffer.from(configured ? [1, 0] : [0, 0, 45, 128, 1, 0]), display.subarray(body)]) : display;
   const directory = Buffer.concat([
     words(2, 1, 1, 1), text(path), words(102, 0, 0, 0, 0, 12, 34),
-    ...(state === '空虚拟件' ? [text(''), words(0xffffffff, 0)] : [text('000-000-001'), words(0, 0)]),
+    ...(state === '空虚拟件' || state === '独立缓存外部件网格丢失' ? [text(''), words(0xffffffff, 0)] : [text('000-000-001'), words(0, 0)]),
   ]);
   return Buffer.concat([
     words(1, 0x4000000), block('Contents/DisplayLists', Buffer.concat([table, record])),
     base.subarray(start + base.readUInt32LE(8 + 14)),
-    ...(virtual && !inline ? [block('FaceTessellations/Directory', directory)] : []),
+    ...((virtual && !inline) || external ? [block('FaceTessellations/Directory', directory)] : []),
   ]);
 }
 
-for (const state of ['压缩组件', '空虚拟件', '虚拟件缓存丢失', '内联空虚拟件', '内联虚拟件网格丢失', '内联无实体零件', '内联零件网格丢失', '缺失外部件']) {
+for (const state of ['压缩组件', '空虚拟件', '虚拟件缓存丢失', '内联空虚拟件', '内联虚拟件网格丢失', '内联无实体零件', '内联零件网格丢失', '缺失外部件',
+  '扩展字段空虚拟件', '扩展字段虚拟件网格丢失', '带配置名空虚拟件', '带配置名虚拟件网格丢失',
+  '有范围草图零件', '有范围零件网格丢失', '独立缓存外部件网格丢失', '有块名外部件网格丢失']) {
   test('SLDASM 缺网格告警区分组件状态 ' + state, async ({page}) => {
     await page.goto('/3d/website/index.html');
     await page.waitForFunction(() => Boolean(window.modelViewer && window.modelViewerTest));
@@ -1015,6 +1090,24 @@ test('SLDASM 还原独立面缓存的逐面外观、透明度与装饰螺纹', a
   expect(translucent.flat().map(t => t.rgba)).toEqual(expect.arrayContaining([
     [220, 40, 40, 128], [40, 180, 60, 128], [128, 128, 255, 64],
   ]));
+});
+
+test('SLDASM 组件尾部双显示状态带零尾标时保留两种状态共用的蓝色', async ({page}) => {
+  const blue = Buffer.concat([Buffer.from([1, 0x80]), visualRecord([0, 0, 255])]);
+  const dl = Buffer.concat([
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('moVisualProperties_c'), visualRecord([192, 192, 192]),
+    Buffer.from([255, 255, 1, 0, 23, 0]), Buffer.from('uoTempAssemblySHDData_c'),
+    asmRecordHeader('shell-1@top', 'C:\\cad\\shell.SLDPRT'),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempPartTessData_c'), Buffer.from([1, 0]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempBodyTessData_c'), Buffer.from([1, 0]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempFaceTessData_c'),
+    triFaceTable(), Buffer.alloc(196), words(1, 0xffffffff), Buffer.from([0, 0]),
+    Buffer.from([255, 255, 1, 0, 16, 0]), Buffer.from('uoBodyPropInfo_c'), Buffer.from([0, 0]),
+    // 两个状态均为蓝色，前一条外观的 -1 和下一状态号 2 之间还有两个零字段。
+    words(2, 1), blue, words(0xffffffff, 0, 0, 2), blue,
+  ]);
+  const meshes = await readAssemblyMeshes(page, Buffer.concat([words(1, 0x4000000), block('Contents/DisplayLists', dl)]));
+  expect(meshes.flat().map(t => t.rgba)).toEqual([[0, 0, 255, 255]]);
 });
 
 test('SLDASM 跨组件与子装配保留内联面外观引用及组件级透明覆盖', async ({page}) => {

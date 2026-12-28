@@ -34,6 +34,42 @@ fn record(size: u32, kind: u32, bytes: usize) -> Vec<u8> {
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  旧版组头与命令声明长度不同，仍应显示两条原点轴线及各自的实心箭头。
+#[test]
+fn legacy_origin_arrows() {
+    let mut records = vec![record(44, 9, 36)];
+    for end in [[0.003, 0., 0.], [0., 0.006, 0.]] {
+        let mut line = record(72, 4, 57);
+        line[32..56].copy_from_slice(&end.into_iter().flat_map(f64::to_le_bytes).collect::<Vec<_>>());
+        records.push(line);
+    }
+    for (tip, left, right) in [
+        ([0.003, 0.], [0.002, -0.0004], [0.002, 0.0004]),
+        ([0., 0.006], [-0.0004, 0.005], [0.0004, 0.005]),
+    ] {
+        let mut arrow = record(100, 6, 16);
+        arrow[8] = 1;
+        arrow[12] = 3;
+        for [x, y] in [tip, left, right] {
+            arrow.extend([x, y, 0.].into_iter().flat_map(f64::to_le_bytes));
+        }
+        records.push(arrow);
+    }
+    // 后续线型与点命令也必须准确越过，整组结束位置才与灯光表对齐。
+    let mut style = record(62, 12, 24);
+    style.extend_from_slice(b"\xff\xfe\xff\x0a");
+    style.extend("CONTINUOUS".encode_utf16().flat_map(u16::to_le_bytes));
+    records.extend([record(44, 9, 36), style, record(48, 1, 40), record(44, 9, 36)]);
+    let mesh = read(&records);
+    assert_eq!(mesh.line_ends, [2, 4, 7, 10]);
+    assert_eq!(mesh.line_styles, [0, 0, 2, 2]);
+    assert_eq!(&mesh.positions[3..6], &[3., 0., 0.]);
+    assert_eq!(&mesh.positions[9..12], &[0., 6., 0.]);
+    assert_eq!(&mesh.positions[12..15], &mesh.positions[3..6]);
+    assert_eq!(&mesh.positions[21..24], &mesh.positions[9..12]);
+}
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  正视图的整圆中心线从负 Y 轴顺时针起划，存档中的接缝不决定长短划的位置。
 #[test]
 fn xy_chain_starts_at_bottom() {

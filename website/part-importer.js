@@ -65,11 +65,15 @@
             const brepFaces = [];
             const ranges = data.colorRanges || [];
             const colors = data.colorValues || [];
+            // 同一网格有透明面时，透过前盖能看到背向相机的不透明内壁。
+            // 按材质实际使用的 8 位不透明度判断，避免浮点舍入造成显示差异。
+            const hasTransparentFaces = data.solid && colors.some((v, i) => i % 4 === 3 && Math.round(v * 255) < 255);
             for (let i = 0, c = 0; i + 1 < ranges.length && c + 3 < colors.length; i += 2, c += 4) {
                 brepFaces.push({
                     first: ranges[i],
                     last: ranges[i + 1],
                     solid: data.solid,
+                    hasTransparentFaces,
                     color: [colors[c], colors[c + 1], colors[c + 2], colors[c + 3]]
                 });
             }
@@ -199,8 +203,8 @@
             }
             const rgb = OV.Engine.RGBColorFromFloatComponents(r, g, b);
             const index = colorToMaterial.GetMaterialIndex(rgb.r, rgb.g, rgb.b, alpha === 255 ? undefined : alpha);
-            // 封闭板件的正反面同时参与混合会把 30% 的不透明度叠加至 51%。
-            if (source.solid && alpha < 255) {
+            // 纯不透明实体的背面会遮住孔口。透明面仅混合一次，保留其后可见的内壁。
+            if (source.solid && (alpha < 255 || !source.hasTransparentFaces)) {
                 this.model.GetMaterial(index).doubleSided = false;
             }
             return index;

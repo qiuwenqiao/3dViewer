@@ -743,6 +743,7 @@ fn probe_table(
     let mut strips = Vec::new();
     let mut vertices = Vec::new();
     let mut normals = Vec::new();
+    let table = at;
     let mut ranges = [(0_usize, 0_usize, 0_u32, 0_usize); 6];
     for (index, &(expected_size, expected_kind, expected_flags)) in
         TABLE_DESCRIPTORS.iter().enumerate()
@@ -818,7 +819,22 @@ fn probe_table(
         let (data, end, _, count) = ranges[index];
         (Some(count), &bytes[data..end])
     };
-    if !auxiliary_lanes_are_consistent(&strips, [lane(3), lane(4), lane(5)]) {
+    // 形式 3 的独立三角形只保存一次带长 3，三个辅助通道均为空。
+    // 展开前核对面头、顶点和法线数量，保留原始通道以便按字节定位面外观。
+    if strips == [3] && ranges[3..].iter().all(|r| r.3 == 0) && table >= extended_face::LEN {
+        let header = table - extended_face::LEN;
+        let count = View::u32_le_at(bytes, header + compact_face::STRIP_COUNT);
+        if descriptor_table_offset(bytes, header) != extended_face::LEN
+            || View::u32_le_at(bytes, header + extended_face::FORM) != Some(3)
+            || View::u32_le_at(bytes, header + compact_face::TRIANGLE_COUNT) != count
+            || count.and_then(|n| cadmpeg_core::decode::index_from_u32(n).checked_mul(3))
+                != Some(vertices.len())
+            || normals.len() != vertices.len()
+        {
+            return Ok(None);
+        }
+        strips.resize(vertices.len() / 3, 3);
+    } else if !auxiliary_lanes_are_consistent(&strips, [lane(3), lane(4), lane(5)]) {
         return Ok(None);
     }
     let Some(channel_bytes) = ranges
@@ -992,7 +1008,7 @@ pub(crate) fn section_display_faces(
 /// fixed 32-byte extension. A compact table begins with item
 /// size 4 at the same position, so it cannot satisfy the extension grammar.
 fn descriptor_table_offset(payload: &[u8], at: usize) -> usize {
-    let extended = View::u32_le_at(payload, at + extended_face::FORM) == Some(1)
+    let extended = matches!(View::u32_le_at(payload, at + extended_face::FORM), Some(1 | 3))
         && View::u32_le_at(payload, at + extended_face::ZERO_AT_12) == Some(0)
         && View::u32_le_at(payload, at + extended_face::ZERO_AT_16) == Some(0)
         && View::u32_le_at(payload, at + extended_face::FORM_TOKEN).is_some_and(|token| token != 0)

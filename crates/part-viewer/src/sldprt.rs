@@ -446,7 +446,7 @@ impl Display {
     //Desc:  核对实例名称和显示列表实际保存的状态名，选取该组件自己的外观编号。
     //Params: [IN] record 从实例路径开始、不含下一实例的组件记录
     //Result: 匹配时返回组件状态，否则沿用文档的当前状态。
-    fn component_state(&self, record: &[u8]) -> Option<usize> {
+    pub(super) fn component_state(&self, record: &[u8]) -> Option<usize> {
         if !self.component_states.is_empty()
             && let Some((path, used)) = read_utf16(record)
             && let Some((name, _)) = path.rsplit('/').next()?.rsplit_once('@')
@@ -842,9 +842,21 @@ pub(super) fn document_color(bytes: &[u8]) -> Option<Color> {
 //////////////////////////////////////////////////////////////////////////
 //Desc:  读取组件显示记录末尾的默认状态外观，保留逐面显式材质的优先级。
 //Params: [IN] data 当前组件的外观数据，不含相邻实例
-//Result: 当前组件的默认颜色，未保存此属性时为空
-pub(super) fn component_color(data: &[u8]) -> Option<Color> {
+//        [IN] state 选中的显示状态，未知时双状态必须一致
+//Result: 当前组件的默认颜色，缺少可确定的外观时为空
+pub(super) fn component_color(data: &[u8], state: Option<usize>) -> Option<Color> {
     data.windows(8).enumerate().rev().find_map(|(i, fields)| {
+        // 渲染外观末尾可能在 -1 和状态号 2 之间保留零字段。
+        // 从双状态表头读取两个内联外观，不能仅按紧邻状态号的尾标推断颜色。
+        if fields == [2, 0, 0, 0, 1, 0, 0, 0]
+            && matches!(tag(&data[i + 8..]), Some(0x8001..=0xfffe))
+            && visual(&data[i + 10..]).is_some()
+        {
+            let mut next = 1;
+            if let Appearance::Explicit(v) = state_appearance(&data[i..], state, &mut next, &mut HashMap::new()) {
+                return Some(v.color);
+            }
+        }
         if fields != [1, 0, 0, 0, 255, 255, 255, 255] && fields != [255, 255, 255, 255, 2, 0, 0, 0] {
             return None;
         }
@@ -938,7 +950,8 @@ fn render_color(data: &[u8]) -> Option<[u8; 3]> {
         if count == 0 || count == 255 {
             continue;
         }
-        if let [2 | 3, r, g, b, 0, ..] = name.get(1 + count * 2..)? {
+        // 旧版材质的渲染覆盖也使用标记 6，后面的 COLORREF 同样优先于基础材质。
+        if let [2 | 3 | 6, r, g, b, 0, ..] = name.get(1 + count * 2..)? {
             return Some([*r, *g, *b]);
         }
     }
@@ -1712,7 +1725,7 @@ pub(super) fn face_colors<'a>(
             // 透明度同样作用于单独着色的面。仅有默认材质时不能覆盖面外观。
             if let Some(default) = part.filter(|c| c.a.get() < 1.)
                 && let Some((_, p)) = property
-                && let Some(state) = component_color(&meta[p..])
+                && let Some(state) = component_color(&meta[p..], state)
                 && state.a == default.a
                 && let Some(mesh) = part_mesh
             {
@@ -3020,6 +3033,18 @@ mod tests {
         assert_eq!(&mesh.color_values[8..], &[1., 134. / 255., 45. / 255., 1.]);
         assert_eq!(mesh.positions[mesh.indices[3] as usize * 3 + 1], 0.);
         assert_eq!(mesh.positions[mesh.indices[6] as usize * 3 + 1], 5.);
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  旧版铝材的渲染颜色标记为 6，显示面应保留绿色覆盖而非浅灰色基础材质。
+    #[test]
+    fn legacy_satin_render_color() {
+        let mut data = make_visual([228, 233, 237], "", "Aluminum", 0., None);
+        data.extend([0; 20]);
+        data.extend([255, 254, 255, 0, 1, 0, 0, 0, 1, 0, 0, 0, 44, 0, 0, 0, 0, 0, 0, 0]);
+        push_utf16(&mut data, "satinfinishaluminum");
+        data.extend([6, 76, 151, 123, 0]);
+        assert_eq!(super::visual(&data).unwrap().color, super::Color::from_rgba8(76, 151, 123, 255));
     }
 
     //////////////////////////////////////////////////////////////////////////
