@@ -1,6 +1,7 @@
 {
   "rust": [
     "sldprt::tests::rendered_color_on_fillet_and_housing",
+    "sldprt::tests::transparent_visual_uses_base_color",
     "sldprt::sketch::tests::assembly_reference_label_scale",
     "sldprt::sketch::tests::reference_axis_cap_height",
     "sldprt::sketch::tests::legacy_origin_arrows",

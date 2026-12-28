@@ -923,9 +923,13 @@ pub(super) fn visual(bytes: &[u8]) -> Option<Visual> {
     } else {
         None
     };
-    // 基础材质与渲染外观可以分别设色。材质标量之后有普通、带纹理变换的
-    // 不同版本，只有完整的外观头、非空名称和 COLORREF 同时存在才取覆盖色。
-    let [r, g, b] = fields.get(48..).and_then(render_color).unwrap_or([r, g, b]);
+    // eDrawings 对透明表面使用基础材质色。只有不透明时，渲染外观才覆盖 COLORREF。
+    // 先判断文件中的透明度，避免量化到八位不透明度后再决定颜色来源。
+    let [r, g, b] = if transparency == 0. {
+        fields.get(48..).and_then(render_color).unwrap_or([r, g, b])
+    } else {
+        [r, g, b]
+    };
     Some(Visual {
         thread,
         texture,
@@ -3136,6 +3140,27 @@ mod tests {
             let [r, g, b] = rgb;
             data.extend([tag, r, g, b, 0]);
             assert_eq!(super::visual(&data).unwrap().color, super::Color::from_rgba8(r, g, b, 255));
+        }
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  同一镀铬外观切为透明后应透出灰色基础材质，不再以不透明时的青色渲染。
+    #[test]
+    fn transparent_visual_uses_base_color() {
+        for (transparency, expected) in [
+            (0., [0, 255, 255, 255]),
+            (0.01, [229, 229, 229, 252]),
+            (0.4, [229, 229, 229, 153]),
+            (0.75, [229, 229, 229, 64]),
+        ] {
+            let mut data = make_visual([229; 3], "", "Steel", transparency, Some(35.75));
+            // 纹理变换之后的 chromiumplate 外观使用颜色标记 3。
+            data.extend([0; 122]);
+            data.extend([255, 254, 255, 0, 1, 0, 0, 0, 1, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0]);
+            push_utf16(&mut data, "chromiumplate");
+            data.extend([3, 0, 255, 255, 0]);
+            let [r, g, b, a] = expected;
+            assert_eq!(super::visual(&data).unwrap().color, super::Color::from_rgba8(r, g, b, a));
         }
     }
 

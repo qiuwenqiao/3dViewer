@@ -1,5 +1,5 @@
 //////////////////////////////////////////////////////////////////////////
-//Desc:  按相机深度交错绘制半透明面，在线性空间合成后输出查看器使用的显示色。
+//Desc:  按相机深度绘制半透明面，区分 SolidWorks 的显示色合成和其他格式的线性光合成。
 import * as THREE from 'three';
 
 //////////////////////////////////////////////////////////////////////////
@@ -209,7 +209,7 @@ export class TransparencyRenderer
     }
 
     //////////////////////////////////////////////////////////////////////////
-    //Desc:  绘制当前帧，只有存在半透明表面时才启用线性合成。
+    //Desc:  绘制当前帧，保留单层外壳的深度预绘制及源格式的颜色混合空间。
     //Params: [IN/OUT] renderer 当前渲染器，退出时恢复背景、排序和画布
     //        [IN] scene 待绘制场景
     //        [IN] camera 当前查看相机
@@ -229,18 +229,11 @@ export class TransparencyRenderer
             renderer.render (scene, camera);
             return;
         }
-        this.PrepareTarget (renderer);
-        scene.traverseVisible (object => {
-            if (Array.isArray (object.material)) {
-                for (const material of object.material) this.PrepareMaterial (material);
-            } else if (object.material) {
-                this.PrepareMaterial (object.material);
-            }
-        });
         const background = renderer.getClearColor (new THREE.Color ());
         const alpha = renderer.getClearAlpha ();
         const original = new Map ();
         try {
+            let displayBlend = false;
             const sortFaces = meshes.length > 1 || needsDepthGroups;
             if (sortFaces) scene.updateMatrixWorld ();
             for (const mesh of meshes) {
@@ -250,11 +243,29 @@ export class TransparencyRenderer
                     && mesh.material.length === 1 && mesh.material[0].opacity > 0;
                 if (!surface && !sortFaces) continue;
                 original.set (mesh, {groups : mesh.geometry.groups, material : mesh.material});
-                if (surface) this.PrepareSurfaceDepth (mesh);
-                else mesh.geometry.groups = DepthGroups (mesh, camera, this.indices);
+                if (surface) {
+                    this.PrepareSurfaceDepth (mesh);
+                    displayBlend = true;
+                } else {
+                    mesh.geometry.groups = DepthGroups (mesh, camera, this.indices);
+                }
             }
-            this.linear.value = true;
             renderer.setTransparentSort (CompareDepth);
+            // eDrawings 将最近一层的显示色直接与背景混合。重复线性化会让外壳过亮，
+            // 例如不透明度 25% 的蓝色会在黑底上贡献约 54% 的通道亮度。
+            if (displayBlend) {
+                renderer.render (scene, camera);
+                return;
+            }
+            this.PrepareTarget (renderer);
+            scene.traverseVisible (object => {
+                if (Array.isArray (object.material)) {
+                    for (const material of object.material) this.PrepareMaterial (material);
+                } else if (object.material) {
+                    this.PrepareMaterial (object.material);
+                }
+            });
+            this.linear.value = true;
             renderer.setRenderTarget (this.target);
             renderer.setClearColor (background.clone ().convertSRGBToLinear (), alpha);
             renderer.render (scene, camera);

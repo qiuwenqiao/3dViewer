@@ -221,26 +221,40 @@ for (const ext of ['sldprt', 'sldasm']) {
     const file = Buffer.concat([words(1, 0x4000000), block('Contents/DisplayLists', dl)]);
     await page.goto('/3d/website/index.html');
     await page.waitForFunction(() => Boolean(window.modelViewerTest));
-    const pixels = await page.evaluate(async ({ext, bytes}) => {
+    const {pixels, black, white} = await page.evaluate(async ({ext, bytes}) => {
       const input = new File([new Uint8Array(bytes)], 'cover.' + ext);
       await window.modelViewer.openFile(input, input.name);
       const gl = document.getElementById('viewer').getContext('webgl2');
       if (ext === 'sldprt' && window.modelViewerTest.getModelSummary().lineCount !== 1) throw new Error('缺少草图');
-      return [1, -1, 1].map(sign => {
+      //////////////////////////////////////////////////////////////////////////
+      //Desc:  按给定观察方向和底色采样半透明外壳中心的像素。
+      //Params: [IN] sign 正面为 1，背面为 -1
+      //        [IN] background 四通道背景色，分量范围 0 至 255
+      //Result: WebGL 绘制后的 RGBA 字节数组
+      const sample = (sign, background) => {
         window.modelViewerTest.setOrthographicView({
           center: [2, 2, 1], up: [0, 1, 0], right: [0.8 * sign, 0, -0.6 * sign], size: [128, 128],
-          unit: 0.1, background: [0, 0, 0, 0], unlit: ext === 'sldasm',
+          unit: 0.1, background, unlit: ext === 'sldasm',
         });
         // 当帧读取三角形内部一个像素，避免边界抗锯齿影响不透明度。
         const rgba = new Uint8Array(4);
         gl.readPixels(64, 64, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
         return [...rgba];
-      });
+      };
+      return {
+        pixels: [1, -1, 1].map(sign => sample(sign, [0, 0, 0, 0])),
+        black: sample(1, [0, 0, 0, 255]),
+        white: sample(1, [255, 255, 255, 255]),
+      };
     }, {ext, bytes: [...file]});
     expect(pixels.map(p => p[3])).toEqual([89, 89, 89]);
     expect(pixels[0][2]).toBeGreaterThan(pixels[0][0]);
     expect(pixels[1][0]).toBeGreaterThan(pixels[1][2]);
     expect(pixels[2]).toEqual(pixels[0]);
+    // 透明度 65% 的同一表面从黑底换成白底，每个显示通道应增加约 166。
+    for (let c = 0; c < 3; c++) {
+      expect(Math.abs(white[c] - black[c] - 166)).toBeLessThanOrEqual(2);
+    }
   });
 }
 
