@@ -10,10 +10,17 @@ const SHA256_RE = /^[a-f0-9]{64}$/;
 const VALID_ENGINES = [...Object.values(ENGINES), 'eDrawings 2025'];
 const VALID_CATEGORIES = ['minor-rendering', 'deferred', 'resource', 'defect', 'fixed'];
 
-export function acceptedMinor(review, evidence) {
+//////////////////////////////////////////////////////////////////////////
+//Desc:  判断轻微差异的批准记录是否覆盖此次回放。
+//Params: [IN] review 台账记录
+//        [IN] evidence 本次基准及差异摘要
+//        [IN] viewer 已校验的主回放 PNG 哈希，缺失时不能套用绑定截图的结论
+//Result: 结论、依据与回放均匹配时返回 true
+export function acceptedMinor(review, evidence, viewer) {
   return (
     review?.approved === true &&
     review.category === 'minor-rendering' &&
+    (review.viewer === undefined || review.viewer === viewer) &&
     typeof review.reason === 'string' &&
     Boolean(review.reason.trim()) &&
     typeof review.reviewer === 'string' &&
@@ -22,6 +29,11 @@ export function acceptedMinor(review, evidence) {
   );
 }
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  校验复核台账并按模型和视角索引历史记录。
+//Params: [IN] rows 完整台账
+//        [IN] previous 不得改写的历史前缀
+//Result: 复核索引，记录冲突或缺少必要依据时抛出异常
 export function indexReviews(rows, previous = []) {
   if (!same(rows.slice(0, previous.length), previous)) {
     throw new Error('复核历史被删除或改写');
@@ -37,6 +49,7 @@ export function indexReviews(rows, previous = []) {
       typeof reason !== 'string' ||
       !reason.trim() ||
       !SHA256_RE.test(e?.id || '') ||
+      (row.viewer !== undefined && (typeof row.viewer !== 'string' || !SHA256_RE.test(row.viewer))) ||
       !DEFAULT_VIEWS.includes(e.view) ||
       !VALID_ENGINES.includes(e.engine)
     ) {
@@ -45,9 +58,12 @@ export function indexReviews(rows, previous = []) {
     const key = `${e.id}/${e.view}`;
     if (!index.has(key)) index.set(key, []);
     const history = index.get(key);
-    const last = history.findLast(r => same(r.evidence, e));
+    // 旧结论仍按原有证据匹配。只有两条记录都绑定了截图，才允许同一摘要分别复核。
+    const last = history.findLast(r => same(r.evidence, e) &&
+      (!r.viewer || !row.viewer || r.viewer === row.viewer));
     if (category === 'fixed') {
-      if (last?.category !== 'defect' || !test?.file || typeof test.name !== 'string' || !test.name.trim()) {
+      if (last?.category !== 'defect' || last.viewer !== row.viewer ||
+          !test?.file || typeof test.name !== 'string' || !test.name.trim()) {
         throw new Error(`修复必须关联原缺陷和确定性代码回归用例: ${key}`);
       }
       if (!existsSync(test.file) || !readFileSync(test.file, 'utf8').includes(test.name)) {
@@ -61,10 +77,16 @@ export function indexReviews(rows, previous = []) {
   return index;
 }
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  将同一视角的复核结论应用于当前比图结果。
+//Params: [IN] frame 当前视角的比图结果与证据
+//        [IN] reviewIndex 已校验的复核索引
+//Result: 包含复核状态的新记录，截图改变的轻微差异须重新核查
 export function decideFrame(frame, reviewIndex) {
   const key = `${frame.id}/${frame.view}`;
   const history = reviewIndex.get(key) ?? [];
-  const record = frame.evidence ? history.findLast(row => same(row.evidence, frame.evidence)) : null;
+  const record = frame.evidence ? history.findLast(row =>
+    (row.viewer === undefined || row.viewer === frame.viewer) && same(row.evidence, frame.evidence)) : null;
   const result = {...frame};
   if (record) {
     result.category = record.category;
@@ -73,12 +95,13 @@ export function decideFrame(frame, reviewIndex) {
   if (!['matched', 'pending'].includes(frame.status)) return result;
   if (frame.status === 'pending') {
     if (!record) result.history = history.length ? 'changed' : 'new';
-    else if (acceptedMinor(record, frame.evidence)) result.status = 'reviewed';
+    else if (acceptedMinor(record, frame.evidence, frame.viewer)) result.status = 'reviewed';
     else if (record.category === 'fixed') result.status = 'regressed';
   }
   if (
     history.some(
-      row => row.category === 'defect' && !history.some(r => r.category === 'fixed' && same(r.evidence, row.evidence)),
+      row => row.category === 'defect' && !history.some(r =>
+        r.category === 'fixed' && r.viewer === row.viewer && same(r.evidence, row.evidence)),
     )
   ) {
     result.status = 'pending';

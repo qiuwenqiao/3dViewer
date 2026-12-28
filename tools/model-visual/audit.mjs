@@ -279,6 +279,7 @@ export function auditModels(manifestItems, options = {}) {
           file: item.file,
           view: viewName,
           status: 'pending',
+          viewer: pReplayFrame.png,
           metrics: primaryCheck.cmp.metrics,
           diffStrip: stripFull,
           evidence,

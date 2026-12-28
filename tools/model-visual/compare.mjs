@@ -18,6 +18,49 @@ function isExcludedUiPixel(x, y, w, h, excludedTriad) {
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  从 eDrawings 原图定位明细表拖动手柄，扣除两侧被控件遮挡的像素。
+//Params: [IN] image 原厂导出的 RGBA 图像
+//        [IN/OUT] expected, actual 原厂和查看器的前景掩码及像素数
+//Note:  手柄跟随表角移动，导出尺寸改变时仍为 14 像素。逐点核实黑框、白底、十字和四个箭头。
+function excludeTableHandles(image, expected, actual) {
+  const {width: w, height: h, data} = image;
+  const size = 14;
+  for (let y = 0; y <= h - size; y++) {
+    candidate: for (let x = 0; x <= w - size; x++) {
+      const start = y * w + x;
+      // 左上角为黑色，内侧对角为白色，先排除背景和大块纯色面。
+      if (data[start * 4] !== 0 || data[(start + w + 1) * 4] !== 255) continue;
+      for (let dy = 0; dy < size; dy++) {
+        for (let dx = 0; dx < size; dx++) {
+          const i = (start + dy * w + dx) * 4;
+          const r = data[i], g = data[i + 1], b = data[i + 2];
+          if (data[i + 3] !== 255) continue candidate;
+          // 折叠到左上角，按距离最近的两条边识别四个方向的箭头。
+          const u = Math.min(dx, size - 1 - dx);
+          const v = Math.min(dy, size - 1 - dy);
+          if (!u || !v) {
+            if (r || g || b) continue candidate;
+          } else if (u === 6 || v === 6 || (u === 2 && v === 5) || (u === 5 && v === 2)) {
+            if (r > 96 || g > 96 || b > 128) continue candidate;
+          } else if (r !== 255 || g < 251 || b < 240) {
+            continue candidate;
+          }
+        }
+      }
+      for (const layer of [expected, actual]) {
+        for (let dy = 0; dy < size; dy++) {
+          for (let dx = 0; dx < size; dx++) {
+            const p = start + dy * w + dx;
+            layer.ink -= layer.mask[p];
+            layer.mask[p] = 0;
+          }
+        }
+      }
+    }
+  }
+}
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  区分模型像素与背景，供轮廓和内部颜色比对共用。
 //Params: [IN] image 解码后的 RGBA 图像
 //        [IN] options 背景色、是否精确匹配背景及是否排除坐标轴
@@ -161,6 +204,7 @@ export function compareModelImages(nativeImg, viewerImg, options = {}) {
   const maskOptions = {excludeEdrawingsTriad, exactBackground: edrawings};
   const expected = classifyForeground(nativeImg, maskOptions);
   const actual = classifyForeground(viewerImg, maskOptions);
+  if (edrawings) excludeTableHandles(nativeImg, expected, actual);
 
   if (options.planarEdgeOn && expected.ink < 256 && actual.ink < 256) {
     return {

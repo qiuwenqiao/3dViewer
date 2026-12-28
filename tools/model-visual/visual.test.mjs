@@ -2,6 +2,7 @@
 //Desc:  验证三维视觉回归套件的格式路由、正交投影矩阵校验、分层图像比对（轮廓/孔洞/本征色）与复核台账状态机。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {PNG} from 'pngjs';
 import {BACKGROUND_RGB, ENGINES, enginesCompatible, formatRule, isEdrawingsEngine, orthonormalBasis} from './formats.mjs';
 import {classifyForeground, compareModelImages} from './compare.mjs';
@@ -52,6 +53,36 @@ test('eDrawings 竖轴字母不会计入薄草图的前景像素', () => {
     });
     assert.equal(classifyForeground(image).ink, 4);
     assert.equal(classifyForeground(image, {excludeEdrawingsTriad: true}).ink, 2);
+  }
+});
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  明细表的拖动手柄随视角移动，手柄旁的真实表格线和普通方框仍须检查。
+test('仅排除 eDrawings 原厂图中完整的明细表四向手柄', () => {
+  const options = {engine: ENGINES.EDRAWINGS};
+  const black = [0, 0, 0], white = [255, 255, 255];
+  for (const [left, top] of [[128, 32], [180, 90]]) {
+    const table = (x, y) => x >= left + 14 && x < left + 74 &&
+      (y === top + 14 || y === top + 26 || y === top + 38) ? black : null;
+    const viewer = makeSolidImage(256, 256, table);
+    const reference = arrows => makeSolidImage(256, 256, (x, y) => {
+      const u = x - left, v = y - top;
+      if (u < 0 || u >= 14 || v < 0 || v >= 14) return table(x, y);
+      if (u === 0 || u === 13 || v === 0 || v === 13) return black;
+      if (arrows && (u === 6 || u === 7 || v === 6 || v === 7)) return [32, 32, 64];
+      if (arrows && (([2, 11].includes(u) && [5, 8].includes(v)) ||
+        ([5, 8].includes(u) && [2, 11].includes(v)))) return [96, 96, 128];
+      return white;
+    });
+    const native = reference(true);
+    const result = compareModelImages(native, viewer, options);
+    assert.equal(result.passed, true);
+    assert.equal(result.metrics.nativeInk, 180);
+    assert.ok(compareModelImages(reference(false), viewer, options).findings.missing);
+    assert.ok(compareModelImages(native, viewer, {engine: ENGINES.FREECAD}).findings.missing);
+    assert.ok(compareModelImages(viewer, native, options).findings.extra);
+    const damaged = makeSolidImage(256, 256, (x, y) => y === top + 14 ? null : table(x, y));
+    assert.ok(compareModelImages(native, damaged, options).findings.missing);
   }
 });
 
@@ -223,6 +254,39 @@ test('2025 的历史复核可读取，但不能用于批准 2027 的新差异', 
   const frame = {id, view, status: 'pending', evidence};
   assert.equal(decideFrame(frame, reviews).status, 'reviewed');
   assert.equal(decideFrame({...frame, evidence: {...evidence, engine: 'eDrawings 2027'}}, reviews).status, 'pending');
+});
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  同一区块内整片失色与换色可能有相同的坐标和峰值，复核结论只能用于核过的回放图。
+test('回放图改变但差异摘要相同时重新要求复核', () => {
+  const id = 'd'.repeat(64), view = 'front';
+  const native = makeSolidImage(64, 64, () => [180, 0, 0]);
+  const frames = [[128, 128, 128], [0, 0, 180]].map(color => {
+    const image = makeSolidImage(64, 64, () => color);
+    const {findings, regions} = compareModelImages(native, image);
+    assert.ok(findings.color);
+    const viewer = createHash('sha256').update(PNG.sync.write(image)).digest('hex');
+    return {id, view, viewer, status: 'pending', evidence: {id, view, engine: ENGINES.EDRAWINGS, findings, regions}};
+  });
+  assert.deepEqual(frames[0].evidence, frames[1].evidence);
+  const row = {reviewer: 'swz', category: 'minor-rendering', approved: true, reason: '复核记录匹配测试',
+    evidence: frames[0].evidence, viewer: frames[0].viewer};
+  const reviews = indexReviews([row]);
+  assert.equal(decideFrame(frames[0], reviews).status, 'reviewed');
+  assert.equal(decideFrame(frames[1], reviews).status, 'pending');
+  assert.equal(decideFrame({...frames[0], viewer: undefined}, reviews).status, 'pending');
+  const updated = indexReviews([row, {...row, viewer: frames[1].viewer}], [row]);
+  assert.equal(decideFrame(frames[1], updated).status, 'reviewed');
+  const defect = {...row, viewer: frames[1].viewer, category: 'defect', approved: false};
+  assert.equal(decideFrame(frames[0], indexReviews([row, defect])).status, 'pending');
+  const fixed = {...defect, category: 'fixed', test: {file: 'tools/model-visual/visual.test.mjs',
+    name: '回放图改变但差异摘要相同时重新要求复核'}};
+  assert.throws(() => indexReviews([row, defect, {...fixed, viewer: undefined}]), /修复必须/);
+  const resolved = indexReviews([row, defect, fixed]);
+  assert.equal(decideFrame(frames[1], resolved).status, 'regressed');
+  assert.equal(decideFrame(frames[0], resolved).status, 'reviewed');
+  assert.throws(() => indexReviews([row, row]), /重复/);
+  assert.throws(() => indexReviews([{...row, viewer: 'invalid'}]), /证据/);
 });
 
 test('policy 状态机强制要求 fixed 关联仓库中真实存在的回归测试用例', () => {
