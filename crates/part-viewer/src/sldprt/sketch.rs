@@ -135,8 +135,10 @@ fn font(record: &[u8]) -> Option<(String, f64, bool)> {
 //        [IN] view 保存视图的变换矩阵，文件不含视图时为空
 //        [IN] color 当前线色，未指定时采用默认标注色
 //        [IN] note 是否为按文档物理尺寸排版的注释
+//        [IN] table 是否为与表格线共用文档尺寸的单元格文字
+//        [IN] assembly 是否读取装配体的显示列表
 //Result: 可绘制的文字及其文档坐标，位置、字宽或方向无效时返回 None。
-fn label(record: &[u8], style: &(String, f64, bool), view: &[u8], color: u32, note: bool) -> Option<PartLabel> {
+fn label(record: &[u8], style: &(String, f64, bool), view: &[u8], color: u32, note: bool, table: bool, assembly: bool) -> Option<PartLabel> {
     let offset = text_offset(record)?;
     let (text, used) = read_utf16(record.get(offset..)?)?;
     let widths = record.get(offset + used + 2..)?;
@@ -169,20 +171,24 @@ fn label(record: &[u8], style: &(String, f64, bool), view: &[u8], color: u32, no
     let (sin, cos) = angle.sin_cos();
     // 保存模型时缩小了视图，标注仍使用原来的纸面字号。只放大字宽和字高，
     // 起点已经是文档坐标。放大的视图不能反过来缩小模型中的标注。
+    let layout = length(record)?.checked_sub(10 * count)?;
+    // 扩展格式的装配组件参考名称已按文档尺寸保存，独立零件的名称仍按纸面字号换算。
+    let reference = offset == 48 && matches!(layout, 138 | 146);
     let mut scale = 1.;
     if let Some(bytes) = view.last_chunk::<9>().map(|tail| &tail[..8]) {
         let zoom = f64::from_le_bytes(bytes.try_into().ok()?);
-        // 多行注释的行距由各行起点确定。按保存倍率放大字框会让相邻行重叠。
+        // 明细表的行列间距和多行注释的行距已由文档坐标确定，放大字框会导致串行串列。
         // 旧版文字的宽度表已按文档尺寸保存，不能再乘以纸面缩放。
-        let legacy = length(record)?.checked_sub(10 * count) == Some(74);
-        if !note && !legacy && zoom > 0. && zoom < 1. {
+        let document_size = note || table || layout == 74 || (assembly && reference);
+        if !document_size && zoom > 0. && zoom < 1. {
             scale = 1. / zoom;
         }
     }
     let right = (x.scale(cos) + y.scale(sin)).scale(width * scale);
-    // 尺寸直接指定的物理字高是大写字高。CreateThreeLabel 的字形占字框的
+    // 尺寸和基准轴直接指定的物理字高是大写字高。CreateThreeLabel 的字形占字框的
     // 3/4，换算到完整字框后，保留文件逐字指定的宽度。点数本身表示字框高度。
-    let height = if offset != 48 && style.2 { style.1 * 4. / 3. } else { style.1 };
+    let axis = reference && length(&widths[4 + count * 4..]) == Some(1);
+    let height = if (offset != 48 || axis) && style.2 { style.1 * 4. / 3. } else { style.1 };
     let up = (y.scale(cos) - x.scale(sin)).scale(height * scale);
     let frame: Vec<_> = [origin, right, up].into_iter()
         .flat_map(|v| [v.x, v.y, v.z]).map(|v| (v * 1000.) as f32).collect();
@@ -320,8 +326,9 @@ fn record_size(data: &[u8], kind: usize) -> Option<usize> {
 //Desc:  只提取显示列表中实际绘制的曲线，避免将隐藏的建模草图带入预览。
 //Params: [IN] data 完整显示列表
 //        [IN/OUT] mesh 文档网格，曲线顶点追加在三角面顶点之后
+//        [IN] assembly 是否读取装配体的显示列表
 //Note:  先核对命令数量和灯光段边界。未知记录不能按字节搜索下一条，否则可能把标注内容当成坐标。
-pub(crate) fn append(data: &[u8], mesh: &mut PartMesh) {
+pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
     const LIGHT: &[u8] = b"\xff\xff\x01\x00\x10\x00moAmbientLight_c";
     const GROUP: &[u8] = &[255, 254, 255, 0, 1, 0, 0, 0, 3, 0, 0, 0];
     let Some(end) = data.windows(LIGHT.len()).position(|w| w == LIGHT) else {
@@ -393,7 +400,9 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh) {
             }
             10 => style = font(record),
             18 if !hidden_dimension => {
-                if let Some(mut text) = style.as_ref().and_then(|f| label(record, f, view, color, note)) {
+                if let Some(mut text) = style.as_ref().and_then(|f| {
+                    label(record, f, view, color, note, table_start.is_some(), assembly)
+                }) {
                     if !screen_note || table_start.is_some() {
                         text.view_axes.clear();
                     }

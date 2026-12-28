@@ -40,6 +40,7 @@ impl Assembly {
 enum ComponentState {
     Active,
     VisibleWithBounds,
+    Hidden,
     Suppressed,
     VirtualWithoutBounds,
     EmptyPart,
@@ -93,7 +94,7 @@ pub(super) fn strings(data: &[u8]) -> impl Iterator<Item = (usize, String, &[u8]
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  核对显示记录中的空范围、压缩标记和配置，识别未参与显示的实例。
+//Desc:  核对显示记录中的范围、可见性、压缩标记和配置，识别未参与显示的实例。
 //Params: [IN] bounds 位姿后保存的包围盒和包围球
 //        [IN] fields 引用文件路径后的组件属性
 //Result: 证据不足时仍按活动组件处理，保留外部零件查找和缺件告警
@@ -124,10 +125,16 @@ fn component_state(bounds: &[u8], fields: &[u8]) -> ComponentState {
     // 另存的展开视图可能仍带有压缩配置的装配树。显示记录自身须同时有
     // 有效包围球、可见标志、未压缩标志和活动配置，才能确认当前实例参与显示。
     let radius = f64::from_le_bytes(range[72..80].try_into().unwrap());
-    if radius.is_finite() && radius > 0. && field(20) == Some(1) && field(24) == Some(0)
+    if radius.is_finite() && radius > 0. && field(24) == Some(0)
         && field(32).is_some_and(|id| id != u32::MAX)
     {
-        return ComponentState::VisibleWithBounds;
+        // 未指定最近配置时装配树不能提供显隐状态。只在完整的组件属性中识别隐藏位，
+        // 避免把短记录后紧跟的零填充误读成隐藏指令。
+        match field(20) {
+            Some(1) => return ComponentState::VisibleWithBounds,
+            Some(0) if matches!(field(36), Some(1 | 33)) => return ComponentState::Hidden,
+            _ => {}
+        }
     }
     if !range
         .chunks_exact(8)
@@ -205,8 +212,15 @@ fn empty_virtual_part(tail: &[u8], class: u16) -> bool {
 //        [IN] path 带所属装配名的实例路径
 //        [IN] data 路径后面的字段
 //        [IN] inline_class 内联零件类标记，独立面缓存或类号不明确时为空
-//Result: 有效的装配实例记录，其他字符串返回空
-fn record(offset: usize, path: String, data: &[u8], inline_class: Option<u16>) -> Option<Record> {
+//        [IN/OUT] hidden_groups 收集显示列表中隐藏或压缩的子装配完整路径
+//Result: 零件实例记录，子装配和其他字符串返回空
+fn record(
+    offset: usize,
+    path: String,
+    data: &[u8],
+    inline_class: Option<u16>,
+    hidden_groups: &mut HashSet<String>,
+) -> Option<Record> {
     if !path.split('/').all(|segment| {
         segment
             .rsplit_once('@')
@@ -261,8 +275,19 @@ fn record(offset: usize, path: String, data: &[u8], inline_class: Option<u16>) -
         }
         if let Some((_, tail)) = rest.get(12..).and_then(string)
             && let Some((source, fields)) = string(tail)
-            && source.to_ascii_lowercase().ends_with(".sldprt")
         {
+            // 子装配不占零件面表序号，但它的显示状态约束整条分支。
+            let Some((_, ext)) = source.rsplit_once('.') else { continue };
+            if ext.eq_ignore_ascii_case("sldasm") {
+                let group = component_state(&data[size..], fields);
+                if matches!(group, ComponentState::Hidden | ComponentState::Suppressed) {
+                    hidden_groups.insert(path);
+                }
+                return None;
+            }
+            if !ext.eq_ignore_ascii_case("sldprt") {
+                continue;
+            }
             state = component_state(&data[size..], fields);
             // 内联虚拟件没有面缓存目录。空范围、虚拟标志和本实例的零实体表必须同时成立。
             // 声明了实体却没有面片的组件仍走缺件告警。
@@ -482,8 +507,9 @@ pub(super) fn assemble(
     } else {
         inline_part_class(data, spans.first().zip(spans.get(1)).map(|(a, b)| (a.0, b.0)))
     };
+    let mut hidden_groups = HashSet::new();
     let mut records: Vec<_> = strings(data)
-        .filter_map(|(a, s, d)| record(a, s, d, inline_class))
+        .filter_map(|(a, s, d)| record(a, s, d, inline_class, &mut hidden_groups))
         .collect();
     let mut meshes: Vec<_> = records.iter().map(|_| PartMesh::default()).collect();
     let mut tails: Vec<_> = records.iter().map(|r| r.offset).collect();
@@ -556,8 +582,11 @@ pub(super) fn assemble(
                 .and_then(|def| definitions.get(def).copied())
                 .or_else(|| sources.get(&(&r.file, &r.config)).copied())
         };
+        // 隐藏实例仍可能保存同配置的唯一面缓存，只在输出实例时排除。
+        // 按分隔符匹配完整祖先路径，避免影响其他分支的同名零件。
         if components[i].0
-            || r.state == ComponentState::Suppressed
+            || matches!(r.state, ComponentState::Hidden | ComponentState::Suppressed)
+            || r.path.match_indices('/').any(|(end, _)| hidden_groups.contains(&r.path[..end]))
             || (mesh.is_none() && (r.file.is_empty() || r.state == ComponentState::EmptyPart))
         {
             continue;
@@ -600,7 +629,7 @@ pub(super) fn assemble(
     }
     // 顶层显示列表中的可见曲线已经位于装配坐标系，不能随共享零件重复变换。
     let mut sketch = PartMesh::default();
-    sldprt::sketch::append(data, &mut sketch);
+    sldprt::sketch::append(data, &mut sketch, true);
     if !sketch.line_ends.is_empty() {
         instances.insert(0, Instance {
             name: "草图与参考几何".into(),
@@ -714,6 +743,57 @@ mod tests {
             out.extend_from_slice(&make_native_block(name, data));
         }
         out
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  生成含有效包围球、显示状态和活动配置的组件记录。
+    //Params: [IN] path 带装配层级的实例路径
+    //        [IN] file 组件引用的零件或子装配文件
+    //        [IN] visible 显示列表中该实例是否可见
+    //Result: 可追加到显示列表的组件头及属性
+    fn display_record(path: &str, file: &str, visible: bool) -> Vec<u8> {
+        let mut data = make_record_header(path, file, None);
+        let part = u32::from(file.ends_with(".SLDPRT"));
+        for field in [0, 0, 6, 0, 0, u32::from(visible), 0, part, 0, 1, 0, 0, 20, u32::MAX, 0] {
+            data.extend(field.to_le_bytes());
+        }
+        data
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  装配树缺少活动配置时不绘制隐藏实例，但其面缓存仍可供可见实例复用。
+    #[test]
+    fn hidden_part_retains_shared_mesh() {
+        let mut dl = display_record("ring-1@top", "ring.SLDPRT", false);
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempBodyTessData_c\x01\x00");
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempFaceTessData_c");
+        dl.extend(make_face_table());
+        dl.extend([0; 196]);
+        dl.extend([1, 0, 0, 0, 255, 255, 255, 255, 0, 0]);
+        dl.extend(display_record("ring-2@top", "ring.SLDPRT", true));
+        let raw = wrap_native(&[("Contents/DisplayLists", &dl)]);
+        let mut scene = decode_assembly(&raw).unwrap();
+        let instance = scene.next_instance().unwrap();
+        assert_eq!(instance.name, "ring-2");
+        assert_eq!(scene.take_mesh(instance.mesh.unwrap()).unwrap().indices.len(), 3);
+        assert!(scene.next_instance().is_none());
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  祖先装配隐藏时不再向浏览器索取其后代零件，同名可见分支仍保留引用。
+    #[test]
+    fn hidden_subassembly_excludes_descendants() {
+        let mut dl = display_record("arm-1@root", "arm.SLDASM", false);
+        dl.extend(display_record("arm-1@root/base-1@arm", "base.SLDASM", true));
+        dl.extend(display_record("arm-1@root/base-1@arm/pin-1@base", "pin.SLDPRT", true));
+        dl.extend(display_record("arm-2@root", "arm.SLDASM", true));
+        dl.extend(display_record("arm-2@root/base-1@arm/pin-1@base", "pin.SLDPRT", true));
+        let raw = wrap_native(&[("Contents/DisplayLists", &dl)]);
+        let mut scene = decode_assembly(&raw).unwrap();
+        let instance = scene.next_instance().unwrap();
+        assert_eq!(instance.name, "arm-2/base-1/pin-1");
+        assert_eq!(instance.file, "pin.SLDPRT");
+        assert!(scene.next_instance().is_none());
     }
 
     //////////////////////////////////////////////////////////////////////////

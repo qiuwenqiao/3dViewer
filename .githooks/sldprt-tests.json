@@ -1,5 +1,7 @@
 {
   "rust": [
+    "sldprt::sketch::tests::assembly_reference_label_scale",
+    "sldprt::sketch::tests::reference_axis_cap_height",
     "sldprt::sketch::tests::legacy_origin_arrows",
     "sldprt::tests::legacy_satin_render_color",
     "sldprt::sketch::tests::xy_chain_starts_at_bottom",
@@ -10,6 +12,8 @@
     "sldprt::sketch::tests::legacy_group_keeps_line_and_arrow",
     "sldprt::sketch::tests::ellipse_respects_axes_and_start",
     "sldprt::sketch::tests::diameter_child_curves_keep_dimension_normal",
+    "sldasm::tests::hidden_part_retains_shared_mesh",
+    "sldasm::tests::hidden_subassembly_excludes_descendants",
     "sldasm::tests::component_post_bounds_override_beats_part_face_color",
     "sldasm::tests::component_post_bounds_override_preserves_transparency",
     "sldasm::tests::inline_assembly_tracks_cross_component_appearance_refs_and_empty_parts",
@@ -45,6 +49,7 @@
     "SLDPRT 零件显示状态的透明度作用于独立着色面和复用面",
     "sldprt 半透明外壳只混合最近表面，旋转后显示另一侧颜色",
     "sldasm 半透明外壳只混合最近表面，旋转后显示另一侧颜色",
+    "SLDPRT 宋体基准面名称保留首字上沿及末尾数字的完整跨度",
     "SLDASM 无引线多行注释在正视右视及俯视时均保持朝向和行距",
     "SLDASM 另存的展开视图保留活动实体并排除隐藏实例",
     "SLDPRT 双显示状态的内联渲染外观可用零尾部衔接",

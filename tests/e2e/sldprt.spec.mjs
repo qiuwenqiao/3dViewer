@@ -679,6 +679,52 @@ for (const storage of ['inline', 'separate', 'external']) {
   });
 }
 
+test('SLDPRT 宋体基准面名称保留首字上沿及末尾数字的完整跨度', async ({page}) => {
+  const file = displayPart(Buffer.alloc(0));
+  const start = 8 + 26 + 'Contents/DisplayLists'.length;
+  const em = 12 * 0.0254 / 72;
+  const data = Buffer.concat([
+    Buffer.from(new Float64Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]).buffer),
+    Buffer.alloc(26), Buffer.from(new Float64Array([1]).buffer), Buffer.alloc(1),
+    words(0xfffeff, 1, 3, 1, 3 << 16),
+    words(60, 9, 15, 15), Buffer.alloc(26),
+    words(102, 10), Buffer.from(new Float64Array([-1]).buffer), words(12), Buffer.alloc(20),
+    utf16('宋体'), Buffer.from(new Float64Array([1, 0]).buffer),
+    // 在实体之外单独观察 12 点名称，原件给三个全角字和一个半角数字。
+    words(186, 18), Buffer.from(new Float64Array([0, -.03, 0]).buffer), Buffer.alloc(16),
+    utf16('基准面4'), Buffer.from([1, 0]), words(4), Buffer.from(new Float32Array([em, em, em, em / 2]).buffer),
+    words(0), Buffer.from(new Float64Array([1]).buffer),
+    words(1, 1), Buffer.from([4, 0, 255, 255, 1, 0, 16, 0]), Buffer.from('moAmbientLight_c'),
+    inflateRawSync(file.subarray(start)),
+  ]);
+  const raw = Buffer.concat([file.subarray(0, 8), block('Contents/DisplayLists', data)]);
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => Boolean(window.modelViewerTest));
+  const bounds = await page.evaluate(async ({bytes, height}) => {
+    const input = new File([new Uint8Array(bytes)], 'plane.sldprt');
+    await window.modelViewer.openFile(input, input.name);
+    // 字框原点位于左下角起算的 (32, 64)，一个字框高占 128 像素。
+    window.modelViewerTest.setOrthographicView({
+      center: [2 * height, -30 + height / 2, 0], up: [0, 1, 0], right: [1, 0, 0],
+      size: [576, 256], unit: height / 128, background: [0, 0, 0, 0], unlit: true,
+    });
+    const gl = document.getElementById('viewer').getContext('webgl2');
+    const rgba = new Uint8Array(576 * 256 * 4);
+    gl.readPixels(0, 0, 576, 256, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+    let top = 0, right = 0;
+    for (let i = 0; i < 576 * 256; i++) {
+      if (rgba[i * 4 + 3] < 128) continue;
+      if (i % 576 < 176) top = Math.max(top, Math.floor(i / 576));
+      right = Math.max(right, i % 576);
+    }
+    return {top, right};
+  }, {bytes: [...raw], height: em * 1000});
+  expect.soft(bounds.top).toBeGreaterThanOrEqual(206);
+  expect.soft(bounds.top).toBeLessThanOrEqual(214);
+  expect.soft(bounds.right).toBeGreaterThanOrEqual(529);
+  expect(bounds.right).toBeLessThanOrEqual(537);
+});
+
 test('SLDASM 无引线多行注释在正视右视及俯视时均保持朝向和行距', async ({page}) => {
   const file = assemblyFile('inline');
   const start = 8 + 26 + 'Contents/DisplayLists'.length;

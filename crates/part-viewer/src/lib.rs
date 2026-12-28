@@ -1106,7 +1106,7 @@ fn finish_sldprt(source: AppearanceInput, mut display: sldprt::Display, part: De
                 && loss.code.local_code() == "geometry.mesh-body-not-transferred")
         });
     if result.indices.is_empty() && ir.geometry.bodies.is_empty() && ir.geometry.faces.is_empty() {
-        sldprt::sketch::append(&display.data, &mut result);
+        sldprt::sketch::append(&display.data, &mut result, false);
         if !result.line_ends.is_empty() {
             return Ok(result);
         }
@@ -1116,7 +1116,7 @@ fn finish_sldprt(source: AppearanceInput, mut display: sldprt::Display, part: De
     }
     // 正常面网格的法线只对应三角面顶点，在添加额外的折线顶点之前检查。
     let mut result = finish_mesh(result, incomplete)?;
-    sldprt::sketch::append(&display.data, &mut result);
+    sldprt::sketch::append(&display.data, &mut result, false);
     Ok(result)
 }
 

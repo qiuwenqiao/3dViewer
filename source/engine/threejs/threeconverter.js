@@ -2200,29 +2200,32 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		const up = new THREE.Vector3 ().fromArray (label.frame, 6);
 		const normal = new THREE.Vector3 ().crossVectors (right, up).normalize ();
 
-		// 按 eDrawings 正交图量得，Century Gothic 大写字母约占标注字高的 3/4。
-		// 128 像素标注框对应 134 像素的字体 em，基线下的降部需另留空间。
+		// eDrawings 正交图中，128 像素字框的宋体全角字距为 144 像素。
+		// 其余字体沿用 Century Gothic 的比例，大写字母约占字高的 3/4。
+		const em = /^(宋体|SimSun)$/i.test (label.font) ? 144 : 134;
 		const canvas = document.createElement ('canvas');
 		const ctx = canvas.getContext ('2d');
-		const font = '134px ' + JSON.stringify (label.font) + ', sans-serif';
+		const font = em + 'px ' + JSON.stringify (label.font) + ', sans-serif';
 		ctx.font = font;
 		const metrics = ctx.measureText (label.text);
 		const width = 128 * right.length () / up.length ();
-		const advance = width * 134 / 128;
+		const advance = width * em / 128;
 		const scale = metrics.width > 0 ? advance / metrics.width : 1;
 		const extent = Math.max (width, metrics.actualBoundingBoxRight * scale);
+		// 汉字顶部和字母降部都可能超出字框。扩大纹理时同步移动平面，保留文档基线。
 		const baseline = 128 * (1 - label.baseline);
+		const above = Math.max (0, Math.ceil (metrics.actualBoundingBoxAscent - baseline));
 		canvas.width = Math.max (1, Math.min (2048, Math.ceil (extent)));
-		canvas.height = Math.max (128, Math.ceil (baseline + metrics.actualBoundingBoxDescent));
+		canvas.height = above + Math.max (128, Math.ceil (baseline + metrics.actualBoundingBoxDescent));
 		ctx.font = font;
 		ctx.fillStyle = 'black';
 		ctx.fillRect (0, 0, canvas.width, canvas.height);
 		ctx.fillStyle = 'white';
 		ctx.scale (canvas.width * scale / extent, 1);
-		ctx.fillText (label.text, 0, baseline);
+		ctx.fillText (label.text, 0, baseline + above);
 
 		const geometry = new THREE.PlaneGeometry (extent / width, canvas.height / 128);
-		geometry.translate (0.5 * extent / width, 1 - canvas.height / 256, 0);
+		geometry.translate (0.5 * extent / width, 1 + above / 128 - canvas.height / 256, 0);
 		const mesh = CreateThreeAnnotation (meshInstance, geometry, label.color, new THREE.CanvasTexture (canvas));
 		if (label.pivot?.length) {
 			// 将局部原点移到尺寸锚点，反向观察时只翻转文字横轴，保留与引线的间距。

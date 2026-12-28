@@ -8,6 +8,15 @@ use super::*;
 //Params: [IN] records 按文件顺序排列的顶层命令，不包括符号的子命令
 //Result: 将指定显示列表追加到空网格后的解析结果
 fn read(records: &[Vec<u8>]) -> PartMesh {
+    read_document(records, false)
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  用相同的保存比例验证独立零件和装配体中的文字排版。
+//Params: [IN] records 按文件顺序排列的顶层命令
+//        [IN] assembly 为 true 时按装配体处理
+//Result: 含可见草图和标注的文档网格
+fn read_document(records: &[Vec<u8>], assembly: bool) -> PartMesh {
     let mut data = vec![0u8; 68];
     data[25..33].copy_from_slice(&1f64.to_le_bytes());
     data[59..67].copy_from_slice(&0.5f64.to_le_bytes());
@@ -16,7 +25,7 @@ fn read(records: &[Vec<u8>]) -> PartMesh {
     data.extend(records.concat());
     data.extend_from_slice(b"\x01\0\0\0\x01\0\0\0\x04\0\xff\xff\x01\0\x10\0moAmbientLight_c");
     let mut mesh = PartMesh::default();
-    append(&data, &mut mesh);
+    append(&data, &mut mesh, assembly);
     mesh
 }
 
@@ -119,6 +128,16 @@ fn compact_view_keeps_plane_name() {
             note[24] = 1;
             let text = read(&[note, font.clone(), name.clone(), record(56, 30, 36)]);
             assert_eq!(&text.labels[0].frame[3..], &[2., 0., 0., 0., 3., 0.]);
+            // 明细表的单元格和文字都使用文档坐标，表后的基准面名称仍按视图比例换算。
+            let table = read(&[
+                record(28, 25, 12), record(80, 4, 57), font.clone(), name.clone(),
+                record(28, 26, 12), name.clone(),
+            ]);
+            assert!(table.labels[0].table);
+            assert_eq!(&table.labels[0].frame[3..], &[2., 0., 0., 0., 3., 0.]);
+            assert_eq!(table.labels[0].baseline, 0.22);
+            assert!(!table.labels[1].table);
+            assert_eq!(&table.labels[1].frame[3..], &[4., 0., 0., 0., 6., 0.]);
         }
         assert_eq!(mesh.labels.len(), 1);
         assert_eq!(mesh.labels[0].text, "X");
@@ -136,6 +155,59 @@ fn compact_view_keeps_plane_name() {
         let expected = if size == 84 { [2., 0., 0., 0., 3., 0.] } else { [4., 0., 0., 0., 6., 0.] };
         assert_eq!(&mesh.labels[0].frame[3..], &expected);
     }
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  装配组件的参考名称按文档尺寸保存，单独打开零件时仍按纸面字号显示。
+#[test]
+fn assembly_reference_label_scale() {
+    let mut font = record(126, 10, 40);
+    font[8..16].copy_from_slice(&(-1f64).to_le_bytes());
+    font[16] = 12;
+    font.extend_from_slice(b"\xff\xfe\xff\x0e");
+    font.extend("Century Gothic".encode_utf16().flat_map(u16::to_le_bytes));
+    font.extend([0; 16]);
+    for size in [148, 156] {
+        let mut name = record(size, 18, 48);
+        name.extend_from_slice(b"\xff\xfe\xff\x01X\0\x01\0\x01\0\0\0");
+        name.extend(0.002f32.to_le_bytes());
+        name.extend(0u32.to_le_bytes());
+        if size == 156 {
+            name.extend(1f64.to_le_bytes());
+        }
+        let commands = [font.clone(), name];
+        let part = read(&commands);
+        assert_eq!(part.labels[0].frame[3], 4.);
+        let assembly = read_document(&commands, true);
+        assert_eq!(assembly.labels[0].frame[3], 2.);
+        assert!((assembly.labels[0].frame[7] - 4.233333).abs() < 1e-5);
+        assert_eq!(assembly.labels[0].baseline, 0.22);
+    }
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  基准轴的物理字高是大写字高，字宽表已包含完整字框的宽度。
+#[test]
+fn reference_axis_cap_height() {
+    let mut group = record(60, 9, 42);
+    group[8..16].fill(255);
+    group[20] = 2;
+    group[30] = 34;
+    let mut font = record(126, 10, 40);
+    font[8..16].copy_from_slice(&0.00635f64.to_le_bytes());
+    font.extend_from_slice(b"\xff\xfe\xff\x0e");
+    font.extend("Century Gothic".encode_utf16().flat_map(u16::to_le_bytes));
+    font.extend([0; 16]);
+    let mut name = record(156, 18, 48);
+    name.extend_from_slice(b"\xff\xfe\xff\x01Z\0\x01\0\x01\0\0\0");
+    name.extend(0.004065764f32.to_le_bytes());
+    name.extend(1u32.to_le_bytes());
+    name.extend(1f64.to_le_bytes());
+    let mesh = read_document(&[group, font, name], true);
+    let axis = &mesh.labels[0];
+    assert!((axis.frame[7] * 0.75 - 6.35).abs() < 1e-5);
+    assert!((axis.frame[3] - 4.065764).abs() < 1e-5);
+    assert_eq!(axis.baseline, 0.22);
 }
 
 //////////////////////////////////////////////////////////////////////////
