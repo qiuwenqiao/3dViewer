@@ -4,7 +4,7 @@ import {existsSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {basename, join, resolve} from 'node:path';
 import {PNG} from 'pngjs';
 import {compareModelImages} from './compare.mjs';
-import {DEFAULT_VIEWS, formatRule, isEdrawingsEngine} from './formats.mjs';
+import {DEFAULT_VIEWS, formatRule} from './formats.mjs';
 import {defaultLibraryDir, loadAlternateReference, loadReference, sha256Bytes} from './library.mjs';
 import {decideFrame, indexReviews, summarizeFrames} from './policy.mjs';
 
@@ -96,6 +96,15 @@ export function writeComparisonStrip(nativePng, viewerPng, outPath) {
   writeFileSync(outPath, PNG.sync.write(strip));
 }
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  校验回放图像并使用当前参照软件的背景和坐标轴规则比对。
+//Params: [IN] item 模型清单项
+//        [IN] rule 当前格式的参照软件配置
+//        [IN] refFrame 已读取的基准视角和图像数据
+//        [IN] replayFrame 同视角回放记录
+//        [IN] replayDir 回放目录
+//        [IN] tierLabel 主基准或复核基准的目录名
+//Result: 比对结果和两张解码图像
 function compareSingleEngineFrame(item, rule, refFrame, replayFrame, replayDir, tierLabel) {
   const {view, bytes, unlitBytes} = refFrame;
   const vDir = join(replayDir, 'viewer', tierLabel, item.sha256);
@@ -121,10 +130,8 @@ function compareSingleEngineFrame(item, rule, refFrame, replayFrame, replayDir, 
   }
 
   const cmp = compareModelImages(nativePng, viewerPng, {
-    engine: rule.primary,
+    engine: tierLabel === 'primary' ? rule.primary : rule.alternate,
     planarEdgeOn: Boolean(view.planarEdgeOn),
-    excludeEdrawingsTriad:
-      isEdrawingsEngine(tierLabel === 'primary' ? rule.primary : rule.alternate),
     nativeUnlitImg,
     viewerUnlitImg,
   });

@@ -1,6 +1,6 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  在相同正交取景下执行三维分层比对（前景轮廓与孔洞掩码 + 去光照本征色/色相 + 无光照纯色通道），输出局部区块证据。
-import {BACKGROUND_RGB, ENGINES, isEdrawingsEngine} from './formats.mjs';
+import {BACKGROUND_RGB, isEdrawingsEngine} from './formats.mjs';
 
 const TILE_SIZE = 32;
 
@@ -16,6 +16,11 @@ function isExcludedUiPixel(x, y, w, h, excludedTriad) {
     (x >= 60 && x <= 65 && y >= h - 119));
 }
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  区分模型像素与背景，供轮廓和内部颜色比对共用。
+//Params: [IN] image 解码后的 RGBA 图像
+//        [IN] options 背景色、是否精确匹配背景及是否排除坐标轴
+//Result: 前景掩码、前景像素总数及透明背景标志
 export function classifyForeground(image, options = {}) {
   const {width: w, height: h, data} = image;
   const [br, bg, bb] = options.background || BACKGROUND_RGB;
@@ -23,7 +28,7 @@ export function classifyForeground(image, options = {}) {
   const mask = new Uint8Array(w * h);
   let ink = 0;
 
-  // 若图像采用透明背景 (RGBA)，四角背景 alpha 为 0，直接用 alpha 通道获得 100% 精确前景轮廓
+  // 透明背景的回放按覆盖率判定，不能把半透明面与底色合成后的微小色差当作空白。
   let hasAlphaBackground = false;
   for (const [cx, cy] of [[0, 0], [w - 1, 0], [w - 1, h - 1]]) {
     if (data[(cy * w + cx) * 4 + 3] < 16) {
@@ -41,14 +46,15 @@ export function classifyForeground(image, options = {}) {
       const p = y * w + x;
       const i = p * 4;
       const a = data[i + 3];
+      // 两种背景共用原有的低覆盖率下限，排除斜视文字边缘的抗锯齿尾迹。
+      if (a < 16) continue;
       if (hasAlphaBackground) {
-        if (a >= 48) {
+        if (options.exactBackground || a >= 48) {
           mask[p] = 1;
           ink++;
         }
         continue;
       }
-      if (a < 16) continue;
       const r = data[i];
       const g = data[i + 1];
       const b = data[i + 2];
@@ -58,7 +64,7 @@ export function classifyForeground(image, options = {}) {
         Math.abs(b - r - bgChromaBR),
         Math.abs(b - g - bgChromaBG),
       );
-      if (diff >= 18 || chromaDiff >= 14) {
+      if (options.exactBackground ? diff > 0 : diff >= 18 || chromaDiff >= 14) {
         mask[p] = 1;
         ink++;
       }
@@ -129,6 +135,9 @@ function hasNeighborWithin(mask, x, y, w, h, radius) {
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  对比原生与查看器同视角画面，返回轮廓覆盖率、多画/缺画/孔洞区块与本征色差异区块。
+//Params: [IN] nativeImg 参照软件导出的原图
+//        [IN] viewerImg 同尺寸的查看器截图
+//        [IN] options 参照引擎、比对参数及可选的无光照图像对
 //Result: findings 为空对象且 passed=true 表示该视角无实质性显示差异
 export function compareModelImages(nativeImg, viewerImg, options = {}) {
   const {width: w, height: h} = nativeImg;
@@ -136,13 +145,16 @@ export function compareModelImages(nativeImg, viewerImg, options = {}) {
     throw new Error(`截图尺寸不一致: 原生 ${w}x${h} vs 查看器 ${viewerImg.width}x${viewerImg.height}`);
   }
 
-  const excludeEdrawingsTriad =
-    options.excludeEdrawingsTriad ?? isEdrawingsEngine(options.engine);
+  const edrawings = isEdrawingsEngine(options.engine);
+  const excludeEdrawingsTriad = options.excludeEdrawingsTriad ?? edrawings;
   const radius = options.radius ?? 2;
   const minTilePixels = options.minTilePixels ?? 26;
 
-  const expected = classifyForeground(nativeImg, {excludeEdrawingsTriad});
-  const actual = classifyForeground(viewerImg, {excludeEdrawingsTriad});
+  // EdCapture 关闭渐变并指定纯色，PNG 保留原始色值。深蓝背光面可能只差几个色阶，
+  // 对应的透明回放也可能只有很低的非零 Alpha，两侧均按实际覆盖范围提取轮廓。
+  const maskOptions = {excludeEdrawingsTriad, exactBackground: edrawings};
+  const expected = classifyForeground(nativeImg, maskOptions);
+  const actual = classifyForeground(viewerImg, maskOptions);
 
   if (options.planarEdgeOn && expected.ink < 256 && actual.ink < 256) {
     return {

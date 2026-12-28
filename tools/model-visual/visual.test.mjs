@@ -55,6 +55,45 @@ test('eDrawings 竖轴字母不会计入薄草图的前景像素', () => {
   }
 });
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  深蓝背光面与固定背景仅差少量色阶，仍需分清对应面、真实孔洞及多画区域。
+test('eDrawings 深蓝背光面参与轮廓和孔洞比对', () => {
+  const options = {engine: ENGINES.EDRAWINGS};
+  const native = makeSolidImage(256, 256, (x, y) =>
+    x >= 128 && x < 192 && y >= 64 && y < 128 ? [17, 34, 59] : null);
+  const viewer = makeSolidImage(256, 256, (x, y) =>
+    x >= 128 && x < 192 && y >= 64 && y < 128 ? [30, 60, 104] : [0, 0, 0, 0]);
+  assert.equal(compareModelImages(native, viewer, options).passed, true);
+  const damaged = makeSolidImage(256, 256, (x, y) => {
+    if (x >= 144 && x < 160 && y >= 80 && y < 96) return [0, 0, 0, 0];
+    return x >= 128 && x < 208 && y >= 64 && y < 128 ? [30, 60, 104] : [0, 0, 0, 0];
+  });
+  const {findings} = compareModelImages(native, damaged, options);
+  assert.ok(findings.missing && findings.extra);
+});
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  透明壳体在原厂图中接近底色，回放图中只有约一成不透明度，两侧都不能丢弃。
+test('eDrawings 能识别低不透明度外壳的保留、丢失和多画', () => {
+  const options = {engine: ENGINES.EDRAWINGS};
+  const native = makeSolidImage(256, 256, (x, y) => {
+    if (x < 128 || x >= 192 || y < 64 || y >= 128) return null;
+    return x < 160 ? [120, 120, 120] : [41, 51, 67];
+  });
+  for (const end of [160, 192, 224]) {
+    const viewer = makeSolidImage(256, 256, (x, y) => {
+      // 斜视文字的采样尾迹会在原厂未着色的区域留下极低覆盖率的像素。
+      if (x >= 128 && x < 192 && y >= 144 && y < 147) return [191, 191, 191, 12];
+      if (x < 128 || x >= end || y < 64 || y >= 128) return [0, 0, 0, 0];
+      return x < 160 ? [120, 120, 120] : [142, 142, 142, 25];
+    });
+    const result = compareModelImages(native, viewer, options);
+    assert.equal(result.passed, end === 192);
+    if (end === 160) assert.ok(result.findings.missing);
+    if (end === 224) assert.ok(result.findings.extra);
+  }
+});
+
 test('compareModelImages 容许不同引擎的光照明暗梯度与左下角 eDrawings 坐标轴，准确捕获缺面与颜色丢失', () => {
   // 原生图：金色矩形零件（带明暗渐变）+ 左下角 eDrawings 坐标轴噪点
   const native = makeSolidImage(256, 256, (x, y) => {
