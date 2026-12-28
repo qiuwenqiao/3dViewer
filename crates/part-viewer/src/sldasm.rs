@@ -43,6 +43,7 @@ enum ComponentState {
     Hidden,
     Suppressed,
     VirtualWithoutBounds,
+    ImportedWithoutBodies,
     EmptyPart,
 }
 
@@ -146,11 +147,40 @@ fn component_state(bounds: &[u8], fields: &[u8]) -> ComponentState {
     // 另存后子装配的旧实例名可能已不在当前树里。压缩记录同时没有活动配置。
     if field(24) == Some(1) && field(32) == Some(u32::MAX) {
         ComponentState::Suppressed
+    } else if field(24) == Some(0) && field(36) == Some(33)
+        && fields.get(60..).and_then(empty_imported_part) == Some(true)
+    {
+        // 导入源带有单独的原型和路径，不使用虚拟件标志。仍需独立面目录确认没有共享面片。
+        ComponentState::ImportedWithoutBodies
     } else if field(56) == Some(1) {
         ComponentState::VirtualWithoutBounds
     } else {
         ComponentState::Active
     }
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  核对导入组件的原型、源文档和显示状态后的零实体表。
+//Params: [IN] data 组件固定属性后的名称及导入信息
+//Result: 明确声明零实体时返回 Some(true)，布局不符或截断时返回 None。
+fn empty_imported_part(data: &[u8]) -> Option<bool> {
+    let (_, tail) = string(data)?;
+    let (_, tail) = string(tail)?;
+    let (name, tail) = string(tail)?;
+    let (_, tail) = string(tail)?;
+    let (prototype, tail) = string(tail.strip_prefix(&[0, 0, 0, 0, 1, 0, 0, 0])?)?;
+    if prototype.strip_suffix(".Part")? != name || name.is_empty() {
+        return None;
+    }
+    let (source, tail) = string(tail.strip_prefix(&1u32.to_le_bytes())?)?;
+    // 显示状态之前有一个可变长字符串和三项属性。非零引用数后还有对象编号，
+    // 不可直接当作显示状态名和紧随的零件类标记。
+    let (_, tail) = string(tail.get(42..)?)?;
+    let (state, table) = string(tail.get(12..)?)?;
+    let class = u16::from_le_bytes(table.get(..2)?.try_into().ok()?);
+    Some(!source.is_empty() && !state.is_empty() && tail.get(8..12)? == [0; 4]
+        && (0x8001..=0xfffe).contains(&class)
+        && table[2..].starts_with(&[0, 0, 1, 0, 0, 0, 255, 255, 255, 255]))
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -394,7 +424,7 @@ fn separate(
                 .or_default()
                 .insert(id, i);
         } else if id != 0
-            && records[i].state == ComponentState::VirtualWithoutBounds
+            && matches!(records[i].state, ComponentState::VirtualWithoutBounds | ComponentState::ImportedWithoutBodies)
             && tail.starts_with(&u32::MAX.to_le_bytes())
         {
             // 目录明确给出空文件名和无效块号，且没有指向共享网格的别名。
@@ -875,6 +905,57 @@ mod tests {
     }
 
     //////////////////////////////////////////////////////////////////////////
+    //Desc:  旧装配没有实体属性类，后续组件的直接面色和复用面色仍须与文件一致。
+    #[test]
+    fn legacy_assembly_keeps_inline_and_shared_face_colors() {
+        let mut dl = b"\xff\xff\x01\x00\x14\x00moVisualProperties_c".to_vec();
+        dl.extend(make_visual([192; 3], "", 0., None));
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x17\x00uoTempAssemblySHDData_c");
+        dl.extend(display_record("pin-1@top", "pin.SLDPRT", true));
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempPartTessData_c\x01\x00");
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempBodyTessData_c\x01\x00");
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempFaceTessData_c");
+        // 前四对类和对象依次为外观、组件、零件、实体，首张面占编号 10。
+        for i in 0..3 {
+            if i == 1 {
+                dl.extend([0; 18]);
+                dl.extend([1, 128]);
+                dl.extend(make_visual([192; 3], "", 0., None));
+                dl.extend([3, 128]);
+                dl.extend(display_record("gear-1@top", "gear.SLDPRT", true));
+                dl.extend([5, 128, 1, 0, 7, 128, 2, 0]);
+            }
+            if i > 0 {
+                dl.extend([9, 128]);
+            }
+            dl.extend(make_face_table());
+            dl.extend([0; 136]);
+            dl.extend([1u32, 8, 100, 2, 0, 1, 12, 100, 2, 0, 12, 100, 2, 0, 0]
+                .into_iter().flat_map(u32::to_le_bytes));
+            // 组件末尾外观、下个实例、零件、实体、面依次占 11～15，齿轮面色为 16。
+            match i {
+                0 => dl.extend([0, 0]),
+                1 => {
+                    dl.extend([1, 128]);
+                    dl.extend(make_visual([255, 255, 192], "", 0., None));
+                }
+                _ => dl.extend(16u16.to_le_bytes()),
+            }
+            dl.extend([0; 4]);
+        }
+        let raw = wrap_native(&[("Contents/DisplayLists", &dl)]);
+        let mut scene = decode_assembly(&raw).unwrap();
+        let pin = scene.next_instance().unwrap();
+        let gear = scene.next_instance().unwrap();
+        assert_eq!(pin.name, "pin-1");
+        assert_eq!(gear.name, "gear-1");
+        let mesh = scene.take_mesh(gear.mesh.unwrap()).unwrap();
+        assert_eq!(mesh.indices.len(), 6);
+        assert_eq!(mesh.color_ranges, [0, 1]);
+        assert_eq!(mesh.color_values, [1., 1., 192. / 255., 1.]);
+    }
+
+    //////////////////////////////////////////////////////////////////////////
     //Desc:  验证内联面装配跨子装配、空零件记录与组件边界复用 MFC 外观对象。
     #[test]
     fn inline_assembly_tracks_cross_component_appearance_refs_and_empty_parts() {
@@ -1066,7 +1147,7 @@ mod tests {
                 display.data = dl;
                 let faces = sldprt::stub_face_visuals(&display);
                 let wing = faces.iter().max_by_key(|(offset, _)| *offset).unwrap().1;
-                reused.push(wing[1].visual.map(|v| v.color) == Some(Color::from_rgba8(255, 0, 0, 255)));
+                reused.push(wing[1].visual.as_ref().map(|v| v.color) == Some(Color::from_rgba8(255, 0, 0, 255)));
             } else {
                 let asm = decode_assembly(&wrap_native(&[("Contents/DisplayLists", &dl)])).unwrap();
                 let wing = asm.instances.iter().find(|i| i.name.contains("wing-1")).unwrap();

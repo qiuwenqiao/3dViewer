@@ -86,6 +86,7 @@
                 lineNormals: data.lineNormals,
                 lineStyles: data.lineStyles,
                 labels: data.labels,
+                images: data.images,
                 displayOpacity: data.displayOpacity,
                 lineEnds: data.lineEnds,
                 threadRanges: data.threadRanges,
@@ -116,8 +117,8 @@
         }
 
         //////////////////////////////////////////////////////////////////////////
-        //Desc:  按草图曲线分组连接顶点，或用轴向纹理坐标在螺杆圆柱面表示装饰螺纹。
-        //Params: [IN] source 网格、折线端点、颜色和螺纹分面区间
+        //Desc:  组装草图、内嵌图片和装饰螺纹，纹理仅应用于各自的面。
+        //Params: [IN] source 网格、折线端点、颜色和逐面纹理
         //        [IN/OUT] colorToMaterial 普通面材质缓存
         //Result: 保留可见折线和三角面材质的网格
         ImportMesh (source, colorToMaterial) {
@@ -159,6 +160,23 @@
                     mesh.AddLine(line);
                 }
             }
+            // 按网格共享原始图片。路径仅用于解析时关联成员，不能让浏览器请求原机文件。
+            for (const [id, image] of (source.images || []).entries()) {
+                const map = new OV.Engine.TextureMap();
+                const png = image.bytes[0] === 0x89;
+                map.name = 'Texture_' + id + (png ? '.png' : '.jpg');
+                map.mimeType = png ? 'image/png' : 'image/jpeg';
+                map.buffer = image.bytes.buffer;
+                const material = new OV.Engine.PhongMaterial();
+                material.name = map.name;
+                material.color = new OV.Engine.RGBColor(255, 255, 255);
+                material.diffuseMap = map;
+                const base = mesh.TextureUVCount();
+                for (let i = 0; i < image.uv.length; i += 2) {
+                    mesh.AddTextureUV(new OV.Engine.Coord2D(image.uv[i], image.uv[i + 1]));
+                }
+                this.SetFaceTexture(mesh, image.ranges, base, this.model.AddMaterial(material));
+            }
             const {threadRanges, threadV} = source;
             if (!threadRanges?.length) {
                 return mesh;
@@ -181,18 +199,29 @@
             material.color = new OV.Engine.RGBColor(255, 255, 255);
             material.diffuseMap = map;
             const index = this.model.AddMaterial(material);
+            const base = mesh.TextureUVCount();
             for (const v of threadV) {
                 mesh.AddTextureUV(new OV.Engine.Coord2D(0.5, v));
             }
-            for (let i = 0; i < threadRanges.length; i += 4) {
-                const offset = threadRanges[i + 3] - threadRanges[i + 2];
-                for (let j = threadRanges[i]; j < threadRanges[i + 1]; j++) {
+            this.SetFaceTexture(mesh, threadRanges, base, index);
+            return mesh;
+        }
+
+        //////////////////////////////////////////////////////////////////////////
+        //Desc:  将纹理材质和刚追加的 UV 对应到各个三角面。
+        //Params: [IN/OUT] mesh 目标网格
+        //        [IN] ranges 每四项为三角形起止（右开）、首顶点、当前纹理内的首个 UV 序号
+        //        [IN] base 当前纹理在网格中追加 UV 前的坐标对数
+        //        [IN] index 当前纹理材质索引
+        SetFaceTexture (mesh, ranges, base, index) {
+            for (let i = 0; i < ranges.length; i += 4) {
+                const offset = base + ranges[i + 3] - ranges[i + 2];
+                for (let j = ranges[i]; j < ranges[i + 1]; j++) {
                     const triangle = mesh.GetTriangle(j);
                     triangle.SetMaterial(index);
                     triangle.SetTextureUVs(triangle.v0 + offset, triangle.v1 + offset, triangle.v2 + offset);
                 }
             }
-            return mesh;
         }
 
         //////////////////////////////////////////////////////////////////////////

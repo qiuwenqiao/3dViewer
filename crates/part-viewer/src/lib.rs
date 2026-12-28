@@ -60,6 +60,19 @@ pub struct PartLabel {
     pub frame: Vec<f32>,
 }
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  同一网格中共享一张内嵌图片的三角面与纹理坐标。
+#[cfg(feature = "solidworks")]
+#[wasm_bindgen(getter_with_clone)]
+#[derive(Clone)]
+pub struct PartImage {
+    name: String,
+    pub bytes: Vec<u8>,
+    /// 每段依次为三角形起止（右开）、首顶点和首个 UV 对序号。
+    pub ranges: Vec<u32>,
+    pub uv: Vec<f32>,
+}
+
 #[wasm_bindgen(getter_with_clone)]
 #[derive(Clone, Default)]
 pub struct PartMesh {
@@ -80,6 +93,8 @@ pub struct PartMesh {
     pub line_normals: Vec<f32>,
     #[cfg(feature = "solidworks")]
     pub labels: Vec<PartLabel>,
+    #[cfg(feature = "solidworks")]
+    pub images: Vec<PartImage>,
     /// 每条折线结束顶点下标（右开）。
     pub line_ends: Vec<u32>,
     /// 连续同色三角形闭区间 [first0, last0, first1, last1, ...]，对应 Online3DViewer brep_faces。
@@ -382,12 +397,12 @@ fn display_groups(
             .map(|marker| sldprt::face_spans(&display.data, marker, &ir.model.tessellations))
             .unwrap_or_default();
         for (idx, &(_, end, mesh)) in spans.iter().enumerate() {
-            let Some(&stub) = stubs.get(idx) else {
+            let Some(stub) = stubs.get(idx) else {
                 continue;
             };
             let limit = spans.get(idx + 1).map_or(display.data.len(), |s| s.0);
             let meta = display.data.get(end..limit).unwrap_or_default();
-            if let Some(vis) = stub.visual {
+            if let Some(vis) = &stub.visual {
                 let texture = sldprt::face_texture(meta, mesh.vertices().len(), vis, display.pitch);
                 let split = matches!(texture, Some(sldprt::FaceTexture::Split(..)));
                 if let Some(texture) = texture {
@@ -470,7 +485,9 @@ fn display_groups(
         let base = (result.positions.len() / 3) as u32;
         let tri_start = (result.indices.len() / 3) as u32;
         append_mesh(result, mesh, &palette, fallback_color);
-        if let Some(sldprt::FaceTexture::Full(turns)) = face_texture {
+        if let Some(sldprt::FaceTexture::Image(mapping)) = face_texture {
+            mapping.append(display, result, tri_start, base);
+        } else if let Some(sldprt::FaceTexture::Full(turns)) = face_texture {
             result.thread_ranges.extend([
                 tri_start,
                 (result.indices.len() / 3) as u32,

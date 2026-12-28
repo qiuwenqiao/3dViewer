@@ -79,6 +79,23 @@ fn legacy_origin_arrows() {
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  旧版样式 6 的中心线保留短点划线，前后的原点轴仍为实线。
+#[test]
+fn legacy_centerline_style() {
+    let mut style = record(36, 9, 36);
+    style[8] = 15;
+    style[12] = 15;
+    style[28] = 99;
+    let mut center = style.clone();
+    center[20] = 6;
+    let mut line = record(64, 4, 57);
+    line[48..56].copy_from_slice(&0.0225f64.to_le_bytes());
+    let mesh = read(&[style.clone(), line.clone(), center, line.clone(), style, line]);
+    assert_eq!(mesh.line_styles, [0, 1, 0]);
+    assert_eq!(mesh.line_ends, [2, 4, 6]);
+}
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  正视图的整圆中心线从负 Y 轴顺时针起划，存档中的接缝不决定长短划的位置。
 #[test]
 fn xy_chain_starts_at_bottom() {
@@ -392,4 +409,152 @@ fn diameter_child_curves_keep_dimension_normal() {
         assert_eq!(mesh.positions[122 * 3 + 1], 5.);
         assert_eq!(mesh.line_normals, [0., 0., 1.].repeat(3));
     }
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  无子曲线的直径符号保留文档角度，Symbol 字体中的求和符号按希腊字母显示。
+#[test]
+fn dimension_symbols_keep_orientation() {
+    let mut diameter = record(146, 19, 86);
+    diameter[70..78].copy_from_slice(&std::f64::consts::FRAC_PI_2.to_le_bytes());
+    diameter[78..86].copy_from_slice(&0.008f64.to_le_bytes());
+    diameter.extend_from_slice(b"\xff\xfe\xff\x03M\0O\0D\0\xff\xfe\xff\x04D\0I\0A\0M\0");
+    let mut font = record(110, 10, 40);
+    font[8..16].copy_from_slice(&(-1f64).to_le_bytes());
+    font[16] = 14;
+    font.extend_from_slice(b"\xff\xfe\xff\x06S\0y\0m\0b\0o\0l\0");
+    font.extend([0; 16]);
+    let mut sum = record(156, 18, 82);
+    sum.extend_from_slice(b"\xff\xfe\xff\x01S\0\x01\0\x01\0\0\0");
+    sum.extend(0.003f32.to_le_bytes());
+    sum.extend([0; 12]);
+    let mesh = read_document(&[diameter, font, sum], true);
+    assert_eq!(mesh.labels.len(), 2);
+    assert_eq!(mesh.labels[0].text, "Ø");
+    assert_eq!(mesh.labels[0].frame[4], 8.);
+    assert_eq!(mesh.labels[0].frame[6], -8.);
+    assert_eq!(mesh.labels[1].text, "Σ");
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  装配中引用组件的尺寸可见，同一状态的本地隐藏尺寸仍应排除。
+#[test]
+fn component_dimension_keeps_leader() {
+    for (assembly, component) in [(true, true), (true, false), (false, false)] {
+        let mut header = record(0, 29, 44);
+        header[8] = 200;
+        header[12] = 1;
+        header[16] = 1;
+        header[36] = 2;
+        let target = if component { "<objID=11><component Name=plate.SLDPRT>" } else { "<objID=11>" };
+        for text in ["", ";<1.000000>", "", target] {
+            header.extend([255, 254, 255, text.len() as u8]);
+            header.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        }
+        let size = header.len() as u32 - 16;
+        header[..4].copy_from_slice(&size.to_le_bytes());
+        let mut line = record(80, 4, 57);
+        line[32..40].copy_from_slice(&0.042f64.to_le_bytes());
+        let mut end = record(56, 30, 36);
+        end[24..32].copy_from_slice(&1f64.to_le_bytes());
+        let mesh = read_document(&[header, line, end], assembly);
+        if component {
+            assert_eq!(mesh.positions, [0., 0., 0., 42., 0., 0.]);
+            assert_eq!(mesh.line_normals, [0., 0., 1.]);
+        } else {
+            assert!(mesh.positions.is_empty());
+        }
+    }
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  无编号的双引用各自只保存两个空字符串，下一条尺寸线及其方向不得被引用头吞掉。
+#[test]
+fn compact_double_reference_keeps_dimension() {
+    let mut header = record(48, 29, 20);
+    header[8] = 202;
+    header[12] = 1;
+    header[16] = 2;
+    for _ in 0..2 {
+        header.extend([0u32, 0, 0, 0, 3, 1].into_iter().flat_map(u32::to_le_bytes));
+        header.extend([255, 254, 255, 0].repeat(2));
+    }
+    let mut line = record(80, 4, 57);
+    line[40..48].copy_from_slice(&0.04f64.to_le_bytes());
+    let mut end = record(56, 30, 36);
+    end[8..16].copy_from_slice(&1f64.to_le_bytes());
+    let mesh = read(&[header, line, end]);
+    assert_eq!(mesh.positions, [0., 0., 0., 0., 40., 0.]);
+    assert_eq!(mesh.line_normals, [1., 0., 0.]);
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  旧版具名组使用多种内存长度，同一整圆在零件和装配中都应保留半径和点划线。
+#[test]
+fn named_legacy_circle_and_chain() {
+    for (group, bytes, size) in [(36, 36, 112), (48, 38, 120)] {
+        let mut style = record(56, 12, 26);
+        style.extend_from_slice(b"\xff\xfe\xff\x05C\0H\0A\0I\0N\0");
+        let mut circle = record(size, 2, 8);
+        for p in [[0.002, 0., 0.], [0.002, 0., 0.], [0., 0., 0.], [0., 0., 1.]] {
+            circle.extend(p.into_iter().flat_map(f64::to_le_bytes));
+        }
+        circle.extend([0; 4]);
+        let mesh = read_document(&[record(group, 9, bytes), style, circle], size == 120);
+        assert_eq!(mesh.line_styles, [1]);
+        assert_eq!(&mesh.positions[..3], &[0., -2., 0.]);
+        assert_eq!(mesh.positions.last_chunk::<3>(), mesh.positions.first_chunk::<3>());
+    }
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  旧版具名组的实心箭头、基准面框和无尾部状态的平面名应完整显示。
+#[test]
+fn legacy_named_plane_with_arrow() {
+    let mut arrow = record(104, 6, 88);
+    arrow[8] = 1;
+    arrow[12] = 3;
+    arrow[40..48].copy_from_slice(&0.001f64.to_le_bytes());
+    arrow[72..80].copy_from_slice(&0.002f64.to_le_bytes());
+    let mut border = record(148, 6, 16);
+    border[12] = 5;
+    for (x, y) in [(0., 0.), (0.01, 0.), (0.01, 0.02), (0., 0.02), (0., 0.)] {
+        border.extend([x, y, 0.].into_iter().flat_map(f64::to_le_bytes));
+    }
+    let mut font = record(110, 10, 40);
+    font[8..16].copy_from_slice(&(-1f64).to_le_bytes());
+    font[16] = 12;
+    font.extend_from_slice(b"\xff\xfe\xff\x0e");
+    font.extend("Century Gothic".encode_utf16().flat_map(u16::to_le_bytes));
+    font.extend([0; 16]);
+    let mut text = record(208, 18, 48);
+    text.extend_from_slice(b"\xff\xfe\xff\x0b");
+    text.extend("Right Plane".encode_utf16().flat_map(u16::to_le_bytes));
+    text.extend([1, 0, 11, 0, 0, 0]);
+    text.extend(0.002f32.to_le_bytes().repeat(11));
+    let mesh = read(&[record(48, 9, 38), arrow, border, font, text]);
+    assert_eq!(mesh.line_styles, [2, 0]);
+    assert_eq!(mesh.line_ends, [3, 8]);
+    assert_eq!(mesh.labels[0].text, "Right Plane");
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  隐藏的本地化明细表仅隐藏表内线条，前后独立线条仍然可见。
+#[test]
+fn localized_hidden_table_preserves_sketch() {
+    let mut table = record(138, 23, 20);
+    table[8] = 1;
+    table[16] = 1;
+    table.extend_from_slice(b"\xff\xfe\xff\x14");
+    table.extend("Lista de materiales1".encode_utf16().flat_map(u16::to_le_bytes));
+    table.extend([199u32, 0].into_iter().flat_map(u32::to_le_bytes));
+    table.extend_from_slice(b"\xff\xfe\xff\x0b");
+    table.extend(";<1.000000>".encode_utf16().flat_map(u16::to_le_bytes));
+    let mut line = record(80, 4, 57);
+    line[32..40].copy_from_slice(&0.01f64.to_le_bytes());
+    let mut grid = line.clone();
+    grid[40..48].copy_from_slice(&0.25f64.to_le_bytes());
+    let mesh = read_document(&[line.clone(), table, record(28, 25, 12), grid, record(28, 26, 12), line], true);
+    assert_eq!(mesh.line_ends, [2, 4]);
+    assert_eq!(mesh.positions, [0., 0., 0., 10., 0., 0.].repeat(2));
 }

@@ -163,6 +163,8 @@ fn label(record: &[u8], style: &LabelFont, view: &[u8], color: u32, note: bool, 
     if !width.is_finite() || width <= 0. {
         return None;
     }
+    // Symbol 的大写 S 是求和符号。浏览器回退字体按 Unicode 排版时会误画为拉丁字母。
+    let text = if style.name == "Symbol" && text == "S" { "Σ".to_owned() } else { text };
     let origin = point(&record[8..])?;
     let (x, y) = match offset {
         // 视图矩阵的前两列是屏幕右向和上向，不能直接采用基准面的边线方向。
@@ -218,6 +220,31 @@ fn label(record: &[u8], style: &LabelFont, view: &[u8], color: u32, note: bool, 
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  还原未附带圆和斜线子命令的直径符号。
+//Params: [IN] record 完整符号命令
+//        [IN] color 当前标注颜色
+//Result: 按标注平面和旋转角排版的直径符号，其他符号或无效尺寸返回 None。
+fn diameter_label(record: &[u8], color: u32) -> Option<PartLabel> {
+    record.strip_suffix(b"\xff\xfe\xff\x03M\0O\0D\0\xff\xfe\xff\x04D\0I\0A\0M\0")?;
+    let origin = point(&record[8..])?;
+    let (x, y, at) = if record[36] == 1 {
+        (point(&record[37..])?, point(&record[61..])?, 142)
+    } else {
+        (Vector3::new(1., 0., 0.), Vector3::new(0., 1., 0.), 70)
+    };
+    let (sin, cos) = f64::from_le_bytes(record.get(at..at + 8)?.try_into().ok()?).sin_cos();
+    let size = f64::from_le_bytes(record.get(at + 8..at + 16)?.try_into().ok()?);
+    let right = (x.scale(cos) + y.scale(sin)).scale(size);
+    let up = (y.scale(cos) - x.scale(sin)).scale(size);
+    let frame: Vec<_> = [origin, right, up].into_iter()
+        .flat_map(|v| [v.x, v.y, v.z]).map(|v| (v * 1000.) as f32).collect();
+    (size > 0. && frame.iter().all(|v| v.is_finite())).then(|| PartLabel {
+        text: "Ø".to_owned(), font: "Arial".to_owned(), bold: false, color, frame, baseline: 0.22,
+        pivot: Vec::new(), table: false, view_normal: Vec::new(), view_axes: Vec::new(),
+    })
+}
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  按标注视图编号读取显示开关和文档坐标中的观察方向。
 //Params: [IN] saved 当前显示组之前的视图数据
 //Result: 可识别的标注视图。无关联记录的尺寸仍使用自身平面。
@@ -265,6 +292,29 @@ fn reference_state(data: &[u8]) -> Option<usize> {
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  判断单引用尺寸是否应随本地隐藏对象一起隐藏。
+//Params: [IN] record 完整尺寸命令
+//        [IN] assembly 是否为装配文档
+//Result: 仅本地单引用的隐藏状态返回 true，组件尺寸另由标注视图控制。
+fn hidden_reference(record: &[u8], assembly: bool) -> bool {
+    let Some(at) = reference_state(record) else { return false };
+    if length(&record[16..]) != Some(1) || length(&record[at..]) != Some(2) {
+        return false;
+    }
+    // 装配的组件引用也会写入状态 2。目标在第四个字符串中，不能用尺寸正文判断。
+    if assembly && let Some(mut rest) = record.get(at + 8..) {
+        for _ in 0..3 {
+            let Some((_, size)) = read_utf16(rest) else { return true };
+            rest = &rest[size..];
+        }
+        if let Some((target, _)) = read_utf16(rest) {
+            return !target.contains("<component Name=");
+        }
+    }
+    true
+}
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  按引用对象和可变长度字符串还原尺寸命令的实际长度。
 //Params: [IN] data 尺寸命令及剩余显示列表
 //        [IN] size 文件声明的内存长度
@@ -286,6 +336,10 @@ fn dimension_size(data: &[u8], size: usize) -> Option<usize> {
     let empty = [255, 254, 255, 0];
     let extra = match count {
         1 if size == 40 && length(data.get(12..)?)? == 2 => 0,
+        // 无编号的短双引用只存两组各两个空串。第二个空串同样位于 48，
+        // 须先确认两组边界，否则会把紧随的字体或几何命令头算进尺寸。
+        2 if size == 48 && data.get(24..28)? == [0; 4] && data.get(56..60)? == [0; 4]
+            && [44, 48, 76, 80].iter().all(|&at| data.get(at..at + 4) == Some(&empty)) => 36,
         2 if size == 48 && data.get(48..52)? == empty => 44,
         2 if data.get(40..44)? == empty => 64,
         // 无编号的新布局从 44 开始，第二个空串也落在 48，不能当作旧布局。
@@ -343,19 +397,22 @@ fn record_size(data: &[u8], kind: usize, legacy: bool) -> Option<usize> {
         (9, 32) if legacy => Some(32),
         (4, 64) if legacy => Some(60),
         (12, _) if legacy => Some(16 + read_utf16(data.get(16..)?)?.1),
-        (2, 112) if legacy => Some(108),
-        (2, 128) => Some(108),
+        (2, 112 | 120 | 128) => Some(108),
         (3, 160) => Some(144),
         (4, 64 | 72 | 80) => Some(57),
         (6, 92 | 140) => Some(size - 4),
-        (6, 100) if length(data.get(12..)?) == Some(3) => Some(88),
+        (6, 100 | 104) if length(data.get(12..)?) == Some(3) => Some(88),
+        (6, 148) if length(data.get(12..)?) == Some(5) => Some(136),
         (5 | 6, _) => size.checked_sub(32),
         (9, 36 | 44) => Some(36),
+        (9, 48) => Some(38),
         (9, 56 | 60) => Some(size - 18),
         // 同一声明长度也用于新版短字体名，按 UTF-16 字符数区分。
-        (10, 102) if data.get(40..44)? == [255, 254, 255, 14] => Some(88),
+        (10, 102 | 110) if data.get(40..44)? == [255, 254, 255, 14] => Some(88),
         (10, _) => size.checked_sub(38),
         (12, 54) => Some(48),
+        // 旧具名组的线型声明长度比实际字节数多 16，字符串起点与新版相同。
+        (12, 56 | 66) if data.get(26..29)? == [255, 254, 255] => Some(26 + read_utf16(&data[26..])?.1),
         // 旧版 CONTINUOUS 名称从 24 开始，新版短线型也可能声明 62 字节。
         (12, 62) if data.get(24..28)? == [255, 254, 255, 10] => Some(48),
         (12, _) => size.checked_sub(28),
@@ -365,7 +422,7 @@ fn record_size(data: &[u8], kind: usize, legacy: bool) -> Option<usize> {
             let chars = usize::from(*text.first()?);
             let tail = match size.checked_sub(10 * chars)? {
                 66 if legacy && offset == 44 => 10,
-                74 | 114 => 10,
+                74 | 98 | 114 => 10,
                 130 | 138 => 14,
                 146 => 22,
                 _ => return None,
@@ -392,7 +449,13 @@ fn record_size(data: &[u8], kind: usize, legacy: bool) -> Option<usize> {
         // 表格和标注的范围记录与绘制线段的曲线命令分开存储。
         // 无格式串的明细表头只写三个整数字段和表名。
         (23, 94) => Some(20 + read_utf16(data.get(20..)?)?.1),
-        (23, 134) => Some(94),
+        // 表名随文档语言变化。两串之间是视图编号和状态，不能用固定的英文表名长度定位表格。
+        (23, _) => {
+            let end = 20 + read_utf16(data.get(20..)?)?.1;
+            let format = end + 8;
+            let bytes = format + read_utf16(data.get(format..)?)?.1;
+            (size == bytes + 40).then_some(bytes)
+        },
         (25 | 26, 28) => Some(12),
         (27, 24) => Some(8),
         (28, 104) => Some(84),
@@ -493,7 +556,10 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
                 };
                 style = None;
                 // 参考轴及同组的平面框共用长点划线。显式线型可覆盖组默认值。
-                chain_style = if record[8..16] == [255; 8] && length(&record[20..]) == Some(2)
+                // 旧版中心线仅在样式头指定线型 6，未附加 CHAIN 名称。
+                chain_style = if length(record) == Some(36) && length(&record[20..]) == Some(6) {
+                    1
+                } else if record[8..16] == [255; 8] && length(&record[20..]) == Some(2)
                     && matches!(length(&record[30..]), Some(33 | 34))
                 {
                     8
@@ -502,10 +568,13 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
                 };
             }
             10 => style = font(record),
-            18 if !hidden_dimension => {
-                if let Some(mut text) = style.as_ref().and_then(|f| {
-                    label(record, f, view, color, note, table_start.is_some(), assembly)
-                }) {
+            18 | 19 if !hidden_dimension && (kind == 18 || length(record) != Some(370)) => {
+                let text = if kind == 19 {
+                    diameter_label(record, color)
+                } else {
+                    style.as_ref().and_then(|f| label(record, f, view, color, note, table_start.is_some(), assembly))
+                };
+                if let Some(mut text) = text {
                     if !screen_note || table_start.is_some() {
                         text.view_axes.clear();
                     }
@@ -521,14 +590,12 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
                 chain_style = u8::from(record.get(offset..).and_then(read_utf16)
                     .is_some_and(|(name, _)| name == "CHAIN"));
             }
-            // 单引用尺寸的状态 2 保留编辑用引线，但当前视图不显示。
             // 只限制该尺寸内部的命令，不能丢弃同组的基准面和后续草图。
             29 => {
                 note = length(&record[12..]) == Some(2);
                 // 无引线注释的 40 字节记录没有几何引用，行间偏移属于保存视图。
                 screen_note = note && record.len() == 40;
-                hidden_dimension = length(&record[16..]) == Some(1)
-                    && reference_state(record).and_then(|at| length(&record[at..])) == Some(2);
+                hidden_dimension = hidden_reference(record, assembly);
                 // 斜面上的尺寸可归属正视等独立标注视图，文字排版轴和尺寸所在平面均不决定视图显隐。
                 let linked = if record.len() > 16 && length(&record[12..]) == Some(1) {
                     let views = views.get_or_insert_with(|| annotation_views(saved));

@@ -36,6 +36,12 @@ function readMesh(mesh, buffers) {
         label.free();
         return {text, font, bold, color, frame, baseline, pivot, table, viewAxes, viewNormal};
     });
+    const images = mesh.images?.map(image => {
+        const {bytes, ranges, uv} = image;
+        image.free();
+        buffers.push(bytes.buffer, ranges.buffer, uv.buffer);
+        return {bytes, ranges, uv};
+    });
     mesh.free();
     buffers.push(positions.buffer, normals.buffer, indices.buffer, colorRanges.buffer, colorValues.buffer,
         threadRanges.buffer, threadV.buffer);
@@ -43,7 +49,7 @@ function readMesh(mesh, buffers) {
     if (lineColors) buffers.push(lineColors.buffer);
     if (lineNormals) buffers.push(lineNormals.buffer);
     if (lineStyles) buffers.push(lineStyles.buffer);
-    return {positions, normals, indices, colorRanges, colorValues, threadRanges, threadV, solid, displayOpacity, warning, lineStart, lineEnds, lineColors, lineNormals, lineStyles, labels};
+    return {positions, normals, indices, colorRanges, colorValues, threadRanges, threadV, solid, displayOpacity, warning, lineStart, lineEnds, lineColors, lineNormals, lineStyles, labels, images};
 }
 
 //////////////////////////////////////////////////////////////////////////

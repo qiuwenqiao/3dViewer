@@ -152,6 +152,7 @@ async function readFaces(page, file, property = 'rgba') {
     }
     return Array.from({length: mesh.TriangleCount()}, (_, i) => {
       const mat = model.GetMaterial(mesh.GetTriangle(i).mat);
+      if (property === 'image') return mat.diffuseMap?.IsValid() ? [...new Uint8Array(mat.diffuseMap.buffer)] : null;
       if (property === 'thread') {
         const t = mesh.GetTriangle(i);
         return mat.diffuseMap?.IsValid() ? [t.u0, t.u1, t.u2].map(u => mesh.GetTextureUV(u).y) : null;
@@ -1308,7 +1309,7 @@ test('SLDASM 外部零件随主文件打开，缺失时明确拒绝空装配', a
 });
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  构造改名子装配中的压缩实例，或没有几何范围的空虚拟件和外部引用。
+//Desc:  构造改名子装配中的压缩实例，或没有几何范围的虚拟件、导入件和外部引用。
 //Params: [IN] state 指定保存的组件状态
 //Result: 两个可见实例外加待检查记录的装配文件
 function assemblyWithReference(state) {
@@ -1319,6 +1320,7 @@ function assemblyWithReference(state) {
   const suppressed = state === '压缩组件';
   const bounded = state.startsWith('有范围');
   const external = state.endsWith('外部件网格丢失');
+  const imported = state.startsWith('导入');
   const partTable = bounded || state === '内联无实体零件' || state === '内联零件网格丢失';
   const extended = state.startsWith('扩展字段');
   const configured = state.startsWith('带配置名');
@@ -1336,6 +1338,10 @@ function assemblyWithReference(state) {
     ...(partTable ? [text(''), text(''), text(name), text('Default'), words(0, 0, 0, 1, 0, 0, 0, 0, 1, 4, 0),
       Buffer.from([0, 0, 255, 255, 1, 0, 20, 0]), Buffer.from('uoTempPartTessData_c'),
       Buffer.from([Number(state.endsWith('网格丢失')), 0]), words(1, 0xffffffff, 0)] : []),
+    // 导入记录比外部引用多出原型、来源和显示状态名。目录为空时仍须核对实体数。
+    ...(imported ? [text(''), text(''), text(name), text('默认'), words(0, 1), text(name + '.Part'), words(1),
+      text('C:\\cad\\motor.stp'), words(0, 1, 0, 0, 0, 0, 1, 3, 0, 0), Buffer.alloc(2), text(''), words(0, 0, 0),
+      text('<默认>_显示状态 1'), Buffer.from([64, 128, Number(state === '导入件实体网格丢失'), 0]), words(1, 0xffffffff, 0)] : []),
     // 外部图形体可能只有原件保存了三角面，空目录和零实体占位表不能免除缺件告警。
     ...(external ? [text(''), text(''), text(name), text('默认'), words(0, 0, 0, 1, 0, 0, 0, 0, 1, 3, 0),
       Buffer.alloc(6), text(''), words(0, 0, 0), text('<默认>_显示状态 1'), Buffer.alloc(5),
@@ -1361,17 +1367,19 @@ function assemblyWithReference(state) {
     Buffer.from(configured ? [1, 0] : [0, 0, 45, 128, 1, 0]), display.subarray(body)]) : display;
   const directory = Buffer.concat([
     words(2, 1, 1, 1), text(path), words(102, 0, 0, 0, 0, 12, 34),
-    ...(state === '空虚拟件' || state === '独立缓存外部件网格丢失' ? [text(''), words(0xffffffff, 0)] : [text('000-000-001'), words(0, 0)]),
+    ...(state === '空虚拟件' || state === '独立缓存外部件网格丢失' || (imported && state !== '导入件有块名网格丢失')
+      ? [text(''), words(0xffffffff, 0)] : [text('000-000-001'), words(0, 0)]),
   ]);
   return Buffer.concat([
     words(1, 0x4000000), block('Contents/DisplayLists', Buffer.concat([table, record])),
     base.subarray(start + base.readUInt32LE(8 + 14)),
-    ...((virtual && !inline) || external ? [block('FaceTessellations/Directory', directory)] : []),
+    ...((virtual && !inline) || external || imported ? [block('FaceTessellations/Directory', directory)] : []),
   ]);
 }
 
 for (const state of ['压缩组件', '空虚拟件', '虚拟件缓存丢失', '内联空虚拟件', '内联虚拟件网格丢失', '内联无实体零件', '内联零件网格丢失', '缺失外部件',
   '扩展字段空虚拟件', '扩展字段虚拟件网格丢失', '带配置名空虚拟件', '带配置名虚拟件网格丢失',
+  '导入空零件', '导入件实体网格丢失', '导入件有块名网格丢失',
   '有范围草图零件', '有范围零件网格丢失', '独立缓存外部件网格丢失', '有块名外部件网格丢失']) {
   test('SLDASM 缺网格告警区分组件状态 ' + state, async ({page}) => {
     await page.goto('/3d/website/index.html');
@@ -1556,6 +1564,37 @@ test('SLDPRT 长杆装饰螺纹在两档取景下保留明暗条带和间距', a
   for (const [i, expected] of [39, 50].entries()) {
     expect.soft(bands[i].contrast).toBeGreaterThan(55);
     expect.soft(Math.abs(bands[i].peaks - expected)).toBeLessThanOrEqual(1);
+  }
+});
+
+test('SLDPRT 内嵌纹理按原路径匹配并为无 UV 的面生成坐标', async ({page}) => {
+  const name = 'C:\\cad\\wood.jpg';
+  const jpeg = Buffer.from(await page.evaluate(() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 2;
+    return canvas.toDataURL('image/jpeg').split(',')[1];
+  }), 'base64');
+  const dl = Buffer.concat([
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('moVisualProperties_c'), visualRecord([192, 192, 192]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempBodyTessData_c'), Buffer.from([1, 0]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempFaceTessData_c'),
+    triFaceTable(), Buffer.alloc(132), words(8, 100, 2, 0), Buffer.alloc(48),
+    words(1, 0xffffffff), Buffer.from([1, 128]), visualRecord([255, 255, 255], 'texture', 0, 1),
+    Buffer.alloc(72), utf16(name), Buffer.alloc(42), utf16(''), words(1, 1, 2, 0), utf16('finish'),
+    Buffer.from([3, 255, 255, 255, 0]), Buffer.from(new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 0, 0]).buffer),
+    words(4), Buffer.from(new Float32Array([0.05, 0]).buffer),
+    Buffer.from([255, 255, 1, 0, 16, 0]), Buffer.from('uoBodyPropInfo_c'), Buffer.from([0, 0]),
+  ]);
+  for (const path of [name, 'D:\\other\\wood.jpg']) {
+    const file = nativeZipContainer([
+      ['Contents/DisplayLists', dl], ['UserTextures/TextureNameMap', Buffer.concat([words(1), utf16(path)])],
+      ['UserTextures/Texture_0', jpeg],
+    ]);
+    expect(await readFaces(page, file, 'image')).toEqual([path === name ? [...jpeg] : null]);
+    if (path === name) {
+      const [v] = await readFaces(page, file, 'thread');
+      expect(Math.max(...v) - Math.min(...v)).toBeCloseTo(0.2, 5);
+    }
   }
 });
 

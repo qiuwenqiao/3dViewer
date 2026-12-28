@@ -129,6 +129,85 @@ export class Instance {
 }
 if (Symbol.dispose) Instance.prototype[Symbol.dispose] = Instance.prototype.free;
 
+export class PartImage {
+    static __wrap(ptr) {
+        const obj = Object.create(PartImage.prototype);
+        obj.__wbg_ptr = ptr;
+        PartImageFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+    }
+    static __unwrap(jsValue) {
+        if (!(jsValue instanceof PartImage)) {
+            return 0;
+        }
+        return jsValue.__destroy_into_raw();
+    }
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        PartImageFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_partimage_free(ptr, 0);
+    }
+    /**
+     * @returns {Uint8Array}
+     */
+    get bytes() {
+        const ret = wasm.__wbg_get_partimage_bytes(this.__wbg_ptr);
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
+    }
+    /**
+     * 每段依次为三角形起止（右开）、首顶点和首个 UV 对序号。
+     * @returns {Uint32Array}
+     */
+    get ranges() {
+        const ret = wasm.__wbg_get_partimage_ranges(this.__wbg_ptr);
+        var v1 = getArrayU32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
+    }
+    /**
+     * @returns {Float32Array}
+     */
+    get uv() {
+        const ret = wasm.__wbg_get_partimage_uv(this.__wbg_ptr);
+        var v1 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
+    }
+    /**
+     * @param {Uint8Array} arg0
+     */
+    set bytes(arg0) {
+        const ptr0 = passArray8ToWasm0(arg0, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.__wbg_set_partimage_bytes(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
+     * 每段依次为三角形起止（右开）、首顶点和首个 UV 对序号。
+     * @param {Uint32Array} arg0
+     */
+    set ranges(arg0) {
+        const ptr0 = passArray32ToWasm0(arg0, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.__wbg_set_partimage_ranges(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
+     * @param {Float32Array} arg0
+     */
+    set uv(arg0) {
+        const ptr0 = passArrayF32ToWasm0(arg0, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.__wbg_set_partimage_uv(this.__wbg_ptr, ptr0, len0);
+    }
+}
+if (Symbol.dispose) PartImage.prototype[Symbol.dispose] = PartImage.prototype.free;
+
 export class PartLabel {
     static __wrap(ptr) {
         const obj = Object.create(PartLabel.prototype);
@@ -377,6 +456,15 @@ export class PartMesh {
         return ret === Number.MAX_SAFE_INTEGER ? undefined : ret;
     }
     /**
+     * @returns {PartImage[]}
+     */
+    get images() {
+        const ret = wasm.__wbg_get_partmesh_images(this.__wbg_ptr);
+        var v1 = getArrayJsValueFromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
+    }
+    /**
      * @returns {Uint32Array}
      */
     get indices() {
@@ -527,6 +615,14 @@ export class PartMesh {
      */
     set display_opacity(arg0) {
         wasm.__wbg_set_partmesh_display_opacity(this.__wbg_ptr, isLikeNone(arg0) ? Number.MAX_SAFE_INTEGER : Math.fround(arg0));
+    }
+    /**
+     * @param {PartImage[]} arg0
+     */
+    set images(arg0) {
+        const ptr0 = passArrayJsValueToWasm0(arg0, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.__wbg_set_partmesh_images(this.__wbg_ptr, ptr0, len0);
     }
     /**
      * @param {Uint32Array} arg0
@@ -787,6 +883,14 @@ function __wbg_get_imports() {
             const ret = arg0.node;
             return ret;
         },
+        __wbg_partimage_new: function(arg0) {
+            const ret = PartImage.__wrap(arg0);
+            return ret;
+        },
+        __wbg_partimage_unwrap: function(arg0) {
+            const ret = PartImage.__unwrap(arg0);
+            return ret;
+        },
         __wbg_partlabel_new: function(arg0) {
             const ret = PartLabel.__wrap(arg0);
             return ret;
@@ -865,6 +969,9 @@ const AssemblyFinalization = (typeof FinalizationRegistry === 'undefined')
 const InstanceFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_instance_free(ptr, 1));
+const PartImageFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_partimage_free(ptr, 1));
 const PartLabelFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_partlabel_free(ptr, 1));

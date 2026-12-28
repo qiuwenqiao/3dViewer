@@ -438,6 +438,7 @@ pub(super) struct Display {
     pub(super) state: Option<usize>,
     component_states: HashMap<String, Option<(String, usize)>>,
     pub(super) pitch: Option<f32>,
+    pub images: HashMap<String, Vec<u8>>,
     pub empty_graphics_folder: Option<bool>,
 }
 
@@ -630,6 +631,8 @@ pub(super) fn prepare_sections<'a>(
     let mut display = Display::default();
     let mut states = HashMap::new();
     let mut configs = Vec::new();
+    let mut image_names = Vec::new();
+    let mut images = HashMap::new();
     let mut corrected = HashMap::new();
     let mut renamed = HashMap::new();
     let mut cursor = 8;
@@ -703,7 +706,9 @@ pub(super) fn prepare_sections<'a>(
             .strip_prefix(b"Contents/Config-")
             .and_then(|v| std::str::from_utf8(v).ok()?.parse::<usize>().ok());
         let cache = faces.is_some() && path.starts_with(b"FaceTessellations/") && size <= remaining;
+        let image = path.starts_with(b"UserTextures/Texture") && size <= remaining;
         if !has_non_ascii
+            && !image
             && !cache
             && path != DISPLAY
             && path != STATES
@@ -742,6 +747,22 @@ pub(super) fn prepare_sections<'a>(
         if cache && let Some(store) = &mut faces && length(&header[10..]) == Some(crc32(&decoded) as usize) {
             remaining -= size;
             store.insert(String::from_utf8(path).unwrap(), decoded);
+        } else if image && length(&header[10..]) == Some(crc32(&decoded) as usize) {
+            // 名称表与图片的先后顺序不固定。只关联文件内校验通过的成员，不访问原机路径。
+            remaining -= size;
+            if path == b"UserTextures/TextureNameMap" {
+                let mut rest = decoded.get(4..).unwrap_or_default();
+                for _ in 0..length(&decoded).unwrap_or(0) {
+                    let Some((name, size)) = read_utf16(rest) else { break };
+                    image_names.push(name);
+                    rest = &rest[size..];
+                }
+            } else if let Some(index) = path.strip_prefix(b"UserTextures/Texture_")
+                .and_then(|id| std::str::from_utf8(id).ok()?.parse::<usize>().ok())
+                && (decoded.starts_with(b"\xff\xd8\xff") || decoded.starts_with(b"\x89PNG\r\n\x1a\n"))
+            {
+                images.insert(index, decoded);
+            }
         } else if path == DISPLAY && length(&header[10..]) == Some(crc32(&decoded) as usize) {
             // 纯草图不经过三角面解码，必须在此校验，避免将损坏的显示列表当作空文档。
             display.data = decoded;
@@ -751,6 +772,11 @@ pub(super) fn prepare_sections<'a>(
             read_states(&decoded, &mut states, &mut display);
         }
         cursor = at + 26 + prefix + compressed;
+    }
+    for (index, name) in image_names.into_iter().enumerate() {
+        if let Some(image) = images.remove(&index) {
+            display.images.insert(name, image);
+        }
     }
     if let [(config, pitch)] = configs.as_slice() {
         display.state = states.get(config).copied();
@@ -790,7 +816,7 @@ pub(super) fn read_states(decoded: &[u8], states: &mut HashMap<usize, usize>, di
             instance = Some(name);
         } else if matches!(length(&decoded[at - 4..]), Some(1 | 3))
             && (decoded[..at - 4].ends_with(ATTRIBUTE) || matches!(tag(&decoded[at - 6..]), Some(0x8001..=0xfffe)))
-            && let Some(id @ (1 | 2)) = length(tail)
+            && let Some(id) = length(tail).filter(|&id| id > 0 && id < u32::MAX as usize)
             && let Some(key) = instance.take()
         {
             // 不同子装配可能有同名实例。选择不一致时不能跨组件借用状态。
@@ -811,8 +837,54 @@ fn tag(bytes: &[u8]) -> Option<u16> {
     Some(u16::from_le_bytes(bytes.get(..2)?.try_into().ok()?))
 }
 
-#[derive(Clone, Copy)]
+//////////////////////////////////////////////////////////////////////////
+//Desc:  面外观引用的本地图片名和自动投影的米制基准。
+#[derive(Clone, PartialEq)]
+pub(super) struct ImageMapping {
+    pub name: String,
+    origin: [f32; 3],
+    size: f32,
+}
+
+impl ImageMapping {
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  根据新追加面的文档坐标生成无 UV 自动投影，并记录使用该图片的三角形。
+    //Params: [IN] self 外观中的贴图路径、中心和米制尺寸
+    //        [IN] display 已校验图片的文档
+    //        [IN/OUT] mesh 毫米制显示网格
+    //        [IN] first 当前面起始三角形
+    //        [IN] base 当前面首顶点
+    pub(super) fn append(&self, display: &Display, mesh: &mut crate::PartMesh, first: u32, base: u32) {
+        let Some(bytes) = display.images.get(&self.name) else { return };
+        let points = &mesh.positions[base as usize * 3..];
+        let Some(start) = points.first_chunk::<3>() else { return };
+        // 自动投影没有逐点 UV。对照 eDrawings 的纹理条纹，侧面按 XY 斜向展开，
+        // 平行 XZ 的端面改用 XZ，避免整面塌成一条纹理线。
+        let end = points.chunks_exact(3).all(|p| p[1] == start[1]);
+        let mut uv = Vec::with_capacity(points.len() / 3 * 2);
+        for p in points.chunks_exact(3) {
+            let [x, y, z] = std::array::from_fn(|i| (p[i] * 0.001 - self.origin[i]) / self.size);
+            let pair = if end { [z, x] } else { [x - y, x + y] };
+            if !pair.iter().all(|v| v.is_finite()) {
+                return;
+            }
+            uv.extend(pair.map(|v| 0.5 + v));
+        }
+        let id = mesh.images.iter().position(|image| image.name == self.name).unwrap_or_else(|| {
+            mesh.images.push(crate::PartImage {
+                name: self.name.clone(), bytes: bytes.clone(), ranges: Vec::new(), uv: Vec::new(),
+            });
+            mesh.images.len() - 1
+        });
+        let image = &mut mesh.images[id];
+        image.ranges.extend([first, (mesh.indices.len() / 3) as u32, base, (image.uv.len() / 2) as u32]);
+        image.uv.extend(uv);
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct Visual {
+    image: Option<ImageMapping>,
     pub(super) color: Color,
     pub(super) thread: bool,
     texture: bool,
@@ -832,6 +904,7 @@ pub(super) struct SplitTextureMesh {
 //Desc:  整面装饰螺纹或按纹理区域拆分的面。普通纹理使用面色，螺纹使用轴向圈数。
 pub(super) enum FaceTexture {
     Full(Vec<f32>),
+    Image(ImageMapping),
     Split(SplitTextureMesh, SurfaceTexture),
 }
 
@@ -842,7 +915,7 @@ pub(super) enum SurfaceTexture {
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  独立面缓存装配体中每个占位面对应的外观与实体继承色。
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct StubFace {
     pub(super) visual: Option<Visual>,
     pub(super) body_color: Option<Color>,
@@ -865,9 +938,9 @@ pub(super) fn document_color(bytes: &[u8]) -> Option<Color> {
 //Result: 当前组件的默认颜色，缺少可确定的外观时为空
 pub(super) fn component_color(data: &[u8], state: Option<usize>) -> Option<Color> {
     data.windows(8).enumerate().rev().find_map(|(i, fields)| {
-        // 渲染外观末尾可能在 -1 和状态号 2 之间保留零字段。
+        // 渲染外观末尾可能在 -1 和第二个状态号之间保留零字段。
         // 从双状态表头读取两个内联外观，不能仅按紧邻状态号的尾标推断颜色。
-        if fields == [2, 0, 0, 0, 1, 0, 0, 0]
+        if first_state_id(fields).is_some()
             && matches!(tag(&data[i + 8..]), Some(0x8001..=0xfffe))
             && visual(&data[i + 10..]).is_some()
         {
@@ -885,6 +958,39 @@ pub(super) fn component_color(data: &[u8], state: Option<usize>) -> Option<Color
         }
         Some(visual(&tail[2..])?.color)
     })
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  从贴图路径后配套的渲染外观读取自动投影，限定在已核对的正交 XY 基底。
+//Params: [IN] data 材质标量之后的纹理变换和渲染记录
+//Result: 外观引用、投影中心及周期，缺少图片名或不支持的映射返回 None。
+fn image_mapping(data: &[u8]) -> Option<ImageMapping> {
+    if length(data)? != 1 {
+        return None;
+    }
+    for offset in [104, 108] {
+        let Some((name, used)) = data.get(offset..).and_then(read_utf16) else { continue };
+        if name.is_empty() {
+            continue;
+        }
+        // 带路径的两种布局在路径后保留 42 或 46 字节，之后才是渲染名称的属性头。
+        let tail = [42, 46].into_iter().find_map(|extra| {
+            let header = data.get(offset + used + extra..)?;
+            header.strip_prefix(&[255, 254, 255, 0, 1, 0, 0, 0, 1, 0, 0, 0])?.get(8..)
+        })?;
+        let (_, used) = read_utf16(tail)?;
+        let params = tail.get(used + 5..)?;
+        let mut values = params.get(..48)?.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap()));
+        if !values.by_ref().take(6).eq([1., 0., 0., 0., 1., 0.]) || length(&params[40..])? != 4 {
+            return None;
+        }
+        let origin = [values.next()?, values.next()?, values.next()?];
+        let size = values.nth(2)?;
+        if origin.iter().all(|v| v.is_finite()) && size.is_finite() && size > 0. {
+            return Some(ImageMapping { name, origin, size });
+        }
+    }
+    None
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -930,7 +1036,9 @@ pub(super) fn visual(bytes: &[u8]) -> Option<Visual> {
     } else {
         [r, g, b]
     };
+    let image = if texture && transparency == 0. { fields.get(48..).and_then(image_mapping) } else { None };
     Some(Visual {
+        image,
         thread,
         texture,
         thread_pitch,
@@ -1025,7 +1133,7 @@ fn appearance(bytes: &[u8], next: &mut usize, objects: &mut HashMap<usize, Visua
             let id = *next;
             *next += 1;
             if let Some(c) = visual(&bytes[2..]) {
-                objects.insert(id, c);
+                objects.insert(id, c.clone());
                 Appearance::Explicit(c)
             } else {
                 Appearance::Unknown
@@ -1033,10 +1141,22 @@ fn appearance(bytes: &[u8], next: &mut usize, objects: &mut HashMap<usize, Visua
         }
         Some(id) => objects
             .get(&usize::from(id))
-            .copied()
+            .cloned()
             .map_or(Appearance::Unknown, Appearance::Explicit),
         None => Appearance::Unknown,
     }
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  读取双状态外观的第一个显示状态编号。
+//Params: [IN] fields 从状态数量开始的属性数据
+//Result: 正整数状态编号，单状态、无效编号和截断记录返回 None。
+//Note:  同一文档中的各配置分别占用编号，不一定从 1 开始。
+fn first_state_id(fields: &[u8]) -> Option<usize> {
+    if length(fields)? != 2 {
+        return None;
+    }
+    length(fields.get(4..)?).filter(|&id| id > 0 && id < (u32::MAX - 1) as usize)
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -1055,18 +1175,62 @@ fn face_appearance(
     // 前面的附加通道、UV 数据以及局部装饰螺纹拆分网格均可能包含 [2,0,0,0,1,0,0,0] 等整数序列，
     // 必须跳过 UV 与拆分网格后再定位外观数量与状态标记。
     const SINGLE: [u8; 8] = [1, 0, 0, 0, 255, 255, 255, 255];
-    const PAIR: [u8; 8] = [2, 0, 0, 0, 1, 0, 0, 0];
     let start = face_appearance_start(meta);
     let Some(fields) = meta.get(start..) else {
         return Appearance::Unknown;
     };
-    let Some(pos) = fields
-        .windows(8)
-        .position(|w| w == SINGLE || w == PAIR)
-    else {
-        return Appearance::Unknown;
+    for (i, header) in fields.windows(8).enumerate() {
+        if header == SINGLE {
+            return state_appearance(&fields[i..], state, next, objects);
+        }
+        // 附加通道也有以 2 开头的字段，只有两条状态均可定位时才消费这张表。
+        if first_state_id(header).is_some() && second_state(&fields[i..], *next, objects).is_some() {
+            return state_appearance(&fields[i..], state, next, objects);
+        }
+    }
+    Appearance::Unknown
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  根据首个状态的外观布局查找连续编号的第二个状态。
+//Params: [IN] fields 双状态表头和随后的外观记录
+//        [IN] next 首状态内联外观即将占用的编号
+//        [IN] objects 当前已登记的外观，用于区分复用编号和材质内部字段
+//Result: 首状态编号和第二状态的对象标记，边界未确认时返回 None。
+fn second_state<'a>(fields: &'a [u8], next: usize, objects: &HashMap<usize, Visual>) -> Option<(usize, &'a [u8])> {
+    let id = first_state_id(fields)?;
+    let marker = (id as u32 + 1).to_le_bytes();
+    let first = fields.get(8..)?;
+    // 两个状态共用对象表，未选中的内联定义也要占用序号。
+    let second = if tag(first).is_some_and(|v| v >= 0x8000) {
+        // 部分内联渲染外观以零结束，第二状态仍用相同的外观类标记。
+        // 第二状态可继承或复用，故还需识别带两个零字段的完整渲染尾标。
+        // 还原边界时首状态尚未入表，第二状态可以直接引用它即将占用的对象号。
+        first.windows(8).enumerate().find_map(|(i, w)| {
+            if w[4..] != marker {
+                return None;
+            }
+            let tail = &first[i + 8..];
+            if w[..4] == [255; 4] {
+                return Some(tail);
+            }
+            if w[..4] != [0; 4] {
+                return None;
+            }
+            let id = tag(tail)?;
+            if Some(id) == tag(first) && visual(&tail[2..]).is_some() {
+                return Some(tail);
+            }
+            // 旧记录在末尾保留空字符串，后续版本在同一位置另写 -1。
+            let end = first[..i].ends_with(&[255, 255, 255, 255, 0, 0, 0, 0])
+                || first[..i].ends_with(&[1, 0, 0, 0, 255, 254, 255, 0, 0, 0, 0, 0]);
+            let known = id == 0 || usize::from(id) == next || objects.contains_key(&usize::from(id));
+            (end && known).then_some(tail)
+        })
+    } else {
+        first.get(2..).and_then(|s| s.strip_prefix(&marker))
     };
-    state_appearance(&fields[pos..], state, next, objects)
+    Some((id, second?))
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -1083,43 +1247,20 @@ fn state_appearance(
     if fields.starts_with(&[1, 0, 0, 0, 255, 255, 255, 255]) {
         return appearance(first, next, objects);
     }
-    if !fields.starts_with(&[2, 0, 0, 0, 1, 0, 0, 0]) {
-        return Appearance::Unknown;
-    }
-    // 两个状态共用对象表，未选中的内联定义也要占用序号。
-    let second = if tag(first).is_some_and(|v| v >= 0x8000) {
-        // 部分内联渲染外观以零结束，第二状态仍用相同的外观类标记。
-        // 第二状态可继承或复用，故还需识别带两个零字段的完整渲染尾标。
-        // 仅凭连续的零和数值 2 无法区分材质内部字段与状态号。
-        first.windows(8).enumerate().find_map(|(i, w)| {
-            let tail = &first[i + 8..];
-            if w == [255, 255, 255, 255, 2, 0, 0, 0]
-                || (w == [0, 0, 0, 0, 2, 0, 0, 0]
-                    && ((tag(tail) == tag(first) && visual(&tail[2..]).is_some())
-                        || (first[..i].ends_with(&[255, 255, 255, 255, 0, 0, 0, 0])
-                            && tag(tail).is_some_and(|id| id == 0 || objects.contains_key(&usize::from(id))))))
-            {
-                Some(tail)
-            } else {
-                None
-            }
-        })
-    } else {
-        first.get(2..).and_then(|s| s.strip_prefix(&[2, 0, 0, 0]))
-    };
-    let Some(second) = second else {
+    let Some((id, second)) = second_state(fields, *next, objects) else {
         return Appearance::Unknown;
     };
     let a = appearance(first, next, objects);
     let b = appearance(second, next, objects);
     match state {
-        Some(2) => b,
-        Some(1) => a,
+        Some(active) if active == id + 1 => b,
+        Some(active) if active == id => a,
         // 多配置文档无法单凭 VisualStates 确定状态时，若两个状态完全一致则结果无歧义。
         _ => match (a, b) {
             (Appearance::Inherit, Appearance::Inherit) => Appearance::Inherit,
             (Appearance::Explicit(va), Appearance::Explicit(vb))
                 if va.color == vb.color
+                    && va.image == vb.image
                     && va.texture == vb.texture
                     && va.thread == vb.thread
                     && va.thread_pitch == vb.thread_pitch =>
@@ -1476,7 +1617,7 @@ fn parse_split_texture_mesh(data: &[u8], uv_count: usize) -> Option<SplitTexture
 //        [IN] pitch 配置中的螺距（米），缺失时仅使用面上的螺距
 //Result: 可单独绘制的纹理数据。无拆分的普通面或通道非法时返回 None。
 pub(super) fn face_texture(
-    meta: &[u8], vertex_count: usize, visual: Visual, pitch: Option<f32>,
+    meta: &[u8], vertex_count: usize, visual: &Visual, pitch: Option<f32>,
 ) -> Option<FaceTexture> {
     if !visual.thread && !visual.texture {
         return None;
@@ -1489,6 +1630,9 @@ pub(super) fn face_texture(
     let uv = channel.get(16..16usize.checked_add(count.checked_mul(8)?)?)?;
     let split = parse_split_texture_mesh(&channel[16 + uv.len()..], count);
     if visual.texture {
+        if count == 0 && let Some(mapping) = &visual.image {
+            return Some(FaceTexture::Image(mapping.clone()));
+        }
         return Some(FaceTexture::Split(split?, SurfaceTexture::Color(visual.color)));
     }
     let pitch = visual.thread_pitch.or(pitch).filter(|p| p.is_finite() && *p > 0.)?;
@@ -1632,7 +1776,7 @@ fn component_appearances(
     register_second_property(tail, property_class, next, objects);
     // 属性内也可出现数量和状态号，只有紧跟合法内联外观的记录才分配新序号。
     for (i, field) in tail.windows(8).enumerate() {
-        let pair = field == [2, 0, 0, 0, 1, 0, 0, 0];
+        let pair = first_state_id(field).is_some();
         if !pair && field != [1, 0, 0, 0, 255, 255, 255, 255] {
             continue;
         }
@@ -1705,13 +1849,12 @@ pub(super) fn face_colors<'a>(
         .and_then(|p| tag(&bytes[p..]))
         .map(usize::from)
         .unwrap_or(spans.len());
-    // 旧版单实体在轮廓表后保存通道，没有 uoBodyPropInfo 或逐面状态表。
+    // 旧版零件和内联装配在轮廓表后保存通道，没有 uoBodyPropInfo 或逐面状态表。
     // 一种布局在偏移 104 开始，另一种在偏移 136 写入 UV 和两个空三维通道。
     // 由显示网格的边界确认版本后，未指定外观的面沿用文档色，不借用其他配置的 B-rep 颜色。
-    let legacy_body = use_part && body_end == spans.len()
-        && !bytes[marker..].windows(16).any(|w| w == b"uoBodyPropInfo_c")
+    let legacy_body = !bytes[marker..].windows(16).any(|w| w == b"uoBodyPropInfo_c")
         && bytes.get(spans[0].1..).is_some_and(|meta| {
-            meta.get(104..116) == Some(&[4, 0, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0])
+            (use_part && body_end == spans.len() && meta.get(104..116) == Some(&[4, 0, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0]))
                 || legacy_appearance(meta).is_some()
         });
     let mut property_class = None;
@@ -1758,7 +1901,7 @@ pub(super) fn face_colors<'a>(
         };
         match color {
             Appearance::Explicit(c) => {
-                let texture = face_texture(face, mesh.vertices().len(), c, display.pitch);
+                let texture = face_texture(face, mesh.vertices().len(), &c, display.pitch);
                 let split = matches!(texture, Some(FaceTexture::Split(..)));
                 if let Some(texture) = texture {
                     textures.insert(&mesh.id, texture);
@@ -1790,7 +1933,14 @@ pub(super) fn face_colors<'a>(
                 Appearance::Unknown => None,
             }
         } else {
-            part
+            // 单实体旧格式没有实体属性类。末面为空或复用外观时，其两字节标记后
+            // 紧接两个编号和实体外观。内联面外观长度可变，不能沿用这个偏移。
+            let body = if legacy_body && use_part && body_end == spans.len() { legacy_appearance(face) } else { None };
+            let body = body.filter(|fields| matches!(tag(fields), Some(0..=0x7fff)))
+                .and_then(|fields| fields.get(18..))
+                .filter(|fields| matches!(tag(fields), Some(0x8001..=0xfffe)))
+                .and_then(|fields| visual(&fields[2..]));
+            body.map(|v| v.color).or(part)
         };
         if let Some(c) = color {
             for id in &inherited {
@@ -1815,7 +1965,7 @@ pub(super) fn face_colors<'a>(
             break;
         };
         let body_tag = class.and_then(|c| c.checked_sub(2)).map(|c| c | 0x8000);
-        if property.is_none() || tag(tail) != body_tag {
+        if (property.is_none() && !legacy_body) || tag(tail) != body_tag {
             break;
         }
         // 装配体跨组件边界时，在 uoBodyPropInfo_c 与下一个 uoTempBodyTessData_c 之间还存在：
@@ -1839,7 +1989,22 @@ pub(super) fn face_colors<'a>(
                         }
                     }
                     if let Some(comp_tail) = bytes.get(gap_start..recs_in_gap[0]) {
-                        component_appearances(comp_tail, property_class, &mut next, &mut objects);
+                        if legacy_body {
+                            // 旧装配的实体色和组件色直接接在末面之后，也占用全局对象号。
+                            // 跳过已登记的末面外观，避免后续组件按编号复用时取错颜色。
+                            if let Some(fields) = legacy_appearance(comp_tail) {
+                                for (pos, _) in fields.windows(2).enumerate().skip(2) {
+                                    let record = &fields[pos..];
+                                    if matches!(tag(record), Some(0x8001..=0xfffe))
+                                        && visual(&record[2..]).is_some()
+                                    {
+                                        appearance(record, &mut next, &mut objects);
+                                    }
+                                }
+                            }
+                        } else {
+                            component_appearances(comp_tail, property_class, &mut next, &mut objects);
+                        }
                     }
                     for &rec_off in recs_in_gap {
                         register_component(bytes, rec_off, &mut next, &mut objects);
@@ -1883,7 +2048,6 @@ pub(super) fn stub_face_visuals(display: &Display) -> HashMap<usize, Vec<StubFac
     const BODY: &[u8] = b"uoTempBodyTessData_c";
     const PROP: &[u8] = b"uoBodyPropInfo_c";
     const SINGLE: [u8; 8] = [1, 0, 0, 0, 255, 255, 255, 255];
-    const PAIR: [u8; 8] = [2, 0, 0, 0, 1, 0, 0, 0];
 
     let mut result = HashMap::new();
     let Some(f0) = bytes.windows(FACE.len()).position(|w| w == FACE) else {
@@ -1901,13 +2065,13 @@ pub(super) fn stub_face_visuals(display: &Display) -> HashMap<usize, Vec<StubFac
     // 独立面缓存模式下，DisplayLists 中首张占位面紧接 FACE 之后直接为外观标记，不含六通道几何表。
     let first_stub = f0 + FACE.len();
     if bytes.get(first_stub..first_stub + 8) != Some(&SINGLE)
-        && bytes.get(first_stub..first_stub + 8) != Some(&PAIR)
+        && bytes.get(first_stub..).and_then(first_state_id).is_none()
     {
         return result;
     }
-    // 查找第二个占位面的类标记 face_class（紧接在 [1,0,0,0,ff,ff,ff,ff] 之前且不构成内联 visual）。
+    // 查找第二个占位面的类标记 face_class（紧接在单状态或双状态表头之前且不构成内联 visual）。
     let face_class = (first_stub + 10..bytes.len().saturating_sub(10)).find_map(|i| {
-        if bytes.get(i + 2..i + 10) != Some(&SINGLE) {
+        if bytes.get(i + 2..i + 10) != Some(&SINGLE) && first_state_id(&bytes[i + 2..]).is_none() {
             return None;
         }
         let t = tag(&bytes[i..])?;
@@ -2008,7 +2172,7 @@ pub(super) fn stub_face_visuals(display: &Display) -> HashMap<usize, Vec<StubFac
                     cur += fp + 2;
                 }
                 next += 1;
-                let vis = if sl[cur..].starts_with(&SINGLE) || sl[cur..].starts_with(&PAIR) {
+                let vis = if sl[cur..].starts_with(&SINGLE) || first_state_id(&sl[cur..]).is_some() {
                     let app = state_appearance(&sl[cur..], state, &mut next, &mut objects);
                     cur += 10;
                     match app {
@@ -2862,6 +3026,64 @@ mod tests {
     }
 
     //////////////////////////////////////////////////////////////////////////
+    //Desc:  第二个显示状态直接复用第一个状态刚定义的外观，后续面也应使用同一颜色。
+    #[test]
+    fn second_state_reuses_first_inline_color() {
+        use super::{Appearance, Color, face_appearance};
+        for tail in [vec![1u32, 0x00fffeff, 0, 0], vec![u32::MAX, 0, 0]] {
+            let mut data = vec![0; 192];
+            data.extend([2u32, 1].into_iter().flat_map(u32::to_le_bytes));
+            data.extend(0x8023u16.to_le_bytes());
+            data.extend(make_visual([255, 128, 128], "", "", 0., None));
+            data.extend(tail.into_iter().flat_map(u32::to_le_bytes));
+            data.extend(2u32.to_le_bytes());
+            data.extend(41u16.to_le_bytes());
+            let mut objects = std::collections::HashMap::new();
+            let mut next = 41;
+            let pink = Color::from_rgba8(255, 128, 128, 255);
+            let a = face_appearance(&data, Some(2), &mut next, &mut objects);
+            assert!(matches!(a, Appearance::Explicit(v) if v.color == pink));
+            let mut shared = data[..200].to_vec();
+            shared.extend(41u16.to_le_bytes());
+            shared.extend(2u32.to_le_bytes());
+            shared.extend(41u16.to_le_bytes());
+            let b = face_appearance(&shared, Some(1), &mut next, &mut objects);
+            assert!(matches!(b, Appearance::Explicit(v) if v.color == pink));
+        }
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  多配置装配的双状态编号可从 3 或 18 开始，组件和面都使用文件中的实际编号。
+    #[test]
+    fn numbered_component_and_face_appearances() {
+        use super::{Appearance, Color, component_color, face_appearance};
+        let teal = [0, 150, 150];
+        let red = [255, 0, 0];
+        for (id, other) in [(3u32, teal), (18, red)] {
+            let mut pair: Vec<_> = [2, id].into_iter().flat_map(u32::to_le_bytes).collect();
+            pair.extend(0x8034u16.to_le_bytes());
+            pair.extend(make_visual(teal, "", "", 0., None));
+            pair.extend([u32::MAX, 0, 0, id + 1].into_iter().flat_map(u32::to_le_bytes));
+            pair.extend(0x8034u16.to_le_bytes());
+            pair.extend(make_visual(other, "", "", 0., None));
+            let color = Color::from_rgba8(other[0], other[1], other[2], 255);
+            assert_eq!(component_color(&pair, Some(id as usize + 1)), Some(color));
+            assert_eq!(component_color(&pair, None), (other == teal).then_some(color));
+            let mut objects = std::collections::HashMap::new();
+            let mut next = 70;
+            let face = face_appearance(&[vec![0; 192], pair.clone()].concat(), Some(id as usize + 1), &mut next, &mut objects);
+            assert!(matches!(face, Appearance::Explicit(v) if v.color == color));
+            // 下一张面直接复用上面的两个对象，状态号仍然是文档中的编号。
+            let mut refs = pair[..8].to_vec();
+            refs.extend(70u16.to_le_bytes());
+            refs.extend((id + 1).to_le_bytes());
+            refs.extend(71u16.to_le_bytes());
+            let reused = face_appearance(&[vec![0; 192], refs].concat(), Some(id as usize), &mut next, &mut objects);
+            assert!(matches!(reused, Appearance::Explicit(v) if v.color == Color::from_rgba8(0, 150, 150, 255)));
+        }
+    }
+
+    //////////////////////////////////////////////////////////////////////////
     //Desc:  第二状态继承时，第一状态指定的金色仍可用于当前面和后续复用面。
     #[test]
     fn rendered_face_with_inherited_second_state() {
@@ -2906,6 +3128,16 @@ mod tests {
         assert_eq!(mesh.indices.len(), 6);
         assert_eq!(mesh.color_ranges, [0, 1]);
         assert_eq!(mesh.color_values, [128. / 255., 128. / 255., 1., 1.]);
+
+        // 旧实体在末面的引用和两个 64 位编号后直接保存外观，后面才是文档默认外观。
+        let mut body = dl.clone();
+        body.extend([115414u64, 101].into_iter().flat_map(u64::to_le_bytes));
+        body.extend(0x8022u16.to_le_bytes());
+        body.extend(make_visual([232, 113, 8], "", "", 0., None));
+        body.extend(0x8022u16.to_le_bytes());
+        body.extend(make_visual([128, 128, 255], "", "", 0., None));
+        let mesh = decode("sldprt", &super::display_block(&body)).unwrap();
+        assert_eq!(mesh.color_values, [232. / 255., 113. / 255., 8. / 255., 1.]);
 
         dl.truncate(dl.len() - 2);
         dl.extend(0x8023u16.to_le_bytes());
