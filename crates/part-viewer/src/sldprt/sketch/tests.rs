@@ -412,13 +412,22 @@ fn diameter_child_curves_keep_dimension_normal() {
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  无子曲线的直径符号保留文档角度，Symbol 字体中的求和符号按希腊字母显示。
+//Desc:  直径符号仅随显式平面旋转，Symbol 字体中的求和符号按希腊字母显示。
 #[test]
 fn dimension_symbols_keep_orientation() {
     let mut diameter = record(146, 19, 86);
     diameter[70..78].copy_from_slice(&std::f64::consts::FRAC_PI_2.to_le_bytes());
     diameter[78..86].copy_from_slice(&0.008f64.to_le_bytes());
     diameter.extend_from_slice(b"\xff\xfe\xff\x03M\0O\0D\0\xff\xfe\xff\x04D\0I\0A\0M\0");
+    // 无平面矩阵时文字转过 90°，符号的斜线仍保持原斜率。
+    let flat = read_document(&[diameter.clone()], true);
+    assert_eq!(flat.line_ends, [121, 123]);
+    assert_eq!(&flat.positions[..3], &[4.64, 4., 0.]);
+    assert_eq!(&flat.positions[121 * 3..], &[1.12, 0.8, 0., 3.68, 7.2, 0.]);
+
+    diameter[36] = 1;
+    let plane = [1f64, 0., 0., 0., 1., 0., 0., 0., 1.];
+    diameter.splice(37..37, plane.into_iter().flat_map(f64::to_le_bytes));
     let mut font = record(110, 10, 40);
     font[8..16].copy_from_slice(&(-1f64).to_le_bytes());
     font[16] = 14;
@@ -426,18 +435,24 @@ fn dimension_symbols_keep_orientation() {
     font.extend([0; 16]);
     let mut sum = record(156, 18, 82);
     sum.extend_from_slice(b"\xff\xfe\xff\x01S\0\x01\0\x01\0\0\0");
-    sum.extend(0.003f32.to_le_bytes());
+    sum.extend(15f32.to_le_bytes());
     sum.extend([0; 12]);
-    let mesh = read_document(&[diameter, font, sum], true);
-    assert_eq!(mesh.labels.len(), 2);
-    assert_eq!(mesh.labels[0].text, "Ø");
-    assert_eq!(mesh.labels[0].frame[4], 8.);
-    assert_eq!(mesh.labels[0].frame[6], -8.);
-    assert_eq!(mesh.labels[1].text, "Σ");
+    // 同一标注的字体与字符之间有一条沿用样式的记录，普通分组则必须清除旧字体。
+    let mut inherited = record(60, 9, 42);
+    inherited[8..16].copy_from_slice(&(-2i32).to_le_bytes().repeat(2));
+    let group = record(60, 9, 42);
+    let mesh = read_document(&[diameter, font, inherited, sum.clone(), group, sum], true);
+    assert_eq!(mesh.labels.len(), 1);
+    assert_eq!(mesh.labels[0].text, "Σ");
+    // 半比例视图下 14 磅的字框约 9.88 毫米，原始整数 15 不能按米换算。
+    assert!((mesh.labels[0].frame[3] - 9.878).abs() < 0.001);
+    assert_eq!(mesh.line_ends, [121, 123]);
+    assert_eq!(&mesh.positions[..3], &[-4., 6.24, 0.]);
+    assert_eq!(&mesh.positions[121 * 3..], &[-0.8, 2.72, 0., -7.2, 5.28, 0.]);
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  装配中引用组件的尺寸可见，同一状态的本地隐藏尺寸仍应排除。
+//Desc:  装配中引用组件的引线侧向投影仍可见，同一状态的本地隐藏尺寸仍应排除。
 #[test]
 fn component_dimension_keeps_leader() {
     for (assembly, component) in [(true, true), (true, false), (false, false)] {
@@ -460,7 +475,7 @@ fn component_dimension_keeps_leader() {
         let mesh = read_document(&[header, line, end], assembly);
         if component {
             assert_eq!(mesh.positions, [0., 0., 0., 42., 0., 0.]);
-            assert_eq!(mesh.line_normals, [0., 0., 1.]);
+            assert!(mesh.line_normals.is_empty());
         } else {
             assert!(mesh.positions.is_empty());
         }

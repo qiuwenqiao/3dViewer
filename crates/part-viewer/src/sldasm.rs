@@ -390,6 +390,8 @@ fn component<'a>(ir: &'a CadIr, record: &Record) -> (bool, Option<&'a ProductDef
 //Params: [IN/OUT] records 为组件关联目录中的原始标识或共享标识
 //        [IN] streams 校验通过的独立面缓存流
 //        [IN] colors 显示列表给出的组件默认外观
+//        [IN] stubs 主显示列表中与独立面缓存配对的占位面
+//        [IN] document 保存共享图片的主文档
 //        [OUT] meshes 按记录顺序保存的局部网格
 //Result: 遇到无法解码的面表时返回错误
 fn separate(
@@ -397,6 +399,7 @@ fn separate(
     streams: &HashMap<String, Vec<u8>>,
     colors: &[Option<Color>],
     stubs: &HashMap<usize, Vec<sldprt::StubFace>>,
+    document: &sldprt::Display,
     meshes: &mut [PartMesh],
 ) -> Result<(), String> {
     let Some(dir) = streams.get("FaceTessellations/Directory") else {
@@ -452,6 +455,7 @@ fn separate(
             };
             end = at.saturating_sub(4);
             let mut display = sldprt::Display::default();
+            display.images = document.images.clone();
             display.data.extend(sldprt::FACE);
             display.data.extend(payload);
             let (part, _, _) = read_part(&SldprtCodec, &sldprt::display_block(&display.data))
@@ -630,7 +634,7 @@ pub(super) fn assemble(
     } else {
         HashMap::new()
     };
-    separate(&mut records, &streams, &colors, &stubs, &mut meshes)?;
+    separate(&mut records, &streams, &colors, &stubs, &display, &mut meshes)?;
     let components: Vec<_> = records.iter().map(|r| component(&ir, r)).collect();
     let mut definitions = HashMap::new();
     let mut stored = HashMap::new();

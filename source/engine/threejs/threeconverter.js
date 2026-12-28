@@ -2215,7 +2215,9 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		// 长仿宋的窄数字和西文字体回退的中韩文字形均按实际字距排版，
 		// 强制套用整行宽度会压扁字形。表格和普通西文标注仍遵循文档指定的宽度。
 		const mixedScript = gothic && /[\p{Script=Han}\p{Script=Hangul}]/u.test (label.text);
-		const fitWidth = label.table || !(longFangSong || mixedScript);
+		// 单个工程符号的字框用于定位，按字体的自然宽度绘制，避免把求和符号或链接标记拉满字框。
+		const symbol = (label.font === 'Symbol' || label.font === 'SWLink') && label.text.length === 1;
+		const fitWidth = label.table || !(longFangSong || mixedScript || symbol);
 		const scale = fitWidth && metrics.width > 0 ? advance / metrics.width : 1;
 		const extent = Math.max (width, metrics.actualBoundingBoxRight * scale);
 		// 汉字顶部和字母降部都可能超出字框。扩大纹理时同步移动平面，保留文档基线。

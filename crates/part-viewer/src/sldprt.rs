@@ -438,11 +438,33 @@ pub(super) struct Display {
     pub(super) state: Option<usize>,
     component_states: HashMap<String, Option<(String, usize)>>,
     pub(super) pitch: Option<f32>,
-    pub images: HashMap<String, Vec<u8>>,
+    pub images: std::sync::Arc<HashMap<String, Vec<u8>>>,
     pub empty_graphics_folder: Option<bool>,
 }
 
 impl Display {
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  按名称表顺序关联本地和范围读取入口已校验的图片。
+    //Params: [IN/OUT] self 当前文档显示数据
+    //        [IN/OUT] members 容器成员，取走名称表及对应图片，保留独立面缓存
+    //Note:  图片可能先于名称表出现。路径只在文件内部匹配，不能访问原机文件。
+    pub(super) fn read_images(&mut self, members: &mut HashMap<String, Vec<u8>>) {
+        let Some(names) = members.remove("UserTextures/TextureNameMap") else { return };
+        let Some(count) = length(&names) else { return };
+        let mut rest = &names[4..];
+        let mut images = HashMap::new();
+        for index in 0..count {
+            let Some((name, size)) = read_utf16(rest) else { break };
+            rest = &rest[size..];
+            if let Some(data) = members.remove(&format!("UserTextures/Texture_{index}"))
+                && (data.starts_with(b"\xff\xd8\xff") || data.starts_with(b"\x89PNG\r\n\x1a\n"))
+            {
+                images.insert(name, data);
+            }
+        }
+        self.images = images.into();
+    }
+
     //////////////////////////////////////////////////////////////////////////
     //Desc:  核对文档外观之后的零实体计数，区分仅显示草图的零件与缺失网格的零件。
     //Params: [IN] self 当前零件的显示缓存
@@ -631,7 +653,6 @@ pub(super) fn prepare_sections<'a>(
     let mut display = Display::default();
     let mut states = HashMap::new();
     let mut configs = Vec::new();
-    let mut image_names = Vec::new();
     let mut images = HashMap::new();
     let mut corrected = HashMap::new();
     let mut renamed = HashMap::new();
@@ -748,21 +769,8 @@ pub(super) fn prepare_sections<'a>(
             remaining -= size;
             store.insert(String::from_utf8(path).unwrap(), decoded);
         } else if image && length(&header[10..]) == Some(crc32(&decoded) as usize) {
-            // 名称表与图片的先后顺序不固定。只关联文件内校验通过的成员，不访问原机路径。
             remaining -= size;
-            if path == b"UserTextures/TextureNameMap" {
-                let mut rest = decoded.get(4..).unwrap_or_default();
-                for _ in 0..length(&decoded).unwrap_or(0) {
-                    let Some((name, size)) = read_utf16(rest) else { break };
-                    image_names.push(name);
-                    rest = &rest[size..];
-                }
-            } else if let Some(index) = path.strip_prefix(b"UserTextures/Texture_")
-                .and_then(|id| std::str::from_utf8(id).ok()?.parse::<usize>().ok())
-                && (decoded.starts_with(b"\xff\xd8\xff") || decoded.starts_with(b"\x89PNG\r\n\x1a\n"))
-            {
-                images.insert(index, decoded);
-            }
+            images.insert(String::from_utf8(path).unwrap(), decoded);
         } else if path == DISPLAY && length(&header[10..]) == Some(crc32(&decoded) as usize) {
             // 纯草图不经过三角面解码，必须在此校验，避免将损坏的显示列表当作空文档。
             display.data = decoded;
@@ -773,11 +781,7 @@ pub(super) fn prepare_sections<'a>(
         }
         cursor = at + 26 + prefix + compressed;
     }
-    for (index, name) in image_names.into_iter().enumerate() {
-        if let Some(image) = images.remove(&index) {
-            display.images.insert(name, image);
-        }
-    }
+    display.read_images(&mut images);
     if let [(config, pitch)] = configs.as_slice() {
         display.state = states.get(config).copied();
         display.pitch = *pitch;
@@ -888,7 +892,7 @@ pub(super) struct Visual {
     pub(super) color: Color,
     pub(super) thread: bool,
     texture: bool,
-    pub(super) thread_pitch: Option<f32>,
+    thread_scale: Option<f64>,
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -1017,15 +1021,12 @@ pub(super) fn visual(bytes: &[u8]) -> Option<Visual> {
     if !(0.0..=1.0).contains(&transparency) {
         return None;
     }
-    // Thread 的缩放值作用于装饰纹理，不是机械螺距。用 eDrawings 2027 正交图测得
-    // 拉杆、螺柱及螺栓的条带间距乘以缩放值约为 4.2313 毫米。没有缩放记录时仍按配置牙数换算。
-    const THREAD_PERIOD_METERS: f64 = 0.004_231_3;
-    let thread_pitch = if thread && fields.get(48..52) == Some(&[1, 0, 0, 0]) {
+    // Thread 保存的是纹理缩放，旧版自动投影与显式 UV 使用不同的基准周期。
+    let thread_scale = if thread && fields.get(48..52) == Some(&[1, 0, 0, 0]) {
         fields
             .get(52..60)
             .map(|b| f64::from_le_bytes(b.try_into().unwrap()))
             .filter(|&s| s.is_finite() && s > 1e-4 && s < 1e4)
-            .map(|s| (THREAD_PERIOD_METERS / s) as f32)
     } else {
         None
     };
@@ -1041,7 +1042,7 @@ pub(super) fn visual(bytes: &[u8]) -> Option<Visual> {
         image,
         thread,
         texture,
-        thread_pitch,
+        thread_scale,
         color: Color::from_rgba8(r, g, b, ((1.0 - transparency) * 255.0).round() as u8),
     })
 }
@@ -1263,7 +1264,7 @@ fn state_appearance(
                     && va.image == vb.image
                     && va.texture == vb.texture
                     && va.thread == vb.thread
-                    && va.thread_pitch == vb.thread_pitch =>
+                    && va.thread_scale == vb.thread_scale =>
             {
                 Appearance::Explicit(va)
             }
@@ -1610,6 +1611,34 @@ fn parse_split_texture_mesh(data: &[u8], uv_count: usize) -> Option<SplitTexture
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  还原旧版无 UV 圆柱面的装饰螺纹，投影方向由同一面的非平行法向确定。
+//Params: [IN] mesh 原生显示面，顶点已换算为毫米
+//        [IN] visual 该面的纹理类型及缩放
+//Result: 每个顶点沿孔轴的纹理圈数，轴向不唯一或缩放缺失时返回 None。
+//Note:  eDrawings 两档正交图中，7 毫米孔壁在 15/7 倍缩放下约有 59.06 周期，
+//       对应每英寸 100 个纹理周期，不能用显式 UV 的周期代替。
+fn legacy_thread(mesh: &Tessellation, visual: &Visual) -> Option<FaceTexture> {
+    let scale = visual.thread_scale?;
+    let normals: Vec<_> = mesh.vertex_normals().iter().map(|n| Vector3::new(n.x, n.y, n.z)).collect();
+    let first = *normals.first()?;
+    let axis = normals.iter().map(|&n| first.cross(n))
+        .max_by(|a, b| a.norm().total_cmp(&b.norm()))?.unit()?;
+    if normals.iter().any(|&n| n.dot(axis).abs() > 1e-5) {
+        return None;
+    }
+    let vertices = mesh.vertices();
+    if vertices.len() != normals.len() {
+        return None;
+    }
+    let start = vertices.first()?;
+    let turns: Vec<_> = vertices.iter().map(|p| {
+        let delta = Vector3::new(p.x - start.x, p.y - start.y, p.z - start.z);
+        (axis.dot(delta) * scale / 0.254) as f32
+    }).collect();
+    turns.iter().all(|v| v.is_finite()).then_some(FaceTexture::Full(turns))
+}
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  读取整面装饰螺纹或局部纹理，普通纹理只在有覆盖标记的三角带上着色。
 //Params: [IN] meta 六通道表之后的面附加数据
 //        [IN] vertex_count 主显示网格的顶点数
@@ -1635,7 +1664,8 @@ pub(super) fn face_texture(
         }
         return Some(FaceTexture::Split(split?, SurfaceTexture::Color(visual.color)));
     }
-    let pitch = visual.thread_pitch.or(pitch).filter(|p| p.is_finite() && *p > 0.)?;
+    // 显式 UV 的周期以米计，eDrawings 的条带间距乘以缩放值约为 4.2313 毫米。
+    let pitch = visual.thread_scale.map(|s| (0.004_231_3 / s) as f32).or(pitch).filter(|p| p.is_finite() && *p > 0.)?;
     let turns: Vec<_> = uv
         .chunks_exact(8)
         .map(|p| f32::from_le_bytes(p[4..].try_into().unwrap()) / pitch)
@@ -1901,7 +1931,13 @@ pub(super) fn face_colors<'a>(
         };
         match color {
             Appearance::Explicit(c) => {
-                let texture = face_texture(face, mesh.vertices().len(), &c, display.pitch);
+                let texture = if legacy_body && c.thread && legacy_appearance(face).is_some()
+                    && length(&face[152..]) == Some(0)
+                {
+                    legacy_thread(mesh, &c)
+                } else {
+                    face_texture(face, mesh.vertices().len(), &c, display.pitch)
+                };
                 let split = matches!(texture, Some(FaceTexture::Split(..)));
                 if let Some(texture) = texture {
                     textures.insert(&mesh.id, texture);
@@ -2600,7 +2636,7 @@ fn mesh_rims(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::decode;
 
     //////////////////////////////////////////////////////////////////////////
@@ -3106,6 +3142,41 @@ mod tests {
     }
 
     //////////////////////////////////////////////////////////////////////////
+    //Desc:  旧版圆柱螺纹没有 UV 通道数据，条纹沿轴向按纹理比例重复，同一高度保持同相位。
+    #[test]
+    fn legacy_thread_without_uv() {
+        let mut dl = b"\xff\xff\x01\x00\x14\x00moVisualProperties_c".to_vec();
+        dl.extend(make_visual([69, 189, 203], "", "", 0., None));
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempBodyTessData_c\x01\0");
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempFaceTessData_c");
+        let mut face = make_face_table(&[
+            [0.015, 0., 0.], [0.015, 0.007, 0.], [0., 0., 0.015],
+        ]);
+        // 两条母线的内壁法向均垂直于孔轴。对照组为平面，无法从法向确定轴向。
+        let normals = 44 + 3 * 12 + 12;
+        let mut directions = 3u32.to_le_bytes().to_vec();
+        for x in [-1f32, -1., 0.] {
+            directions.extend([x, 0., -1. - x].into_iter().flat_map(f32::to_le_bytes));
+        }
+        face.splice(normals..normals + 4, directions);
+        let normal_start = dl.len() + normals + 4;
+        dl.extend(face);
+        dl.extend([0; 136]);
+        dl.extend([1u32, 8, 100, 2, 0, 1, 12, 100, 2, 0, 12, 100, 2, 0, 0]
+            .into_iter().flat_map(u32::to_le_bytes));
+        dl.extend(0x8022u16.to_le_bytes());
+        dl.extend(make_visual([69, 189, 203], "Thread", "Steel", 0., Some(15. / 7.)));
+        let mesh = decode("sldprt", &super::display_block(&dl)).unwrap();
+        assert_eq!(mesh.thread_ranges, [0, 1, 0, 0]);
+        assert!(((mesh.thread_v[1] - mesh.thread_v[0]).abs() - 59.055).abs() < 0.01);
+        assert_eq!(mesh.thread_v[0], mesh.thread_v[2]);
+
+        dl.copy_within(normal_start..normal_start + 12, normal_start + 24);
+        let flat = decode("sldprt", &super::display_block(&dl)).unwrap();
+        assert!(flat.thread_ranges.is_empty());
+    }
+
+    //////////////////////////////////////////////////////////////////////////
     //Desc:  旧版带空纹理坐标和两个空附加通道的单实体，未指定外观的面沿用文档蓝色，独立面色优先。
     #[test]
     fn legacy_empty_channels_keep_part_color() {
@@ -3163,7 +3234,11 @@ mod tests {
         t
     }
 
-    fn native_zip_with_blocks(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  构造含本地块及目录的 SolidWorks 测试容器。
+    //Params: [IN] entries 按写入顺序提供成员名和原始内容
+    //Result: 可分别交给完整读取与范围读取入口的文件字节。
+    pub(crate) fn native_zip_with_blocks(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut out = vec![1, 0, 0, 0, 0, 0, 0, 4];
         let mut locals = Vec::new();
         for &(name, data) in entries {

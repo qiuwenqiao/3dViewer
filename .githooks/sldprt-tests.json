@@ -1,5 +1,7 @@
 {
   "rust": [
+    "preview::tests::range_preserves_user_texture",
+    "sldprt::tests::legacy_thread_without_uv",
     "sldprt::tests::second_state_reuses_first_inline_color",
     "sldprt::tests::numbered_component_and_face_appearances",
     "sldprt::tests::rendered_color_on_fillet_and_housing",

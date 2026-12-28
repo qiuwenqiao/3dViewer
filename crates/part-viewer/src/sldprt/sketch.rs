@@ -200,11 +200,15 @@ fn label(record: &[u8], style: &LabelFont, view: &[u8], color: u32, note: bool, 
             scale = 1. / zoom;
         }
     }
-    let right = (x.scale(cos) + y.scale(sin)).scale(width * scale);
     // 尺寸和基准轴直接指定的物理字高是大写字高。CreateThreeLabel 的字形占字框的
     // 3/4，换算到完整字框后，保留文件逐字指定的宽度。点数本身表示字框高度。
     let axis = reference && length(&widths[4 + count * 4..]) == Some(1);
     let height = if (offset != 48 || axis) && style.physical { style.height * 4. / 3. } else { style.height };
+    // 单字符符号的非米制宽度表保存整数字距。给字形保留一个字框，实际笔画宽度由字体决定。
+    let intrinsic = matches!(style.name.as_str(), "Symbol" | "SWLink") && count == 1
+        && length(&widths[8..]) == Some(0) && width.fract() == 0.;
+    let width = if intrinsic { height } else { width };
+    let right = (x.scale(cos) + y.scale(sin)).scale(width * scale);
     let up = (y.scale(cos) - x.scale(sin)).scale(height * scale);
     let frame: Vec<_> = [origin, right, up].into_iter()
         .flat_map(|v| [v.x, v.y, v.z]).map(|v| (v * 1000.) as f32).collect();
@@ -222,9 +226,9 @@ fn label(record: &[u8], style: &LabelFont, view: &[u8], color: u32, note: bool, 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  还原未附带圆和斜线子命令的直径符号。
 //Params: [IN] record 完整符号命令
-//        [IN] color 当前标注颜色
-//Result: 按标注平面和旋转角排版的直径符号，其他符号或无效尺寸返回 None。
-fn diameter_label(record: &[u8], color: u32) -> Option<PartLabel> {
+//        [OUT] points 与完整符号子命令一致的圆周折线
+//Result: 独立的斜线端点，其他符号或无效尺寸返回 None。
+fn diameter_symbol(record: &[u8], points: &mut Vec<Vector3>) -> Option<[Vector3; 2]> {
     record.strip_suffix(b"\xff\xfe\xff\x03M\0O\0D\0\xff\xfe\xff\x04D\0I\0A\0M\0")?;
     let origin = point(&record[8..])?;
     let (x, y, at) = if record[36] == 1 {
@@ -236,12 +240,20 @@ fn diameter_label(record: &[u8], color: u32) -> Option<PartLabel> {
     let size = f64::from_le_bytes(record.get(at + 8..at + 16)?.try_into().ok()?);
     let right = (x.scale(cos) + y.scale(sin)).scale(size);
     let up = (y.scale(cos) - x.scale(sin)).scale(size);
-    let frame: Vec<_> = [origin, right, up].into_iter()
-        .flat_map(|v| [v.x, v.y, v.z]).map(|v| (v * 1000.) as f32).collect();
-    (size > 0. && frame.iter().all(|v| v.is_finite())).then(|| PartLabel {
-        text: "Ø".to_owned(), font: "Arial".to_owned(), bold: false, color, frame, baseline: 0.22,
-        pivot: Vec::new(), table: false, view_normal: Vec::new(), view_axes: Vec::new(),
-    })
+    if size <= 0. || !right.is_finite() || !up.is_finite() {
+        return None;
+    }
+    // MOD DIAM 的完整记录以符号框中心为圆心，半径为边长的 28%，斜线为另一笔。
+    // 无平面矩阵时仅符号框的 10% 留边沿文字方向偏移，圆和斜线仍在文档 XY 平面内正放。
+    let inset = origin + (right + up).scale(0.1);
+    let (right, up) = if record[36] == 1 { (right, up) } else { (x.scale(size), y.scale(size)) };
+    let center = inset + (right + up).scale(0.4);
+    for i in 0..=120 {
+        let (sin, cos) = (std::f64::consts::TAU * i as f64 / 120.).sin_cos();
+        points.push(center + (right.scale(cos) + up.scale(sin)).scale(0.28));
+    }
+    let offset = right.scale(0.16) + up.scale(0.4);
+    Some([center - offset, center + offset])
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -292,26 +304,28 @@ fn reference_state(data: &[u8]) -> Option<usize> {
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  判断单引用尺寸是否应随本地隐藏对象一起隐藏。
+//Desc:  区分状态 2 的本地隐藏引用和可侧向投影的装配组件引用。
 //Params: [IN] record 完整尺寸命令
 //        [IN] assembly 是否为装配文档
-//Result: 仅本地单引用的隐藏状态返回 true，组件尺寸另由标注视图控制。
-fn hidden_reference(record: &[u8], assembly: bool) -> bool {
-    let Some(at) = reference_state(record) else { return false };
+//Result: 依次为是否隐藏、是否保留组件引线侧向投影。其他引用沿用标注平面规则。
+fn reference_visibility(record: &[u8], assembly: bool) -> (bool, bool) {
+    let Some(at) = reference_state(record) else { return (false, false) };
     if length(&record[16..]) != Some(1) || length(&record[at..]) != Some(2) {
-        return false;
+        return (false, false);
     }
     // 装配的组件引用也会写入状态 2。目标在第四个字符串中，不能用尺寸正文判断。
     if assembly && let Some(mut rest) = record.get(at + 8..) {
         for _ in 0..3 {
-            let Some((_, size)) = read_utf16(rest) else { return true };
+            let Some((_, size)) = read_utf16(rest) else { return (true, false) };
             rest = &rest[size..];
         }
-        if let Some((target, _)) = read_utf16(rest) {
-            return !target.contains("<component Name=");
+        if let Some((target, _)) = read_utf16(rest)
+            && target.contains("<component Name=")
+        {
+            return (false, true);
         }
     }
-    true
+    (true, false)
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -543,6 +557,8 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
         };
         rest = tail;
         match kind {
+            // 两个样式编号均为 -2 时沿用当前样式。符号字体与字符之间也有此命令。
+            9 if record[8..16] == [254, 255, 255, 255, 254, 255, 255, 255] => continue,
             // 组切换后不沿用上一张草图的线色。一条线型命令可供多段折线共用。
             9 => {
                 // 未另发线型时，组头的两个样式编号共同决定初始色。基准面框与名称
@@ -568,12 +584,11 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
                 };
             }
             10 => style = font(record),
-            18 | 19 if !hidden_dimension && (kind == 18 || length(record) != Some(370)) => {
-                let text = if kind == 19 {
-                    diameter_label(record, color)
-                } else {
-                    style.as_ref().and_then(|f| label(record, f, view, color, note, table_start.is_some(), assembly))
-                };
+            19 if !hidden_dimension && length(record) == Some(146) => {
+                curves.push((kind, record, color, None, 0));
+            }
+            18 if !hidden_dimension => {
+                let text = style.as_ref().and_then(|f| label(record, f, view, color, note, table_start.is_some(), assembly));
                 if let Some(mut text) = text {
                     if !screen_note || table_start.is_some() {
                         text.view_axes.clear();
@@ -595,7 +610,7 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
                 note = length(&record[12..]) == Some(2);
                 // 无引线注释的 40 字节记录没有几何引用，行间偏移属于保存视图。
                 screen_note = note && record.len() == 40;
-                hidden_dimension = hidden_reference(record, assembly);
+                let (hidden, component) = reference_visibility(record, assembly);
                 // 斜面上的尺寸可归属正视等独立标注视图，文字排版轴和尺寸所在平面均不决定视图显隐。
                 let linked = if record.len() > 16 && length(&record[12..]) == Some(1) {
                     let views = views.get_or_insert_with(|| annotation_views(saved));
@@ -603,9 +618,11 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
                 } else {
                     None
                 };
-                hidden_dimension |= linked.is_some_and(|&(enabled, _)| !enabled);
+                hidden_dimension = hidden || linked.is_some_and(|&(enabled, _)| !enabled);
                 dimension_normal = linked.map(|&(_, normal)| normal);
-                dimension_start = Some((curves.len(), record.len() == 16));
+                // 未绑定独立视图的组件引线在侧视图中仍可见，不能按结束记录的平面剔除。
+                let project = record.len() == 16 || (component && linked.is_none());
+                dimension_start = Some((curves.len(), project));
                 label_start = labels.len();
             }
             // 锚点位于对应文字之后。正反两面共用锚点，文字起点不一定是尺寸中心。
@@ -688,7 +705,11 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
     mesh.line_start = (mesh.positions.len() / 3) as u32;
     for (kind, payload, color, normal, line_style) in curves {
         points.clear();
-        if kind == 33 {
+        let mut slash = None;
+        if kind == 19 {
+            let Some(line) = diameter_symbol(payload, &mut points) else { continue };
+            slash = Some(line);
+        } else if kind == 33 {
             let Some(position) = point(payload) else { continue };
             points.push(position);
         } else if kind == 2 {
@@ -717,21 +738,23 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
                 continue;
             }
         }
-        if points.iter().any(|p| p.norm() * 1000. > f32::MAX as f64) {
-            continue;
+        for stroke in std::iter::once(points.as_slice()).chain(slash.as_ref().map(|s| s.as_slice())) {
+            if stroke.iter().any(|p| !p.is_finite() || p.norm() * 1000. > f32::MAX as f64) {
+                continue;
+            }
+            for p in stroke {
+                mesh.positions
+                    .extend([p.x, p.y, p.z].map(|v| (v * 1000.) as f32));
+            }
+            if let Some(n) = normal {
+                mesh.line_normals.resize(mesh.line_ends.len() * 3, 0.);
+                mesh.line_normals.extend([n.x as f32, n.y as f32, n.z as f32]);
+            } else if !mesh.line_normals.is_empty() {
+                mesh.line_normals.extend([0.; 3]);
+            }
+            mesh.line_colors.push(color);
+            mesh.line_styles.push(line_style);
+            mesh.line_ends.push((mesh.positions.len() / 3) as u32);
         }
-        for p in &points {
-            mesh.positions
-                .extend([p.x, p.y, p.z].map(|v| (v * 1000.) as f32));
-        }
-        if let Some(n) = normal {
-            mesh.line_normals.resize(mesh.line_ends.len() * 3, 0.);
-            mesh.line_normals.extend([n.x as f32, n.y as f32, n.z as f32]);
-        } else if !mesh.line_normals.is_empty() {
-            mesh.line_normals.extend([0.; 3]);
-        }
-        mesh.line_colors.push(color);
-        mesh.line_styles.push(line_style);
-        mesh.line_ends.push((mesh.positions.len() / 3) as u32);
     }
 }

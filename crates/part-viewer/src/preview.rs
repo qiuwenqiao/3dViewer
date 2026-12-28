@@ -71,10 +71,11 @@ struct Attributes {
 #[cfg(feature = "solidworks")]
 impl Attributes {
     //////////////////////////////////////////////////////////////////////////
-    //Desc:  在容器释放当前成员前提取显示参数和装配中另存的面片。
+    //Desc:  在容器释放当前成员前提取显示参数、内嵌图片和装配中另存的面片。
     //Params: [IN] path 目录路径，[IN] data 成员内容，多段显示列表保留压缩边界
+    //        [IN] assembly 仅装配需要收集独立面缓存
     //Result: 显示列表不完整时拒绝输出残缺网格。
-    fn inspect(&mut self, path: &str, data: &[u8]) -> Result<(), CodecError> {
+    fn inspect(&mut self, path: &str, data: &[u8], assembly: bool) -> Result<(), CodecError> {
         let path = path.trim_start_matches('/');
         if path.ends_with("/DisplayLists__ZLB") {
             let (list, count) = sldprt::unpack_display(data)
@@ -101,7 +102,9 @@ impl Attributes {
             self.configs.push((id, sldprt::thread_pitch(data, id)));
         } else if path == "ThirdPtyStore/VisualStates" {
             sldprt::read_states(data, &mut self.states, &mut self.display);
-        } else if path.starts_with("FaceTessellations/") && data.len() <= self.remaining {
+        } else if ((assembly && path.starts_with("FaceTessellations/")) || path.starts_with("UserTextures/Texture"))
+            && data.len() <= self.remaining
+        {
             self.remaining -= data.len();
             self.streams.insert(path.to_owned(), data.to_vec());
         }
@@ -137,13 +140,11 @@ fn parse(
         }
         #[cfg(feature = "solidworks")]
         "sldprt" | "sldasm" => {
-            let mut attrs = Attributes::default();
-            if extension == "sldasm" {
-                attrs.remaining = sldprt::MAX_PAYLOAD;
-            }
+            let mut attrs = Attributes { remaining: sldprt::MAX_PAYLOAD, ..Default::default() };
             let model = SldprtCodec::preview(&ctx, file, identity, &mut |name, data| {
-                attrs.inspect(name, data)
+                attrs.inspect(name, data, extension == "sldasm")
             })?;
+            attrs.display.read_images(&mut attrs.streams);
             if let [(config, pitch)] = attrs.configs.as_slice() {
                 attrs.display.state = attrs.states.get(config).copied();
                 attrs.display.pitch = *pitch;
@@ -318,6 +319,32 @@ pub(crate) mod tests {
     }
 
     const PART: &[u8] = include_bytes!("../../../tests/fixtures/smd-button.sldprt");
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  受控范围读取与明文读取都应按完整路径关联内嵌图片，图片可以位于名称表之前。
+    #[test]
+    fn range_preserves_user_texture() {
+        let png = [
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82,
+            0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196,
+            137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 1, 99, 248, 207, 192, 80,
+            15, 0, 4, 128, 1, 127, 139, 165, 144, 223, 0, 0, 0, 0, 73, 69,
+            78, 68, 174, 66, 96, 130,
+        ];
+        let name = r"C:\cad\a.png";
+        let mut names = vec![1, 0, 0, 0, 255, 254, 255, name.len() as u8];
+        names.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
+        let bytes = sldprt::tests::native_zip_with_blocks(&[
+            ("Contents/DisplayLists", &[]),
+            ("UserTextures/Texture_0", &png),
+            ("UserTextures/TextureNameMap", &names),
+        ]);
+        let input = Probe { bytes: &bytes, forbidden: 0..0, largest: Default::default() };
+        let (_, local) = sldprt::prepare(&bytes);
+        assert_eq!(local.images.get(name).unwrap(), &png);
+        let (_, attrs) = parse("sldprt", &input, &[1; 32]).unwrap();
+        assert_eq!(attrs.display.images, local.images);
+    }
 
     //////////////////////////////////////////////////////////////////////////
     //Desc:  对比原生块、复合文件和含透明外观零件的两条读取路径。

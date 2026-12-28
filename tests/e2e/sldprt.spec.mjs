@@ -1574,15 +1574,18 @@ test('SLDPRT 内嵌纹理按原路径匹配并为无 UV 的面生成坐标', asy
     canvas.width = canvas.height = 2;
     return canvas.toDataURL('image/jpeg').split(',')[1];
   }), 'base64');
-  const dl = Buffer.concat([
-    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('moVisualProperties_c'), visualRecord([192, 192, 192]),
-    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempBodyTessData_c'), Buffer.from([1, 0]),
-    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempFaceTessData_c'),
-    triFaceTable(), Buffer.alloc(132), words(8, 100, 2, 0), Buffer.alloc(48),
+  const texture = Buffer.concat([
     words(1, 0xffffffff), Buffer.from([1, 128]), visualRecord([255, 255, 255], 'texture', 0, 1),
     Buffer.alloc(72), utf16(name), Buffer.alloc(42), utf16(''), words(1, 1, 2, 0), utf16('finish'),
     Buffer.from([3, 255, 255, 255, 0]), Buffer.from(new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 0, 0]).buffer),
     words(4), Buffer.from(new Float32Array([0.05, 0]).buffer),
+  ]);
+  const face = Buffer.concat([triFaceTable(), Buffer.alloc(132), words(8, 100, 2, 0), Buffer.alloc(48)]);
+  const dl = Buffer.concat([
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('moVisualProperties_c'), visualRecord([192, 192, 192]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempBodyTessData_c'), Buffer.from([1, 0]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempFaceTessData_c'),
+    face, texture,
     Buffer.from([255, 255, 1, 0, 16, 0]), Buffer.from('uoBodyPropInfo_c'), Buffer.from([0, 0]),
   ]);
   for (const path of [name, 'D:\\other\\wood.jpg']) {
@@ -1596,6 +1599,29 @@ test('SLDPRT 内嵌纹理按原路径匹配并为无 UV 的面生成坐标', asy
       expect(Math.max(...v) - Math.min(...v)).toBeCloseTo(0.2, 5);
     }
   }
+  // 装配中几何在独立缓存，图片仍属于主文档，不能在建立局部显示列表时丢失。
+  const component = 'plate-1@top';
+  const id = words(0x1234, 0x5678);
+  const assembly = Buffer.concat([
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('moVisualProperties_c'), visualRecord([192, 192, 192]),
+    Buffer.from([255, 255, 1, 0, 23, 0]), Buffer.from('uoTempAssemblySHDData_c'),
+    asmRecordHeader(component, 'C:\\cad\\plate.SLDPRT'),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempPartTessData_c'), Buffer.from([1, 0]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempBodyTessData_c'), Buffer.from([2, 0]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempFaceTessData_c'), texture,
+    Buffer.from([9, 128]), words(1, 0xffffffff), Buffer.from([0, 0]),
+    Buffer.from([255, 255, 1, 0, 16, 0]), Buffer.from('uoBodyPropInfo_c'), Buffer.from([0, 0]),
+    words(1, 0xffffffff), Buffer.from([1, 128]), visualRecord([192, 192, 192]),
+  ]);
+  const file = nativeZipContainer([
+    ['Contents/DisplayLists', assembly],
+    ['UserTextures/TextureNameMap', Buffer.concat([words(1), utf16(name)])], ['UserTextures/Texture_0', jpeg],
+    ['FaceTessellations/Directory', Buffer.concat([utf16(component), Buffer.alloc(20), id, utf16('000-000-001'), Buffer.alloc(8)])],
+    ['FaceTessellations/000-000-001', Buffer.concat([words(0), id, words(0), face, Buffer.from([9, 128]), triFaceTable(), Buffer.alloc(196)])],
+  ]);
+  const [[mapped, plain]] = await readAssemblyMeshes(page, file);
+  expect(mapped.threadV).toHaveLength(3);
+  expect(plain.threadV).toBeNull();
 });
 
 test('SLDPRT 渲染视觉缩放螺纹并拆分局部装饰螺纹的未攻丝区域', async ({page}) => {
