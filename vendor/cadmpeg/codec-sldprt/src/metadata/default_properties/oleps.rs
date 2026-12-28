@@ -81,10 +81,17 @@ pub(super) fn table(ctx: &DecodeContext<'_>, payload: &[u8]) -> Result<Table, Co
     parse_set(
         ctx,
         selected.ok_or_else(|| form("default-property missing UserDefined set"))?,
+        count == 1,
     )
 }
 
-fn parse_set(ctx: &DecodeContext<'_>, section: View<'_>) -> Result<Table, CodecError> {
+//////////////////////////////////////////////////////////////////////////
+//Desc:  解码属性目录、名称字典与类型值。
+//Params: [IN] ctx 当前解码资源预算
+//        [IN] section 已确认的用户属性集
+//        [IN] single 是否为单节文档属性流，配置属性流始终要求代码页
+//Result: 属性表，缺少必要的编码信息或字段损坏时返回错误。
+fn parse_set(ctx: &DecodeContext<'_>, section: View<'_>, single: bool) -> Result<Table, CodecError> {
     let count = u32_at(section, set_header::PROPERTY_COUNT)?;
     let mut input = field(
         section,
@@ -114,24 +121,32 @@ fn parse_set(ctx: &DecodeContext<'_>, section: View<'_>) -> Result<Table, CodecE
         return Err(unsupported("default-property dictionary identity"));
     }
     let mut codepages = entries.iter().enumerate().filter(|(_, (pid, _))| *pid == 1);
-    let Some((index, _)) = codepages.next() else {
+    let codepage = if let Some((index, _)) = codepages.next() {
+        if codepages.next().is_some() {
+            return Err(unsupported("default-property CodePage identity"));
+        }
+        let control = value_view(section, &entries, index)?;
+        if u16_at(control, typed::TYPE)? != 2
+            || u16_at(control, typed::PADDING)? != typed::PADDING_VALUE
+        {
+            return Err(form("default-property CodePage type"));
+        }
+        let codepage = u16_at(control, typed::LEN)?;
+        if !matches!(codepage, 65001 | 1200) {
+            return Err(CodecError::NotImplemented(format!(
+                "default-property codepage {codepage} is retained without a text decoder"
+            )));
+        }
+        codepage
+    } else if single && entries.last().is_some_and(|&(pid, at)| {
+        // 旧版 ISolidWorksInformation 没有 PID 1，末尾字典的第一项是 PID 0 的单字节空名。
+        // 仅接受无须推断本地代码页的 ASCII 文本，不把任意缺少代码页的目录当作 UTF-8。
+        pid == 0 && section.window()[at..].get(4..13) == Some(&[0, 0, 0, 0, 1, 0, 0, 0, 0])
+    }) {
+        20127
+    } else {
         return Err(unsupported("default-property CodePage identity"));
     };
-    if codepages.next().is_some() {
-        return Err(unsupported("default-property CodePage identity"));
-    }
-    let control = value_view(section, &entries, index)?;
-    if u16_at(control, typed::TYPE)? != 2
-        || u16_at(control, typed::PADDING)? != typed::PADDING_VALUE
-    {
-        return Err(form("default-property CodePage type"));
-    }
-    let codepage = u16_at(control, typed::LEN)?;
-    if !matches!(codepage, 65001 | 1200) {
-        return Err(CodecError::NotImplemented(format!(
-            "default-property codepage {codepage} is retained without a text decoder"
-        )));
-    }
     let mut table = Table {
         values: ctx.alloc_filled(
             count,
@@ -311,7 +326,8 @@ fn scalar(
 
 fn text(ctx: &DecodeContext<'_>, bytes: &[u8], codepage: u16) -> Result<String, CodecError> {
     match codepage {
-        65001 => {
+        20127 if !bytes.is_ascii() => Err(unsupported("non-ASCII property without CodePage")),
+        20127 | 65001 => {
             let body = bytes
                 .strip_suffix(&[0])
                 .ok_or_else(|| unsupported("default-property UTF8 terminator"))?;

@@ -45,6 +45,7 @@ mod sldprt;
 pub struct PartLabel {
     pub text: String,
     pub font: String,
+    pub bold: bool,
     /// 保存视图缩小时，字形放大而文字原点相对基线的距离保持不变。
     pub baseline: f32,
     /// 背向观察时文字围绕此尺寸锚点翻转。普通标签为空。

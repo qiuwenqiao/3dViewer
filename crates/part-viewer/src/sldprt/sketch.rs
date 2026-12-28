@@ -42,15 +42,14 @@ fn arc(data: &[u8], chain: bool, points: &mut Vec<Vector3>) -> Option<()> {
     if (end - start).norm() < u.norm() * 1e-9 {
         sweep = std::f64::consts::TAU;
         if chain {
-            // 整圆接缝只确定半径。XY 平面的中心线以 X 轴与法线的叉积起划，
-            // 正视时从圆底顺时针排划。沿用侧面圆的局部横轴，不改变有端点的圆弧。
-            let axis = if normal.x.hypot(normal.y) < 1e-9 {
+            // 整圆接缝只确定半径。正视 XY 或俯视 XZ 时，长划均从画面下方顺时针开始。
+            // 其余侧向圆仍按原局部横轴排划，有端点的圆弧不重定位。
+            let axis = if normal.x.hypot(normal.y) < 1e-9 || normal.x.hypot(normal.z) < 1e-9 {
                 Vector3::new(1., 0., 0.).cross(normal)
             } else {
                 Vector3::new(0., 1., 0.).cross(normal)
             };
-            let right = if axis.norm() > 1e-9 { axis.unit()? } else { Vector3::new(1., 0., 0.) };
-            u = right.scale(u.norm());
+            u = axis.unit()?.scale(u.norm());
             v = u.cross(normal);
         }
     } else if sweep < 0. {
@@ -117,31 +116,41 @@ fn text_offset(data: &[u8]) -> Option<usize> {
     }
 }
 
+// 字体命令对后续同组标注生效。物理字高与点数的换算规则不同。
+struct LabelFont {
+    name: String,
+    height: f64,
+    physical: bool,
+    bold: bool,
+}
+
 //////////////////////////////////////////////////////////////////////////
 //Desc:  从显示列表字体命令读取字高，点数按每英寸 72 点换算。
 //Params: [IN] record 完整字体命令
-//Result: 字体名称、米制字高及是否直接指定物理字高，无效时返回 None。
-fn font(record: &[u8]) -> Option<(String, f64, bool)> {
+//Result: 包含米制字高、字号来源和字重的字体样式，无效时返回 None。
+fn font(record: &[u8]) -> Option<LabelFont> {
     let (name, _) = read_utf16(record.get(40..)?)?;
     let mut height = f64::from_le_bytes(record[8..16].try_into().ok()?);
     let physical = height != -1.;
     if !physical {
         height = length(&record[16..])? as f64 * 0.0254 / 72.;
     }
-    (height.is_finite() && height > 0.).then_some((name, height, physical))
+    // 同一行标注在字体标志 0x08 下使用粗体，字宽仍由后续文字记录给出。
+    let bold = length(record.get(36..)?)? & 8 != 0;
+    (height.is_finite() && height > 0.).then_some(LabelFont { name, height, physical, bold })
 }
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  还原一行文字的起点和两个有向边，保留保存视角下的翻转和倾斜。
 //Params: [IN] record 文字命令
-//        [IN] style 当前字体、米制字高和物理字高标志
+//        [IN] style 当前字体、字重、米制字高和物理字高标志
 //        [IN] view 保存视图的变换矩阵，文件不含视图时为空
 //        [IN] color 当前线色，未指定时采用默认标注色
 //        [IN] note 是否为按文档物理尺寸排版的注释
 //        [IN] table 是否为与表格线共用文档尺寸的单元格文字
 //        [IN] assembly 是否读取装配体的显示列表
 //Result: 可绘制的文字及其文档坐标，位置、字宽或方向无效时返回 None。
-fn label(record: &[u8], style: &(String, f64, bool), view: &[u8], color: u32, note: bool, table: bool, assembly: bool) -> Option<PartLabel> {
+fn label(record: &[u8], style: &LabelFont, view: &[u8], color: u32, note: bool, table: bool, assembly: bool) -> Option<PartLabel> {
     let offset = text_offset(record)?;
     let (text, used) = read_utf16(record.get(offset..)?)?;
     let widths = record.get(offset + used + 2..)?;
@@ -183,7 +192,7 @@ fn label(record: &[u8], style: &(String, f64, bool), view: &[u8], color: u32, no
         // 明细表的行列间距和多行注释的行距已由文档坐标确定，放大字框会导致串行串列。
         // 旧版文字的宽度表已按文档尺寸保存，不能再乘以纸面缩放。
         // 装配中带独立尺寸坐标的物理字号和字宽同样按文档保存，不能随视图缩小而放大。
-        let physical_dimension = offset != 48 && style.2;
+        let physical_dimension = offset != 48 && style.physical;
         let document_size = note || table || matches!(layout, 66 | 74) || (assembly && (reference || physical_dimension));
         if !document_size && zoom > 0. && zoom < 1. {
             scale = 1. / zoom;
@@ -193,12 +202,12 @@ fn label(record: &[u8], style: &(String, f64, bool), view: &[u8], color: u32, no
     // 尺寸和基准轴直接指定的物理字高是大写字高。CreateThreeLabel 的字形占字框的
     // 3/4，换算到完整字框后，保留文件逐字指定的宽度。点数本身表示字框高度。
     let axis = reference && length(&widths[4 + count * 4..]) == Some(1);
-    let height = if (offset != 48 || axis) && style.2 { style.1 * 4. / 3. } else { style.1 };
+    let height = if (offset != 48 || axis) && style.physical { style.height * 4. / 3. } else { style.height };
     let up = (y.scale(cos) - x.scale(sin)).scale(height * scale);
     let frame: Vec<_> = [origin, right, up].into_iter()
         .flat_map(|v| [v.x, v.y, v.z]).map(|v| (v * 1000.) as f32).collect();
     frame.iter().all(|v| v.is_finite()).then(|| PartLabel {
-        text, font: style.0.clone(), color, frame, baseline: (0.22 / scale) as f32,
+        text, font: style.name.clone(), bold: style.bold, color, frame, baseline: (0.22 / scale) as f32,
         pivot: Vec::new(), table: false,
         view_axes: if note && offset == 48 {
             [x.x, x.y, x.z, y.x, y.y, y.z].map(|v| v as f32).to_vec()

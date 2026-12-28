@@ -7,7 +7,7 @@
 //! streams or zlib-compressed streams inside a transmit wrapper. Stream
 //! descriptions identify partition, deltas, and feature-profile payloads.
 
-use cadmpeg_container::compression::inflate_zlib_member;
+use cadmpeg_container::compression::{explode_dcl_owned, inflate_zlib_member};
 use cadmpeg_core::decode::{DecodeContext, ExpandSpec, View, WorkBudget};
 use cadmpeg_core::CodecError;
 use flate2::{Decompress, FlushDecompress, Status};
@@ -91,6 +91,11 @@ pub(crate) fn extract_streams_in_section(
     section: Option<&str>,
     ctx: &DecodeContext<'_>,
 ) -> Result<ExtractedStreams, CodecError> {
+    if section.is_some_and(crate::container::is_partition_section)
+        && matches!(payload.get(4..6), Some([0 | 1, 4..=6]))
+    {
+        return dcl_partition(payload, ctx);
+    }
     if section == Some("ThirdPty/WELDMENT_STORAGE") && !has_wrapped_prefix(payload) {
         let direct = weldment::extract(payload, ctx)?;
         if !direct.streams.is_empty()
@@ -100,6 +105,31 @@ pub(crate) fn extract_streams_in_section(
         }
     }
     extract_streams_with_offsets(payload, ctx)
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  读取旧版建模分区中独立压缩的 Parasolid 主记录与增量记录。
+//Params: [IN] payload 分区流，每段前有四字节小端压缩长度，不含长度字段本身
+//        [IN] ctx 负责限制解压资源的解码上下文
+//Result: 按原始偏移排列的记录。长度、压缩数据或流头异常时由外层记录分区读取失败。
+fn dcl_partition(payload: &[u8], ctx: &DecodeContext<'_>) -> Result<ExtractedStreams, CodecError> {
+    let mut offset = 0;
+    let mut streams = Vec::new();
+    while offset < payload.len() {
+        let size = View::u32_le_at(payload, offset)
+            .and_then(as_usize)
+            .ok_or_else(|| CodecError::malformed("missing DCL partition length"))?;
+        let start = offset + 4;
+        let end = start.checked_add(size).filter(|&at| at <= payload.len())
+            .ok_or_else(|| CodecError::malformed("DCL partition member exceeds section"))?;
+        let bytes = explode_dcl_owned(ctx, View::over_retained(&payload[start..end]))?;
+        // 压缩成员不能按解压后的偏移原位回写。
+        let stream = extracted_stream(offset, bytes, StreamCarrier::Unwritable)?
+            .ok_or_else(|| CodecError::malformed("invalid DCL Parasolid header"))?;
+        streams.push(stream);
+        offset = end;
+    }
+    Ok(ExtractedStreams::complete(streams))
 }
 
 /// Extract every stream with its direct or wrapper offset in the outer payload.

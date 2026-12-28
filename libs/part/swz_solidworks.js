@@ -161,6 +161,13 @@ export class PartLabel {
         return ret;
     }
     /**
+     * @returns {boolean}
+     */
+    get bold() {
+        const ret = wasm.__wbg_get_partlabel_bold(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
      * @returns {number}
      */
     get color() {
@@ -240,6 +247,12 @@ export class PartLabel {
      */
     set baseline(arg0) {
         wasm.__wbg_set_partlabel_baseline(this.__wbg_ptr, arg0);
+    }
+    /**
+     * @param {boolean} arg0
+     */
+    set bold(arg0) {
+        wasm.__wbg_set_partlabel_bold(this.__wbg_ptr, arg0);
     }
     /**
      * @param {number} arg0

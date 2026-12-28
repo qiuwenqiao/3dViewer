@@ -99,6 +99,23 @@ fn xy_chain_starts_at_bottom() {
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  俯视 XZ 平面时，中心线整圆从正 Z 起划并沿负 X 前进，不能从正 X 起划。
+#[test]
+fn xz_chain_starts_at_bottom() {
+    let seam = [0.004_f64, 0., -0.003];
+    let data: Vec<u8> = [seam, seam, [0.; 3], [0., 1., 0.]]
+        .into_iter()
+        .flatten()
+        .flat_map(f64::to_le_bytes)
+        .collect();
+    let mut points = Vec::new();
+    arc(&data, true, &mut points).unwrap();
+    assert_eq!(points[0].x, 0.);
+    assert!((points[0].z - 0.005).abs() < 1e-10);
+    assert!(points[1].x < 0.);
+}
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  紧凑视图省略旋转，名称应沿正 X 排列，并保留按保存比例换算的字宽。
 #[test]
 fn compact_view_keeps_plane_name() {

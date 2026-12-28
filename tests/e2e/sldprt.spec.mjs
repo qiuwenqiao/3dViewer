@@ -7,7 +7,7 @@ import {replayModel} from '../../tools/model-visual/replay.mjs';
 import {ENGINES} from '../../tools/model-visual/formats.mjs';
 import {sha256Bytes} from '../../tools/model-visual/library.mjs';
 import {deflateSync} from 'fflate';
-import {crc32, deflateSync as zlib, inflateRawSync} from 'node:zlib';
+import {crc32, deflateSync as zlib, inflateRawSync, inflateSync} from 'node:zlib';
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  按零件记录的字节序写入整数。
@@ -374,10 +374,10 @@ function compoundDisplay(streamName, stream) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  按 DCL 二进制字面量格式生成旧版显示流，不依赖外部压缩工具。
-//Params: [IN] data 未压缩的绘制记录
-//Result: 包含字典声明和结束标记的 DisplayLists__Zip 成员
-function legacyDisplay(data) {
+//Desc:  按 DCL 二进制字面量格式生成一个压缩成员，不依赖外部压缩工具。
+//Params: [IN] data 未压缩的记录
+//Result: 包含字典声明和结束标记的 DCL 成员
+function dclMember(data) {
   const stream = Buffer.alloc(4 + Math.ceil(data.length * 9 / 8));
   stream[1] = 6;
   // 每个字节前的一位 0 表示字面量。结束拷贝码由 1、七个 0 和八个 1 组成。
@@ -390,8 +390,82 @@ function legacyDisplay(data) {
   for (const offset of [0, 8, 9, 10, 11, 12, 13, 14, 15]) {
     stream[(end + offset) >> 3] |= 1 << ((end + offset) % 8);
   }
-  return compoundDisplay('DisplayLists__Zip', stream);
+  return stream;
 }
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  封装旧版显示流。
+//Params: [IN] data 未压缩的显示列表
+//Result: 包含 DisplayLists__Zip 的 OLE 零件
+function legacyDisplay(data) {
+  return compoundDisplay('DisplayLists__Zip', dclMember(data));
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  用已有零件的建模分区生成旧版双成员分区和没有代码页字段的 ASCII 属性表。
+//Result: 包含显示网格、建模分区和文件名属性的 OLE 文件，并返回后两者的字节位置供损坏测试使用。
+function legacyPartitionPart() {
+  const fixture = readFileSync(new URL('../fixtures/revolved-fillet.sldprt', import.meta.url));
+  const partition = fixture.subarray(8 + 26 + fixture.readUInt32LE(30) + fixture.readUInt32LE(22));
+  const frames = inflateRawSync(partition.subarray(26 + partition.readUInt32LE(22)));
+  const members = [];
+  for (let at = 0; at < frames.length;) {
+    const end = at + 4 + frames.readUInt32LE(at);
+    const member = dclMember(inflateSync(frames.subarray(at + 28, end)));
+    members.push(words(member.length), member);
+    at = end;
+  }
+  const body = Buffer.concat(members);
+  const info = Buffer.concat([
+    words(0xfffe, 0x20105), Buffer.from('02d5cdd59c2e1b10939708002b2cf9ae', 'hex'), words(1),
+    Buffer.from('05d5cdd59c2e1b10939708002b2cf9ae', 'hex'), words(48),
+    words(72, 2, 2, 24, 0, 36), words(30, 2, 65), words(2, 0, 1), Buffer.alloc(1),
+    words(2, 13), Buffer.from('SW-File Name\0'), Buffer.alloc(2),
+  ]);
+  // 原有目录扩展一个扇区。第 11 号扇区放 MiniFAT，12、13 号扇区容纳两个短流。
+  const file = Buffer.concat([compoundPart(false), Buffer.alloc(4 * 512)]);
+  const end = 0xfffffffe, free = 0xffffffff;
+  words(11, 1).copy(file, 60);
+  words(10).copy(file, 512 + 4);
+  words(end, end, 13, end).copy(file, 512 + 40);
+  words(12, 1024).copy(file, 1024 + 116);
+  file.fill(255, 12 * 512, 13 * 512);
+  const start = 13 * 512;
+  const prop = Math.ceil(body.length / 64);
+  expect(prop + 2).toBeLessThanOrEqual(16);
+  for (const [node, parent, name, first, data] of [
+    [1024 + 3 * 128, 2, 'Config-0-Partition', 0, body],
+    [11 * 512, 1, 'ISolidWorksInformation', prop, info],
+  ]) {
+    file.writeUInt32LE(parent === 2 ? 3 : 4, 1024 + parent * 128 + 72);
+    Buffer.from(name, 'utf16le').copy(file, node);
+    file.writeUInt16LE(2 * (name.length + 1), node + 64);
+    file[node + 66] = 2;
+    words(free, free, free).copy(file, node + 68);
+    words(first, data.length).copy(file, node + 116);
+    const limit = first + Math.ceil(data.length / 64);
+    for (let i = first; i < limit; i++) file.writeUInt32LE(i + 1 < limit ? i + 1 : end, 12 * 512 + i * 4);
+    data.copy(file, start + first * 64);
+  }
+  return {file, delta: start + 4 + members[1].length, name: start + prop * 64 + 80};
+}
+
+test('SLDPRT 旧版双段分区和无代码页英文属性可读取，损坏记录仍告警', async ({page}) => {
+  const {file, delta, name} = legacyPartitionPart();
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => Boolean(window.modelViewerTest));
+  for (const corrupt of [null, delta, name]) {
+    const bytes = Buffer.from(file);
+    if (corrupt !== null) bytes[corrupt] = 0xff;
+    const view = await page.evaluate(async data => {
+      const part = new File([new Uint8Array(data)], 'part.sldprt');
+      await window.modelViewer.openFile(part, part.name);
+      return window.modelViewerTest.getModelSummary();
+    }, [...bytes]);
+    expect(view.triangleCount).toBe(3);
+    expect(view.warning).toBe(corrupt === null ? '' : '部分数据无法解析，请核对原图。');
+  }
+});
 
 test('SLDPRT 旧版 DCL 显示流保留三张面及独立透明度', async ({page}) => {
   const part = displayPart(Buffer.alloc(0), false, false, true);
@@ -971,8 +1045,9 @@ test('SLDPRT 与 SLDASM 的质心标记按文档坐标显示且保留同组线�
 //        [IN] text 包括两端空格的原文
 //        [IN] widths 文档逐字宽度，单位为米
 //        [IN] dimension 为真时使用物理字高的尺寸，否则使用 12 点基准面名称
-//Result: 字框高为 128 像素、左下角为 (32, 64) 时的墨迹边界
-async function labelBounds(page, font, text, widths, dimension = false) {
+//        [IN] flags 字体命令中的样式位，默认常规字形
+//Result: 字框高为 128 像素、左下角为 (32, 64) 时的墨迹边界及像素数
+async function labelBounds(page, font, text, widths, dimension = false, flags = 0) {
   const file = displayPart(Buffer.alloc(0));
   const start = 8 + 26 + 'Contents/DisplayLists'.length;
   const em = dimension ? .0035 * 4 / 3 : 12 * .0254 / 72;
@@ -982,7 +1057,7 @@ async function labelBounds(page, font, text, widths, dimension = false) {
     Buffer.alloc(26), Buffer.from(new Float64Array([1]).buffer), Buffer.alloc(1),
     words(0xfffeff, 1, 3, 1, 3 << 16),
     words(60, 9, 15, 15), Buffer.alloc(26),
-    words(98 + font.length * 2, 10), Buffer.from(new Float64Array([style]).buffer), words(dimension ? 0 : 12), Buffer.alloc(20),
+    words(98 + font.length * 2, 10), Buffer.from(new Float64Array([style]).buffer), words(dimension ? 0 : 12), Buffer.alloc(16), words(flags),
     utf16(font), Buffer.from(new Float64Array([1, 0]).buffer),
     // 尺寸带有自己的坐标系，基准面名称沿保存视图排版。
     words(146 + text.length * 10, 18), Buffer.from(new Float64Array([0, -.03, 0]).buffer),
@@ -1002,18 +1077,19 @@ async function labelBounds(page, font, text, widths, dimension = false) {
     // 字框原点位于左下角起算的 (32, 64)，一个字框高占 128 像素。
     window.modelViewerTest.setOrthographicView({
       center: [2 * height, -30 + height / 2, 0], up: [0, 1, 0], right: [1, 0, 0],
-      size: [576, 256], unit: height / 128, background: [0, 0, 0, 0], unlit: true,
+      size: [576, 256], unit: height / 128, background: [0, 0, 0, 0], unlit: false,
     });
     const gl = document.getElementById('viewer').getContext('webgl2');
     const rgba = new Uint8Array(576 * 256 * 4);
     gl.readPixels(0, 0, 576, 256, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
-    let top = 0, right = 0;
+    let top = 0, right = 0, ink = 0;
     for (let i = 0; i < 576 * 256; i++) {
       if (rgba[i * 4 + 3] < 128) continue;
+      ink++;
       if (i % 576 < 176) top = Math.max(top, Math.floor(i / 576));
       right = Math.max(right, i % 576);
     }
-    return {top, right};
+    return {top, right, ink};
   }, {bytes: [...raw], height: em * 1000});
 }
 
@@ -1031,6 +1107,17 @@ test('SLDPRT 韩文基准面名称末尾数字保留混排字距', async ({page}
   const bounds = await labelBounds(page, 'Century Gothic', '평면2', [.0037747, .0037747, .002346]);
   expect(bounds.right).toBeGreaterThanOrEqual(365);
   expect(bounds.right).toBeLessThanOrEqual(373);
+});
+
+test('SLDPRT 尺寸字体粗体标志增加笔画覆盖而不拉长标注', async ({page}) => {
+  const args = [page, 'Century Gothic', '250.00', [.0026, .0026, .0026, .0013, .0026, .0026], true];
+  const regular = await labelBounds(...args);
+  const bold = await labelBounds(...args, 8);
+  expect(regular.ink).toBeGreaterThan(0);
+  expect(bold.ink).toBeGreaterThan(regular.ink * 1.3);
+  // 粗体字框内 5 个整宽数字和半宽小数点共 392 像素，右端不得越过文档字宽。
+  expect(bold.right).toBeGreaterThanOrEqual(415);
+  expect(bold.right).toBeLessThanOrEqual(424);
 });
 
 test('SLDPRT 长仿宋尺寸保留正负号两侧字距及小数末位', async ({page}) => {

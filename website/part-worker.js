@@ -32,9 +32,9 @@ function readMesh(mesh, buffers) {
         line_colors: lineColors, line_normals: lineNormals, line_styles: lineStyles} = mesh;
     // 标注含字符串和局部坐标，转成普通数据后再释放各自的 WASM 句柄。
     const labels = mesh.labels?.map(label => {
-        const {text, font, color, frame, baseline, pivot, table, view_axes: viewAxes} = label;
+        const {text, font, bold, color, frame, baseline, pivot, table, view_axes: viewAxes} = label;
         label.free();
-        return {text, font, color, frame, baseline, pivot, table, viewAxes};
+        return {text, font, bold, color, frame, baseline, pivot, table, viewAxes};
     });
     mesh.free();
     buffers.push(positions.buffer, normals.buffer, indices.buffer, colorRanges.buffer, colorValues.buffer,
