@@ -832,6 +832,32 @@ mod tests {
     }
 
     //////////////////////////////////////////////////////////////////////////
+    //Desc:  同级实例名互为后缀时，分别保留显示列表中的文档位姿，不得再次叠加另一实例的平移。
+    #[test]
+    fn suffix_names_keep_distinct_placements() {
+        let mut dl = Vec::new();
+        for (path, file, x) in [
+            ("xmotor-1@actuator", "xmotor.SLDPRT", -0.125_f64),
+            ("motor-1@actuator", "motor.SLDPRT", 0.25_f64),
+        ] {
+            let mut record = display_record(path, file, true);
+            // UTF-16 实例路径之后的零标志表示矩阵省略旋转，紧跟以米为单位的平移。
+            let at = 4 + path.encode_utf16().count() * 2 + 1;
+            record[at..at + 8].copy_from_slice(&x.to_le_bytes());
+            dl.extend(record);
+        }
+        let raw = wrap_native(&[("Contents/DisplayLists", &dl)]);
+        let mut scene = decode_assembly(&raw).unwrap();
+        let mut placements = std::collections::HashMap::new();
+        while let Some(instance) = scene.next_instance() {
+            placements.insert(instance.name, (instance.file, instance.matrix[12]));
+        }
+        assert_eq!(placements.len(), 2);
+        assert_eq!(placements["motor-1"], ("motor.SLDPRT".to_owned(), 250.));
+        assert_eq!(placements["xmotor-1"], ("xmotor.SLDPRT".to_owned(), -125.));
+    }
+
+    //////////////////////////////////////////////////////////////////////////
     //Desc:  祖先装配隐藏时不再向浏览器索取其后代零件，同名可见分支仍保留引用。
     #[test]
     fn hidden_subassembly_excludes_descendants() {

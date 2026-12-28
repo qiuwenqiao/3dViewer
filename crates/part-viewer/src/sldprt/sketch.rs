@@ -208,13 +208,51 @@ fn label(record: &[u8], style: &LabelFont, view: &[u8], color: u32, note: bool, 
         .flat_map(|v| [v.x, v.y, v.z]).map(|v| (v * 1000.) as f32).collect();
     frame.iter().all(|v| v.is_finite()).then(|| PartLabel {
         text, font: style.name.clone(), bold: style.bold, color, frame, baseline: (0.22 / scale) as f32,
-        pivot: Vec::new(), table: false,
+        pivot: Vec::new(), table: false, view_normal: Vec::new(),
         view_axes: if note && offset == 48 {
             [x.x, x.y, x.z, y.x, y.y, y.z].map(|v| v as f32).to_vec()
         } else {
             Vec::new()
         },
     })
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  按标注视图编号读取显示开关和文档坐标中的观察方向。
+//Params: [IN] saved 当前显示组之前的视图数据
+//Result: 可识别的标注视图。无关联记录的尺寸仍使用自身平面。
+fn annotation_views(saved: &[u8]) -> std::collections::HashMap<usize, (bool, Vector3)> {
+    // 标注视图与普通保存视图共用矩阵布局。用前后的名称属性和模板属性确认记录边界，
+    // 不靠本地化的视图名称或编号判断方向。
+    saved.windows(3).enumerate().filter_map(|(at, bytes)| {
+        if bytes != [255, 254, 255] {
+            return None;
+        }
+        let (name, size) = read_utf16(&saved[at..])?;
+        let (fields, rest) = saved[at + size..].split_at_checked(16)?;
+        let id = length(fields)?;
+        let enabled = length(&fields[4..])?;
+        if enabled > 1 || length(&fields[8..])? > 1 || length(&fields[12..])? != 0 {
+            return None;
+        }
+        let (property, size) = read_utf16(rest)?;
+        if property.strip_prefix("name=")? != name {
+            return None;
+        }
+        let matrix = &rest[size..];
+        // 单位旋转省略九个双精度数，完整矩阵的第三列才是视图法向。
+        let (normal, end) = match matrix.first()? {
+            0 => (Vector3::new(0., 0., 1.), 68),
+            1 => {
+                let n = Vector3::new(point(&matrix[1..])?.z, point(&matrix[25..])?.z, point(&matrix[49..])?.z);
+                (n.unit()?, 140)
+            }
+            _ => return None,
+        };
+        let (template, _) = read_utf16(matrix.get(end..)?)?;
+        template.strip_prefix("templatewidth=")?;
+        Some((id, (enabled == 1, normal)))
+    }).collect()
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -424,6 +462,8 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
     let mut hidden_dimension = false;
     let mut note = false;
     let mut screen_note = false;
+    let mut views = None;
+    let mut dimension_normal: Option<Vector3> = None;
     let mut dimension_start = None;
     let mut label_start = 0;
     let mut table_start = None;
@@ -469,6 +509,9 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
                     if !screen_note || table_start.is_some() {
                         text.view_axes.clear();
                     }
+                    if let Some(n) = dimension_normal {
+                        text.view_normal = vec![n.x as f32, n.y as f32, n.z as f32];
+                    }
                     labels.push(text);
                 }
             }
@@ -486,6 +529,15 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
                 screen_note = note && record.len() == 40;
                 hidden_dimension = length(&record[16..]) == Some(1)
                     && reference_state(record).and_then(|at| length(&record[at..])) == Some(2);
+                // 斜面上的尺寸可归属正视等独立标注视图，文字排版轴和尺寸所在平面均不决定视图显隐。
+                let linked = if record.len() > 16 && length(&record[12..]) == Some(1) {
+                    let views = views.get_or_insert_with(|| annotation_views(saved));
+                    length(&record[8..]).and_then(|id| views.get(&id))
+                } else {
+                    None
+                };
+                hidden_dimension |= linked.is_some_and(|&(enabled, _)| !enabled);
+                dimension_normal = linked.map(|&(_, normal)| normal);
                 dimension_start = Some((curves.len(), record.len() == 16));
                 label_start = labels.len();
             }
@@ -525,14 +577,15 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
             }
             30 => {
                 // 旧版短头尺寸在各个标注平面的结束记录里都写固定 Z 方向，侧视时仍绘制投影。
-                // 完整引用布局才按结束记录的实际平面法线统一控制尺寸线、圆弧及引线显隐。
+                // 有关联视图时线和箭头与文字同步显隐，否则沿用结束记录的平面法线。
                 if let Some((start, false)) = dimension_start.take()
-                    && let Some(n) = point(&record[8..]).and_then(|p| p.unit())
+                    && let Some(n) = dimension_normal.or_else(|| point(&record[8..]).and_then(|p| p.unit()))
                 {
                     for (_, _, _, normal, _) in &mut curves[start..] {
                         *normal = Some(n);
                     }
                 }
+                dimension_normal = None;
                 hidden_dimension = false;
                 note = false;
                 screen_note = false;

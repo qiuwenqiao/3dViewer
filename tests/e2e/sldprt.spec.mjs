@@ -1107,6 +1107,58 @@ async function labelBounds(page, font, text, widths, dimension = false, flags = 
   }, {bytes: [...raw], height: em * 1000});
 }
 
+test('SLDPRT 倾斜尺寸的文字箭头和引线跟随关联标注视图显隐', async ({page}) => {
+  const file = displayPart(Buffer.alloc(0));
+  const start = 8 + 26 + 'Contents/DisplayLists'.length;
+  const c = Math.SQRT1_2;
+  const data = [words(3)];
+  // 两个单位矩阵视图的开关相反，第三个的观察方向为 +Y。
+  for (const [name, id, enabled] of [['A', 199, 1], ['B', 200, 0], ['C', 201, 1]]) {
+    data.push(utf16(name), words(id, enabled, 0, 0), utf16('name=' + name),
+      id === 201 ? Buffer.concat([Buffer.from([1]), Buffer.from(new Float64Array([1, 0, 0, 0, 0, 1, 0, -1, 0]).buffer)]) : Buffer.alloc(1),
+      Buffer.alloc(24), Buffer.from(new Float64Array([1]).buffer), Buffer.alloc(35),
+      utf16('templatewidth=0.279400,templateheight=0.215900'), words(0));
+  }
+  data.push(Buffer.alloc(12), Buffer.alloc(25), Buffer.from(new Float64Array([1]).buffer), Buffer.alloc(35),
+    words(0xfffeff, 1, 3, 1, 14 << 16), words(60, 9, 15, 15), Buffer.alloc(26),
+    words(126, 10), Buffer.from(new Float64Array([.0035]).buffer), words(0), Buffer.alloc(20), utf16('Century Gothic'),
+    Buffer.from(new Float64Array([1, 0]).buffer));
+  // 三组尺寸位于相同斜面，沿 X 分开，以便分别检查文字、箭头、引线和另外两个视图的线段。
+  for (const [id, x] of [[199, -.03], [200, -.025], [201, -.02]]) {
+    data.push(words(66, 29, id, 1, 1), Buffer.alloc(16), words(1, 0), utf16(''), utf16('; <1>'), utf16(''), utf16('objID1'));
+    if (id === 199) {
+      data.push(words(156, 18), Buffer.from(new Float64Array([-.041, -.03, -.03]).buffer), words(1), Buffer.from([1]),
+        Buffer.from(new Float64Array([1, 0, 0, 0, c, c, 0, -c, c, 0, 0, 0, 1]).buffer), Buffer.alloc(13),
+        utf16('5'), Buffer.from([1, 0]), words(1), Buffer.from(new Float32Array([.003]).buffer), Buffer.alloc(12),
+        words(104, 28), Buffer.from(new Float64Array([-.041, -.03, -.03, 0, -c, c, 1, 0, 0]).buffer), words(1),
+        words(120, 6, 1, 3), Buffer.from(new Float64Array([-.035, -.027, -.027, -.036, -.03, -.03, -.034, -.03, -.03]).buffer));
+    }
+    data.push(words(80, 4), Buffer.from(new Float64Array([x, -.03, -.03, x, -.027, -.027]).buffer), Buffer.alloc(1),
+      words(56, 30), Buffer.from(new Float64Array([0, -c, c]).buffer), words(1));
+  }
+  data.push(words(1, 1), Buffer.from([4, 0, 255, 255, 1, 0, 16, 0]), Buffer.from('moAmbientLight_c'), inflateRawSync(file.subarray(start)));
+  const raw = Buffer.concat([file.subarray(0, 8), block('Contents/DisplayLists', Buffer.concat(data))]);
+  await page.goto('/3d/website/index.html');
+  const views = await page.evaluate(async bytes => {
+    const input = new File([new Uint8Array(bytes)], 'dimension.sldprt');
+    await window.modelViewer.openFile(input, input.name);
+    const gl = document.getElementById('viewer').getContext('webgl2');
+    return [[0, 1, 0], [0, 0, -1], [0, 1, 0]].map(up => {
+      window.modelViewerTest.setOrthographicView({center: [-30, -30, -30], up, right: [1, 0, 0],
+        size: [500, 200], unit: .05, background: [0, 0, 0, 0], unlit: false});
+      const pixels = new Uint8Array(500 * 200 * 4);
+      gl.readPixels(0, 0, 500, 200, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      const ink = [false, false, false, false, false];
+      for (let i = 0; i < 500 * 200; i++) {
+        if (pixels[i * 4 + 3] >= 128) ink[Math.floor(i % 500 / 100)] = true;
+      }
+      return ink;
+    });
+  }, [...raw]);
+  const front = [true, true, true, false, false];
+  expect(views).toEqual([front, [false, false, false, false, true], front]);
+});
+
 test('SLDPRT 宋体基准面名称保留首字上沿及末尾数字的完整跨度', async ({page}) => {
   const em = 12 * 0.0254 / 72;
   const bounds = await labelBounds(page, '宋体', '基准面4', [em, em, em, em / 2]);

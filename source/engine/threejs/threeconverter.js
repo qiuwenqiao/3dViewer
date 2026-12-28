@@ -2251,6 +2251,10 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 				mesh.userData.noteView = new THREE.Quaternion ().setFromRotationMatrix (basis).invert ();
 			}
 		}
+		if (label.viewNormal?.length) {
+			mesh.userData.planeNormal = new THREE.Vector3 ().fromArray (label.viewNormal);
+			mesh.onBeforeRender = UpdateAnnotationProjection;
+		}
 		if (label.table) {
 			mesh.material[0].depthTest = false;
 			mesh.renderOrder = 3;
@@ -2343,12 +2347,14 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 	//Params: [IN] renderer 当前渲染器
 	//        [IN] scene 当前场景
 	//        [IN] camera 当前视角的相机
-	//        [IN/OUT] geometry 尺寸线段或箭头几何
+	//        [IN/OUT] geometry 尺寸文字、线段或箭头几何
 	//        [IN/OUT] material 当前图元的绘制材质
 	//Note:  相机或装配实例旋转后重新计算相机空间法线，恢复正视时须重置绘制范围。
 	function UpdateAnnotationProjection (renderer, scene, camera, geometry, material)
 	{
-		const modelView = new THREE.Matrix4 ().multiplyMatrices (camera.matrixWorldInverse, this.matrixWorld);
+		// 带锚点的文字有独立的排版旋转和背面翻转，文档视图法向只随外层模型变换。
+		const model = this.userData.dimension ? this.parent : this;
+		const modelView = new THREE.Matrix4 ().multiplyMatrices (camera.matrixWorldInverse, model.matrixWorld);
 		const normal = this.userData.planeNormal.clone ().applyNormalMatrix (new THREE.Matrix3 ().getNormalMatrix (modelView));
 		const edgeOn = camera.isOrthographicCamera && Math.abs (normal.z) < 1e-6;
 		if (this.userData.independentArrow) {

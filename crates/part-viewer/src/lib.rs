@@ -52,6 +52,8 @@ pub struct PartLabel {
     pub pivot: Vec<f32>,
     /// 无引线注释保存视图的屏幕右向、上向。附着于几何的标注为空。
     pub view_axes: Vec<f32>,
+    /// 尺寸关联标注视图的文档法向，未指定视图时为空。
+    pub view_normal: Vec<f32>,
     pub table: bool,
     pub color: u32,
     /// 左下角、整行宽度向量、字高向量，均为文档坐标中的三个分量。

@@ -242,6 +242,16 @@ export class PartLabel {
         return v1;
     }
     /**
+     * 尺寸关联标注视图的文档法向，未指定视图时为空。
+     * @returns {Float32Array}
+     */
+    get view_normal() {
+        const ret = wasm.__wbg_get_partlabel_view_normal(this.__wbg_ptr);
+        var v1 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
+    }
+    /**
      * 保存视图缩小时，字形放大而文字原点相对基线的距离保持不变。
      * @param {number} arg0
      */
@@ -308,6 +318,15 @@ export class PartLabel {
         const ptr0 = passArrayF32ToWasm0(arg0, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
         wasm.__wbg_set_partlabel_view_axes(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
+     * 尺寸关联标注视图的文档法向，未指定视图时为空。
+     * @param {Float32Array} arg0
+     */
+    set view_normal(arg0) {
+        const ptr0 = passArrayF32ToWasm0(arg0, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.__wbg_set_partlabel_view_normal(this.__wbg_ptr, ptr0, len0);
     }
 }
 if (Symbol.dispose) PartLabel.prototype[Symbol.dispose] = PartLabel.prototype.free;
