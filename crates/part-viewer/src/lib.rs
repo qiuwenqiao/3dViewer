@@ -876,6 +876,13 @@ fn extract_sldprt_alphas(
                     continue;
                 };
                 let raw = view.window();
+                if stream.path().trim_start_matches('/') == "Contents/DisplayLists__Zip" {
+                    // 几何解码器只交付网格，面外观、装配记录和草图还要读取同一份解压数据。
+                    display.data = cadmpeg_container::compression::explode_dcl_owned(&ctx, view)
+                        .map_err(|e| format!("旧版显示列表解压失败，{e}"))?;
+                    scan_visual_payload_alphas(&display.data, &mut by_name_rgb, &mut by_rgb);
+                    continue;
+                }
                 if stream.path().ends_with("/DisplayLists__ZLB") && raw.starts_with(&ZLB_MAGIC) {
                     let (list, count) = sldprt::unpack_display(raw)
                         .ok_or("零件显示列表压缩段不完整。")?;
@@ -1085,13 +1092,6 @@ fn finish_sldprt(source: AppearanceInput, mut display: sldprt::Display, part: De
     }
     let mut result = display_mesh(&ir, &display);
     let has_display = !display.data.is_empty() && !result.indices.is_empty();
-    if result.indices.is_empty() {
-        sldprt::restore_boundaries(&mut ir);
-        normalize_spheres(&mut ir);
-        result = mesh_faces(&mut ir, true);
-    }
-    result.solid = !ir.geometry.bodies.is_empty()
-        && ir.geometry.bodies.iter().all(|body| body.kind == cadmpeg_ir::topology::BodyKind::Solid);
     let incomplete = report
         .losses
         .iter()
@@ -1105,6 +1105,21 @@ fn finish_sldprt(source: AppearanceInput, mut display: sldprt::Display, part: De
                 && loss.code.namespace() == "sldprt"
                 && loss.code.local_code() == "geometry.mesh-body-not-transferred")
         });
+    // 显示状态可只保留原点或草图。仅在实体表明确为空且命令完整时尊重它，
+    // 缓存缺失、损坏或未识别时仍从建模分区构造三角面并保留告警。
+    if result.indices.is_empty() && !ir.geometry.bodies.is_empty() && !incomplete && display.has_empty_body_table() {
+        sldprt::sketch::append(&display.data, &mut result, false);
+        if !result.line_ends.is_empty() {
+            return Ok(result);
+        }
+    }
+    if result.indices.is_empty() {
+        sldprt::restore_boundaries(&mut ir);
+        normalize_spheres(&mut ir);
+        result = mesh_faces(&mut ir, true);
+    }
+    result.solid = !ir.geometry.bodies.is_empty()
+        && ir.geometry.bodies.iter().all(|body| body.kind == cadmpeg_ir::topology::BodyKind::Solid);
     if result.indices.is_empty() && ir.geometry.bodies.is_empty() && ir.geometry.faces.is_empty() {
         sldprt::sketch::append(&display.data, &mut result, false);
         if !result.line_ends.is_empty() {

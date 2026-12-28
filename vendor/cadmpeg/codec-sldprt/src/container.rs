@@ -1108,6 +1108,10 @@ fn decode_stream_payload(
     source: View<'_>,
     configuration_bodies: bool,
 ) -> Result<(Option<Vec<u8>>, Option<u32>), CodecError> {
+    // 旧版 OLE 的显示列表和装配树使用 DCL，流首直接是成员头，没有配置体的长度字段。
+    if matches!(path.trim_start_matches('/'), "Contents/DisplayLists__Zip" | "swXmlContents/COMPINSTANCETREE__Zip") {
+        return Ok((Some(explode_dcl_owned(ctx, source)?), None));
+    }
     if configuration_bodies && is_configuration_body_section(path) {
         let (exploded, count_mismatch) = decode_imploded_payload(ctx, source)?;
         return Ok((Some(exploded), count_mismatch));
@@ -1866,6 +1870,10 @@ const WRAPPED_NAME_SUFFIX: &str = "__ZLB";
 
 /// A section name without one trailing wrapper suffix.
 pub(crate) fn unwrapped_name(name: &str) -> &str {
+    // 装配树和显示列表都按解压后的逻辑流名匹配。
+    if let Some(inner) = name.strip_suffix("__Zip") {
+        return inner;
+    }
     name.len()
         .checked_sub(WRAPPED_NAME_SUFFIX.len())
         .filter(|&at| {

@@ -104,6 +104,9 @@ fn ellipse(data: &[u8], points: &mut Vec<Vector3>) -> Option<()> {
 //Params: [IN] data 从文字命令头开始的数据
 //Result: UTF-16 字符串的位置，截断或布局不符时返回 None。
 fn text_offset(data: &[u8]) -> Option<usize> {
+    if data.get(44..47)? == [255, 254, 255] {
+        return Some(44);
+    }
     if data.get(48..51)? == [255, 254, 255] {
         return Some(48);
     }
@@ -154,7 +157,7 @@ fn label(record: &[u8], style: &(String, f64, bool), view: &[u8], color: u32, no
     let origin = point(&record[8..])?;
     let (x, y) = match offset {
         // 视图矩阵的前两列是屏幕右向和上向，不能直接采用基准面的边线方向。
-        48 if view.len() != 67 => {
+        44 | 48 if view.len() == 139 => {
             let a = point(view)?;
             let b = point(&view[24..])?;
             let c = point(&view[48..])?;
@@ -181,7 +184,7 @@ fn label(record: &[u8], style: &(String, f64, bool), view: &[u8], color: u32, no
         // 旧版文字的宽度表已按文档尺寸保存，不能再乘以纸面缩放。
         // 装配中带独立尺寸坐标的物理字号和字宽同样按文档保存，不能随视图缩小而放大。
         let physical_dimension = offset != 48 && style.2;
-        let document_size = note || table || layout == 74 || (assembly && (reference || physical_dimension));
+        let document_size = note || table || matches!(layout, 66 | 74) || (assembly && (reference || physical_dimension));
         if !document_size && zoom > 0. && zoom < 1. {
             scale = 1. / zoom;
         }
@@ -226,6 +229,12 @@ fn dimension_size(data: &[u8], size: usize) -> Option<usize> {
     {
         return Some(16);
     }
+    // 只有一个空引用时，零编号数组后直接接字体命令，没有引用状态和字符串。
+    if size == 40 && matches!(length(data.get(8..)?), Some(200..=202))
+        && data.get(12..20)? == [1, 0, 0, 0, 1, 0, 0, 0] && data.get(20..36)? == [0; 16]
+    {
+        return Some(36);
+    }
     let count = length(data.get(16..)?)?;
     let empty = [255, 254, 255, 0];
     let extra = match count {
@@ -255,7 +264,16 @@ fn dimension_size(data: &[u8], size: usize) -> Option<usize> {
                 }
                 let second = length(rest.get(4..)?)?.checked_mul(4)?;
                 rest.get(8..)?.get(..second)?;
-                60 + ids + second
+                // 声明长度不含组件路径的字符数据。第二组编号和四个状态字段之后
+                // 可以没有路径，只有存在 MFC 字符串标记时才读取并校验它的长度。
+                let (_, first_name) = read_utf16(strings)?;
+                let path = rest.get(24 + second..)?;
+                let path_bytes = if path.starts_with(&[255, 254, 255]) {
+                    read_utf16(path)?.1 - 4
+                } else {
+                    0
+                };
+                60 + ids + second + (first_name - 4) + path_bytes
             }
         }
         _ => return None,
@@ -267,13 +285,18 @@ fn dimension_size(data: &[u8], size: usize) -> Option<usize> {
 //Desc:  按显示命令的序列化布局定位下一条记录。
 //Params: [IN] data 当前命令及后续内容
 //        [IN] kind 显示命令类型
+//        [IN] legacy 是否为无组名、使用四字节线段标志的早期布局
 //Result: 含头的实际字节数，未知类型、截断或布局不符时返回 None。
 //Note:  头部长度包括未写入文件的内存字段。文字宽度表按字符数保存，旧版没有末尾比例。
-fn record_size(data: &[u8], kind: usize) -> Option<usize> {
+fn record_size(data: &[u8], kind: usize, legacy: bool) -> Option<usize> {
     let size = length(data)?;
     match (kind, size) {
         // 旧版头部的内存长度不同，流中坐标仍为双精度。
         (1, 40 | 48 | 56) => Some(40),
+        (9, 32) if legacy => Some(32),
+        (4, 64) if legacy => Some(60),
+        (12, _) if legacy => Some(16 + read_utf16(data.get(16..)?)?.1),
+        (2, 112) if legacy => Some(108),
         (2, 128) => Some(108),
         (3, 160) => Some(144),
         (4, 64 | 72 | 80) => Some(57),
@@ -294,6 +317,7 @@ fn record_size(data: &[u8], kind: usize) -> Option<usize> {
             let text = data.get(offset..)?.strip_prefix(&[255, 254, 255])?;
             let chars = usize::from(*text.first()?);
             let tail = match size.checked_sub(10 * chars)? {
+                66 if legacy && offset == 44 => 10,
                 74 | 114 => 10,
                 130 | 138 => 14,
                 146 => 22,
@@ -341,7 +365,6 @@ fn record_size(data: &[u8], kind: usize) -> Option<usize> {
 //Note:  先核对命令数量和灯光段边界。未知记录不能按字节搜索下一条，否则可能把标注内容当成坐标。
 pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
     const LIGHT: &[u8] = b"\xff\xff\x01\x00\x10\x00moAmbientLight_c";
-    const GROUP: &[u8] = &[255, 254, 255, 0, 1, 0, 0, 0, 3, 0, 0, 0];
     let Some(end) = data.windows(LIGHT.len()).position(|w| w == LIGHT) else {
         return;
     };
@@ -352,13 +375,24 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
     else {
         return;
     };
-    // 同一组命令可带 0 或 1 两种文档标志，均由后面的计数和结束边界确认。
-    let Some(start) = prefix.windows(18).rposition(|w| {
-        w.starts_with(GROUP) && w[12] <= 1 && w[13..] == [0; 5]
-    }) else {
+    // 组头两个标志都可为 0 或 1。原点箭头也会用零开头的组，仍须核对命令数和结束边界。
+    let named = prefix.windows(18).rposition(|w| {
+        w[..4] == [255, 254, 255, 0] && w[4] <= 1 && w[5..12] == [0, 0, 0, 3, 0, 0, 0]
+            && w[12] <= 1 && w[13..] == [0; 5]
+    });
+    // 早期显示组没有 UTF-16 空组名。须同时匹配组头、非零命令数和首条样式命令，
+    // 防止将保存视图或几何中的普通整数序列当作命令流。
+    let (start, legacy) = if let Some(at) = named {
+        (at, false)
+    } else if let Some(at) = prefix.windows(24).rposition(|w| {
+        w[..8] == [1, 0, 0, 0, 3, 0, 0, 0] && w[8] <= 1 && w[9..14] == [0; 5]
+            && w[14..16] != [0, 0] && w[16..] == [32, 0, 0, 0, 9, 0, 0, 0]
+    }) {
+        (at, true)
+    } else {
         return;
     };
-    let group = &prefix[start + 18..];
+    let group = &prefix[start + if legacy { 14 } else { 18 }..];
     let Some(count) = tag(group) else { return };
     let mut rest = &group[2..];
     // 单位旋转可省去九个矩阵元素。完整矩阵的最后一个元素也可能为零，
@@ -389,7 +423,7 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
         let Some(kind) = rest.get(4..).and_then(length) else {
             return;
         };
-        let Some(size) = record_size(rest, kind).filter(|&n| n >= 8) else {
+        let Some(size) = record_size(rest, kind, legacy).filter(|&n| n >= 8) else {
             return;
         };
         let Some((record, tail)) = rest.split_at_checked(size) else {
@@ -431,7 +465,7 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
             }
             12 => {
                 color = length(&record[8..]).map_or(u32::MAX, |n| n as u32);
-                let offset = if record.get(24..27) == Some(&[255, 254, 255]) { 24 } else { 26 };
+                let offset = if legacy { 16 } else if record.get(24..27) == Some(&[255, 254, 255]) { 24 } else { 26 };
                 chain_style = u8::from(record.get(offset..).and_then(read_utf16)
                     .is_some_and(|(name, _)| name == "CHAIN"));
             }

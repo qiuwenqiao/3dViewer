@@ -443,6 +443,25 @@ pub(super) struct Display {
 
 impl Display {
     //////////////////////////////////////////////////////////////////////////
+    //Desc:  核对文档外观之后的零实体计数，区分仅显示草图的零件与缺失网格的零件。
+    //Params: [IN] self 当前零件的显示缓存
+    //Result: 实体表为空且紧跟有效的单状态外观时返回 true。
+    pub(super) fn has_empty_body_table(&self) -> bool {
+        // 两个单位比例及三个空字符串结束文档外观，随后是两字节实体数和显示状态表。
+        const EMPTY: &[u8] = &[
+            0, 0, 128, 63, 0, 0, 128, 63, 255, 254, 255, 0, 255, 254, 255, 0, 255, 254, 255, 0,
+            0, 0, 1, 0, 0, 0, 255, 255, 255, 255,
+        ];
+        let Some(at) = self.data.windows(VISUAL.len()).position(|w| w == VISUAL) else { return false };
+        let rest = &self.data[at + VISUAL.len()..];
+        !rest.windows(FACE.len()).any(|w| w == FACE)
+            && rest.windows(EMPTY.len()).position(|w| w == EMPTY).is_some_and(|pos| {
+                let state = &rest[pos + EMPTY.len()..];
+                matches!(tag(state), Some(0x8001..=0xfffe)) && visual(&state[2..]).is_some()
+            })
+    }
+
+    //////////////////////////////////////////////////////////////////////////
     //Desc:  核对实例名称和显示列表实际保存的状态名，选取该组件自己的外观编号。
     //Params: [IN] record 从实例路径开始、不含下一实例的组件记录
     //Result: 匹配时返回组件状态，否则沿用文档的当前状态。
@@ -1109,7 +1128,9 @@ fn state_appearance(
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  计算面元数据中外观记录搜索起点，跳过 UV 通道与局部装饰螺纹拆分网格载荷。
+//Desc:  计算面外观与实体属性的搜索起点，避免把通道数据当成对象标记。
+//Params: [IN] meta 轮廓表后的面元数据
+//Result: 跳过已识别的通道与局部装饰螺纹网格后的字节偏移。
 fn face_appearance_start(meta: &[u8]) -> usize {
     let mut start = 192usize;
     if let Some(channel) = meta.get(132..)
@@ -1124,6 +1145,25 @@ fn face_appearance_start(meta: &[u8]) -> usize {
             0
         };
         start = start.max(uv_end.saturating_add(extra));
+        // 两个空三维通道后可另存两组浮点参数。参数中的任意两个字节都可能
+        // 与实体属性类号相同，错认一次就会使后续组件的外观引用全部移位。
+        if extra == 0 && meta.get(uv_end..).is_some_and(|rest| {
+            rest.chunks_exact(4).take(10).filter_map(length)
+                .eq([1, 12, 100, 2, 0, 12, 100, 2, 0, 1])
+        }) {
+            let mut offset = uv_end + 40;
+            for _ in 0..2 {
+                let channel = &meta[offset..];
+                if !channel.starts_with(&[4, 0, 0, 0, 100, 0, 0, 0, 2, 0, 0, 0]) {
+                    break;
+                }
+                let Some(size) = channel.get(12..).and_then(length)
+                    .and_then(|n| n.checked_mul(4)?.checked_add(16))
+                    .filter(|&size| size <= channel.len()) else { break };
+                offset += size;
+                start = start.max(offset);
+            }
+        }
     }
     start
 }
@@ -1602,14 +1642,20 @@ fn component_appearances(
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  识别旧版显示面固定的空 UV 和两个空三维通道。
+//Desc:  跳过旧版面的 UV 坐标和两个空三维通道，定位直接保存的面外观。
 //Params: [IN] meta 轮廓表之后的面属性
-//Result: 三组通道的类型、步长和数量均匹配时返回 true。
-fn legacy_empty_channels(meta: &[u8]) -> bool {
-    meta.get(136..192).is_some_and(|channels| {
-        channels.chunks_exact(4).filter_map(length)
-            .eq([1, 8, 100, 2, 0, 1, 12, 100, 2, 0, 12, 100, 2, 0])
-    })
+//Result: 外观对象标记及后续数据，通道不完整或另有布局时返回 None。
+fn legacy_appearance(meta: &[u8]) -> Option<&[u8]> {
+    let uv = meta.get(136..)?;
+    if !uv.chunks_exact(4).take(4).filter_map(length).eq([1, 8, 100, 2]) {
+        return None;
+    }
+    // 数量是 UV 对数，每对占两个单精度浮点数。非空时外观引用仍使用全局对象表。
+    let bytes = length(&uv[16..])?.checked_mul(8)?;
+    let tail = uv.get(20..)?.get(bytes..)?;
+    tail.get(..40)?.chunks_exact(4).filter_map(length)
+        .eq([1, 12, 100, 2, 0, 12, 100, 2, 0, 0])
+        .then(|| &tail[40..])
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -1656,13 +1702,13 @@ pub(super) fn face_colors<'a>(
         .map(usize::from)
         .unwrap_or(spans.len());
     // 旧版单实体在轮廓表后保存通道，没有 uoBodyPropInfo 或逐面状态表。
-    // 一种布局在偏移 104 开始，另一种在偏移 136 写入空 UV 和两个空三维通道。
+    // 一种布局在偏移 104 开始，另一种在偏移 136 写入 UV 和两个空三维通道。
     // 由显示网格的边界确认版本后，未指定外观的面沿用文档色，不借用其他配置的 B-rep 颜色。
     let legacy_body = use_part && body_end == spans.len()
         && !bytes[marker..].windows(16).any(|w| w == b"uoBodyPropInfo_c")
         && bytes.get(spans[0].1..).is_some_and(|meta| {
             meta.get(104..116) == Some(&[4, 0, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0])
-                || legacy_empty_channels(meta)
+                || legacy_appearance(meta).is_some()
         });
     let mut property_class = None;
     let mut part_tag: Option<u16> = None;
@@ -1690,18 +1736,19 @@ pub(super) fn face_colors<'a>(
         let property = if i + 1 != body_end {
             None
         } else if let Some(id) = property_class {
-            meta.windows(2)
+            let start = face_appearance_start(meta);
+            meta.get(start..).unwrap_or_default().windows(2)
                 .position(|w| w == u16::to_le_bytes(id))
-                .map(|p| (p, p + 2))
+                .map(|p| (start + p, start + p + 2))
         } else {
             meta.windows(PROP.len())
                 .position(|w| w == PROP)
                 .map(|p| (p, p + PROP.len()))
         };
         let face = &meta[..property.map_or(meta.len(), |(p, _)| p)];
-        // 旧版空通道之后的零字段直接跟外观对象，没有显示状态数量和编号。
-        let color = if legacy_body && legacy_empty_channels(face) && length(&face[192..]) == Some(0) {
-            appearance(&face[196..], &mut next, &mut objects)
+        // 旧版通道之后直接跟外观对象，没有显示状态数量和编号。
+        let color = if legacy_body && let Some(fields) = legacy_appearance(face) {
+            appearance(fields, &mut next, &mut objects)
         } else {
             face_appearance(face, state, &mut next, &mut objects)
         };

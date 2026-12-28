@@ -343,7 +343,10 @@ export function createViewerTestProbe(website) {
       const fov = 45.0;
       const frustumHalfHeight = (height * effectiveUnit) * 0.5;
       const sphere = viewer.GetBoundingSphere(() => true);
-      const sceneRadius = Math.max(sphere ? sphere.radius : 1e-3, frustumHalfHeight, 1e-5);
+      // 原厂取景中心可能包含远处的原点标记，沿视线与模型中心相距数个半径。
+      // 将这段距离计入深度范围，保持正交取景中心和每像素的世界尺寸不变。
+      const depthOffset = sphere ? Math.abs(nVec.dot(new THREE.Vector3().subVectors(sphere.center, cVec))) : 0;
+      const sceneRadius = Math.max(sphere ? sphere.radius + depthOffset : 1e-3, frustumHalfHeight, 1e-5);
       const dist = Math.max(
         frustumHalfHeight / Math.tan((0.5 * fov * Math.PI) / 180.0),
         sceneRadius * 1.6,

@@ -338,6 +338,16 @@ function compoundPart(splitStream = true) {
     const compressed = zlib(part);
     stream.push(words(part.length, compressed.length), compressed);
   }
+  return compoundDisplay('DisplayLists__ZLB', Buffer.concat(stream));
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  用普通扇区链封装不同版本的 OLE 显示列表。
+//Params: [IN] streamName 显示列表目录项名称
+//        [IN] stream 编码后的显示列表，最多 4096 字节
+//Result: 仅包含指定显示列表的复合文档
+function compoundDisplay(streamName, stream) {
+  expect(stream.length).toBeLessThanOrEqual(4096);
   const file = Buffer.alloc(11 * 512);
   Buffer.from('d0cf11e0a1b11ae1', 'hex').copy(file);
   Buffer.from('3e000300feff09000600', 'hex').copy(file, 24);
@@ -349,7 +359,7 @@ function compoundPart(splitStream = true) {
   for (const [index, name, type, child, start, size] of [
     [0, 'Root Entry', 5, 1, end, 0],
     [1, 'Contents', 1, 2, 0, 0],
-    [2, 'DisplayLists__ZLB', 2, free, 2, 4096],
+    [2, streamName, 2, free, 2, 4096],
   ]) {
     const at = 1024 + index * 128;
     Buffer.from(name, 'utf16le').copy(file, at);
@@ -359,9 +369,136 @@ function compoundPart(splitStream = true) {
     words(free, free, child).copy(file, at + 68);
     words(start, size).copy(file, at + 116);
   }
-  Buffer.concat(stream).copy(file, 1536);
+  stream.copy(file, 1536);
   return file;
 }
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  按 DCL 二进制字面量格式生成旧版显示流，不依赖外部压缩工具。
+//Params: [IN] data 未压缩的绘制记录
+//Result: 包含字典声明和结束标记的 DisplayLists__Zip 成员
+function legacyDisplay(data) {
+  const stream = Buffer.alloc(4 + Math.ceil(data.length * 9 / 8));
+  stream[1] = 6;
+  // 每个字节前的一位 0 表示字面量。结束拷贝码由 1、七个 0 和八个 1 组成。
+  for (let i = 0; i < data.length; i++) {
+    const bit = 16 + i * 9 + 1;
+    const byte = bit >> 3;
+    stream.writeUInt16LE(stream.readUInt16LE(byte) | (data[i] << (bit % 8)), byte);
+  }
+  const end = 16 + data.length * 9;
+  for (const offset of [0, 8, 9, 10, 11, 12, 13, 14, 15]) {
+    stream[(end + offset) >> 3] |= 1 << ((end + offset) % 8);
+  }
+  return compoundDisplay('DisplayLists__Zip', stream);
+}
+
+test('SLDPRT 旧版 DCL 显示流保留三张面及独立透明度', async ({page}) => {
+  const part = displayPart(Buffer.alloc(0), false, false, true);
+  const data = inflateRawSync(part.subarray(8 + 26 + 'Contents/DisplayLists'.length));
+  expect(await readFaces(page, legacyDisplay(data))).toEqual([[192, 0, 0, 255], [192, 0, 0, 255], [48, 80, 128, 102]]);
+  // 旧版没有组名前缀，线段后有四字节标志，线型名从第 16 字节开始。
+  const lines = Buffer.concat([
+    words(1, 3, 1, 5 << 16), words(32, 9, 15, 15, 0, 0, 0, 99),
+    words(36, 12, 0x808080, 0), utf16('CHAIN'),
+    words(64, 4), Buffer.from(new Float64Array([0, 0, 0, 0, .012, 0]).buffer), words(0),
+    words(102, 10), Buffer.from(new Float64Array([.002]).buffer), Buffer.alloc(24), utf16('Century Gothic'), Buffer.alloc(16),
+    words(126, 18), Buffer.from(new Float64Array([0, .012, 0]).buffer), Buffer.alloc(12), utf16('Plane1'),
+    Buffer.from([1, 0]), words(6), Buffer.from(new Float32Array(6).fill(.002).buffer),
+    words(1, 1), Buffer.from([3, 0, 255, 255, 1, 0, 16, 0]), Buffer.from('moAmbientLight_c'),
+  ]);
+  const result = await page.evaluate(async bytes => {
+    const input = new File([new Uint8Array(bytes)], 'legacy.sldprt');
+    await window.modelViewer.openFile(input, input.name);
+    return [window.modelViewerTest.getModelSummary().lineCount, window.modelViewerTest.getAnnotationGeometry().chainLengths.length];
+  }, [...legacyDisplay(Buffer.concat([lines, data]))]);
+  expect(result).toEqual([1, 1]);
+});
+
+test('SLDASM 旧版 DCL 显示流恢复内嵌组件与三角面', async ({page}) => {
+  const data = Buffer.concat([
+    // 同一装配体在非爆炸视图下第二个组标志为零，参考线仍然可见。
+    words(1, 3, 0, 2 << 16), words(32, 9, 15, 15, 0, 0, 0, 99),
+    words(64, 4), Buffer.from(new Float64Array([0, 0, 0, 0, .012, 0]).buffer), words(0),
+    words(1, 1), Buffer.from([6, 0, 255, 255, 1, 0, 16, 0]), Buffer.from('moAmbientLight_c'),
+    Buffer.from([255, 255, 1, 0, 23, 0]), Buffer.from('uoTempAssemblySHDData_c'),
+    asmRecordHeader('cover-1@root', 'cover.SLDPRT'),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempPartTessData_c'), Buffer.from([1, 0]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempBodyTessData_c'), Buffer.from([1, 0]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempFaceTessData_c'),
+    triFaceTable(), Buffer.alloc(196),
+  ]);
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => Boolean(window.modelViewerTest));
+  const summary = await page.evaluate(async bytes => {
+    const input = new File([new Uint8Array(bytes)], 'legacy.sldasm');
+    await window.modelViewer.openFile(input, input.name);
+    return window.modelViewerTest.getModelSummary();
+  }, [...legacyDisplay(data)]);
+  expect(summary.lineCount).toBe(1);
+  expect(summary.meshInstanceCount).toBe(2);
+  expect(summary.triangleCount).toBe(1);
+});
+
+test('SLDPRT 零标志显示组保留原点轴线和实心箭头', async ({page}) => {
+  const part = displayPart(Buffer.alloc(0));
+  const group = Buffer.concat([
+    words(0xfffeff, 0, 3, 1, 3 << 16), words(60, 9, 15, 15), Buffer.alloc(26),
+    words(80, 4), Buffer.from(new Float64Array([0, 0, 0, 0, .012, 0]).buffer), Buffer.alloc(1),
+    words(120, 6, 1, 3), Buffer.from(new Float64Array([0, .012, 0, -.002, .008, 0, .002, .008, 0]).buffer),
+    words(1, 1), Buffer.from([5, 0, 255, 255, 1, 0, 16, 0]), Buffer.from('moAmbientLight_c'),
+  ]);
+  const data = Buffer.concat([group,
+    inflateRawSync(part.subarray(8 + 26 + 'Contents/DisplayLists'.length)),
+  ]);
+  const raw = Buffer.concat([part.subarray(0, 8), block('Contents/DisplayLists', data)]);
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => Boolean(window.modelViewerTest));
+  const result = await page.evaluate(async bytes => {
+    const input = new File([new Uint8Array(bytes)], 'origin.sldprt');
+    await window.modelViewer.openFile(input, input.name);
+    return [window.modelViewerTest.getModelSummary().lineCount, window.modelViewerTest.getAnnotationGeometry().arrows];
+  }, [...raw]);
+  expect(result).toEqual([1, 1]);
+
+  // 同一个建模分区可以只显示原点。实体计数为零与没有显示缓存的情形不同。
+  const solid = readFileSync(new URL('../fixtures/smd-button.sldprt', import.meta.url));
+  for (const count of [1, 0]) {
+    const info = Buffer.concat([
+      group, Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('moVisualProperties_c'), visualRecord([192, 192, 192]),
+      words(0x3f800000, 0x3f800000), utf16(''), utf16(''), utf16(''), Buffer.from([count, 0]),
+      words(1, 0xffffffff), Buffer.from([1, 128]), visualRecord([192, 192, 192]),
+    ]);
+    const file = Buffer.concat([solid, block('Contents/DisplayLists', info)]);
+    const view = await page.evaluate(async bytes => {
+      const input = new File([new Uint8Array(bytes)], 'origin.sldprt');
+      await window.modelViewer.openFile(input, input.name);
+      return [window.modelViewerTest.getModelSummary().triangleCount > 0, window.modelViewerTest.getAnnotationGeometry().arrows];
+    }, [...file]);
+    expect(view).toEqual([count !== 0, 1]);
+  }
+});
+
+test('正交回放保留位于取景中心前后的零件', async ({page}) => {
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => Boolean(window.modelViewerTest));
+  const pixels = await page.evaluate(async bytes => {
+    const input = new File([new Uint8Array(bytes)], 'depth.sldprt');
+    await window.modelViewer.openFile(input, input.name);
+    const gl = document.getElementById('viewer').getContext('webgl2');
+    return [0, -5000, 5000].map(z => {
+      window.modelViewerTest.setOrthographicView({
+        center: [250, 250, z], up: [0, 1, 0], right: [1, 0, 0], size: [128, 128],
+        unit: 1, background: [0, 0, 0, 0], unlit: true,
+      });
+      const rgba = new Uint8Array(4);
+      gl.readPixels(64, 64, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+      return [...rgba];
+    });
+  }, [...displayPart(Buffer.alloc(0))]);
+  expect(pixels[0][3]).toBeGreaterThan(0);
+  expect(pixels.slice(1)).toEqual([pixels[0], pixels[0]]);
+});
 
 test('SLDPRT 旧版 OLE 目录连续红节点仍能读取，目录环和乱序仍拒绝', async ({page}) => {
   const file = Buffer.concat([compoundPart(), Buffer.alloc(512)]);
@@ -395,6 +532,14 @@ test('SLDPRT 旧版单实体面没有独立外观表时继承文档色', async (
     words(8, 100, 2, 0, 1, 12, 100, 2, 0, 12, 100, 2, 0, 0, 0)]);
   const file = Buffer.concat([words(1, 0x4000000), block('Contents/DisplayLists', data)]);
   expect(await readFaces(page, file)).toEqual([[48, 80, 128, 102]]);
+  // 非空 UV 通道后也能定义面色，下一张面引用同一外观时应与首面一致。
+  header.writeUInt16LE(2, face - 28);
+  const mapped = Buffer.concat([triFaceTable(), Buffer.alloc(136), words(1, 8, 100, 2, 3),
+    Buffer.from(new Float32Array([0, 0, 1, 0, 0, 1]).buffer), words(1, 12, 100, 2, 0, 12, 100, 2, 0, 0)]);
+  const colored = Buffer.concat([header, mapped, Buffer.from([1, 128]), visualRecord([0, 0, 192]),
+    Buffer.from([5, 128]), mapped, Buffer.from([7, 0])]);
+  const battery = Buffer.concat([words(1, 0x4000000), block('Contents/DisplayLists', colored)]);
+  expect(await readFaces(page, battery)).toEqual([[0, 0, 192, 255], [0, 0, 192, 255]]);
 });
 
 test('SLDPRT 旧版 OLE 零件跨 ZLB 分段的面和后续面均保留', async ({page}) => {
@@ -564,7 +709,7 @@ for (const ext of ['sldprt', 'sldasm']) {
       // 保存视图的横轴为 Z、纵轴为 Y，视图比例 1:2 时，12 毫米的面名从 Z=50 向外延伸 24 毫米。
       Buffer.from(new Float64Array([0, 0, -1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1]).buffer), Buffer.alloc(26),
       Buffer.from(new Float64Array([0.5]).buffer), Buffer.alloc(1),
-      words(0xfffeff, 1, 3, ext === 'sldprt' ? 0 : 1, 27 << 16),
+      words(0xfffeff, 1, 3, ext === 'sldprt' ? 0 : 1, 29 << 16),
       words(56, 9, 15, 15), Buffer.alloc(22),
       words(126, 10), Buffer.from(new Float64Array([-1]).buffer), words(12), Buffer.alloc(20), utf16('Century Gothic'),
       Buffer.from(new Float64Array([1, 0]).buffer),
@@ -593,6 +738,12 @@ for (const ext of ['sldprt', 'sldasm']) {
       // 带填充标志的三个点组成实心箭头，不能当成两条普通线段。
       words(120, 6, 1, 3), Buffer.from(new Float64Array([0, .001, 0, -.001, 0, 0, .001, 0, 0]).buffer),
       words(56, 30), Buffer.from(new Float64Array([0, 0, 1]).buffer), words(1),
+      // 短尺寸头直接接下一条命令。双引用尺寸的两个组件名分别占用 UTF-16 字节。
+      ...(ext === 'sldprt' ? [words(40, 29, 201, 1, 1, 0, 0, 0, 0)] : [
+        words(54, 29, 200, 1, 2, 0, 1, 11, 0, 0, 3, 1), utf16('part-1@asm'), utf16(''), utf16(''), utf16(''),
+        words(0, 1, 12, 0, 0, 3, 1), utf16('part-2@asm'), utf16(''), utf16(''), utf16(''), utf16('objID'),
+      ]),
+      words(56, 30), Buffer.alloc(28),
       // 尺寸结束后的独立箭头即使沿标注平面观察，也应保留底边投影。
       words(120, 6, 1, 3), Buffer.from(new Float64Array([-.010, .004, 0, -.012, 0, 0, -.008, 0, 0]).buffer),
       // 明细表的横竖线分段存储，底板应覆盖整个表格，不能盖住表格后的独立草图。
@@ -1430,7 +1581,10 @@ test('SLDASM 跨组件与子装配保留内联面外观引用及组件级透明�
     // wing2-1 (obj=21 asm, 22 part, 23 body, 24 face0 -> 跨组件引用 id=13)
     Buffer.from([5, 0x80]), asmRecordHeader('sub-2@top/wing2-1@sub', 'C:\\cad\\w2.SLDPRT'),
     Buffer.from([7, 0x80, 1, 0, 9, 0x80, 1, 0, 11, 0x80]),
-    triFaceTable(), Buffer.alloc(196), words(1, 0xffffffff), Buffer.from([13, 0]),
+    // 浮点通道中间出现 0f 80，不能将面截断或把紧随其后的字节当成新外观。
+    triFaceTable(), Buffer.alloc(128), words(1, 8, 100, 2, 0, 1, 12, 100, 2, 0, 12, 100, 2, 0, 1),
+    words(4, 100, 2, 3, 0, 0, 0x3f800000), words(4, 100, 2, 3, 0x40800fdb, 0x40800fcc, 0),
+    words(0, 0, 1, 0xffffffff), Buffer.from([13, 0]),
     Buffer.from([15, 0x80, 0, 0]),
     words(1, 0xffffffff), Buffer.from([1, 0x80]), visualRecord([127, 127, 127]),
 

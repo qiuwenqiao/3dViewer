@@ -91,7 +91,8 @@ impl Attributes {
         scan_visual_payload_alphas(data, &mut self.alpha.names, &mut self.alpha.colors);
         if path.ends_with("ResolvedFeatures__ZLB") || path.ends_with("ResolvedFeatures") {
             self.display.inspect_features(data);
-        } else if path == "Contents/DisplayLists" {
+        } else if matches!(path, "Contents/DisplayLists" | "Contents/DisplayLists__Zip") {
+            // 范围读取的回调已经收到 DCL 解压结果，保留原始记录供外观和组件定位。
             self.display.data = data.to_vec();
         } else if let Some(id) = path
             .strip_prefix("Contents/Config-")
