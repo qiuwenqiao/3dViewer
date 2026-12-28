@@ -706,7 +706,7 @@ for (const storage of ['inline', 'separate', 'external', 'tree']) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  在实体范围外读取草图像素，检查组默认色、显式覆盖和切组后的颜色恢复。
+//Desc:  在实体范围外读取草图像素，检查组默认色、显式覆盖、切组恢复及基准面转角的点划线。
 //Params: [IN] page 已启用查看器测试接口的浏览器页面
 test('SLDPRT 与 SLDASM 按显示组还原浅灰基准线和黑色圆弧组线色', async ({page}) => {
   await page.goto('/3d/website/index.html');
@@ -716,7 +716,7 @@ test('SLDPRT 与 SLDASM 按显示组还原浅灰基准线和黑色圆弧组线�
     const start = 8 + 26 + 'Contents/DisplayLists'.length;
     const end = start + file.readUInt32LE(8 + 14);
     const data = Buffer.concat([
-      Buffer.alloc(68), words(0xfffeff, 1, 3, 1, 9 << 16),
+      Buffer.alloc(68), words(0xfffeff, 1, 3, 1, 11 << 16),
       ...[[15, 0], [48, 1], [48, 3], [15, 6]].flatMap(([group, type], i) => {
         // 线段落在像素中心，排除边缘混色。第三条线由蓝色线型覆盖分组颜色。
         const y = (-30 + (i * 20 - 29.5) * .25) / 1000;
@@ -726,11 +726,17 @@ test('SLDPRT 与 SLDASM 按显示组还原浅灰基准线和黑色圆弧组线�
           words(80, 4), Buffer.from(new Float64Array([-.01, y, 0, .01, y, 0]).buffer), Buffer.alloc(1),
         ];
       }),
+      // 随基准轴分组保存的平面框。第一条边长 12 mm，第二条边不能从头起划。
+      words(60, 9, 0xffffffff, 0xffffffff, 0, 2, 0), Buffer.from([128, 191]), words(ext === 'sldprt' ? 33 : 34, 0, 0),
+      words(168, 6, 0, 5), Buffer.from(new Float64Array([
+        -.009875, -.042875, 0, .002125, -.042875, 0, .002125, -.034875, 0,
+        -.009875, -.034875, 0, -.009875, -.042875, 0,
+      ]).buffer),
       words(1, 1), Buffer.from([4, 0, 255, 255, 1, 0, 16, 0]), Buffer.from('moAmbientLight_c'),
       inflateRawSync(file.subarray(start, end)),
     ]);
     const raw = Buffer.concat([file.subarray(0, 8), block('Contents/DisplayLists', data), file.subarray(end)]);
-    const colors = await page.evaluate(async ({bytes, ext}) => {
+    const {colors, axis} = await page.evaluate(async ({bytes, ext}) => {
       const input = new File([new Uint8Array(bytes)], 'groups.' + ext);
       await window.modelViewer.openFile(input, input.name);
       window.modelViewerTest.setOrthographicView({
@@ -738,12 +744,20 @@ test('SLDPRT 与 SLDASM 按显示组还原浅灰基准线和黑色圆弧组线�
         unit: .25, background: [0, 0, 0, 0],
       });
       const gl = document.getElementById('viewer').getContext('webgl2');
-      return [34, 54, 74, 94].map(y => {
+      const colors = [34, 54, 74, 94].map(y => {
         const pixel = new Uint8Array(4);
         gl.readPixels(64, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
         return [...pixel];
       });
+      // 从起点累计 14.25、16、17.25、18.5、19.5 mm，依次落在长划、间隙、短划、间隙和下一长划。
+      const axis = [21, 28, 33, 38, 42].map(y => {
+        const pixel = new Uint8Array(4);
+        gl.readPixels(72, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+        return pixel[3];
+      });
+      return {colors, axis};
     }, {bytes: [...raw], ext});
+    expect.soft(axis, ext).toEqual([255, 0, 255, 0, 255]);
     expect.soft(colors, ext).toEqual([[192, 192, 192, 255], [0, 0, 0, 255], [0, 0, 255, 255], [192, 192, 192, 255]]);
   }
 });

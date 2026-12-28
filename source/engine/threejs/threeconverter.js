@@ -2399,21 +2399,22 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 	}
 
 	//////////////////////////////////////////////////////////////////////////
-	//Desc:  按 SolidWorks CHAIN 线型在长划的间隔内保留一段短划。
+	//Desc:  按 SolidWorks 中心线或基准轴的长划长度，在间隔内保留一段短划。
 	//Params: [IN] source 原有线色和透明度
+	//        [IN] dashSize 每个周期中长划的长度，单位为毫米
 	//Result: 按毫米制线长着色的独立材质，不改变共用原材质的实线
-	function CreateChainMaterial (source)
+	function CreateChainMaterial (source, dashSize)
 	{
-		// 一个周期是 0.25 英寸长划，随后为各 0.05 英寸的间隔、短划、间隔。
+		// 两种线型在长划之后均为各 0.05 英寸的间隔、短划、间隔。
 		// 按沿线距离裁掉空隙，不随模型长度增加线段数量。
 		const material = new THREE.LineDashedMaterial ({
 			color : source.color, opacity : source.opacity, transparent : source.transparent,
-			dashSize : 6.35, gapSize : 3.81
+			dashSize, gapSize : 3.81
 		});
 		material.onBeforeCompile = shader => {
 			shader.fragmentShader = shader.fragmentShader.replace (
 				'mod( vLineDistance, totalSize ) > dashSize',
-				'mod( vLineDistance, totalSize ) > dashSize && abs(mod(vLineDistance, totalSize) - 8.255) > 0.635'
+				'mod( vLineDistance, totalSize ) > dashSize && abs(mod(vLineDistance, totalSize) - dashSize - 1.905) > 0.635'
 			);
 		};
 		return material;
@@ -2428,7 +2429,7 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 	function CreateThreeLineMesh (meshInstance, materialHandler, lineIndices)
 	{
 		let mesh = meshInstance.mesh;
-		const {planeNormal, chain} = mesh.GetLine (lineIndices[0]);
+		const {planeNormal, chainDash} = mesh.GetLine (lineIndices[0]);
 		const chainEnds = [];
 		lineIndices.sort ((a, b) => {
 			let aLine = mesh.GetLine (a);
@@ -2474,7 +2475,7 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 					pushColor ();
 				}
 			}
-			if (chain) chainEnds.push (vertices.length / 3);
+			if (chainDash) chainEnds.push (vertices.length / 3);
 			meshMaterialHandler.ProcessItem (segmentCount, line.mat, line.variantMaterials);
 			segmentCount += line.SegmentCount ();
 		}
@@ -2487,14 +2488,14 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		}
 
 		let hasVariants = meshMaterialHandler.meshVariantMaterials.some ((v) => v !== null);
-		if (chain) {
+		if (chainDash) {
 			threeGeometry.setAttribute ('lineDistance', new THREE.Float32BufferAttribute (vertices.length / 3, 1));
 		}
 		const materials = meshMaterialHandler.meshThreeMaterials;
-		let threeLine = new THREE.LineSegments (threeGeometry, chain ? materials.map (CreateChainMaterial) : materials);
+		let threeLine = new THREE.LineSegments (threeGeometry, chainDash ? materials.map (source => CreateChainMaterial (source, chainDash)) : materials);
 		threeLine.position.copy (center);
 		threeLine.userData = {
-			chainEnds : chain ? chainEnds : null,
+			chainEnds : chainDash ? chainEnds : null,
 			originalMeshInstance : meshInstance,
 			originalMaterials : meshMaterialHandler.meshOriginalMaterials,
 			threeMaterials : null,
@@ -2619,7 +2620,7 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		const lineGroups = new Map ();
 		for (let i = 0; i < meshInstance.mesh.LineCount (); i++) {
 			const line = meshInstance.mesh.GetLine (i);
-			const key = line.table ? 'table' + line.table : (line.chain ? 'chain' : '') + (line.planeNormal?.join (',') ?? '');
+			const key = line.table ? 'table' + line.table : line.chainDash + '/' + (line.planeNormal?.join (',') ?? '');
 			if (!lineGroups.has (key)) {
 				lineGroups.set (key, []);
 			}

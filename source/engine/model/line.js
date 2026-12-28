@@ -9,7 +9,7 @@ export class Line
     {
         this.vertices = vertices;
         this.planeNormal = null;
-        this.chain = false;
+        this.chainDash = 0;
         this.table = 0;
         this.vertexColors = null;
         this.mat = null;
@@ -68,7 +68,7 @@ export class Line
     Clone ()
     {
         let cloned = new Line ([...this.vertices]);
-        cloned.chain = this.chain;
+        cloned.chainDash = this.chainDash;
         cloned.table = this.table;
         if (this.planeNormal !== null) {
             cloned.planeNormal = [...this.planeNormal];

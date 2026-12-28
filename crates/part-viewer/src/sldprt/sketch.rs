@@ -373,7 +373,7 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
     };
     let mut labels = Vec::new();
     let mut style = None;
-    let mut chain = false;
+    let mut chain_style = 0;
     let mut curves = Vec::new();
     let mut color = u32::MAX;
     let mut hidden_dimension = false;
@@ -407,7 +407,14 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
                     _ => u32::MAX,
                 };
                 style = None;
-                chain = false;
+                // 参考轴及同组的平面框共用长点划线。显式线型可覆盖组默认值。
+                chain_style = if record[8..16] == [255; 8] && length(&record[20..]) == Some(2)
+                    && matches!(length(&record[30..]), Some(33 | 34))
+                {
+                    8
+                } else {
+                    0
+                };
             }
             10 => style = font(record),
             18 if !hidden_dimension => {
@@ -423,7 +430,8 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
             12 => {
                 color = length(&record[8..]).map_or(u32::MAX, |n| n as u32);
                 let offset = if record.get(24..27) == Some(&[255, 254, 255]) { 24 } else { 26 };
-                chain = record.get(offset..).and_then(read_utf16).is_some_and(|(name, _)| name == "CHAIN");
+                chain_style = u8::from(record.get(offset..).and_then(read_utf16)
+                    .is_some_and(|(name, _)| name == "CHAIN"));
             }
             // 单引用尺寸的状态 2 保留编辑用引线，但当前视图不显示。
             // 只限制该尺寸内部的命令，不能丢弃同组的基准面和后续草图。
@@ -500,7 +508,7 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool) {
                 // 同为多段线命令，只有带填充标志的三顶点图元表示实心箭头。
                 let filled = kind == 6 && length(&record[8..]) == Some(1)
                     && record.get(12..).and_then(length) == Some(3);
-                let line_style = if filled { 2 } else { u8::from(chain) };
+                let line_style = if filled { 2 } else { chain_style };
                 curves.push((kind, &record[8..], color, None, line_style));
             }
             _ => {}

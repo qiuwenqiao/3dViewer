@@ -148,7 +148,8 @@
                         continue;
                     }
                     const line = new OV.Engine.Line(vertices);
-                    line.chain = style === 1;
+                    // 普通 CHAIN 长划为 0.25 英寸，基准轴及其平面边框长划为 0.6 英寸。
+                    line.chainDash = style === 8 ? 15.24 : style === 1 ? 6.35 : 0;
                     if (style === 3) table++;
                     if (style === 3 || style === 4) line.table = table;
                     if (rgb <= 0xffffff) {
