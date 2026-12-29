@@ -484,6 +484,36 @@ mod tests {
     }
 
     #[test]
+    fn cap_crossing_equator_keeps_the_long_side() {
+        // 两个大于半球的球冠。一个未报告精度告警却发生翻转，
+        // 另一个重复覆盖，表面积偏大约三分之一。
+        for (radius,h) in [(0.55,-0.11), (2.,-0.2)] {
+            let center=Point3::new(0.,0.,0.);
+            let sphere=SphereSurface::try_new(center,Vector3::new(0.,1.,0.),
+                Vector3::new(1.,0.,0.),radius).unwrap();
+            let mut ir=circular_band_ir(SolvedSurfaceGeometry::Sphere(sphere),
+                (radius*radius-h*h).sqrt(), [h,-h]);
+            ir.geometry.faces[0].loops=FaceLoops::unspecified(vec![ir.geometry.loops[0].id.clone()]);
+            let mesh=mesh_faces(&mut ir,false);
+            assert!(!mesh.indices.is_empty());
+            let mut area=0.;
+            for t in mesh.indices.chunks_exact(3) {
+                let [a,b,c]=[t[0],t[1],t[2]].map(|i|{
+                    let p=&mesh.positions[3*i as usize..];
+                    Vector3::new(p[0].into(),p[1].into(),p[2].into())
+                });
+                let n=(b-a).cross(c-a);
+                assert!(n.dot(a)>0., "球冠三角形翻转，半径 {radius}");
+                assert!([a,b,c].iter().all(|v| v.z>=h-1e-5));
+                area+=n.norm()/2.;
+            }
+            let ratio = area/(TAU*radius*(radius-h));
+            assert!((ratio - 1.).abs() < 0.02, "球冠面积比 {ratio}");
+            assert!(mesh.warning.is_empty(), "{}",mesh.warning);
+        }
+    }
+
+    #[test]
     fn sphere_trim_includes_fitted_curve_offset_in_chord_budget() {
         let center = Point3::new(0.,0.,0.);
         let x = Vector3::new(1.,0.,0.);

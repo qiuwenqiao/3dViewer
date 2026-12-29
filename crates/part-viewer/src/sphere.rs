@@ -421,7 +421,7 @@ pub(super) fn matches_trim(mesh: &FaceMesh) -> bool {
     edges.is_empty()
 }
 
-// 只接受原始弦段能构成球面三角网边的多环修剪。每条内部边必须
+// 只有原始弦段能构成球面三角网边时才重建。每条内部边必须
 // 反向抵消，接触点可以是退化环，但不能将接触槽封口。
 #[cfg(feature = "inventor")]
 pub(super) fn perforated(
@@ -483,7 +483,18 @@ pub(super) fn perforated(
         }
         rings += 1;
     }
-    if rings < 2 || positions.len() > options.max_vertices {
+    if rings == 1 {
+        // 大于半球的球冠无法从边界点单独构成向外的凸包。
+        // 有向面积向量指向保留侧，以它为极点，仍需验证所有原始边。
+        let pole = queue
+            .iter()
+            .map(|&(a, b)| dirs[a].cross(dirs[b]))
+            .reduce(|a, b| a + b)?
+            .unit()?;
+        positions.push(origin.translated(pole, radius));
+        dirs.push(pole);
+    }
+    if rings == 0 || positions.len() > options.max_vertices {
         return None;
     }
     let mut todo = triangulate(&dirs, rings, queue.clone(), pending.clone())?;

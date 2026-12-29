@@ -399,9 +399,16 @@ pub(super) fn repair(
     if let Some(old) = original.filter(|m| m.deviation <= options.chord) {
         match surface {
             SurfaceGeometry::Solved(SolvedSurfaceGeometry::Sphere(s))
-                if old.refinement_exhausted && face.loops.boundary()?.len() == 1 =>
+                if face.loops.boundary()?.len() == 1 =>
             {
-                return spherical_cap(s, face.sense, old, crate::tolerance::sampling(ir, options));
+                if !old.refinement_exhausted && old.triangles.iter().all(|t| {
+                    let [a,b,c] = t.map(|i| crate::sphere::rounded(old.positions[i],s.center().get()));
+                    (b-a).cross(c-a).dot(old.normals[t[0]]) >= 0.
+                }) {
+                    return None;
+                }
+                return spherical_cap(s, face.sense, old, crate::tolerance::sampling(ir, options))
+                    .or_else(|| crate::sphere::perforated(s, face.sense, old, options));
             }
             SurfaceGeometry::Solved(SolvedSurfaceGeometry::Sphere(s))
                 if face.loops.boundary()?.len() > 1
