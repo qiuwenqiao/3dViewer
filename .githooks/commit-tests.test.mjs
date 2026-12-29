@@ -3,6 +3,7 @@ import * as inputs from './commit-inputs.mjs';
 //Desc:  验证提交检查范围，以及跳过修饰符、空跑与异常测试统计的拦截。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
 import {readFileSync} from 'node:fs';
 import {checkCounts, checkSldprtTests, checkSource, passedPlaywright, rustNames} from './commit-tests.mjs';
 import {commitScope} from './commit-inputs.mjs';
@@ -107,4 +108,14 @@ test('其他文件新增用例不能抵消缺失，选测只校验本次文件',
   assert.throws(() => checkCounts({a:1,b:2}, counts), /b 仅执行/);
   assert.throws(() => checkCounts({c:1}, counts), /c 仅执行/);
   checkCounts({a:1,b:2}, counts, ['a']);
+});
+
+test('新克隆得到可执行的 LF 钩子，npm 安装后会启用它', () => {
+  const git = (...args) => execFileSync('git', args, {encoding:'utf8'}).trim();
+  const hook = '.githooks/pre-commit';
+  assert.match(git('ls-files','--stage','--',hook), /^100755 /);
+  assert.equal(git('check-attr','--cached','eol','--',hook), hook + ': eol: lf');
+  assert.match(readFileSync(hook,'utf8'), /^#!\/bin\/sh\n/);
+  const {scripts} = JSON.parse(readFileSync('package.json','utf8'));
+  assert.equal(scripts.prepare, 'node .githooks/install.mjs');
 });
