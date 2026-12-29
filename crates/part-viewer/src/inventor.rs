@@ -1431,6 +1431,84 @@ mod tests {
     }
 
     #[test]
+    fn narrow_torus_bands_keep_both_rims_and_the_minor_arc() {
+        let origin = Point3::new(0., 0., 0.);
+        let axis = Vector3::new(0., 0., 1.);
+        let x = Vector3::new(1., 0., 0.);
+        for along_pipe in [true, false] {
+            let (major, minor) = if along_pipe { (60., 9.25) } else { (17.5, 0.5) };
+            let t = TorusSurface::try_new(origin, axis, x, major, minor).unwrap();
+            // 管道弯头的两条截面圆，或轴肩圆角的两条同轴圆。
+            let mut ir = circular_band_ir(SolvedSurfaceGeometry::Torus(t), minor, [0., 0.]);
+            let g = &mut ir.geometry;
+            for i in 0..2 {
+                let (o, n, b, r) = if along_pipe {
+                    let (s, c) = (0.1_f64.to_radians() * (1 - i) as f64).sin_cos();
+                    let radial = Vector3::new(c, s, 0.);
+                    (
+                        origin.translated(radial, major),
+                        Vector3::new(s, -c, 0.),
+                        radial,
+                        minor,
+                    )
+                } else {
+                    let (s, c) = (-0.067_f64 * (1 - i) as f64).sin_cos();
+                    (
+                        origin.translated(axis, minor * s),
+                        axis,
+                        x,
+                        major + minor * c,
+                    )
+                };
+                g.curves[i].geometry = CurveGeometry::Solved(SolvedCurveGeometry::Circle(
+                    CircleCurve::try_new(o, n, b, r).unwrap(),
+                ));
+                g.points[i] = Point::new(
+                    g.points[i].id.clone(),
+                    FinitePoint3::new(o.translated(b, r)).unwrap(),
+                    None,
+                );
+            }
+            let m = mesh_faces(&mut ir, false);
+            assert!(m.warning.is_empty(), "弯头 {along_pipe} {}", m.warning);
+            let point = |i: u32| {
+                let k = i as usize * 3;
+                Vector3::new(
+                    m.positions[k].into(),
+                    m.positions[k + 1].into(),
+                    m.positions[k + 2].into(),
+                )
+            };
+            let mut area = 0.;
+            for t in m.indices.chunks_exact(3) {
+                let [a, b, c] = [t[0], t[1], t[2]].map(point);
+                let u = (b - a).cross(c - a);
+                area += u.norm() / 2.;
+                let radial = Vector3::new(a.x, a.y, 0.).unit().unwrap();
+                assert!(u.dot(a - radial.scale(major)) > 0.);
+                for p in [
+                    (a + b).scale(0.5),
+                    (b + c).scale(0.5),
+                    (a + c).scale(0.5),
+                    (a + b + c).scale(1. / 3.),
+                ] {
+                    let gap = (p.x.hypot(p.y) - major).hypot(p.z) - minor;
+                    assert!(gap.abs() <= 0.01, "弯头 {along_pipe} 偏差 {gap}");
+                }
+            }
+            let expected = if along_pipe {
+                TAU * minor * major * 0.1_f64.to_radians()
+            } else {
+                TAU * minor * (major * 0.067 + minor * 0.067_f64.sin())
+            };
+            assert!(
+                (area / expected - 1.).abs() < 0.01,
+                "面积 {area}/{expected}"
+            );
+        }
+    }
+
+    #[test]
     fn spindle_keeps_the_trimmed_band_and_outward_normals() {
         for (minor, radius) in [(5.0, 2.0), (-5.0, 2.0), (5.0, 8.0)] {
             let torus = TorusSurface::try_new(

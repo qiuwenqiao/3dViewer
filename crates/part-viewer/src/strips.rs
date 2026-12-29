@@ -360,6 +360,118 @@ fn area_matches(mesh: &FaceMesh) -> bool {
     (total - boundary.norm()).abs() <= total * 1e-6
 }
 
+// 对光滑环面上两条平行的整圆逐点配对。两圆相距很近时，展开后的
+// 长对角线可能横跨半圈，沿边二分又会使紧贴裁剪边的三角形翻转。
+fn torus_band(
+    t: &cadmpeg_ir::geometry::analytic::TorusSurface,
+    sense: Sense,
+    old: &FaceMesh,
+    options: Options,
+) -> Option<FaceMesh> {
+    use std::f64::consts::TAU;
+    let [a, b] = old.coedges.as_slice() else {
+        return None;
+    };
+    let n = a.points.len().checked_sub(1)?;
+    let origin = t.center().get();
+    let axis = *t.frame().axis().as_raw();
+    let major = t.major_radius().get();
+    let minor = t.minor_radius().get().abs();
+    if n < 4 || n + 1 != b.points.len() || major <= minor {
+        return None;
+    }
+    let x = *t.frame().reference().as_raw();
+    let y = axis.cross(x);
+    let angles = |p: Point3| {
+        let v = p.vector_from(origin);
+        [
+            v.dot(y).atan2(v.dot(x)),
+            v.dot(axis).atan2(v.cross(axis).norm() - major),
+        ]
+    };
+    let wrap = |a: f64| a.sin().atan2(a.cos());
+    let start = angles(a.points[0]);
+    let next = angles(a.points[1]);
+    let end = angles(b.points[0]);
+    // 纬圈绕主轴，截面圆绕管轴。两个方向均按第一圈的有向边排序。
+    let along = usize::from(wrap(next[1] - start[1]).abs() > wrap(next[0] - start[0]).abs());
+    let across = 1 - along;
+    let step = TAU / n as f64 * wrap(next[along] - start[along]).signum();
+    let shift = (wrap(end[along] - start[along]) / step).round() as isize;
+    let span = wrap(end[across] - start[across]);
+    let sign = if sense == Sense::Forward { 1. } else { -1. };
+    if span * step * sign * (if along == 0 { 1. } else { -1. }) <= 0. {
+        return None;
+    }
+    // 三角形内任一点在轴截面中的误差由两项组成。经线方向为管截面
+    // 的弦高，绕主轴投影导致的径向收缩至多为最大纬圈的弦高。
+    let radii = [major + minor, minor];
+    let sag = |radius: f64, arc: f64| radius * (1. - (arc / 2.).cos());
+    let budget = options.chord - sag(radii[along], step);
+    if budget <= 0. || step.abs() >= options.angle {
+        return None;
+    }
+    let limit =
+        (2. * (1. - (budget / radii[across]).min(1.)).acos()).min(options.angle - step.abs());
+    let rows = (span.abs() / limit).ceil() as usize;
+    if rows == 0 || rows.checked_add(1)?.checked_mul(n)? > options.max_vertices {
+        return None;
+    }
+    let margin = budget - sag(radii[across], span / rows as f64);
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut triangles = Vec::new();
+    for j in 0..=rows {
+        for i in 0..n {
+            let mut uv = start;
+            uv[along] += step * i as f64;
+            uv[across] += span * j as f64 / rows as f64;
+            let (su, cu) = uv[0].sin_cos();
+            let (sv, cv) = uv[1].sin_cos();
+            let radial = x.scale(cu) + y.scale(su);
+            let normal = radial.scale(cv) + axis.scale(sv);
+            let ideal = radial.scale(major) + normal.scale(minor);
+            let p = if j == 0 {
+                a.points[i]
+            } else if j == rows {
+                b.points[(shift - i as isize).rem_euclid(n as isize) as usize]
+            } else {
+                origin.translated(ideal, 1.)
+            };
+            if (p.vector_from(origin) - ideal).norm() > 1e-7
+                || (crate::sphere::rounded(p, origin) - ideal).norm() > margin
+            {
+                return None;
+            }
+            positions.push(p);
+            normals.push(normal.scale(sign));
+            if j > 0 {
+                let a = (j - 1) * n + i;
+                let b = (j - 1) * n + (i + 1) % n;
+                triangles.extend([[a, b, b + n], [a, b + n, a + n]]);
+            }
+        }
+    }
+    for tri in &triangles {
+        let [a, b, c] = tri.map(|k| crate::sphere::rounded(positions[k], origin));
+        if tri
+            .iter()
+            .any(|&k| (b - a).cross(c - a).dot(normals[k]) <= 0.)
+        {
+            return None;
+        }
+    }
+    let m = FaceMesh {
+        positions,
+        normals,
+        triangles,
+        coedges: old.coedges.clone(),
+        deviation: old.deviation,
+        refinement_exhausted: false,
+    };
+    crate::sphere::matches_trim(&m).then_some(m)
+}
+
 pub(super) fn repair(
     ir: &cadmpeg_ir::CadIr,
     index: &ModelIndex,
@@ -398,6 +510,13 @@ pub(super) fn repair(
     }
     if let Some(old) = original.filter(|m| m.deviation <= options.chord) {
         match surface {
+            SurfaceGeometry::Solved(SolvedSurfaceGeometry::Torus(t))
+                if old.refinement_exhausted && face.loops.boundary()?.len() == 2 =>
+            {
+                if let Some(band) = torus_band(t, face.sense, old, options) {
+                    return Some(band);
+                }
+            }
             SurfaceGeometry::Solved(SolvedSurfaceGeometry::Sphere(s))
                 if face.loops.boundary()?.len() == 1 =>
             {
