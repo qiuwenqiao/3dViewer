@@ -807,7 +807,18 @@ fn append_faces(
             } else if let Some(m) = trimmed::mesh(model, face, options, true, ir) {
                 Ok(m)
             } else {
-                let original = builder.face(&face.id);
+                let mut original = builder.face(&face.id);
+                // cadmpeg 用弦高判定整圈是否退化为极点。小圆锥的底径也可能
+                // 小于弦高，复用共享边，以圆边跨度的一半重新判断锥尖。
+                if original.as_ref().map_or(true, |m| m.triangles.is_empty())
+                    && let Some(radius) = inventor::cone_rim_radius(model, face)
+                    && 2. * radius <= builder.options().chord
+                {
+                    let saved = builder.options();
+                    builder.set_options(Options { chord: radius, ..saved });
+                    original = builder.face(&face.id);
+                    builder.set_options(saved);
+                }
                 strips::repair(ir, model, face, original.as_ref().ok(), options)
                     .map_or(original, Ok)
             }

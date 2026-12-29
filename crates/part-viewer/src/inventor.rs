@@ -39,6 +39,28 @@ pub(super) fn preview<'a>(
     Ok((decoded, sketch))
 }
 
+// 即使首轮无法生成任何网格，也能从原始闭合圆边取得小圆锥的实际底半径。
+pub(super) fn cone_rim_radius(
+    index: &cadmpeg_ir::index::ModelIndex, face: &cadmpeg_ir::topology::Face,
+) -> Option<f64> {
+    use cadmpeg_ir::geometry::{CurveGeometry, SolvedCurveGeometry};
+    use cadmpeg_ir::index::StandardIndex;
+    use cadmpeg_ir::topology::LoopBoundary;
+    let surface = index.surfaces(face.surface.as_str(), StandardIndex)?;
+    if !matches!(surface.geometry, SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cone(_))) {
+        return None;
+    }
+    face.loops.boundary()?.into_iter().filter_map(|id| {
+        let LoopBoundary::Ring(ring) = &index.loops(id.as_str(), StandardIndex)?.boundary else { return None };
+        let [cid] = ring.coedges() else { return None };
+        let edge = index.edges(index.coedges(cid.as_str(), StandardIndex)?.edge.as_str(), StandardIndex)?;
+        let ends = edge.ends.as_ref()?;
+        let curve = index.curves(edge.curve()?.as_str(), StandardIndex)?;
+        let CurveGeometry::Solved(SolvedCurveGeometry::Circle(c)) = &curve.geometry else { return None };
+        (ends.start == ends.end).then_some(c.radius().get())
+    }).reduce(f64::min)
+}
+
 // 偏置内壁的多个裁剪环可能只切掉很小的缺口。细分未收敛时，
 // 总面积接近不能证明孔口贯通，优先保留原件给出的裁剪网格。
 pub(super) fn is_offset(ir: &CadIr, surface: &SurfaceGeometry) -> bool {
@@ -196,7 +218,9 @@ pub(super) fn restore_surfaces(ir: &mut CadIr, missing: &[usize]) {
         if !surfaces.contains(&surface.id) {
             continue;
         }
-        if matches!(surface.geometry, SurfaceGeometry::Solved(SolvedSurfaceGeometry::Nurbs(_))) {
+        if matches!(surface.geometry, SurfaceGeometry::Solved(
+            SolvedSurfaceGeometry::Nurbs(_) | SolvedSurfaceGeometry::Cylinder(_)
+        )) {
             restored.insert(&surface.id);
         }
         let SurfaceGeometry::Procedural { construction, cache } = &mut surface.geometry else {
@@ -214,7 +238,8 @@ pub(super) fn restore_surfaces(ir: &mut CadIr, missing: &[usize]) {
             restored.insert(&surface.id);
         }
     }
-    // 原参数曲线可能跨错周期或首尾不合。螺旋圆截面拟合后也由角度改为有理二次曲线参数。
+    // 原参数曲线可能跨错周期或首尾不合，窄圆柱壁甚至会被丢弃整个环。
+    // 螺旋圆截面拟合后也由角度改为有理二次曲线参数。
     // 只去掉这些失败面上的二维参数，保留三维边、方向和所有环，不能直接填满曲面参数域。
     let faces: HashSet<_> = missing.iter().map(|&i| &g.faces[i])
         .filter(|face| restored.contains(&face.surface)).map(|face| &face.id).collect();
@@ -456,6 +481,68 @@ mod tests {
             assert!(mesh.positions.chunks_exact(3).any(|p| (p[1] - y).abs() < 1e-6));
         }
         assert!(mesh.normals.chunks_exact(3).all(|n| n[0] > 0.999));
+    }
+
+    #[test]
+    fn small_cone_keeps_its_base_circle_distinct_from_the_tip() {
+        use cadmpeg_ir::geometry::analytic::{ConeSurface, DegenerateCurve};
+        let tip = Point3::new(0., 0., 0.);
+        let cone = ConeSurface::try_new(
+            Point3::new(0., 0., 0.5), Vector3::new(0., 0., 1.), Vector3::new(1., 0., 0.),
+            0.002, 1., 0.004_f64.atan(),
+        ).unwrap();
+        let mut ir = circular_band_ir(SolvedSurfaceGeometry::Cone(cone), 0.004, [0., 1.]);
+        let g = &mut ir.geometry;
+        g.points[0] = Point::new(g.vertices[0].point.clone(), FinitePoint3::new(tip).unwrap(), None);
+        g.curves[0].geometry = CurveGeometry::Solved(SolvedCurveGeometry::Degenerate(
+            DegenerateCurve::try_new(tip).unwrap(),
+        ));
+        g.edges[0].carrier = EdgeCarrier::new(Some(g.curves[0].id.clone()), None).unwrap();
+        let mesh = mesh_faces(&mut ir, false);
+        assert!(mesh.warning.is_empty(), "{}", mesh.warning);
+        assert!(mesh.indices.len() >= 3 * 24);
+        for t in mesh.indices.chunks_exact(3) {
+            let mut tips = 0;
+            for &i in t {
+                let k = 3 * i as usize;
+                let p = &mesh.positions[k..k+3];
+                if p[2].abs() < 1e-6 {
+                    tips += 1;
+                } else {
+                    assert!((p[2] - 1.).abs() < 1e-6 && (p[0].hypot(p[1]) - 0.004).abs() < 1e-6);
+                }
+            }
+            assert_eq!(tips, 1);
+        }
+    }
+
+    #[test]
+    fn cylinder_retraces_a_broken_parameter_loop_from_the_closed_space_curve() {
+        use cadmpeg_ir::geometry::pcurve::{LinePcurve, Pcurve, PcurveGeometry};
+        use cadmpeg_ir::ids::PcurveId;
+        use cadmpeg_ir::math::Point2;
+        use cadmpeg_ir::topology::PcurveUse;
+        let wall = CylinderSurface::try_new(
+            Point3::new(0., 0., 0.), Vector3::new(0., 0., 1.), Vector3::new(1., 0., 0.), 100.,
+        ).unwrap();
+        let mut ir = circular_band_ir(SolvedSurfaceGeometry::Cylinder(wall), 100., [0., 0.2]);
+        let id = PcurveId::mint("test:ipt:pcurve#unclosed").unwrap();
+        ir.geometry.pcurves.push(Pcurve {
+            id: id.clone(), metadata: Default::default(),
+            geometry: PcurveGeometry::Line(LinePcurve::try_new(
+                Point2::new(0., 0.), Point2::new(1., 0.07 / TAU),
+            ).unwrap()),
+        });
+        ir.geometry.coedges[0].pcurves.push(PcurveUse {
+            pcurve: id, isoparametric: None, parameter_range: None,
+        });
+        let mesh = mesh_faces(&mut ir, false);
+        assert!(mesh.warning.is_empty(), "{}", mesh.warning);
+        assert!(!mesh.indices.is_empty());
+        for p in mesh.positions.chunks_exact(3) {
+            assert!((p[0].hypot(p[1]) - 100.).abs() <= 0.01);
+            assert!(p[2].abs() < 1e-6 || (p[2] - 0.2).abs() < 1e-6);
+        }
     }
 
     #[test]
