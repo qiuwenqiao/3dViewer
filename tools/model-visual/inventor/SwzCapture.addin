@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 仅有采集进程传入任务时才工作，实际版本及只读模式由插件核验。 -->
+<Addin Type="Standard">
+  <ClassId>{C9391897-F391-4DB0-97B5-C2F2E16BB2D9}</ClassId>
+  <ClientId>{C9391897-F391-4DB0-97B5-C2F2E16BB2D9}</ClientId>
+  <DisplayName>SWZ IPT Capture</DisplayName>
+  <Description>采集 Inventor 只读模式的四个正交视图</Description>
+  <Assembly>SwzCapture.dll</Assembly>
+  <SupportedProductEditions>1536</SupportedProductEditions>
+  <LoadAutomatically>1</LoadAutomatically>
+  <LoadBehavior>0</LoadBehavior>
+  <UserUnloadable>1</UserUnloadable>
+</Addin>
