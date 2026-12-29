@@ -91,6 +91,16 @@ pub(crate) fn extract_streams_in_section(
     section: Option<&str>,
     ctx: &DecodeContext<'_>,
 ) -> Result<ExtractedStreams, CodecError> {
+    // 第三方存储是长度前缀加独立的复合文档。内层流按扇区链组织，
+    // 不能在物理相邻的扇区间连续扫描建模分区的压缩帧。
+    if section == Some("ThirdPtyStore/ThirdPtySTGStore")
+        && payload.get(4..).is_some_and(|storage| {
+            View::u32_le_at(payload, 0).and_then(as_usize) == Some(storage.len())
+                && storage.starts_with(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
+        })
+    {
+        return Ok(ExtractedStreams::complete(Vec::new()));
+    }
     if section.is_some_and(crate::container::is_partition_section)
         && matches!(payload.get(4..6), Some([0 | 1, 4..=6]))
     {

@@ -1,5 +1,10 @@
 {
   "rust": [
+    "sldasm::tests::component_appearance_pair_uses_local_state",
+    "sldasm::tests::inline_instance_reuses_referenced_mesh_after_assembly_cut",
+    "sldprt::tests::embedded_storage_preserves_geometry_without_partition_warning",
+    "sldprt::tests::extended_empty_body_table_preserves_only_sketch",
+    "sldprt::sketch::tests::parabola_keeps_following_geometry",
     "sldasm::tests::assembly_selects_saved_configuration",
     "preview::tests::uncached_preview_tessellates_solid",
     "preview::tests::cached_preview_keeps_topology_without_rebuilding_boundaries",

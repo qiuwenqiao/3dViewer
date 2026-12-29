@@ -368,10 +368,16 @@ pub(crate) mod tests {
         let name = r"C:\cad\a.png";
         let mut names = vec![1, 0, 0, 0, 255, 254, 255, name.len() as u8];
         names.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
+        let mut layouts = 2_u32.to_le_bytes().to_vec();
+        for marker in [0, 1] {
+            layouts.extend(b"\xff\xfe\xff\0\xff\xfe\xff\0");
+            layouts.extend([marker; 48]);
+            layouts.extend([1, 0, 0]);
+        }
         let bytes = sldprt::tests::native_zip_with_blocks(&[
             ("Contents/DisplayLists", &[]),
-            ("OleItemInformation/OLE_Item_Image_0", &png),
-            ("OleItemInformation/OLE_Item_Data", &[1, 0, 0, 0]),
+            ("OleItemInformation/OLE_Item_Image_1", &png),
+            ("OleItemInformation/OLE_Item_Data", &layouts),
             ("UserTextures/Texture_0", &png),
             ("UserTextures/TextureNameMap", &names),
         ]);
@@ -380,8 +386,8 @@ pub(crate) mod tests {
         assert_eq!(local.images.get(name).unwrap(), &png);
         let (_, attrs) = parse("sldprt", &input, &[1; 32]).unwrap();
         assert_eq!(attrs.display.images, local.images);
-        assert_eq!(local.picture.as_ref().unwrap().1, png);
-        assert_eq!(attrs.display.picture, local.picture);
+        assert_eq!(local.pictures, vec![([1; 48], png.to_vec())]);
+        assert_eq!(attrs.display.pictures, local.pictures);
     }
 
     //////////////////////////////////////////////////////////////////////////

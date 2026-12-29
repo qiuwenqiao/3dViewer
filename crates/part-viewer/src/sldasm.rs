@@ -56,6 +56,7 @@ struct Record {
     matrix: Vec<f64>,
     override_color: Option<Color>,
     cache: Option<u64>,
+    inline_source: Option<usize>,
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -99,7 +100,7 @@ pub(super) fn strings(data: &[u8]) -> impl Iterator<Item = (usize, String, &[u8]
 //Params: [IN] bounds 位姿后保存的包围盒和包围球
 //        [IN] fields 引用文件路径后的组件属性
 //Result: 证据不足时仍按活动组件处理，保留外部零件查找和缺件告警
-fn component_state(bounds: &[u8], fields: &[u8]) -> ComponentState {
+fn component_state(bounds: &[u8], fields: &[u8], inline_class: Option<u16>) -> ComponentState {
     // 空范围的最大角为 (-1,-1,-1)，包围球半径为 -2。单凭空范围无法区分
     // 压缩组件、仅含基准面的虚拟件和确实未能解析的外部导入件。
     let Some(range) = bounds.get(1..81) else {
@@ -112,21 +113,41 @@ fn component_state(bounds: &[u8], fields: &[u8]) -> ComponentState {
     };
     // 链条等装配的引导草图可能有真实包围球，零件表中的实体数比范围更可靠。
     // 仅凭空范围或外部文件名不能排除真正缺少网格的组件。
-    if field(24) == Some(0) && field(36) == Some(33) && field(56) == Some(0)
-        && let Some((_, tail)) = fields.get(60..).and_then(string)
+    if field(24) == Some(0) && field(36) == Some(33) && matches!(field(56), Some(0 | 1))
+        && let Some(tail) = fields.get(60..)
         && let Some((_, tail)) = string(tail)
         && let Some((_, tail)) = string(tail)
+        && let Some((name, tail)) = string(tail)
         && let Some((_, tail)) = string(tail)
-        && tail.get(46..).is_some_and(|tail| {
-            // 带命名显示状态的记录在公共字段后另有一个整数、名称和三个整数。
-            // 两种布局都必须在指定位置读到完整的零实体表，不能跨到下一组件查找。
-            const EMPTY: &[u8] = b"\xff\xff\x01\x00\x14\x00uoTempPartTessData_c\0\0\x01\0\0\0\xff\xff\xff\xff";
-            tail.starts_with(EMPTY) || tail.get(4..).and_then(string)
-                .and_then(|(_, fields)| string(fields.get(12..)?))
-                .is_some_and(|(_, table)| table.starts_with(EMPTY))
-        })
     {
-        return ComponentState::EmptyPart;
+        // 导入的虚拟件可能引用多个原型。名称、来源列表和类号均须与当前记录吻合。
+        if field(56) == Some(1) && let Some(class) = inline_class
+            && imported_table(&name, tail).is_some_and(|fields| {
+                fields.get(8..).is_some_and(|table| empty_part_reference(table, class))
+            })
+        {
+            return ComponentState::EmptyPart;
+        }
+        if let Some(table) = tail.get(46..) {
+            // 带命名显示状态的记录在公共字段后另有一个整数、名称和三个整数。
+            let named = table.get(4..).and_then(string)
+                .and_then(|(_, fields)| string(fields.get(12..)?));
+            let table = named.as_ref().map_or(table, |(_, t)| *t);
+            const EMPTY: &[u8] = b"\xff\xff\x01\x00\x14\x00uoTempPartTessData_c\0\0\x01\0\0\0\xff\xff\xff\xff";
+            if (field(56) == Some(0) && table.starts_with(EMPTY))
+                || inline_class.is_some_and(|class| empty_part_reference(table, class))
+            {
+                return ComponentState::EmptyPart;
+            }
+            // 独立缓存没有内联面类号。还要由目录核实该实例确实没有文件、块和别名。
+            if inline_class.is_none() && field(56) == Some(0)
+                && named.is_some_and(|(state, _)| !state.is_empty())
+                && let Some(class) = table.first_chunk().copied().map(u16::from_le_bytes)
+                && (0x8001..=0xfffe).contains(&class) && empty_part_reference(table, class)
+            {
+                return ComponentState::ImportedWithoutBodies;
+            }
+        }
     }
     // 另存的展开视图可能仍带有压缩配置的装配树。显示记录自身须同时有
     // 有效包围球、可见标志、未压缩标志和活动配置，才能确认当前实例参与显示。
@@ -179,19 +200,34 @@ fn empty_imported_part(data: &[u8]) -> Option<bool> {
     let (_, tail) = string(tail)?;
     let (name, tail) = string(tail)?;
     let (_, tail) = string(tail)?;
+    let tail = imported_table(&name, tail)?;
+    let (state, table) = string(tail.get(12..)?)?;
+    let class = u16::from_le_bytes(table.get(..2)?.try_into().ok()?);
+    Some(!state.is_empty() && tail.get(8..12)? == [0; 4]
+        && (0x8001..=0xfffe).contains(&class)
+        && table[2..].starts_with(&[0, 0, 1, 0, 0, 0, 255, 255, 255, 255]))
+}
+
+// 返回显示状态的属性起点，按声明的数量读取每个非空来源名。
+fn imported_table<'a>(name: &str, tail: &'a [u8]) -> Option<&'a [u8]> {
     let (prototype, tail) = string(tail.strip_prefix(&[0, 0, 0, 0, 1, 0, 0, 0])?)?;
     if prototype.strip_suffix(".Part")? != name || name.is_empty() {
         return None;
     }
-    let (source, tail) = string(tail.strip_prefix(&1u32.to_le_bytes())?)?;
-    // 显示状态之前有一个可变长字符串和三项属性。非零引用数后还有对象编号，
-    // 不可直接当作显示状态名和紧随的零件类标记。
-    let (_, tail) = string(tail.get(42..)?)?;
-    let (state, table) = string(tail.get(12..)?)?;
-    let class = u16::from_le_bytes(table.get(..2)?.try_into().ok()?);
-    Some(!source.is_empty() && !state.is_empty() && tail.get(8..12)? == [0; 4]
-        && (0x8001..=0xfffe).contains(&class)
-        && table[2..].starts_with(&[0, 0, 1, 0, 0, 0, 255, 255, 255, 255]))
+    let count = u32::from_le_bytes(tail.get(..4)?.try_into().ok()?);
+    let mut tail = &tail[4..];
+    if count == 0 || count as usize > tail.len() / 6 {
+        return None;
+    }
+    for _ in 0..count {
+        let (source, rest) = string(tail)?;
+        if source.is_empty() {
+            return None;
+        }
+        tail = rest;
+    }
+    let (_, fields) = string(tail.get(42..)?)?;
+    Some(fields)
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -229,16 +265,19 @@ fn inline_part_class(data: &[u8], faces: Option<(usize, usize)>) -> Option<u16> 
     ((0x8001..=0xfffe).contains(&class) && header[2..] != [0, 0]).then_some(class)
 }
 
+// 零件类引用之后必须紧跟零实体计数和完整的单显示状态表头。
+fn empty_part_reference(table: &[u8], class: u16) -> bool {
+    table.starts_with(&class.to_le_bytes())
+        && table[2..].starts_with(&[0, 0, 1, 0, 0, 0, 255, 255, 255, 255])
+}
+
 //////////////////////////////////////////////////////////////////////////
 //Desc:  核对空范围虚拟件的内联实体表，区分零实体与声明了实体但缺少面缓存的组件。
 //Params: [IN] tail 虚拟件名称之后的配置和表头字段
 //        [IN] class 已核实的零件类标记
 //Result: 仅在明确声明零实体且紧随单显示状态表时返回 true。
 fn empty_virtual_part(tail: &[u8], class: u16) -> bool {
-    let empty = |table: &[u8]| {
-        table.starts_with(&class.to_le_bytes())
-            && table[2..].starts_with(&[0, 0, 1, 0, 0, 0, 255, 255, 255, 255])
-    };
+    let empty = |table: &[u8]| empty_part_reference(table, class);
     // 无配置名时有短表头和多三个整数字段的扩展表头。带配置名时还有一个字符串。
     tail.get(12..).is_some_and(empty)
         || (tail.get(12..24) == Some(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
@@ -308,6 +347,7 @@ fn record(
 
     // 配置名与文档名之间有三个整数。组件外观会使这一组字段的位置后移。
     let mut state = ComponentState::Active;
+    let mut inline_source = None;
     let mut config = String::new();
     let mut file = String::new();
     for (_, name, rest) in strings(&data[size..]) {
@@ -320,7 +360,7 @@ fn record(
             // 子装配不占零件面表序号，但它的显示状态约束整条分支。
             let Some((_, ext)) = source.rsplit_once('.') else { continue };
             if ext.eq_ignore_ascii_case("sldasm") {
-                let group = component_state(&data[size..], fields);
+                let group = component_state(&data[size..], fields, inline_class);
                 if matches!(group, ComponentState::Hidden | ComponentState::Suppressed) {
                     hidden_groups.insert(path);
                 }
@@ -329,18 +369,30 @@ fn record(
             if !ext.eq_ignore_ascii_case("sldprt") {
                 continue;
             }
-            state = component_state(&data[size..], fields);
+            state = component_state(&data[size..], fields, inline_class);
             // 内联虚拟件没有面缓存目录。空范围、虚拟标志和本实例的零实体表必须同时成立。
             // 声明了实体却没有面片的组件仍走缺件告警。
+            let detail = fields.get(60..).and_then(|tail| {
+                let (_, tail) = string(tail)?;
+                let (_, tail) = string(tail)?;
+                Some(string(tail)?.1)
+            });
             if state == ComponentState::VirtualWithoutBounds
                 && let Some(class) = inline_class
-                && let Some(tail) = fields.get(60..)
-                && let Some((_, tail)) = string(tail)
-                && let Some((_, tail)) = string(tail)
-                && let Some((_, tail)) = string(tail)
+                && let Some(tail) = detail
                 && empty_virtual_part(tail, class)
             {
                 state = ComponentState::EmptyPart;
+            }
+            // 阵列路径只标识种子。装配切除会使同一阵列共享多份不同的网格，
+            // 路径后两个保留字段之后的存档对象号才指向本实例使用的零件面表。
+            if let Some((_, tail)) = detail.and_then(string)
+                && let Some((seed, fields)) = tail.get(50..).and_then(string)
+                && seed.contains('@')
+                && let Some((id, _)) = fields.get(8..).and_then(sldprt::object_reference)
+                && id != 0
+            {
+                inline_source = Some(id);
             }
             config = name;
             file = source;
@@ -356,6 +408,7 @@ fn record(
         matrix,
         override_color,
         cache: None,
+        inline_source,
     })
 }
 
@@ -475,14 +528,18 @@ fn separate(
                 .map_err(|e| format!("装配面网格解析失败，{e}"))?
                 .into_parts();
             let comp_stubs = stubs.get(&records[i].offset).map(Vec::as_slice);
-            display_groups(
+            let hidden = display_groups(
                 &part,
                 &display,
                 &[],
                 &colors[i..=i],
                 comp_stubs,
                 &mut meshes[i..=i],
+                &mut HashMap::new(),
             );
+            if hidden.contains(&0) {
+                records[i].state = ComponentState::Hidden;
+            }
         }
     }
     Ok(())
@@ -687,8 +744,11 @@ pub(super) fn assemble(
             sldprt::component_color(data.get(start..end)?, state).or(default_color)
         })
         .collect();
+    let mut inline_parts = HashMap::new();
     if !indices.is_empty() {
-        display_groups(&ir, &display, &indices, &colors, None, &mut meshes);
+        for i in display_groups(&ir, &display, &indices, &colors, None, &mut meshes, &mut inline_parts) {
+            records[i].state = ComponentState::Hidden;
+        }
     }
     let stubs = if streams.contains_key("FaceTessellations/Directory") {
         sldprt::stub_face_visuals(&display)
@@ -725,6 +785,13 @@ pub(super) fn assemble(
             Some(i)
         } else if let Some(id) = r.cache {
             stored.get(&id).copied()
+        } else if let Some(id) = r.inline_source
+            && let Some(&offset) = inline_parts.get(&id)
+            && let Some(source) = records.partition_point(|r| r.offset < offset).checked_sub(1)
+            && !meshes[source].indices.is_empty()
+            && records[source].file == r.file && records[source].config == r.config
+        {
+            Some(source)
         } else {
             // 另存前的绝对路径可能仍在子装配里，以当前装配树的配置原型为准。
             components[i]
@@ -779,7 +846,7 @@ pub(super) fn assemble(
     }
     // 顶层显示列表中的可见曲线已经位于装配坐标系，不能随共享零件重复变换。
     let mut sketch = PartMesh::default();
-    sldprt::sketch::append(data, &mut sketch, true, None);
+    sldprt::sketch::append(data, &mut sketch, true, Vec::new());
     if !sketch.line_ends.is_empty() {
         instances.insert(0, Instance {
             name: "草图与参考几何".into(),
@@ -823,6 +890,27 @@ mod tests {
             v.extend_from_slice(&0u32.to_le_bytes());
         }
         v
+    }
+
+    // 双状态的第二个外观前可以是 -1 或零，不能从后向前直接取第二个颜色。
+    #[test]
+    fn component_appearance_pair_uses_local_state() {
+        for flag in [0u32, u32::MAX] {
+            let mut attrs = vec![2, 0, 0, 0, 1, 0, 0, 0, 50, 128];
+            attrs.extend(make_visual([255, 128, 255], "", 0., None));
+            attrs.extend(flag.to_le_bytes());
+            attrs.extend([2, 0, 0, 0, 50, 128]);
+            attrs.extend(make_visual([192; 3], "", 0., None));
+            for (id, rgb) in [(1u32, [255, 128, 255]), (2, [192; 3])] {
+                let mut header = make_record_header("key-1@top", "key.SLDPRT", None);
+                header.extend([0, 0, 6, 0, 0, 1, 0, 1, 0, 1, 0, 0, 24, id, 0]
+                    .into_iter().flat_map(u32::to_le_bytes));
+                push_utf16(&mut header, "");
+                let state = sldprt::Display::default().component_state(&header);
+                let color = sldprt::component_color(&attrs, state).unwrap();
+                assert_eq!(color, Color::from_rgba8(rgb[0], rgb[1], rgb[2], 255));
+            }
+        }
     }
 
     fn make_face_table() -> Vec<u8> {
@@ -908,6 +996,58 @@ mod tests {
             data.extend(field.to_le_bytes());
         }
         data
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  同配置的阵列成员可被单独切除。阵列种子相同，但两个副本分别指向不同的零件对象。
+    #[test]
+    fn inline_instance_reuses_referenced_mesh_after_assembly_cut() {
+        let mut dl = b"\xff\xff\x01\x00\x17\x00uoTempAssemblySHDData_c".to_vec();
+        dl.extend(display_record("beam-1@wall", "beam.SLDPRT", true));
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempPartTessData_c\x01\x00");
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempBodyTessData_c\x02\x00");
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempFaceTessData_c");
+        // 组件 1/2、零件 3/4、实体 5/6、面 7/8 和 9，实体属性 10/11，下一组件 12、零件 13。
+        for (i, length) in [0.01f32, 0.01, 0.004].into_iter().enumerate() {
+            if i == 2 {
+                dl.extend_from_slice(b"\xff\xff\x01\x00\x10\x00uoBodyPropInfo_c");
+                dl.extend([0; 24]);
+                dl.extend([1, 128]);
+                dl.extend(display_record("beam-2@wall", "beam.SLDPRT", true));
+                dl.extend([3, 128, 1, 0, 5, 128, 1, 0]);
+            }
+            if i > 0 {
+                dl.extend([7, 128]);
+            }
+            let mut face = make_face_table();
+            face[56..60].copy_from_slice(&length.to_le_bytes());
+            dl.extend(face);
+            dl.extend([0; 196]);
+            dl.extend([1, 0, 0, 0, 255, 255, 255, 255, 0, 0]);
+        }
+        for (name, id) in [("beam-3@wall", 4u16), ("beam-4@wall", 13)] {
+            dl.extend([1, 128]);
+            dl.extend(display_record(name, "beam.SLDPRT", true));
+            for field in ["", "", "beam", "Default"] {
+                push_utf16(&mut dl, field);
+            }
+            dl.extend([0; 50]);
+            push_utf16(&mut dl, "beam-1@wall");
+            dl.extend([0; 8]);
+            dl.extend(id.to_le_bytes());
+            dl.extend([255; 4]);
+        }
+        let raw = wrap_native(&[("Contents/DisplayLists", &dl)]);
+        let asm = decode_assembly(&raw).unwrap();
+        let length = |name: &str| {
+            let instance = asm.instances.iter().find(|i| i.name == name).unwrap();
+            asm.meshes[instance.mesh.unwrap()].positions.chunks_exact(3)
+                .map(|v| v[0]).fold(0f32, f32::max)
+        };
+        assert_eq!(length("beam-1"), 10.);
+        assert_eq!(length("beam-2"), 4.);
+        assert_eq!(length("beam-3"), 10.);
+        assert_eq!(length("beam-4"), 4.);
     }
 
     //////////////////////////////////////////////////////////////////////////
@@ -1081,6 +1221,7 @@ mod tests {
             let mut cache = vec![0; 4];
             cache.extend(id);
             cache.extend([0; 4]);
+            let mut flags = Vec::new();
             let single = [1, 0, 0, 0, 255, 255, 255, 255];
             for (body, x) in [0.01f32, 0.25, 0.03].into_iter().enumerate() {
                 if body == 0 {
@@ -1137,6 +1278,7 @@ mod tests {
                 } else {
                     dl.extend(2u16.to_le_bytes());
                 }
+                flags.push(dl.len());
                 dl.extend([u32::from(body != 1), 6, 1, 0, 0].into_iter().flat_map(u32::to_le_bytes));
                 push_utf16(&mut dl, "Boss-Extrude");
                 dl.extend([0; 4]);
@@ -1158,6 +1300,17 @@ mod tests {
             assert_eq!(mesh.indices.len(), 12, "独立缓存 {separate}，内联外观 {inline}，空面 {empty}");
             let xs: Vec<_> = mesh.positions.chunks_exact(3).map(|p| p[0]).filter(|&x| x > 0.).collect();
             assert_eq!(xs, [10., 10., 30., 30.]);
+            // 全部实体被隐藏时，不应再次向外部文件索取同一零件的几何和草图。
+            for at in flags {
+                dl[at] = 0;
+            }
+            let mut hidden = vec![("Contents/DisplayLists", dl.as_slice())];
+            if separate {
+                hidden.push(("FaceTessellations/Directory", &dir));
+                hidden.push(("FaceTessellations/000-000-001", &cache));
+            }
+            let all_hidden = decode_assembly(&wrap_native(&hidden)).unwrap();
+            assert!(all_hidden.instances.is_empty());
             crate::preview::tests::check_assembly(&raw, &asm);
         }
     }
@@ -1287,15 +1440,19 @@ mod tests {
 
         // 另一种空零件头在类标记前有两个零字段和一个值为 1 的字段。
         // 这个空零件仍占用对象 18，后面的复用面必须绑定对象 24，不能退回灰色。
-        let mut alternate = dl.clone();
-        alternate.splice(empty_header..empty_header + 16, [
-            0xff, 0xfe, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
-        ]);
-        let alternate = wrap_native(&[("Contents/DisplayLists", &alternate)]);
-        let restored = decode_assembly(&alternate).unwrap();
-        let wing = restored.instances.iter().find(|i| i.name.contains("wing2-1")).unwrap();
-        assert_eq!(restored.meshes[wing.mesh.unwrap()].color_values, by_name("wing1-1").color_values);
-        crate::preview::tests::check_assembly(&alternate, &restored);
+        for header in [
+            [0xff, 0xfe, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0],
+            // 组件文件夹和文件夹结束记录将空名称放在零件类标记之前。
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xfe, 0xff, 0],
+        ] {
+            let mut alternate = dl.clone();
+            alternate[empty_header..empty_header + 16].copy_from_slice(&header);
+            let alternate = wrap_native(&[("Contents/DisplayLists", &alternate)]);
+            let restored = decode_assembly(&alternate).unwrap();
+            let wing = restored.instances.iter().find(|i| i.name.contains("wing2-1")).unwrap();
+            assert_eq!(restored.meshes[wing.mesh.unwrap()].color_values, by_name("wing1-1").color_values);
+            crate::preview::tests::check_assembly(&alternate, &restored);
+        }
 
         // 同一组件内连续两个实体各有两份属性，中间没有组件默认外观来分隔。
         // 首个实体的第二份属性、新实体、面及两份属性将后续红色外观从 24 推至 29。

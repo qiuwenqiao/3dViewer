@@ -99,6 +99,44 @@ fn ellipse(data: &[u8], points: &mut Vec<Vector3>) -> Option<()> {
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  按焦点、顶点、起终点和所在平面的法线还原抛物线段。
+//Params: [IN] data 命令头之后的坐标，[OUT] points 按参数顺序排列的顶点
+//Result: 退化焦距或法线无效时返回 None。
+fn parabola(data: &[u8], points: &mut Vec<Vector3>) -> Option<()> {
+    let focus = point(data)?;
+    let vertex = point(&data[24..])?;
+    let start = point(&data[48..])?;
+    let end = point(&data[72..])?;
+    let axis = focus - vertex;
+    let side = point(&data[96..])?.cross(axis).unit()?;
+    let diameter = 4. * axis.norm();
+    let forward = axis.unit()?;
+    let a = (start - vertex).dot(side);
+    let b = (end - vertex).dot(side);
+    // 按切线转角取样。保留文件中的端点，避免相邻曲线出现缝隙。
+    let angle = |y: f64| (2. * y).atan2(diameter);
+    points.push(start);
+    // 跨顶点时分段取样，确保顶点落在曲线上，且不会遗漏包围盒的极值。
+    let segment = |from: f64, to: f64, points: &mut Vec<Vector3>| {
+        let sweep = angle(to) - angle(from);
+        let steps = (sweep.abs().to_degrees() / 3.).ceil().max(2.) as usize;
+        for i in 1..steps {
+            let y = (angle(from) + sweep * i as f64 / steps as f64).tan() * diameter / 2.;
+            points.push(vertex + side.scale(y) + forward.scale(y * y / diameter));
+        }
+    };
+    if a * b < 0. {
+        segment(a, 0., points);
+        points.push(vertex);
+        segment(0., b, points);
+    } else {
+        segment(a, b, points);
+    }
+    points.push(end);
+    Some(())
+}
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  区分紧跟位置的基准面名称、带角度的尺寸文字和带独立坐标系的尺寸文字。
 //Params: [IN] data 从文字命令头开始的数据
 //Result: UTF-16 字符串的位置，截断或布局不符时返回 None。
@@ -153,7 +191,7 @@ fn font(record: &[u8], axis_group: bool) -> Option<LabelFont> {
 //        [IN] note 是否为按文档物理尺寸排版的注释
 //        [IN] table 是否为与表格线共用文档尺寸的单元格文字
 //        [IN] assembly 是否读取装配体的显示列表
-//        [IN] picture 文档内单图 OLE 对象的布局和 PNG 字节，无图片时为空
+//        [IN] pictures 文档内 OLE 对象的布局和 PNG 字节，无图片时为空
 //Result: 可绘制的文字及其文档坐标，位置、字宽或方向无效时返回 None。
 fn label(record: &[u8], style: &LabelFont, view: &[u8], color: u32, note: bool, table: bool, assembly: bool) -> Option<PartLabel> {
     let offset = text_offset(record)?;
@@ -445,6 +483,7 @@ fn record_size(data: &[u8], kind: usize, legacy: bool) -> Option<usize> {
         (12, _) if legacy => Some(16 + read_utf16(data.get(16..)?)?.1),
         (2, 112 | 120 | 128) => Some(108),
         (3, 160) => Some(144),
+        (13, 168) => Some(148),
         (4, 64 | 72 | 80) => Some(57),
         (6, 116) if legacy && length(data.get(12..)?) == Some(4) => Some(112),
         // 旧基准面的字体与名称均带变长 UTF-16 字符串，名称后没有逐字宽度表。
@@ -544,19 +583,11 @@ fn plane_name(record: &[u8], style: &LabelFont, view: &[u8], color: u32) -> Opti
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  将单图 OLE 对象换算到保存视角的屏幕矩形，旋转实体时不再变换该图片。
-//Params: [IN] data 对象计数、名称和两个对角点
-//        [IN] view 保存视图，完整视图含旋转矩阵，紧凑视图省略单位矩阵
+//Desc:  同一文档中的 OLE 图片共用保存视角的中心和跨度，旋转实体时不再变换。
+//Params: [IN] view 保存视图，完整视图含旋转矩阵，紧凑视图省略单位矩阵
 //        [IN] positions 可见几何的毫米坐标，包含参与初始取景的草图线
-//Result: 相对于视口中心的左上角和右下角，未知布局及无有效范围时返回 None。
-fn picture_rect(data: &[u8], view: &[u8], positions: &[f32]) -> Option<Vec<f32>> {
-    let rect = data.strip_prefix(b"\x01\0\0\0\xff\xfe\xff\0\xff\xfe\xff\0")?.strip_suffix(&[1, 0, 0])?;
-    if rect.len() != 48 || positions.is_empty() {
-        return None;
-    }
-    let a = point(rect)?.scale(1000.);
-    let b = point(&rect[24..])?.scale(1000.);
-    if a.x >= b.x || a.y <= b.y {
+fn picture_frame(view: &[u8], positions: &[f32]) -> Option<(f64, f64, f64)> {
+    if positions.is_empty() {
         return None;
     }
     let mut min = [f64::INFINITY; 3];
@@ -582,6 +613,16 @@ fn picture_rect(data: &[u8], view: &[u8], positions: &[f32]) -> Option<Vec<f32>>
     }
     let x = (min[0] + max[0]) / 2.;
     let y = (min[1] + max[1]) / 2.;
+    Some((x, y, extent))
+}
+
+// 将两个对角点换算为相对于视口中心的左上角和右下角。
+fn picture_rect(rect: &[u8; 48], (x, y, extent): (f64, f64, f64)) -> Option<Vec<f32>> {
+    let a = point(rect)?.scale(1000.);
+    let b = point(&rect[24..])?.scale(1000.);
+    if a.x >= b.x || a.y <= b.y {
+        return None;
+    }
     let screen = [a.x - x, a.y - y, b.x - x, b.y - y].map(|v| (v / (extent * 1.05)) as f32);
     screen.iter().all(|v| v.is_finite()).then(|| screen.to_vec())
 }
@@ -591,9 +632,9 @@ fn picture_rect(data: &[u8], view: &[u8], positions: &[f32]) -> Option<Vec<f32>>
 //Params: [IN] data 完整显示列表
 //        [IN/OUT] mesh 文档网格，曲线顶点追加在三角面顶点之后
 //        [IN] assembly 是否读取装配体的显示列表
-//        [IN] picture 文档内单图 OLE 对象的布局和 PNG 字节，无图片时为空
+//        [IN] pictures 文档内 OLE 对象的布局和 PNG 字节，无图片时为空
 //Note:  先核对命令数量和灯光段边界。未知记录不能按字节搜索下一条，否则可能把标注内容当成坐标。
-pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, picture: Option<(Vec<u8>, Vec<u8>)>) {
+pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, pictures: Vec<([u8; 48], Vec<u8>)>) {
     const LIGHT: &[u8] = b"\xff\xff\x01\x00\x10\x00moAmbientLight_c";
     let Some(end) = data.windows(LIGHT.len()).position(|w| w == LIGHT) else {
         return;
@@ -829,7 +870,7 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, picture: 
                     curves.push((kind, &record[8..], color, None, 5 + style as u8 / 2, 0.));
                 }
             }
-            2..=6 if !hidden_dimension => {
+            2..=6 | 13 if !hidden_dimension => {
                 // 同为多段线命令，只有带填充标志的三顶点图元表示实心箭头。
                 let filled = kind == 6 && length(&record[8..]) == Some(1)
                     && record.get(12..).and_then(length) == Some(3);
@@ -872,6 +913,10 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, picture: 
             points.push(position);
         } else if kind == 2 {
             if arc(payload, matches!(line_style, 1 | 8), &mut points).is_none() {
+                continue;
+            }
+        } else if kind == 13 {
+            if parabola(payload, &mut points).is_none() {
                 continue;
             }
         } else if kind == 3 {
@@ -923,11 +968,12 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, picture: 
             mesh.line_ends.push((mesh.positions.len() / 3) as u32);
         }
     }
-    if let Some((data, bytes)) = picture
-        && let Some(screen_rect) = picture_rect(&data, view, &mesh.positions)
-    {
-        mesh.images.push(crate::PartImage {
-            name: String::new(), bytes, screen_rect, ranges: Vec::new(), uv: Vec::new(),
-        });
+    if !pictures.is_empty() && let Some(frame) = picture_frame(view, &mesh.positions) {
+        for (rect, bytes) in pictures {
+            let Some(screen_rect) = picture_rect(&rect, frame) else { continue };
+            mesh.images.push(crate::PartImage {
+                name: String::new(), bytes, screen_rect, ranges: Vec::new(), uv: Vec::new(),
+            });
+        }
     }
 }

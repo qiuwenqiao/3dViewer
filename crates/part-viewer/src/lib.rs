@@ -390,7 +390,7 @@ fn read_part_with_display(
 #[cfg(feature = "solidworks")]
 fn display_mesh(ir: &CadIr, display: &sldprt::Display) -> PartMesh {
     let mut result = PartMesh::default();
-    display_groups(ir, display, &[], &[], None, std::slice::from_mut(&mut result));
+    display_groups(ir, display, &[], &[], None, std::slice::from_mut(&mut result), &mut HashMap::new());
     result
 }
 
@@ -402,6 +402,7 @@ fn display_mesh(ir: &CadIr, display: &sldprt::Display) -> PartMesh {
 //        [IN] colors 各组件的默认外观，独立零件传空切片
 //        [IN] stub_faces 独立面缓存装配中由主 DisplayLists 解析出的逐面外观
 //        [OUT] results 按组件排列的网格
+//        [OUT] inline_parts 内联零件对象号与面表偏移
 #[cfg(feature = "solidworks")]
 fn display_groups(
     ir: &CadIr,
@@ -410,7 +411,8 @@ fn display_groups(
     colors: &[Option<Color>],
     stub_faces: Option<&[sldprt::StubFace]>,
     results: &mut [PartMesh],
-) {
+    inline_parts: &mut HashMap<usize, usize>,
+) -> HashSet<usize> {
     let palette = ColorPalette::from_ir(ir);
     let mut textures = HashMap::new();
     let mut face_colors = HashMap::new();
@@ -457,6 +459,7 @@ fn display_groups(
             if colors.is_empty() { results.first_mut() } else { None },
             &mut textures,
             &mut hidden,
+            inline_parts,
         );
     }
     for (i, mesh) in ir.model.tessellations.iter().enumerate() {
@@ -529,6 +532,15 @@ fn display_groups(
             result.thread_v.extend(turns);
         }
     }
+    // 全部面都有明确隐藏标志的组件无需读取外部文件。无面、部分损坏或缺网格不在此列。
+    let mut fully_hidden = HashMap::new();
+    if !hidden.is_empty() && !colors.is_empty() {
+        for (i, mesh) in ir.model.tessellations.iter().enumerate() {
+            let group = groups.get(i).copied().unwrap_or(0);
+            *fully_hidden.entry(group).or_insert(true) &= hidden.contains(&mesh.id);
+        }
+    }
+    fully_hidden.into_iter().filter_map(|(i, all)| all.then_some(i)).collect()
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -1162,7 +1174,7 @@ fn finish_sldprt(source: AppearanceInput, mut display: sldprt::Display, part: De
     // 显示状态可只保留原点或草图。仅在实体表明确为空且命令完整时尊重它，
     // 缓存缺失、损坏或未识别时仍从建模分区构造三角面并保留告警。
     if result.indices.is_empty() && !ir.geometry.bodies.is_empty() && !incomplete && display.has_empty_body_table() {
-        sldprt::sketch::append(&display.data, &mut result, false, display.picture.take());
+        sldprt::sketch::append(&display.data, &mut result, false, std::mem::take(&mut display.pictures));
         if !result.line_ends.is_empty() {
             return Ok(result);
         }
@@ -1175,7 +1187,7 @@ fn finish_sldprt(source: AppearanceInput, mut display: sldprt::Display, part: De
     result.solid = !ir.geometry.bodies.is_empty()
         && ir.geometry.bodies.iter().all(|body| body.kind == cadmpeg_ir::topology::BodyKind::Solid);
     if result.indices.is_empty() && ir.geometry.bodies.is_empty() && ir.geometry.faces.is_empty() {
-        sldprt::sketch::append(&display.data, &mut result, false, display.picture.take());
+        sldprt::sketch::append(&display.data, &mut result, false, std::mem::take(&mut display.pictures));
         if !result.line_ends.is_empty() {
             return Ok(result);
         }
@@ -1185,7 +1197,7 @@ fn finish_sldprt(source: AppearanceInput, mut display: sldprt::Display, part: De
     }
     // 正常面网格的法线只对应三角面顶点，在添加额外的折线顶点之前检查。
     let mut result = finish_mesh(result, incomplete)?;
-    sldprt::sketch::append(&display.data, &mut result, false, display.picture.take());
+    sldprt::sketch::append(&display.data, &mut result, false, std::mem::take(&mut display.pictures));
     Ok(result)
 }
 

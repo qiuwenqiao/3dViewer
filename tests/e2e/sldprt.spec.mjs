@@ -1392,16 +1392,19 @@ function assemblyWithReference(state) {
   const start = 8 + 26 + 'Contents/DisplayLists'.length;
   const display = inflateRawSync(base.subarray(start, start + base.readUInt32LE(8 + 14)));
   const suppressed = state === '压缩组件';
-  const bounded = state.startsWith('有范围');
-  const namedState = state.startsWith('有范围带显示状态');
+  const cached = state.startsWith('独立空目录');
+  const linked = state.startsWith('多来源');
+  const reuse = state.startsWith('复用类') || cached;
+  const bounded = state.startsWith('有范围') || state.startsWith('复用类外部');
+  const namedState = cached || state.startsWith('有范围带显示状态') || (reuse && bounded);
   const external = state.endsWith('外部件网格丢失');
   const virtualImport = state.startsWith('有范围虚拟导入');
   const imported = virtualImport || state.startsWith('导入');
-  const partTable = (bounded && !imported) || state === '内联无实体零件' || state === '内联零件网格丢失';
+  const partTable = reuse || (bounded && !imported) || state === '内联无实体零件' || state === '内联零件网格丢失';
   const extended = state.startsWith('扩展字段');
   const configured = state.startsWith('带配置名');
   const inline = extended || configured || state === '内联空虚拟件' || state === '内联虚拟件网格丢失';
-  const virtual = virtualImport || inline || state === '空虚拟件' || state === '虚拟件缓存丢失';
+  const virtual = linked || (reuse && !bounded && !cached) || virtualImport || inline || state === '空虚拟件' || state === '虚拟件缓存丢失';
   const name = virtual ? 'unused^sub' : 'attached';
   const path = 'old-1@root/' + name + '-1@old';
   const record = Buffer.concat([
@@ -1415,7 +1418,7 @@ function assemblyWithReference(state) {
       Buffer.alloc(2),
       // 带显示状态名的路径零件在零件类声明前另存一个空名称及三个整数字段。
       ...(namedState ? [words(0), text(''), words(0, 0, 0), text('<Default>_Display State 1')] : []),
-      Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempPartTessData_c'),
+      reuse ? Buffer.from([45, 128]) : Buffer.concat([Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempPartTessData_c')]),
       Buffer.from([Number(state.endsWith('网格丢失')), 0]), words(1, 0xffffffff, 0)] : []),
     // 导入记录比外部引用多出原型、来源和显示状态名。目录为空时仍须核对实体数。
     ...(imported ? [text(''), text(''), text(name), text('默认'), words(0, 1), text(name + '.Part'), words(1),
@@ -1425,6 +1428,10 @@ function assemblyWithReference(state) {
     ...(external ? [text(''), text(''), text(name), text('默认'), words(0, 0, 0, 1, 0, 0, 0, 0, 1, 3, 0),
       Buffer.alloc(6), text(''), words(0, 0, 0), text('<默认>_显示状态 1'), Buffer.alloc(5),
       Buffer.from([59, 128, 0, 0]), words(1, 0xffffffff, 0)] : []),
+    ...(linked ? [text(''), text(''), text(name), text('Default'), words(0, 1), text(name + '.Part'),
+      words(2), text('left.Part'), text('right.Part'), words(0, 1, 0, 0, 0, 0, 0, 3, 0, 0),
+      Buffer.alloc(2), text(''), words(0, 0), Buffer.from([45, 128, Number(state.endsWith('网格丢失')), 0]),
+      words(1, 0xffffffff, 0)] : []),
     ...(inline ? [text(''), text(''), text(name),
       ...(configured ? [text('Default'), words(0, 0, 0, 1, 0, 0, 0, 0, 1, 3, 0), Buffer.alloc(6), text(''), words(0, 0)]
         : extended ? [words(0, 0, 0, 1, 0, 0)] : [words(0, 0, 0)]),
@@ -1441,22 +1448,24 @@ function assemblyWithReference(state) {
   }
   // 另一种布局先声明空零件，首个有实体的零件再复用该类。
   const body = display.indexOf('uoTempBodyTessData_c') - 6;
-  const table = inline ? Buffer.concat([display.subarray(0, body),
+  const table = inline || reuse || linked ? Buffer.concat([display.subarray(0, body),
     Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempPartTessData_c'),
     Buffer.from(configured ? [1, 0] : [0, 0, 45, 128, 1, 0]), display.subarray(body)]) : display;
   const directory = Buffer.concat([
     words(2, 1, 1, 1), text(path), words(102, 0, 0, 0, 0, 12, 34),
-    ...(state === '空虚拟件' || state === '独立缓存外部件网格丢失' || (imported && !state.endsWith('有块名网格丢失'))
+    ...(cached || state === '空虚拟件' || state === '独立缓存外部件网格丢失' || (imported && !state.endsWith('有块名网格丢失'))
       ? [text(''), words(0xffffffff, 0)] : [text('000-000-001'), words(0, 0)]),
   ]);
   return Buffer.concat([
     words(1, 0x4000000), block('Contents/DisplayLists', Buffer.concat([table, record])),
     base.subarray(start + base.readUInt32LE(8 + 14)),
-    ...((virtual && !inline) || external || imported ? [block('FaceTessellations/Directory', directory)] : []),
+    ...((virtual && !inline && !reuse && !linked) || external || imported || cached ? [block('FaceTessellations/Directory', directory)] : []),
   ]);
 }
 
 for (const state of ['压缩组件', '空虚拟件', '虚拟件缓存丢失', '内联空虚拟件', '内联虚拟件网格丢失', '内联无实体零件', '内联零件网格丢失', '缺失外部件',
+  '独立空目录零实体', '独立空目录网格丢失', '多来源虚拟空零件', '多来源虚拟件网格丢失',
+  '复用类虚拟空零件', '复用类虚拟件网格丢失', '复用类外部空零件', '复用类外部件实体网格丢失',
   '扩展字段空虚拟件', '扩展字段虚拟件网格丢失', '带配置名空虚拟件', '带配置名虚拟件网格丢失',
   '有范围虚拟导入空零件', '有范围虚拟导入件实体网格丢失', '有范围虚拟导入件有块名网格丢失',
   '导入空零件', '导入件实体网格丢失', '导入件有块名网格丢失',
@@ -1722,32 +1731,44 @@ test('SLDPRT 内嵌 OLE 图片在切换视角后仍固定在屏幕原位', async
   // 图片位于 10 毫米零件的右上角。旋转到侧视图时实体退化为线，图片仍以原取景为准。
   // 让左边框落在整像素边界，避免多重采样把覆盖率混入底板颜色。
   const left = 0.005 + 24 * 0.0105 / 128;
-  const file = nativeZipContainer([
-    ['Contents/DisplayLists', dl],
-    ['OleItemInformation/OLE_Item_Image_0', png],
-    ['OleItemInformation/OLE_Item_Data', Buffer.concat([words(1), utf16(''), utf16(''),
-      Buffer.from(new Float64Array([left, 0.009, 0, 0.009, 0.007, 0]).buffer), Buffer.from([1, 0, 0])])],
-  ]);
+  const green = PNG.sync.read(png);
+  for (let i = 0; i < green.data.length; i += 4) {
+    green.data[i + 1] = green.data[i];
+    green.data[i] = 0;
+  }
+  const layout = (x1, x2) => Buffer.concat([utf16(''), utf16(''),
+    Buffer.from(new Float64Array([x1, 0.009, 0, x2, 0.007, 0]).buffer), Buffer.from([1, 0, 0])]);
   await page.goto('/3d/website/index.html');
   await page.waitForFunction(() => Boolean(window.modelViewerTest));
-  const pixels = await page.evaluate(async bytes => {
-    const input = new File([new Uint8Array(bytes)], 'picture.sldprt');
-    await window.modelViewer.openFile(input, input.name);
-    const gl = document.getElementById('viewer').getContext('webgl2');
-    return [[1, 0, 0], [0, 0, -1]].map(right => {
-      window.modelViewerTest.setOrthographicView({
-        center: [5, 5, 0], up: [0, 1, 0], right, size: [128, 128], unit: 0.2, background: [0, 0, 0, 0],
+  for (const count of [1, 2]) {
+    // 按图号匹配左右两张图片，即使容器中的顺序相反。
+    const file = nativeZipContainer([
+      ['Contents/DisplayLists', dl],
+      ...(count === 2 ? [['OleItemInformation/OLE_Item_Image_1', PNG.sync.write(green)]] : []),
+      ['OleItemInformation/OLE_Item_Image_0', png],
+      ['OleItemInformation/OLE_Item_Data', Buffer.concat([words(count), layout(left, 0.009),
+        ...(count === 2 ? [layout(0.001, 0.010 - left)] : [])])],
+    ]);
+    const pixels = await page.evaluate(async bytes => {
+      const input = new File([new Uint8Array(bytes)], 'picture.sldprt');
+      await window.modelViewer.openFile(input, input.name);
+      const gl = document.getElementById('viewer').getContext('webgl2');
+      return [[1, 0, 0], [0, 0, -1]].map(right => {
+        window.modelViewerTest.setOrthographicView({
+          center: [5, 5, 0], up: [0, 1, 0], right, size: [128, 128], unit: 0.2, background: [0, 0, 0, 0],
+        });
+        const rgba = new Uint8Array(4);
+        // 图片中心为红色，透明留白应显示在不透明的白色底板上，边缘有黑框。
+        return [101, 91, 88, 27].map(x => {
+          gl.readPixels(x, 101, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+          return [...rgba];
+        });
       });
-      const rgba = new Uint8Array(4);
-      // 图片中心为红色，透明留白应显示在不透明的白色底板上，边缘有黑框。
-      return [101, 91, 88].map(x => {
-        gl.readPixels(x, 101, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
-        return [...rgba];
-      });
-    });
-  }, [...file]);
-  for (const view of pixels) {
-    expect(view).toEqual([[255, 0, 0, 255], [255, 255, 255, 255], [0, 0, 0, 255]]);
+    }, [...file]);
+    for (const view of pixels) {
+      expect(view.slice(0, 3)).toEqual([[255, 0, 0, 255], [255, 255, 255, 255], [0, 0, 0, 255]]);
+      if (count === 2) expect(view[3]).toEqual([0, 255, 0, 255]);
+    }
   }
 });
 

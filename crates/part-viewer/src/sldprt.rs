@@ -440,18 +440,19 @@ pub(super) struct Display {
     pub(super) pitch: Option<f32>,
     pub images: std::sync::Arc<HashMap<String, Vec<u8>>>,
     /// 原始屏幕矩形及其内嵌 PNG，不参与零件材质查找。
-    pub(super) picture: Option<(Vec<u8>, Vec<u8>)>,
+    pub(super) pictures: Vec<([u8; 48], Vec<u8>)>,
     pub empty_graphics_folder: Option<bool>,
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  只接收文档内的纹理成员和单图 OLE 显示数据，完整和范围解析共用同一范围。
+//Desc:  只接收文档内的纹理成员和 OLE 显示数据，完整和范围解析共用同一范围。
 //Params: [IN] path 已还原的容器成员名
 //Result: 是否需要按图片预算读取该成员。
 pub(super) fn image_member(path: &[u8]) -> bool {
     path.starts_with(b"UserTextures/Texture")
         || path == b"OleItemInformation/OLE_Item_Data"
-        || path == b"OleItemInformation/OLE_Item_Image_0"
+        || path.strip_prefix(b"OleItemInformation/OLE_Item_Image_")
+            .is_some_and(|index| !index.is_empty() && index.iter().all(u8::is_ascii_digit))
 }
 
 impl Display {
@@ -462,9 +463,24 @@ impl Display {
     //Note:  图片可能先于名称表出现。路径只在文件内部匹配，不能访问原机文件。
     pub(super) fn read_images(&mut self, members: &mut HashMap<String, Vec<u8>>) {
         // OLE 图片另存矩形与预览，不能把模型缩略图或嵌入对象的可执行内容装作贴图。
-        self.picture = members.remove("OleItemInformation/OLE_Item_Data")
-            .zip(members.remove("OleItemInformation/OLE_Item_Image_0"))
-            .filter(|(_, png)| png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        // 仅解析固定布局（两个空名称、两个三维点和三个标志字节），按序号匹配图片。
+        self.pictures.clear();
+        if let Some(data) = members.remove("OleItemInformation/OLE_Item_Data")
+            && let Some(count) = length(&data)
+            && count.checked_mul(59) == Some(data.len() - 4)
+        {
+            for (index, record) in data[4..].chunks_exact(59).enumerate() {
+                if record[..8] != *b"\xff\xfe\xff\0\xff\xfe\xff\0" || record[56..] != [1, 0, 0] {
+                    continue;
+                }
+                let path = format!("OleItemInformation/OLE_Item_Image_{index}");
+                if let Some(png) = members.remove(&path)
+                    && png.starts_with(b"\x89PNG\r\n\x1a\n")
+                {
+                    self.pictures.push((record[8..56].try_into().unwrap(), png));
+                }
+            }
+        }
         let Some(names) = members.remove("UserTextures/TextureNameMap") else { return };
         let Some(count) = length(&names) else { return };
         let mut rest = &names[4..];
@@ -503,9 +519,16 @@ impl Display {
         {
             return true;
         }
+        // 扩展外观在末尾写两个名称、状态属性及两个保留整数，再写实体数和状态表。
+        const EXTENDED_EMPTY: &[u8] = &[
+            255, 254, 255, 0, 0, 0, 0, 0, 1, 0, 0, 0, 255, 254, 255, 0,
+            0, 0, 0, 0, 1, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 1, 0, 0, 0, 255, 255, 255, 255,
+        ];
         !rest.windows(FACE.len()).any(|w| w == FACE)
-            && rest.windows(EMPTY.len()).position(|w| w == EMPTY).is_some_and(|pos| {
-                let state = &rest[pos + EMPTY.len()..];
+            && [EMPTY, EXTENDED_EMPTY].iter().any(|&footer| {
+                let Some(pos) = rest.windows(footer.len()).position(|w| w == footer) else { return false };
+                let state = &rest[pos + footer.len()..];
                 matches!(tag(state), Some(0x8001..=0xfffe)) && visual(&state[2..]).is_some()
             })
     }
@@ -523,7 +546,25 @@ impl Display {
         {
             return Some(*id);
         }
-        self.state
+        // 多配置装配没有统一的状态号。旧式组件把本地状态号写在组件 ID 和虚拟件标志之间。
+        // 整件颜色、内联面和独立面缓存都必须选中同一状态，-1 表示未指定。
+        self.state.or_else(|| {
+            let (_, used) = read_utf16(record)?;
+            for (_, name, rest) in super::sldasm::strings(&record[used..]) {
+                if name.contains('@') {
+                    break;
+                }
+                if let Some((_, n)) = rest.get(12..).and_then(read_utf16)
+                    && let Some((file, m)) = read_utf16(&rest[12 + n..])
+                    && file.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("sldprt"))
+                {
+                    let fields = &rest[12 + n + m..];
+                    read_utf16(fields.get(60..)?)?;
+                    return length(&fields[52..]).filter(|&id| id > 0 && id < i32::MAX as usize);
+                }
+            }
+            None
+        })
     }
 
     //////////////////////////////////////////////////////////////////////////
@@ -980,7 +1021,8 @@ pub(super) fn component_color(data: &[u8], state: Option<usize>) -> Option<Color
                 return Some(v.color);
             }
         }
-        if fields != [1, 0, 0, 0, 255, 255, 255, 255] && fields != [255, 255, 255, 255, 2, 0, 0, 0] {
+        // -1 后紧跟 2 也可能只是第二项的开头。逆向读取时必须继续找到双状态表头。
+        if fields != [1, 0, 0, 0, 255, 255, 255, 255] {
             return None;
         }
         let tail = &data[i + 8..];
@@ -1149,10 +1191,10 @@ enum Appearance {
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  解码存档中的外观引用，超过短编号范围时标记后另存四字节编号。
+//Desc:  解码存档中的对象引用，超过短编号范围时标记后另存四字节编号。
 //Params: [IN] bytes 从引用标记开始的记录
 //Result: 对象号和引用占用的字节数，内联对象或截断记录返回 None。
-fn appearance_reference(bytes: &[u8]) -> Option<(usize, usize)> {
+pub(super) fn object_reference(bytes: &[u8]) -> Option<(usize, usize)> {
     match tag(bytes)? {
         id @ 0..=0x7ffe => Some((usize::from(id), 2)),
         0x7fff => Some((length(&bytes[2..])?, 6)),
@@ -1179,7 +1221,7 @@ fn appearance(bytes: &[u8], next: &mut usize, objects: &mut HashMap<usize, Visua
                 Appearance::Unknown
             }
         }
-        Some(_) => appearance_reference(bytes)
+        Some(_) => object_reference(bytes)
             .and_then(|(id, _)| objects.get(&id))
             .cloned()
             .map_or(Appearance::Unknown, Appearance::Explicit),
@@ -1264,12 +1306,12 @@ fn second_state<'a>(fields: &'a [u8], next: usize, objects: &HashMap<usize, Visu
             // 旧记录在末尾保留空字符串，后续版本在同一位置另写 -1。
             let end = first[..i].ends_with(&[255, 255, 255, 255, 0, 0, 0, 0])
                 || first[..i].ends_with(&[1, 0, 0, 0, 255, 254, 255, 0, 0, 0, 0, 0]);
-            let known = appearance_reference(tail)
+            let known = object_reference(tail)
                 .is_some_and(|(n, _)| n == 0 || n == next || objects.contains_key(&n));
             (end && known).then_some(tail)
         })
     } else {
-        first[appearance_reference(first)?.1..].strip_prefix(&marker)
+        first[object_reference(first)?.1..].strip_prefix(&marker)
     };
     Some((id, second?))
 }
@@ -1999,7 +2041,7 @@ fn hidden_body(prefix: &[u8], fields: &[u8]) -> bool {
             && length(&data[16..]) == Some(0)
             && read_utf16(&data[20..]).is_some()).then_some(visible)
     };
-    if let Some((_, size)) = appearance_reference(fields) {
+    if let Some((_, size)) = object_reference(fields) {
         return visibility(&fields[size..]) == Some(0);
     }
     let Some(tail) = fields.get(2..) else { return false };
@@ -2025,6 +2067,7 @@ pub(super) fn face_colors<'a>(
     part_mesh: Option<&mut crate::PartMesh>,
     textures: &mut HashMap<&'a TessellationId, FaceTexture>,
     hidden: &mut HashSet<&'a TessellationId>,
+    inline_parts: &mut HashMap<usize, usize>,
 ) -> HashMap<&'a TessellationId, Color> {
     let bytes = &display.data;
     let mut state = display.state;
@@ -2070,6 +2113,14 @@ pub(super) fn face_colors<'a>(
         }
     }
     let spans = records;
+    // 首件连续声明零件、实体、面三种类。每组占类和对象两个号，零件对象号比面类号小 3。
+    if !use_part && let Some(id) = class.and_then(|c| c.checked_sub(3))
+        && let Some(body) = marker.checked_sub(8 + 26)
+        && bytes[body..].starts_with(b"\xff\xff\x01\0\x14\0uoTempBodyTessData_c")
+        && bytes.get(..body.saturating_sub(2)).is_some_and(|head| head.ends_with(b"uoTempPartTessData_c"))
+    {
+        inline_parts.insert(usize::from(id), body);
+    }
     let mut next = usize::from(class.unwrap_or(0)) + 1;
     let mut objects = HashMap::new();
     let mut body_start = 0;
@@ -2102,7 +2153,7 @@ pub(super) fn face_colors<'a>(
     let mut part_state = None;
     let mut component_end = 0;
     for (i, &(start, end, mesh)) in spans.iter().enumerate() {
-        if !display.component_states.is_empty() && start >= component_end {
+        if !asm_records.is_empty() && start >= component_end {
             let pos = asm_records.partition_point(|&at| at < start);
             component_end = asm_records.get(pos).copied().unwrap_or(bytes.len());
             if pos > 0 {
@@ -2186,7 +2237,7 @@ pub(super) fn face_colors<'a>(
             // 单实体旧格式没有实体属性类。末面为空或复用外观时，其引用后
             // 紧接两个编号和实体外观。内联面外观长度可变，不能沿用这个偏移。
             let body = if legacy_body && use_part && body_end == spans.len() { legacy_appearance(face) } else { None };
-            let body = body.and_then(|fields| fields.get(appearance_reference(fields)?.1 + 16..))
+            let body = body.and_then(|fields| fields.get(object_reference(fields)?.1 + 16..))
                 .filter(|fields| matches!(tag(fields), Some(0x8001..=0xfffe)))
                 .and_then(|fields| visual(&fields[2..]));
             body.map(|v| v.color).or(part)
@@ -2201,7 +2252,7 @@ pub(super) fn face_colors<'a>(
             // 单状态实体的外观引用后依次为五个属性字段、实体名称和一个保留字段。
             // 从确定的边界读取零件状态表，避免把末面或实体自己的材质当成零件色。
             if use_part && !part_faces.is_empty() && let Some((_, p)) = property
-                && let Some((_, size)) = appearance_reference(&meta[p..])
+                && let Some((_, size)) = object_reference(&meta[p..])
                 && let Some(attrs) = meta.get(p + size..)
                 && length(attrs.get(4..).unwrap_or_default()) == Some(6)
                 && let Some((_, used)) = attrs.get(20..).and_then(read_utf16)
@@ -2234,7 +2285,7 @@ pub(super) fn face_colors<'a>(
         // 逐一推进 MFC 对象序号，保证跨组件复用同一外观对象 ID 时不发生偏移。
         {
             let second = property_class.map(|class| second_property_marker(face, class));
-            let gap_start = end + property.map_or(0, |(_, p)| p + appearance_reference(&meta[p..]).map_or(2, |r| r.1));
+            let gap_start = end + property.map_or(0, |(_, p)| p + object_reference(&meta[p..]).map_or(2, |r| r.1));
             let gap_end = limit.saturating_sub(4);
             if gap_end > gap_start {
                 let first_rec = asm_records.partition_point(|&r| r < gap_start);
@@ -2281,14 +2332,19 @@ pub(super) fn face_colors<'a>(
                         let flagged_empty_part = [
                             255, 254, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, lo, hi, 0, 0,
                         ];
+                        // 文件夹也保存空零件，三个保留整数之后才写空名称。
+                        let folder_part = [
+                            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 254, 255, 0, lo, hi, 0, 0,
+                        ];
                         if let Some(gap_buf) = bytes.get(recs_in_gap[0]..gap_end) {
                             next += gap_buf
                                 .windows(empty_part.len())
-                                .filter(|&w| w == empty_part || w == flagged_empty_part)
+                                .filter(|&w| w == empty_part || w == flagged_empty_part || w == folder_part)
                                 .count();
                         }
                         register_connectors(&bytes[recs_in_gap[0]..gap_end], &mut manager, &mut next);
                         if limit >= 8 && tag(&bytes[limit - 8..]) == Some(pt) {
+                            inline_parts.insert(next, limit - 8);
                             next += 1;
                         }
                     }
@@ -2451,7 +2507,7 @@ pub(super) fn stub_face_visuals(display: &Display) -> HashMap<usize, Vec<StubFac
                 next += 1;
                 let vis = if sl[cur..].starts_with(&SINGLE) || first_state_id(&sl[cur..]).is_some() {
                     let app = state_appearance(&sl[cur..], state, &mut next, &mut objects);
-                    cur += 8 + appearance_reference(&sl[cur + 8..]).map_or(2, |r| r.1);
+                    cur += 8 + object_reference(&sl[cur + 8..]).map_or(2, |r| r.1);
                     match app {
                         Appearance::Explicit(v) => Some(v),
                         _ => None,
@@ -2490,7 +2546,7 @@ pub(super) fn stub_face_visuals(display: &Display) -> HashMap<usize, Vec<StubFac
                         sf.body_color = Some(bc.color);
                     }
                 }
-                cur = (po + appearance_reference(&sl[po..]).map_or(2, |r| r.1)).min(sl.len());
+                cur = (po + object_reference(&sl[po..]).map_or(2, |r| r.1)).min(sl.len());
             }
         }
         // 组件末尾默认外观同样占用 MFC 对象序号。
@@ -2885,6 +2941,33 @@ fn mesh_rims(
 #[cfg(test)]
 pub(crate) mod tests {
     use crate::decode;
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  第三方复合文档按扇区存储，扇区末尾的压缩标记不能按零件分区连续解码。
+    #[test]
+    fn embedded_storage_preserves_geometry_without_partition_warning() {
+        let solid = include_bytes!("../../../tests/fixtures/revolved-fillet.sldprt");
+        let mut storage = 1536u32.to_le_bytes().to_vec();
+        storage.extend(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1");
+        storage.resize(4 + 1024 - 26, 0);
+        storage.extend(336u32.to_le_bytes());
+        storage.extend(b"\x23\x1d\xd5\x71\xda\x81\x48\xa2\xa8\x58\x98\xb2\x1b\x89\xef\x99");
+        storage.extend(528u32.to_le_bytes());
+        storage.extend([48, 1]);
+        storage.extend(b"S\0p\0e\0c\0i\0a\0l\0");
+        storage.resize(4 + 1536, 0);
+        let with_stream = |name: &[u8]| {
+            let mut block = super::display_block(&storage);
+            block[30..34].copy_from_slice(&(name.len() as u32).to_le_bytes());
+            block.splice(34..34 + super::DISPLAY.len(), name.iter().map(|b| b.rotate_left(4)));
+            decode("sldprt", &[&solid[..], &block[8..]].concat()).unwrap()
+        };
+        let mesh = with_stream(b"ThirdPtyStore/ThirdPtySTGStore");
+        assert_eq!(mesh.indices, decode("sldprt", solid).unwrap().indices);
+        assert!(mesh.warning.is_empty(), "{}", mesh.warning);
+        let invalid = with_stream(b"Contents/Config-0-Partition");
+        assert!(invalid.warning.contains("部分数据无法解析"));
+    }
 
     //////////////////////////////////////////////////////////////////////////
     //Desc:  空图形体目录不代表实体丢失，含子项或中断的目录仍需提示。
@@ -3485,6 +3568,27 @@ pub(crate) mod tests {
         let mesh = decode("sldprt", &super::display_block(&dl)).unwrap();
         assert_eq!(mesh.color_ranges, [0, 0, 1, 1]);
         assert_eq!(mesh.color_values, [128. / 255., 128. / 255., 1., 1., 1., 0., 0., 1.]);
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  带扩展外观的零件仅显示草图时，不能用建模分区补回隐藏实体。
+    #[test]
+    fn extended_empty_body_table_preserves_only_sketch() {
+        let solid = include_bytes!("../../../tests/fixtures/revolved-fillet.sldprt");
+        let sketch = include_bytes!("../../../tests/fixtures/sketch-only.sldprt");
+        let (_, mut display) = super::prepare(sketch);
+        let state = b"\0\0\x01\0\0\0\xff\xff\xff\xff\x31\x80";
+        let at = display.data.windows(state.len()).position(|w| w == state).unwrap();
+        let mut footer = b"\xff\xfe\xff\0\0\0\0\0\x01\0\0\0\xff\xfe\xff\0".to_vec();
+        footer.extend([0u32, 1, u32::MAX, 0, 0].into_iter().flat_map(u32::to_le_bytes));
+        display.data.splice(at - 28..at, footer);
+        for count in [0, 1] {
+            display.data[at + 8] = count;
+            let block = super::display_block(&display.data);
+            let mesh = decode("sldprt", &[&solid[..], &block[8..]].concat()).unwrap();
+            assert_eq!(mesh.indices.is_empty(), count == 0);
+            assert_eq!(mesh.line_ends.len(), decode("sldprt", sketch).unwrap().line_ends.len());
+        }
     }
 
     //////////////////////////////////////////////////////////////////////////

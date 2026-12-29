@@ -25,7 +25,7 @@ fn read_document(records: &[Vec<u8>], assembly: bool) -> PartMesh {
     data.extend(records.concat());
     data.extend_from_slice(b"\x01\0\0\0\x01\0\0\0\x04\0\xff\xff\x01\0\x10\0moAmbientLight_c");
     let mut mesh = PartMesh::default();
-    append(&data, &mut mesh, assembly, None);
+    append(&data, &mut mesh, assembly, Vec::new());
     mesh
 }
 
@@ -342,6 +342,31 @@ fn legacy_group_keeps_line_and_arrow() {
     assert_eq!(mesh.line_styles, [0, 2]);
     assert_eq!(mesh.line_colors, [0x808080; 2]);
     assert_eq!(mesh.positions[3], 10.);
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  抛物线只绘制两端点之间的弧段，焦点不参与连线，后续基准线仍能读取。
+#[test]
+fn parabola_keeps_following_geometry() {
+    let mut curve = record(168, 13, 8);
+    curve.extend([
+        0.001f64, 0., 0., 0., 0., 0.,
+        0.004, 0.004, 0., 0.004, -0.004, 0., 0., 0., 1.,
+    ].into_iter().flat_map(f64::to_le_bytes));
+    curve.extend(0u32.to_le_bytes());
+    curve.extend([1f64, 0.5].into_iter().flat_map(f64::to_le_bytes));
+    let mut line = record(80, 4, 8);
+    line.extend([0f64, 0., 0., 0., 0., 0.006].into_iter().flat_map(f64::to_le_bytes));
+    line.push(0);
+    let mesh = read(&[curve, line]);
+    assert_eq!(mesh.line_ends.len(), 2);
+    let end = mesh.line_ends[0] as usize * 3;
+    let pts = &mesh.positions[..end];
+    assert_eq!(&pts[..3], &[4., 4., 0.]);
+    assert_eq!(&pts[end - 3..], &[4., -4., 0.]);
+    assert!(pts.chunks_exact(3).any(|p| p[0].abs() < 1e-5 && p[1].abs() < 1e-5));
+    assert!(pts.chunks_exact(3).all(|p| (4. * p[0] - p[1] * p[1]).abs() < 1e-5));
+    assert_eq!(&mesh.positions[end + 3..], &[0., 0., 6.]);
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -690,7 +715,7 @@ fn compact_origin_group() {
     data.extend(name);
     data.extend_from_slice(b"\x01\0\0\0\x01\0\0\0\x02\0\xff\xff\x01\0\x10\0moAmbientLight_c");
     let mut mesh = PartMesh::default();
-    append(&data, &mut mesh, false, None);
+    append(&data, &mut mesh, false, Vec::new());
     assert_eq!(mesh.line_styles, [0, 2, 0]);
     assert_eq!(&mesh.positions[3..6], &[5., 0., 0.]);
     assert_eq!(mesh.positions[18], 10.);
