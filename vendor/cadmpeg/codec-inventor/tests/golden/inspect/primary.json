@@ -1,0 +1,134 @@
+{
+  "container_kind": "cfb",
+  "entries": [
+    {
+      "attributes": {
+        "directory_id": "1"
+      },
+      "kind": "storage",
+      "name": "RSeStorage",
+      "role": "rse-storage"
+    },
+    {
+      "attributes": {
+        "directory_id": "2"
+      },
+      "kind": "storage",
+      "name": "RSeStorage/V1",
+      "role": "storage"
+    },
+    {
+      "attributes": {
+        "allocation": "mini",
+        "directory_id": "4",
+        "start_sector": "4"
+      },
+      "kind": "stored",
+      "name": "RSeStorage/V1/RSeDb",
+      "role": "rse-database",
+      "size": {
+        "kind": "exact",
+        "size": 108
+      }
+    },
+    {
+      "attributes": {
+        "allocation": "mini",
+        "bulk_form": "0x0104",
+        "directory_id": "6",
+        "expanded_size": "138",
+        "inner_framing": "zlib",
+        "start_sector": "7"
+      },
+      "kind": "stored",
+      "name": "RSeStorage/Bseg",
+      "role": "rse-segment-bulk",
+      "size": {
+        "kind": "exact",
+        "size": 159
+      }
+    },
+    {
+      "attributes": {
+        "allocation": "mini",
+        "directory_id": "7",
+        "display_name": "PmBRepSegment",
+        "expanded_size": "218",
+        "inner_framing": "zlib",
+        "meta_marker": "RSe Meta Stream Version 8",
+        "meta_stream_version": "8",
+        "segment_kind": "pm_brep",
+        "start_sector": "10"
+      },
+      "kind": "stored",
+      "name": "RSeStorage/Mseg",
+      "role": "rse-segment-metadata",
+      "size": {
+        "kind": "exact",
+        "size": 219
+      }
+    },
+    {
+      "attributes": {
+        "allocation": "mini",
+        "directory_id": "3",
+        "start_sector": "0"
+      },
+      "kind": "stored",
+      "name": "RSeStorage/RSeSegInfo",
+      "role": "rse-segment-registry",
+      "size": {
+        "kind": "exact",
+        "size": 255
+      }
+    },
+    {
+      "attributes": {
+        "allocation": "mini",
+        "directory_id": "5",
+        "start_sector": "6"
+      },
+      "kind": "stored",
+      "name": "RSeStorage/RSeDbRevisionInfo",
+      "role": "rse-revision-table",
+      "size": {
+        "kind": "exact",
+        "size": 8
+      }
+    }
+  ],
+  "identity": {
+    "dialects": {
+      "extra": [
+        {
+          "admission": {
+            "kind": "admitted"
+          },
+          "declared": {
+            "reference_width": "4",
+            "save_format_major": "7",
+            "save_format_minor": "0"
+          },
+          "dialect": "acis:asm-binaryfile-4"
+        }
+      ],
+      "primary": {
+        "admission": {
+          "kind": "admitted"
+        },
+        "declared": {
+          "cfb_major_version": "3",
+          "meta_stream_marker": "RSe Meta Stream Version 8",
+          "meta_stream_version": "8",
+          "rse_db_schema": "31"
+        },
+        "dialect": "inventor:cfb3-rse31-meta8"
+      }
+    },
+    "kind": "classified"
+  },
+  "losses": [],
+  "notes": [
+    "CFB v3 with 1 RSe segment pair(s) and 1 versioned database(s)"
+  ]
+}

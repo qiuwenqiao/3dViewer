@@ -76,7 +76,9 @@
     "sldprt::tests::trimmed_hole_keeps_shared_edges",
     "tests::decodes_sldprt_glass_and_surface_transparency",
     "tests::glass_box_preserves_transparent_and_opaque_faces",
-    "tests::merges_adjacent_same_color_ranges"
+    "tests::merges_adjacent_same_color_ranges",
+    "preview::tests::range_matches_local_model",
+    "preview::tests::skips_thumbnail_and_fails_closed_on_geometry_errors"
   ],
   "playwright": [
     "SLDPRT 长点划线按正交视口短边的像素中心间距保持划点位置",
@@ -166,6 +168,14 @@
     "SLDPRT 无显示列表时恢复完整曲面边界 smd-button",
     "SLDPRT 单段 OLE 显示列表中复用的面色不继承相邻透明外观",
     "SLDPRT 整件网格闭合且不超出端面 thread-runout",
-    "SLDPRT 整件网格闭合且不超出端面 fan-rotor"
+    "SLDPRT 整件网格闭合且不超出端面 fan-rotor",
+    "SLDASM 缺网格告警区分组件状态 独立空目录零实体",
+    "SLDASM 缺网格告警区分组件状态 独立空目录网格丢失",
+    "SLDASM 缺网格告警区分组件状态 多来源虚拟空零件",
+    "SLDASM 缺网格告警区分组件状态 多来源虚拟件网格丢失",
+    "SLDASM 缺网格告警区分组件状态 复用类虚拟空零件",
+    "SLDASM 缺网格告警区分组件状态 复用类虚拟件网格丢失",
+    "SLDASM 缺网格告警区分组件状态 复用类外部空零件",
+    "SLDASM 缺网格告警区分组件状态 复用类外部件实体网格丢失"
   ]
 }

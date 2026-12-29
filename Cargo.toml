@@ -1,5 +1,6 @@
 [workspace]
-members = ["crates/part-viewer"]
+members = ["crates/part-viewer", "vendor/cadmpeg/*"]
+default-members = ["crates/part-viewer"]
 exclude = ["crates/model3d-core", "crates/model3d-ffi"]
 resolver = "3"
 

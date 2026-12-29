@@ -1,0 +1,429 @@
+{
+  "ir": {
+    "design": {
+      "arrangements": [],
+      "configurations": [],
+      "containers": [],
+      "evaluations": [],
+      "features": [],
+      "names": [],
+      "parameters": [],
+      "programs": [],
+      "publications": [],
+      "scopes": [],
+      "sheet_metal_rules": [],
+      "sketch_constraints": [],
+      "sketch_entities": [],
+      "sketches": [],
+      "spatial_sketch_constraints": [],
+      "spatial_sketch_entities": [],
+      "spatial_sketches": [],
+      "spreadsheets": []
+    },
+    "fragment": false,
+    "geometry": {
+      "bodies": [
+        {
+          "id": "sldprt:brep:body#0",
+          "kind": "sheet"
+        }
+      ],
+      "coedges": [],
+      "curves": [],
+      "edges": [],
+      "faces": [
+        {
+          "id": "sldprt:brep:face#10",
+          "loops": {
+            "kind": "partial_unspecified",
+            "loops": []
+          },
+          "sense": "forward",
+          "shell": "sldprt:brep:shell#0",
+          "surface": "sldprt:brep:surface#unknown-180"
+        }
+      ],
+      "loops": [],
+      "pcurves": [],
+      "points": [],
+      "procedural_curves": [],
+      "procedural_surfaces": [],
+      "regions": [
+        {
+          "body": "sldprt:brep:body#0",
+          "id": "sldprt:brep:region#0",
+          "shells": [
+            "sldprt:brep:shell#0"
+          ]
+        }
+      ],
+      "shells": [
+        {
+          "id": "sldprt:brep:shell#0",
+          "members": [],
+          "region": "sldprt:brep:region#0"
+        }
+      ],
+      "subds": [],
+      "surfaces": [
+        {
+          "geometry": {
+            "kind": "solved",
+            "value": {
+              "kind": "unknown",
+              "record": "sldprt:file:block#8"
+            }
+          },
+          "id": "sldprt:brep:surface#unknown-180"
+        }
+      ],
+      "vertices": []
+    },
+    "ir_version": "11",
+    "model": {
+      "appearance_bindings": [],
+      "appearances": [],
+      "articulations": [],
+      "assets": [],
+      "attributes": [],
+      "colliders": [],
+      "declared_measures": [],
+      "drawings": [],
+      "mass_properties": [],
+      "occurrences": [],
+      "physical_materials": [],
+      "physics_scenes": [],
+      "pmi": [],
+      "point_clouds": [],
+      "presentation_layers": [],
+      "product_definitions": [
+        {
+          "bodies": [
+            "sldprt:brep:body#0"
+          ],
+          "bom_properties": {},
+          "id": "sldprt:model:product-definition#root",
+          "instance_bodies": [],
+          "occurrences": [],
+          "storage": {
+            "document": {},
+            "kind": "file"
+          }
+        }
+      ],
+      "rigid_bodies": [],
+      "solver_settings": [],
+      "tessellations": []
+    },
+    "native": {
+      "sldprt": {
+        "configurations": [],
+        "feature_histories": [],
+        "feature_input_body_selections": [],
+        "feature_input_classes": [],
+        "feature_input_edge_selections": [],
+        "feature_input_generated_surface_identities": [],
+        "feature_input_lanes": [],
+        "feature_input_names": [],
+        "feature_input_references": [],
+        "feature_input_relation_bindings": [],
+        "feature_input_relation_instances": [],
+        "feature_input_scalars": [],
+        "feature_input_surface_selections": [],
+        "features": [],
+        "pmi_dimensions": [],
+        "sketch_input_entities": [],
+        "unknowns": [
+          {
+            "id": "sldprt:file:block#8",
+            "links": [
+              "sldprt:brep:surface#unknown-180"
+            ]
+          }
+        ]
+      }
+    },
+    "process": {
+      "features": [],
+      "groups": [],
+      "machines": [],
+      "operations": [],
+      "parameters": [],
+      "presets": [],
+      "programs": [],
+      "setups": [],
+      "states": [],
+      "toolpaths": [],
+      "tools": []
+    },
+    "scope": {
+      "design": true,
+      "model": true,
+      "process": false
+    },
+    "source": {
+      "attributes": {
+        "active_parasolid_block": "Contents/Config-0-Partition",
+        "outer_version": "0x00000004",
+        "parasolid_description": "partition body",
+        "parasolid_schema": "SCH_SW_33103_11000"
+      },
+      "identity": {
+        "dialects": {
+          "extra": [
+            {
+              "admission": {
+                "kind": "admitted"
+              },
+              "declared": {
+                "carrier": "block@8:Contents/Config-0-Partition+0",
+                "schema": "SCH_SW_33103_11000"
+              },
+              "dialect": "parasolid:sch-sw-33103"
+            }
+          ],
+          "primary": {
+            "admission": {
+              "kind": "residual"
+            },
+            "declared": {},
+            "dialect": "sldprt:unknown"
+          }
+        },
+        "kind": "classified"
+      }
+    },
+    "tolerances": {
+      "angular": 1e-11,
+      "linear": 0.00001
+    },
+    "units": {
+      "angle": "radian",
+      "length": "millimeter",
+      "mass": "kilogram",
+      "time": "second"
+    }
+  },
+  "report": {
+    "coverage": {},
+    "identity": {
+      "dialects": {
+        "extra": [
+          {
+            "admission": {
+              "kind": "admitted"
+            },
+            "declared": {
+              "carrier": "block@8:Contents/Config-0-Partition+0",
+              "schema": "SCH_SW_33103_11000"
+            },
+            "dialect": "parasolid:sch-sw-33103"
+          }
+        ],
+        "primary": {
+          "admission": {
+            "kind": "residual"
+          },
+          "declared": {},
+          "dialect": "sldprt:unknown"
+        }
+      },
+      "kind": "classified"
+    },
+    "losses": [
+      {
+        "code": {
+          "kind": "namespaced",
+          "value": {
+            "code": "geometry.face-support-surface-untyped",
+            "kind": "geometry_not_transferred",
+            "namespace": "sldprt"
+          }
+        },
+        "message": "1 face(s) rest on a support surface whose stored carrier this codec does not type; the face, its loops, and trims are emitted with an unknown-geometry surface linking to the preserved record bytes. Topology is transferred; the underlying surface shape is not.",
+        "severity": "warning"
+      },
+      {
+        "code": {
+          "kind": "namespaced",
+          "value": {
+            "code": "record.undecoded",
+            "kind": "decode_diagnostic",
+            "namespace": "decode"
+          }
+        },
+        "message": "record sldprt:brep:loop#20 stream=\"Contents/Config-0-Partition\" offset=171 given up: sldprt/topology.not-transferred: LOOP 20 of FACE 10 is withheld: the face's loop chain does not resolve: FIN 30 in LOOP 20 refers to unresolved EDGE 40; dropped=[sldprt:brep:coedge#30, sldprt:brep:coedge#31, sldprt:brep:coedge#32]; marked=[sldprt:brep:face#10]",
+        "provenance": {
+          "format": "sldprt",
+          "offset": 171,
+          "stream": "Contents/Config-0-Partition"
+        },
+        "severity": "warning"
+      },
+      {
+        "code": {
+          "kind": "namespaced",
+          "value": {
+            "code": "geometry.carrier-not-transferred",
+            "kind": "geometry_not_transferred",
+            "namespace": "sldprt"
+          }
+        },
+        "message": "1 surface carrier(s) and 0 curve carrier(s) that no emitted face, edge, or construction references are not transferred.",
+        "severity": "warning"
+      },
+      {
+        "code": {
+          "kind": "namespaced",
+          "value": {
+            "code": "topology.not-transferred",
+            "kind": "topology_not_transferred",
+            "namespace": "sldprt"
+          }
+        },
+        "message": "FACE 10 has an unresolved boundary: FIN 30 in LOOP 20 refers to unresolved EDGE 40; face sldprt:brep:face#10 is stated partial",
+        "severity": "warning"
+      },
+      {
+        "code": {
+          "kind": "namespaced",
+          "value": {
+            "code": "body.resolution-unread",
+            "kind": "decode_diagnostic",
+            "namespace": "sldprt"
+          }
+        },
+        "message": "body sldprt:brep:body#0 stores no res_linear value the decoder reads; the part's linear tolerance excludes it",
+        "severity": "warning"
+      },
+      {
+        "code": {
+          "kind": "namespaced",
+          "value": {
+            "code": "topology.body-hierarchy-derived",
+            "kind": "topology_gauge_substituted",
+            "namespace": "sldprt"
+          }
+        },
+        "message": "No body record names a region; one body/region/shell hierarchy was derived.",
+        "severity": "warning"
+      },
+      {
+        "code": {
+          "kind": "namespaced",
+          "value": {
+            "code": "source.dialect-unverified",
+            "kind": "source_dialect_unverified",
+            "namespace": "sldprt"
+          }
+        },
+        "message": "the document carries no swSolidWorks swVersion declaration, so no declared identity was verified. The document is read on the `sldprt:unknown` residual path without substituting a declared dialect grammar: the feature-operation form-code padding filter is not applied, and an operation code binds only where the four- and eight-byte candidates agree. Agreement is consistency, not a declaration.",
+        "severity": "warning"
+      },
+      {
+        "code": {
+          "kind": "namespaced",
+          "value": {
+            "code": "config.inferred-without-native",
+            "kind": "feature_history_retained",
+            "namespace": "sldprt"
+          }
+        },
+        "message": "1 configuration state(s) are inferred from geometry partitions without native configuration definitions.",
+        "severity": "warning"
+      }
+    ],
+    "notes": [
+      "outer version word: 0x00000004; 1 CRC-validated block(s), 0 tail-directory entry/entries, 0 cache-cell(s), 0 compound stream(s)",
+      "active Parasolid B-rep candidate: Contents/Config-0-Partition (792 bytes, schema SCH_SW_33103_11000)",
+      "Parasolid body streams supply the typed topology and analytic carriers used by decode"
+    ],
+    "transfer": {
+      "geometry_transferred": true,
+      "kind": "design"
+    },
+    "transfer_ledger": {
+      "entries": []
+    }
+  },
+  "source_fidelity": {
+    "annotations": {
+      "exactness": {
+        "sldprt:brep:body#0": {
+          "entity": "derived",
+          "fields": {},
+          "kind": "entity"
+        },
+        "sldprt:brep:region#0": {
+          "entity": "derived",
+          "fields": {},
+          "kind": "entity"
+        },
+        "sldprt:brep:shell#0": {
+          "entity": "derived",
+          "fields": {},
+          "kind": "entity"
+        },
+        "sldprt:brep:surface#unknown-180": {
+          "entity": "unknown",
+          "fields": {},
+          "kind": "entity"
+        }
+      },
+      "provenance": {
+        "sldprt:brep:face#10": {
+          "offset": 132,
+          "stream": "Contents/Config-0-Partition",
+          "tag": "FACE"
+        },
+        "sldprt:brep:surface#unknown-180": {
+          "offset": 132,
+          "stream": "Contents/Config-0-Partition",
+          "tag": "unknown_surface"
+        },
+        "sldprt:file:block#8": {
+          "offset": 8,
+          "stream": "Contents/Config-0-Partition",
+          "tag": "parasolid"
+        },
+        "sldprt:file:source-image#0": {
+          "offset": 0,
+          "stream": "source",
+          "tag": "source_image"
+        }
+      }
+    },
+    "codec_digests": {
+      "brep_local_sha256": "<elided: digest over tolerantly compared geometry>",
+      "sldprt_linear_tolerance_local_sha256": "<elided: digest over tolerantly compared geometry>"
+    },
+    "content_digest": "<elided: digest over tolerantly compared geometry>",
+    "decode_digest": "d5536a731ffd111b45368eba7251c4f39e998fac43fc0360131c25ad57ca85cf",
+    "file_digests": {},
+    "retained_records": {
+      "sldprt:file:block#8": {
+        "bytes": {
+          "data": "UFMAAAAOcGFydGl0aW9uIGJvZHkAABJTQ0hfU1dfMzMxMDNfMTEwMDAAMgBkAAAAAAAAAAAAAAAAAAArAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/wAAAAAAAAP/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA4ACgAAAAAAAMK8ko+ZbgAAAAAAAAAUAAAAtCsAAAAAAAAAAAAAAA8AFAAAAAAAAAAeAAoAAAARAB4AAAAUAAAAHwAyAAAAKAAAAAArABEAHwAAABQAAAAgADMAAAApAAAAACsAEQAgAAAAFAAAAB4ANAAAACoAAAAAKwAQACgAAAAAAADCvJKPmW4AAAAAAAAAAAAAAAAAAAAQACkAAAAAAADCvJKPmW4AAAAAAAAAAAAAAAAAAAAQACoAAAAAAADCvJKPmW4AAAAAAAAAAAAAAAAAAAASADIAAAAAAAAAAAAAAAAAPMK8ko+ZbgAAABIAMwAAAAAAAAAAAAAAAAA9wrySj5luAAAAEgA0AAAAAAAAAAAAAAAAAD7CvJKPmW4AAAAdADwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHQA9AAAAAAAAAAAAAAAAP/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB0APgAAAAAAAAAAAAAAAAAAAAAAAAAAP/AAAAAAAAAAAAAAAAAAAAB8ALQAAAABAAAACgAAAAAAACsAtQAAAH4AtQAAAAEAAQAAAAIAAAACAQEAAAACAAAAAgAAAAwAAwC2ALcAuAC5ALoALSsAAAAMALYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/wAAAAAAAAAAAAAAAAAAA/8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/8AAAAAAAAD/wAAAAAAAAP+AAAAAAAAAAfysAAAACALcAAgACAH8rAAAAAgC4AAIAAgCAKwAAAAIAuQAAAAAAAAAAP/AAAAAAAAAAgCsAAAACALoAAAAAAAAAAD/wAAAAAAAA",
+          "kind": "inline"
+        },
+        "offset": 0,
+        "stream": "Contents/Config-0-Partition",
+        "untyped": [
+          "model"
+        ]
+      },
+      "sldprt:file:source-image#0": {
+        "bytes": {
+          "data": "AQAAAAAAAAQUAAYACAAgAAAAMgVbsgsBAAAYAwAAGwAAADT25kdW5kc38jT25maWdtID0gUWJ0eWR5b25o1SO27CUBAcky6KCFhpTVwmWJHsmJJPkSYlkgtKC0RDAwjRICHgBkh03IO/qDgJR+AILPuejT8YGGn3vZ3Z9Y5sVx0A6W6912/1W5223ug0B4Dq/P27Ts21bcu0XcsyTRO/aCIEA0+icgqfMaTxKi6H/Ww6b0v2g2IRXPLO1AU5HsjSKdo+yR3wJVxlqRS0Dpvyt0frks6hQDkv6IwYi+z2kBHTiWr+jqqyqSuKfpfKvq4oBZRCSCn7ioYinoGGUrBMfOcayrfoWP8QC8oKhfxGBpaUR5wVFlKXUPwbxRtesMIaG2yxw4/B1AoPEN2d5D36P1WOUhgbvH9NkfKKDRcTUWxjj5bCLiqcAQ==",
+          "kind": "inline"
+        },
+        "offset": 0,
+        "stream": "source",
+        "untyped": []
+      }
+    },
+    "unrepresented": [
+      "model"
+    ]
+  }
+}

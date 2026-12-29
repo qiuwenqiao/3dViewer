@@ -1,54 +1,174 @@
 //////////////////////////////////////////////////////////////////////////
-//Desc:  按暂存内容决定提交检查范围，防止未暂存的构建或测试输入混入验收。
+//Desc:  对暂存路径取依赖并集。未知路径、门禁和公共依赖变动走完整本机检查。
 import {execFileSync} from 'node:child_process';
 
-// 构建、开发服务器及视觉工具单测的实际入口和依赖。独立采集器不参与提交测试。
-const inputFiles = new Set([
-  'Cargo.toml', 'Cargo.lock', 'package.json', 'package-lock.json', 'playwright.commit.config.ts',
-  'tools/build-wasm.mjs', 'tools/build-web.mjs', 'tools/dev-server.mjs', 'tools/preview.html',
-  'tools/model-visual/lint.mjs', 'tools/model-visual/reviews.jsonl', 'tools/model-visual/audit.mjs',
-  'tools/model-visual/formats.mjs', 'tools/model-visual/compare.mjs', 'tools/model-visual/library.mjs',
-  'tools/model-visual/inventor/plan.mjs', 'tools/model-visual/inventor/validate.mjs',
-  'tools/model-visual/policy.mjs', 'tools/model-visual/replay.mjs',
-]);
+const docs = path => /^(?:docs\/.*|[^/]+)\.md$/i.test(path);
+const formats = {
+  step: ['step','batch-cad','range-model','kernel-input','viewer-compat'],
+  iges: ['iges','range-model','kernel-input'],
+  ifc: ['ifc','batch-ifc','range-model','kernel-input'],
+  rhino: ['range-model','kernel-input'],
+  fbx: ['fbx','batch-fbx','range-model'],
+  '3mf': ['3mf','3mf-models','batch-cad','range-model'],
+  solidworks: ['sldprt','part-modules','batch-cad','model-loading'],
+  inventor: ['inventor','part-modules'],
+  mesh: ['mesh-formats','model-loading','transparency','range-model','viewer-compat'],
+};
 
-//////////////////////////////////////////////////////////////////////////
-//Desc:  判断工作区路径是否会影响本次构建、测试或跳过标记检查。
-//Params: [IN] path Git 返回的仓库相对路径
-//Result: 属于提交检查输入时为 true。
-function isTestInput(path) {
-  return inputFiles.has(path) || /^(?:\.githooks|crates|vendor|libs|public|source|tests|website)\//.test(path)
-    || /^tools\/.*\.(?:test|spec)\.m?js$/.test(path);
-}
-
-//////////////////////////////////////////////////////////////////////////
-//Desc:  仅对仓库根目录和 docs 下的纯 Markdown 提交免跑构建及功能测试。
-//Params: [IN] staged 暂存路径，改名须同时包含原路径和新路径
-//        [IN] local 未暂存和未跟踪的路径
-//Result: docs 表示纯文档，full 表示完整检查。测试输入不一致时抛出错误并列出路径。
-export function commitScope(staged, local) {
-  if (staged.length && staged.every(path => /^(?:docs\/.*|[^/]+)\.md$/i.test(path))) return 'docs';
-  const dirty = local.filter(isTestInput);
-  if (dirty.length) throw new Error('测试输入与暂存区不一致：\n' + dirty.join('\n'));
-  return 'full';
-}
-
-//////////////////////////////////////////////////////////////////////////
-//Desc:  读取 Git 的零字节分隔路径，保留中文、空格和换行，命令失败时中止提交。
-//Params: [IN] args 支持 -z 的 Git 子命令及选项
-//Result: 仓库相对路径列表，无改动时为空。
-function paths(...args) {
-  return execFileSync('git', [...args, '-z'], {encoding: 'utf8'}).split('\0').filter(Boolean);
-}
-
-if (import.meta.main) {
-  // 禁用改名合并，避免源码改名为 Markdown 后只看到目标路径。
-  const staged = paths('diff', '--cached', '--name-only', '--no-renames');
-  const local = [...paths('diff', '--name-only', '--no-renames'), ...paths('ls-files', '--others', '--exclude-standard')];
-  try {
-    console.log(commitScope(staged, local));
-  } catch (error) {
-    console.error(error.message);
-    process.exitCode = 1;
+export function testPlan(staged) {
+  const jobs = new Set(), specs = new Set(), kernels = new Set(), units = new Set();
+  const add = (...keys) => keys.forEach(key => jobs.add(key));
+  const browser = (...names) => names.forEach(name => specs.add(name));
+  const unit = (...names) => names.forEach(n => units.add('tests/unit/'+n+'.test.mjs'));
+  const format = name => {
+    if (name === 'mesh') unit('engine','model-range','model-regressions','preview-input');
+    if (name === '3mf') unit('3mf','engine');
+    if (name === 'fbx') unit('fbx');
+    if (name === 'step') unit('step-styles');
+    if (name === 'step' || name === 'iges') unit('occt-worker','engine');
+    browser('model-loading', ...formats[name]);
+  };
+  let full = !staged.length;
+  for (const path of staged) {
+    if (docs(path)) continue;
+    const [root, , file] = path.split('/');
+    if (root === 'ios' || root === 'android') {
+      add(root);
+    } else if (/^crates\/model3d-(core|ffi)\//.test(path)) {
+      add('ffi');
+    } else if (path.startsWith('native/step/')) {
+      add('step');
+    } else if (root === 'vendor') {
+      if (file === 'test-support' || file === 'container' || path === 'vendor/cadmpeg/LICENSE') {
+        add('test-support','container','codec-sldprt','codec-inventor','part','ffi');
+        format('solidworks');
+        format('inventor');
+      } else if (file === 'codec-sldprt' || /^vendor\/corpus\/.*\.sldprt$/i.test(path)) {
+        add('codec-sldprt','part','ffi');
+        format('solidworks');
+      } else if (file === 'codec-inventor' || /^vendor\/corpus\/.*\.ipt$/i.test(path)) {
+        add('codec-inventor','part');
+        format('inventor');
+      } else full = true;
+    } else if (path.startsWith('crates/part-viewer/') || path === '.githooks/sldprt-tests.json') {
+      add('part');
+      if (!path.endsWith('/inventor.rs')) format('solidworks');
+      if (!/\/sld(?:prt|asm)[./]|sldprt-tests\.json/.test(path)) format('inventor');
+    } else if (path.startsWith('tools/kernels/')) {
+      const targets = file === 'ifc-reader.patch' ? ['ifc'] : file === 'occt-reader.patch' ? ['occt']
+        : file === 'model-file.js' ? ['occt','rhino'] : ['occt','rhino','ifc'];
+      for (const target of targets) {
+        kernels.add(target);
+        if (target === 'occt') { format('step'); format('iges'); }
+        else format(target);
+      }
+    } else if (path === 'tools/build-wasm.mjs') {
+      add('part','pack');
+      browser('*');
+    } else if (path === 'tools/pack-dist.mjs') {
+      add('pack');
+    } else if (path.startsWith('tools/model-visual/')) {
+      add('visual');
+      if (file === 'replay.mjs' || file === 'library.mjs' || file === 'formats.mjs' || /\/inventor\/validate\.mjs$/.test(path))
+        browser('inventor-replay','sldprt');
+      if (file === 'formats.mjs') unit('dev-server');
+      if (file === 'capture.mjs' || file === 'EdCapture.cs') add('edrawings');
+      if (/\/inventor\/(?:SwzCapture\.(?:cs|addin)|build\.ps1|manifest\.json)$/.test(path)) add('plugin');
+      if (file === 'capture.mjs' || file.endsWith('capture-freecad.py')) add('freecad');
+      if (file === 'capture-blender.py') add('blender');
+      if (path.endsWith('.ps1')) add('powershell');
+    } else if (path === 'tools/preview.html') {
+      add('preview');
+      unit('dev-server');
+    } else if (/^tests\/unit\/.*\.test\.m?js$/.test(path)) {
+      units.add(path);
+    } else if (/^tests\/e2e\/.*\.spec\.mjs$/.test(path)) {
+      browser(path.slice(10, -9));
+    } else if (path === 'tests/e2e/batch-model.mjs') {
+      browser('batch-fbx','batch-cad','batch-ifc');
+    } else if (path.startsWith('tests/fixtures/')) {
+      const ext = path.replace(/\.gz$/, '').split('.').pop().toLowerCase();
+      if (['sldprt','ipt','bin'].includes(ext)) {
+        add('part');
+        format(ext === 'ipt' ? 'inventor' : 'solidworks');
+      } else if (['step','stp'].includes(ext) || path.endsWith('/step-samples.mjs')) {
+        format('step');
+        if (/\/(?:step-samples\.mjs|spring\.step|thread\.step)$/.test(path)) add('step');
+      } else if (['igs','iges'].includes(ext)) format('iges');
+      else if (['ifc','fbx','3mf'].includes(ext)) format(ext);
+      else full = true;
+      if (/\/(?:ball-tip\.sldprt|glass-box\.sldprt|038_lib3mf_RadialRadiator\.3mf)$/.test(path)) add('ffi');
+    } else if (path.startsWith('source/engine/import/')) {
+      const name = path.slice('source/engine/import/'.length).replace(/^importer/, '');
+      const family = name.match(/^(step|iges|ifc|fbx|3mf)/)?.[0];
+      if (family) format(family);
+      else if (/^(occt|fcstd)\./.test(name)) { format('step'); format('iges'); }
+      else if (name === '3dm.js') format('rhino');
+      else if (/^(3ds|bim|obj|off|ply|stl|gltf)\.|^three\//.test(name)) format('mesh');
+      else { add('unit','visual'); browser('*'); }
+      if (['gltf.js','base.js','utils.js'].includes(name)) add('step');
+      if (name === 'iges.js') add('visual');
+    } else if (path.startsWith('website/part-') || path.startsWith('libs/part/')) {
+      format('solidworks');
+      format('inventor');
+    } else if (path.endsWith('.css') && ['source','website','public'].includes(root)) {
+      browser('viewer-compat','transparency','model-loading');
+    } else if (['source','website','public','libs'].includes(root) ||
+               ['tools/build-web.mjs','tools/dev-server.mjs','playwright.commit.config.ts'].includes(path)) {
+      add('unit','visual');
+      if (/^source\/engine\/(core|model|geometry|io)\//.test(path)) add('step');
+      browser('*');
+    } else full = true;
   }
+  if (full) {
+    add('part','ffi','test-support','container','codec-inventor','codec-sldprt','step','pack','unit','visual');
+    browser('*');
+  }
+  if (specs.size || jobs.has('pack')) add('web','wasm');
+  return {full, jobs:[...jobs].sort(), kernels:[...kernels].sort(),
+    specs: specs.has('*') ? ['*'] : [...specs].sort(), units: jobs.has('unit') ? ['*'] : [...units].sort()};
 }
+
+// 所有读取工作区的任务都检查自己的输入，包括间接调用的脚本、夹具和生成器。
+export function commitScope(staged, local, plan = testPlan(staged)) {
+  if (staged.length && staged.every(docs)) return 'docs';
+  const has = (...names) => names.some(n => plan.jobs.includes(n));
+  const dirty = local.filter(path => {
+    if (path === 'tools/preview.html') return has('preview','web');
+    if (path === 'LICENSE.md') return has('pack');
+    if (docs(path)) return false;
+    if (/\.(?:test|spec)\.m?js$/.test(path)) return true;
+    if (/^(?:\.githooks\/|package(?:-lock)?\.json$)/.test(path)) return true;
+    if (path.startsWith('ios/') || path.startsWith('android/')) return has(path.split('/')[0]);
+    if (/^crates\/model3d-/.test(path)) return has('ffi','ios','android');
+    if (path.startsWith('native/step/')) return has('step');
+    if (path.startsWith('tools/kernels/')) return plan.kernels.length > 0;
+    if (path === 'tools/pack-dist.mjs') return has('pack');
+    if (path.startsWith('vendor/')) return has('part','wasm','ffi','android','ios','container','codec-sldprt','codec-inventor');
+    if (/^(?:crates\/|Cargo\.)/.test(path)) return has('part','wasm','test-support','container','codec-sldprt','codec-inventor');
+    if (path.startsWith('tools/model-visual/')) {
+      if (/\.(?:cs|addin|ps1|py)$/.test(path)) return has('plugin','edrawings','blender','freecad','powershell');
+      return has('visual','web') || plan.units.length > 0;
+    }
+    if (path.startsWith('tests/fixtures/')) return has('part','ffi','step','web','android','ios') || plan.units.length > 0;
+    if (/^(?:source|tests|libs|website|public|tools)\//.test(path) || path === 'playwright.commit.config.ts')
+      return has('web','visual','step') || plan.units.length > 0;
+    return plan.full;
+  });
+  if (dirty.length) throw new Error('测试输入与暂存区不一致：\n' + dirty.join('\n'));
+  return 'staged';
+}
+
+function paths(...args) {
+  return execFileSync('git', [...args,'-z'], {encoding:'utf8', maxBuffer:16*1024*1024}).split('\0').filter(Boolean);
+}
+
+export function stagedPaths() {
+  return paths('diff','--cached','--name-only','--no-renames');
+}
+
+export function localPaths() {
+  return [...paths('diff','--name-only','--no-renames'), ...paths('ls-files','--others','--exclude-standard')];
+}
+
+if (import.meta.main) console.log(commitScope(stagedPaths(), localPaths()));

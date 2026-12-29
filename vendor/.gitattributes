@@ -1,0 +1,5 @@
+corpus/**/*.SLDPRT binary
+corpus/**/*.sldprt binary
+corpus/**/*.ipt binary
+cadmpeg/**/tests/golden/** -text
+cadmpeg/test-support/fixtures/** binary

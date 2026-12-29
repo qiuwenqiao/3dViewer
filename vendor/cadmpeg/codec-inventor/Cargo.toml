@@ -80,6 +80,9 @@ features = [
 [dev-dependencies.flate2]
 version = "1"
 
+[dev-dependencies.cadmpeg-test-support]
+path = "../test-support"
+
 [lints.clippy]
 as_conversions = "deny"
 cast_lossless = "deny"

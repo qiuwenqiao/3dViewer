@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: Apache-2.0
+# 309f0cef331bd2f545644ba8ae7ca60083097185，展开上游工作区依赖。
+[package]
+name = "cadmpeg-test-support"
+version = "0.7.10"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+cadmpeg-core = { version = "=0.7.10", features = ["test-support"] }
+cadmpeg-ir = "=0.7.10"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value", "unbounded_depth"] }
+regex = "1.13"
+toml = "1"
+thiserror = "2"
+
+[dev-dependencies]
+cadmpeg-derive = "=0.7.10"

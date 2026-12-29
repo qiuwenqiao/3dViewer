@@ -16,14 +16,14 @@ const CSC_EXE = 'C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe';
 const COMMON_FILES_DIR = 'C:\\Program Files\\Common Files';
 const BLENDER_EXE =
   process.env.SWZ_BLENDER_EXE || 'C:\\Program Files\\Blender Foundation\\Blender 4.2\\blender.exe';
-const FREECAD_CMD =
+export const FREECAD_CMD =
   process.env.SWZ_FREECAD_CMD ||
   join(process.env.LOCALAPPDATA || '', 'Programs', 'FreeCAD 26.3', 'bin', 'freecadcmd.exe');
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  按指定版本编译采集器，控件实际版本由采集回执再次确认。
 //Result: 可执行文件的绝对路径，未找到组件或编译失败时抛出异常
-function ensureEdCaptureExe() {
+export function ensureEdCaptureExe() {
   const edrawingsInterop = process.env.SWZ_EDRAWINGS_INTEROP ||
     join(COMMON_FILES_DIR, ENGINES.EDRAWINGS.replace(' ', ''), 'eDrawings.Interop.EModelViewControl.dll');
   if (!existsSync(edrawingsInterop)) {

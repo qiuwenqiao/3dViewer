@@ -1,0 +1,972 @@
+{
+  "ir": {
+    "design": {
+      "arrangements": [],
+      "configurations": [
+        {
+          "active_arrangements": [],
+          "id": "sldprt:model:configuration#623:0",
+          "materials": [],
+          "name": "Default",
+          "native_ref": "sldprt:history:configuration#623:0",
+          "overrides": {
+            "definitions": {},
+            "features": {},
+            "occurrences": {},
+            "parameters": {}
+          },
+          "position": 0,
+          "scope": "sldprt:model:product-definition#root"
+        }
+      ],
+      "containers": [],
+      "evaluations": [],
+      "features": [],
+      "names": [],
+      "parameters": [],
+      "programs": [],
+      "publications": [],
+      "scopes": [
+        {
+          "active_arrangements": [],
+          "active_configuration": "sldprt:model:configuration#623:0",
+          "current": [],
+          "definition": "sldprt:model:product-definition#root",
+          "occurrences": {},
+          "roots": [],
+          "unproduced": [
+            "sldprt:brep:body#2"
+          ]
+        }
+      ],
+      "sheet_metal_rules": [],
+      "sketch_constraints": [],
+      "sketch_entities": [],
+      "sketches": [],
+      "spatial_sketch_constraints": [],
+      "spatial_sketch_entities": [],
+      "spatial_sketches": [],
+      "spreadsheets": []
+    },
+    "fragment": false,
+    "geometry": {
+      "bodies": [
+        {
+          "id": "sldprt:brep:body#2",
+          "kind": "solid"
+        }
+      ],
+      "coedges": [
+        {
+          "edge": "sldprt:brep:edge#10",
+          "id": "sldprt:brep:coedge#44",
+          "owner_loop": "sldprt:brep:loop#6",
+          "pcurves": [
+            {
+              "pcurve": "sldprt:brep:pcurve#sphere:44"
+            }
+          ],
+          "radial_next": "sldprt:brep:coedge#44",
+          "sense": "forward"
+        },
+        {
+          "edge": "sldprt:brep:edge#11",
+          "id": "sldprt:brep:coedge#45",
+          "owner_loop": "sldprt:brep:loop#6",
+          "pcurves": [
+            {
+              "pcurve": "sldprt:brep:pcurve#sphere:45"
+            }
+          ],
+          "radial_next": "sldprt:brep:coedge#45",
+          "sense": "forward"
+        },
+        {
+          "edge": "sldprt:brep:edge#12",
+          "id": "sldprt:brep:coedge#46",
+          "owner_loop": "sldprt:brep:loop#6",
+          "pcurves": [
+            {
+              "pcurve": "sldprt:brep:pcurve#sphere:46"
+            }
+          ],
+          "radial_next": "sldprt:brep:coedge#46",
+          "sense": "forward"
+        },
+        {
+          "edge": "sldprt:brep:edge#sphere-seam-face:0",
+          "id": "sldprt:brep:coedge#sphere-seam-face:0",
+          "owner_loop": "sldprt:brep:loop#6",
+          "pcurves": [
+            {
+              "parameter_range": [
+                0.0,
+                6.283185307179586
+              ],
+              "pcurve": "sldprt:brep:pcurve#sphere-seam-face:0"
+            }
+          ],
+          "radial_next": "sldprt:brep:coedge#sphere-seam-face:0",
+          "sense": "forward"
+        }
+      ],
+      "curves": [
+        {
+          "geometry": {
+            "kind": "solved",
+            "value": {
+              "axis": {
+                "x": 1.0,
+                "y": 0.0,
+                "z": 0.0
+              },
+              "center": {
+                "x": 0.0,
+                "y": 0.0,
+                "z": 0.0
+              },
+              "kind": "circle",
+              "radius": 1000.0,
+              "ref_direction": {
+                "x": 0.0,
+                "y": 1.0,
+                "z": 0.0
+              }
+            }
+          },
+          "id": "sldprt:brep:crv#0"
+        },
+        {
+          "geometry": {
+            "kind": "solved",
+            "value": {
+              "axis": {
+                "x": 0.0,
+                "y": 1.0,
+                "z": 0.0
+              },
+              "center": {
+                "x": 0.0,
+                "y": 0.0,
+                "z": 0.0
+              },
+              "kind": "circle",
+              "radius": 1000.0,
+              "ref_direction": {
+                "x": 1.0,
+                "y": 0.0,
+                "z": 0.0
+              }
+            }
+          },
+          "id": "sldprt:brep:crv#1"
+        },
+        {
+          "geometry": {
+            "kind": "solved",
+            "value": {
+              "axis": {
+                "x": 0.0,
+                "y": 0.0,
+                "z": 1.0
+              },
+              "center": {
+                "x": 0.0,
+                "y": 0.0,
+                "z": 0.0
+              },
+              "kind": "circle",
+              "radius": 1000.0,
+              "ref_direction": {
+                "x": 1.0,
+                "y": 0.0,
+                "z": 0.0
+              }
+            }
+          },
+          "id": "sldprt:brep:crv#2"
+        },
+        {
+          "geometry": {
+            "kind": "solved",
+            "value": {
+              "kind": "degenerate",
+              "point": {
+                "x": 0.0,
+                "y": 0.0,
+                "z": 1000.0
+              }
+            }
+          },
+          "id": "sldprt:brep:curve#sphere-seam-face:0"
+        }
+      ],
+      "edges": [
+        {
+          "carrier": {
+            "curve": "sldprt:brep:crv#0"
+          },
+          "ends": {
+            "end": "sldprt:brep:vertex#14",
+            "start": "sldprt:brep:vertex#13"
+          },
+          "id": "sldprt:brep:edge#10"
+        },
+        {
+          "carrier": {
+            "curve": "sldprt:brep:crv#1"
+          },
+          "ends": {
+            "end": "sldprt:brep:vertex#15",
+            "start": "sldprt:brep:vertex#14"
+          },
+          "id": "sldprt:brep:edge#11"
+        },
+        {
+          "carrier": {
+            "curve": "sldprt:brep:crv#2"
+          },
+          "ends": {
+            "end": "sldprt:brep:vertex#13",
+            "start": "sldprt:brep:vertex#15"
+          },
+          "id": "sldprt:brep:edge#12"
+        },
+        {
+          "carrier": {
+            "curve": "sldprt:brep:curve#sphere-seam-face:0"
+          },
+          "ends": {
+            "end": "sldprt:brep:vertex#15",
+            "start": "sldprt:brep:vertex#15"
+          },
+          "id": "sldprt:brep:edge#sphere-seam-face:0"
+        }
+      ],
+      "faces": [
+        {
+          "id": "sldprt:brep:face#5",
+          "loops": {
+            "kind": "unspecified",
+            "loops": [
+              "sldprt:brep:loop#6"
+            ]
+          },
+          "sense": "forward",
+          "shell": "sldprt:brep:shell#4",
+          "surface": "sldprt:brep:surf#0"
+        }
+      ],
+      "loops": [
+        {
+          "boundary": {
+            "coedges": [
+              "sldprt:brep:coedge#44",
+              "sldprt:brep:coedge#45",
+              "sldprt:brep:coedge#sphere-seam-face:0",
+              "sldprt:brep:coedge#46"
+            ],
+            "kind": "ring",
+            "vertex_uses": []
+          },
+          "face": "sldprt:brep:face#5",
+          "id": "sldprt:brep:loop#6"
+        }
+      ],
+      "pcurves": [
+        {
+          "geometry": {
+            "direction": {
+              "u": 1.0,
+              "v": 0.0
+            },
+            "kind": "line",
+            "origin": {
+              "u": 0.0,
+              "v": 1.5707963267948966
+            }
+          },
+          "id": "sldprt:brep:pcurve#sphere-seam-face:0",
+          "metadata": {
+            "form": {
+              "parameter_range": [
+                0.0,
+                6.283185307179586
+              ]
+            },
+            "kind": "general"
+          }
+        },
+        {
+          "geometry": {
+            "direction": {
+              "u": 0.0,
+              "v": 1.0
+            },
+            "kind": "line",
+            "origin": {
+              "u": 1.5707963267948966,
+              "v": 0.0
+            }
+          },
+          "id": "sldprt:brep:pcurve#sphere:44",
+          "metadata": {
+            "form": {},
+            "kind": "general"
+          }
+        },
+        {
+          "geometry": {
+            "direction": {
+              "u": 0.0,
+              "v": 1.0
+            },
+            "kind": "line",
+            "origin": {
+              "u": 3.141592653589793,
+              "v": 3.141592653589793
+            }
+          },
+          "id": "sldprt:brep:pcurve#sphere:45",
+          "metadata": {
+            "form": {},
+            "kind": "general"
+          }
+        },
+        {
+          "geometry": {
+            "direction": {
+              "u": 1.0,
+              "v": 0.0
+            },
+            "kind": "line",
+            "origin": {
+              "u": 0.0,
+              "v": 0.0
+            }
+          },
+          "id": "sldprt:brep:pcurve#sphere:46",
+          "metadata": {
+            "form": {},
+            "kind": "general"
+          }
+        }
+      ],
+      "points": [
+        {
+          "id": "sldprt:brep:pt#0",
+          "position": {
+            "x": 1000.0,
+            "y": 0.0,
+            "z": 0.0
+          }
+        },
+        {
+          "id": "sldprt:brep:pt#1",
+          "position": {
+            "x": 0.0,
+            "y": 1000.0,
+            "z": 0.0
+          }
+        },
+        {
+          "id": "sldprt:brep:pt#2",
+          "position": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 1000.0
+          }
+        }
+      ],
+      "procedural_curves": [],
+      "procedural_surfaces": [],
+      "regions": [
+        {
+          "body": "sldprt:brep:body#2",
+          "id": "sldprt:brep:region#3",
+          "shells": [
+            "sldprt:brep:shell#4"
+          ]
+        }
+      ],
+      "shells": [
+        {
+          "id": "sldprt:brep:shell#4",
+          "members": [],
+          "region": "sldprt:brep:region#3"
+        }
+      ],
+      "subds": [],
+      "surfaces": [
+        {
+          "geometry": {
+            "kind": "solved",
+            "value": {
+              "axis": {
+                "x": 0.0,
+                "y": 0.0,
+                "z": 1.0
+              },
+              "center": {
+                "x": 0.0,
+                "y": 0.0,
+                "z": 0.0
+              },
+              "kind": "sphere",
+              "radius": 1000.0,
+              "ref_direction": {
+                "x": 1.0,
+                "y": 0.0,
+                "z": 0.0
+              }
+            }
+          },
+          "id": "sldprt:brep:surf#0"
+        }
+      ],
+      "vertices": [
+        {
+          "id": "sldprt:brep:vertex#13",
+          "point": "sldprt:brep:pt#0"
+        },
+        {
+          "id": "sldprt:brep:vertex#14",
+          "point": "sldprt:brep:pt#1"
+        },
+        {
+          "id": "sldprt:brep:vertex#15",
+          "point": "sldprt:brep:pt#2"
+        }
+      ]
+    },
+    "ir_version": "11",
+    "model": {
+      "appearance_bindings": [],
+      "appearances": [],
+      "articulations": [],
+      "assets": [],
+      "attributes": [],
+      "colliders": [],
+      "declared_measures": [],
+      "drawings": [],
+      "mass_properties": [],
+      "occurrences": [],
+      "physical_materials": [],
+      "physics_scenes": [],
+      "pmi": [],
+      "point_clouds": [],
+      "presentation_layers": [],
+      "product_definitions": [
+        {
+          "bodies": [
+            "sldprt:brep:body#2"
+          ],
+          "bom_properties": {},
+          "id": "sldprt:model:product-definition#root",
+          "instance_bodies": [],
+          "kind": "part",
+          "occurrences": [],
+          "storage": {
+            "document": {},
+            "kind": "file"
+          }
+        }
+      ],
+      "rigid_bodies": [],
+      "solver_settings": [],
+      "tessellations": []
+    },
+    "native": {
+      "sldprt": {
+        "configurations": [
+          {
+            "id": "sldprt:history:configuration#623:0",
+            "name": "Default",
+            "ordinal": 0,
+            "parent": "sldprt:history:feature-history#623",
+            "properties": {},
+            "source_index": 0
+          }
+        ],
+        "feature_histories": [
+          {
+            "configurations": [],
+            "content": [
+              {
+                "kind": "configuration",
+                "value": "sldprt:history:configuration#623:0"
+              }
+            ],
+            "features": [],
+            "id": "sldprt:history:feature-history#623"
+          }
+        ],
+        "feature_input_body_selections": [],
+        "feature_input_classes": [],
+        "feature_input_edge_selections": [],
+        "feature_input_generated_surface_identities": [],
+        "feature_input_lanes": [],
+        "feature_input_names": [],
+        "feature_input_references": [],
+        "feature_input_relation_bindings": [],
+        "feature_input_relation_instances": [],
+        "feature_input_scalars": [],
+        "feature_input_surface_selections": [],
+        "features": [],
+        "pmi_dimensions": [],
+        "sketch_input_entities": [],
+        "unknowns": [
+          {
+            "id": "sldprt:file:block#12",
+            "links": []
+          },
+          {
+            "id": "sldprt:file:block#623",
+            "links": []
+          },
+          {
+            "id": "sldprt:file:block#748",
+            "links": []
+          }
+        ]
+      }
+    },
+    "process": {
+      "features": [],
+      "groups": [],
+      "machines": [],
+      "operations": [],
+      "parameters": [],
+      "presets": [],
+      "programs": [],
+      "setups": [],
+      "states": [],
+      "toolpaths": [],
+      "tools": []
+    },
+    "scope": {
+      "design": true,
+      "model": true,
+      "process": false
+    },
+    "source": {
+      "attributes": {
+        "active_parasolid_block": "Contents/Config-0-Partition",
+        "outer_version": "0x00000004",
+        "parasolid_description": ": TRANSMIT FILE (partition)",
+        "parasolid_schema": "SCH_999_13006",
+        "sw_configuration_0_most_recent": "YES",
+        "sw_configuration_name": "Default"
+      },
+      "identity": {
+        "dialects": {
+          "extra": [
+            {
+              "admission": {
+                "kind": "admitted"
+              },
+              "declared": {
+                "carrier": "block@12:Contents/Config-0-Partition+0",
+                "schema": "SCH_999_13006"
+              },
+              "dialect": "parasolid:format-13006"
+            }
+          ],
+          "primary": {
+            "admission": {
+              "kind": "residual"
+            },
+            "declared": {},
+            "dialect": "sldprt:unknown"
+          }
+        },
+        "kind": "classified"
+      }
+    },
+    "tolerances": {
+      "angular": 1e-11,
+      "linear": 0.00001
+    },
+    "units": {
+      "angle": "radian",
+      "length": "millimeter",
+      "mass": "kilogram",
+      "time": "second"
+    }
+  },
+  "report": {
+    "coverage": {},
+    "identity": {
+      "dialects": {
+        "extra": [
+          {
+            "admission": {
+              "kind": "admitted"
+            },
+            "declared": {
+              "carrier": "block@12:Contents/Config-0-Partition+0",
+              "schema": "SCH_999_13006"
+            },
+            "dialect": "parasolid:format-13006"
+          }
+        ],
+        "primary": {
+          "admission": {
+            "kind": "residual"
+          },
+          "declared": {},
+          "dialect": "sldprt:unknown"
+        }
+      },
+      "kind": "classified"
+    },
+    "losses": [
+      {
+        "code": {
+          "kind": "namespaced",
+          "value": {
+            "code": "topology.shell-edge-unpaired",
+            "kind": "reference_graph_not_closed",
+            "namespace": "sldprt"
+          }
+        },
+        "message": "4 shell edge(s) have other than two coedge uses; shell closure is not established.",
+        "severity": "warning"
+      },
+      {
+        "code": {
+          "kind": "namespaced",
+          "value": {
+            "code": "geometry.pcurve-not-transferred",
+            "kind": "geometry_not_transferred",
+            "namespace": "sldprt"
+          }
+        },
+        "message": "3 FIN pcurve(s) whose ends miss the vertices of their curved edge are not attached to their coedges",
+        "severity": "warning"
+      },
+      {
+        "code": {
+          "kind": "namespaced",
+          "value": {
+            "code": "source.dialect-unverified",
+            "kind": "source_dialect_unverified",
+            "namespace": "sldprt"
+          }
+        },
+        "message": "the document carries no swSolidWorks swVersion declaration, so no declared identity was verified. The document is read on the `sldprt:unknown` residual path without substituting a declared dialect grammar: the feature-operation form-code padding filter is not applied, and an operation code binds only where the four- and eight-byte candidates agree. Agreement is consistency, not a declaration.",
+        "severity": "warning"
+      }
+    ],
+    "notes": [
+      "outer version word: 0x00000004; 3 CRC-validated block(s), 3 tail-directory entry/entries, 0 cache-cell(s), 0 compound stream(s)",
+      "active Parasolid B-rep candidate: Contents/Config-0-Partition (1549 bytes, schema SCH_999_13006)",
+      "Parasolid body streams supply the typed topology and analytic carriers used by decode"
+    ],
+    "transfer": {
+      "geometry_transferred": true,
+      "kind": "design"
+    },
+    "transfer_ledger": {
+      "entries": []
+    }
+  },
+  "source_fidelity": {
+    "annotations": {
+      "exactness": {
+        "sldprt:brep:coedge#sphere-seam-face:0": {
+          "entity": "derived",
+          "fields": {},
+          "kind": "entity"
+        },
+        "sldprt:brep:crv#0": {
+          "fields": {
+            "geometry": "derived"
+          },
+          "kind": "fields"
+        },
+        "sldprt:brep:crv#1": {
+          "fields": {
+            "geometry": "derived"
+          },
+          "kind": "fields"
+        },
+        "sldprt:brep:crv#2": {
+          "fields": {
+            "geometry": "derived"
+          },
+          "kind": "fields"
+        },
+        "sldprt:brep:curve#sphere-seam-face:0": {
+          "entity": "derived",
+          "fields": {},
+          "kind": "entity"
+        },
+        "sldprt:brep:edge#sphere-seam-face:0": {
+          "entity": "derived",
+          "fields": {},
+          "kind": "entity"
+        },
+        "sldprt:brep:pcurve#sphere-seam-face:0": {
+          "entity": "derived",
+          "fields": {},
+          "kind": "entity"
+        },
+        "sldprt:brep:pcurve#sphere:44": {
+          "entity": "derived",
+          "fields": {},
+          "kind": "entity"
+        },
+        "sldprt:brep:pcurve#sphere:45": {
+          "entity": "derived",
+          "fields": {},
+          "kind": "entity"
+        },
+        "sldprt:brep:pcurve#sphere:46": {
+          "entity": "derived",
+          "fields": {},
+          "kind": "entity"
+        },
+        "sldprt:brep:pt#0": {
+          "fields": {
+            "position": "derived"
+          },
+          "kind": "fields"
+        },
+        "sldprt:brep:pt#1": {
+          "fields": {
+            "position": "derived"
+          },
+          "kind": "fields"
+        },
+        "sldprt:brep:pt#2": {
+          "fields": {
+            "position": "derived"
+          },
+          "kind": "fields"
+        },
+        "sldprt:brep:region#3": {
+          "fields": {
+            "body": "derived"
+          },
+          "kind": "fields"
+        },
+        "sldprt:brep:surf#0": {
+          "fields": {
+            "geometry": "derived"
+          },
+          "kind": "fields"
+        }
+      },
+      "provenance": {
+        "sldprt:brep:body#2": {
+          "offset": 590,
+          "stream": "Contents/Config-0-Partition",
+          "tag": "BODY"
+        },
+        "sldprt:brep:coedge#44": {
+          "offset": 258,
+          "stream": "Contents/Config-0-Partition",
+          "tag": "FIN"
+        },
+        "sldprt:brep:coedge#45": {
+          "offset": 281,
+          "stream": "Contents/Config-0-Partition",
+          "tag": "FIN"
+        },
+        "sldprt:brep:coedge#46": {
+          "offset": 304,
+          "stream": "Contents/Config-0-Partition",
+          "tag": "FIN"
+        },
+        "sldprt:brep:coedge#sphere-seam-face:0": {
+          "offset": 0,
+          "stream": "Contents/Config-0-Partition",
+          "tag": "derived_sphere_seam"
+        },
+        "sldprt:brep:crv#0": {
+          "offset": 750,
+          "stream": "Contents/Config-0-Partition",
+          "tag": "compact_curve"
+        },
+        "sldprt:brep:crv#1": {
+          "offset": 849,
+          "stream": "Contents/Config-0-Partition",
+          "tag": "compact_curve"
+        },
+        "sldprt:brep:crv#2": {
+          "offset": 948,
+          "stream": "Contents/Config-0-Partition",
+          "tag": "compact_curve"
+        },
+        "sldprt:brep:curve#sphere-seam-face:0": {
+          "offset": 0,
+          "stream": "Contents/Config-0-Partition",
+          "tag": "derived_sphere_seam"
+        },
+        "sldprt:brep:edge#10": {
+          "offset": 396,
+          "stream": "Contents/Config-0-Partition",
+          "tag": "EDGE"
+        },
+        "sldprt:brep:edge#11": {
+          "offset": 428,
+          "stream": "Contents/Config-0-Partition",
+          "tag": "EDGE"
+        },
+        "sldprt:brep:edge#12": {
+          "offset": 460,
+          "stream": "Contents/Config-0-Partition",
+          "tag": "EDGE"
+        },
+        "sldprt:brep:edge#sphere-seam-face:0": {
+          "offset": 0,
+          "stream": "Contents/Config-0-Partition",
+          "tag": "derived_sphere_seam"
+        },
+        "sldprt:brep:face#5": {
+          "offset": 508,
+          "stream": "Contents/Config-0-Partition",
+          "tag": "FACE"
+        },
+        "sldprt:brep:loop#6": {
+          "offset": 492,
+          "stream": "Contents/Config-0-Partition",
+          "tag": "LOOP"
+        },
+        "sldprt:brep:pcurve#sphere-seam-face:0": {
+          "offset": 0,
+          "stream": "Contents/Config-0-Partition",
+          "tag": "derived_sphere_seam"
+        },
+        "sldprt:brep:pt#0": {
+          "offset": 54,
+          "stream": "Contents/Config-0-Partition",
+          "tag": "POINT"
+        },
+        "sldprt:brep:pt#1": {
+          "offset": 94,
+          "stream": "Contents/Config-0-Partition",
+          "tag": "POINT"
+        },
+        "sldprt:brep:pt#2": {
+          "offset": 134,
+          "stream": "Contents/Config-0-Partition",
+          "tag": "POINT"
+        },
+        "sldprt:brep:region#3": {
+          "offset": 571,
+          "stream": "Contents/Config-0-Partition",
+          "tag": "REGION"
+        },
+        "sldprt:brep:shell#4": {
+          "offset": 547,
+          "stream": "Contents/Config-0-Partition",
+          "tag": "SHELL"
+        },
+        "sldprt:brep:surf#0": {
+          "offset": 651,
+          "stream": "Contents/Config-0-Partition",
+          "tag": "compact_surface"
+        },
+        "sldprt:brep:vertex#13": {
+          "offset": 174,
+          "stream": "Contents/Config-0-Partition",
+          "tag": "00_12"
+        },
+        "sldprt:brep:vertex#14": {
+          "offset": 202,
+          "stream": "Contents/Config-0-Partition",
+          "tag": "00_12"
+        },
+        "sldprt:brep:vertex#15": {
+          "offset": 230,
+          "stream": "Contents/Config-0-Partition",
+          "tag": "00_12"
+        },
+        "sldprt:file:block#12": {
+          "offset": 12,
+          "stream": "Contents/Config-0-Partition",
+          "tag": "parasolid"
+        },
+        "sldprt:file:block#623": {
+          "offset": 623,
+          "stream": "swXmlContents/KeyWords",
+          "tag": "unknown"
+        },
+        "sldprt:file:block#748": {
+          "offset": 748,
+          "stream": "Contents/Features",
+          "tag": "unknown"
+        },
+        "sldprt:file:source-image#0": {
+          "offset": 0,
+          "stream": "source",
+          "tag": "source_image"
+        },
+        "sldprt:history:configuration#623:0": {
+          "offset": 10,
+          "stream": "swXmlContents/KeyWords",
+          "tag": "Configuration"
+        },
+        "sldprt:history:feature-history#623": {
+          "offset": 0,
+          "stream": "swXmlContents/KeyWords",
+          "tag": "Keywords"
+        }
+      }
+    },
+    "codec_digests": {
+      "brep_local_sha256": "<elided: digest over tolerantly compared geometry>",
+      "sldprt_linear_tolerance_local_sha256": "<elided: digest over tolerantly compared geometry>"
+    },
+    "content_digest": "<elided: digest over tolerantly compared geometry>",
+    "decode_digest": "efb8bf139676d107ecb3d15e945c8b98e1e96eca7e61f9b6cdfd8bb9352c091e",
+    "file_digests": {},
+    "retained_records": {
+      "sldprt:file:block#12": {
+        "bytes": {
+          "data": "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",
+          "kind": "inline"
+        },
+        "offset": 0,
+        "stream": "Contents/Config-0-Partition",
+        "untyped": []
+      },
+      "sldprt:file:block#623": {
+        "bytes": {
+          "data": "PEtleXdvcmRzPjxDb25maWd1cmF0aW9uIE5hbWU9IkRlZmF1bHQiIFNvdXJjZUluZGV4PSIwIi8+PC9LZXl3b3Jkcz4=",
+          "kind": "inline"
+        },
+        "offset": 0,
+        "stream": "swXmlContents/KeyWords",
+        "untyped": []
+      },
+      "sldprt:file:block#748": {
+        "bytes": {
+          "data": "PHN3U29saWRXb3JrcyB4bWxucz0iaHR0cDovL3d3dy5zb2xpZHdvcmtzLmNvbS9zdzIwMDMvc2NoZW1hIj48c3dNb2RlbCBpZD0ibW9kZWwtMCIgc3dDb25maWd1cmF0aW9uTmFtZT0iRGVmYXVsdCIvPjxzd0NvbmZpZ3VyYXRpb25MaXN0Pjxzd0NvbmZpZ3VyYXRpb24gc3dJRD0iMCIgc3dNb2RlbFJlZj0ibW9kZWwtMCIgc3dNb3N0UmVjZW50Q29uZmlndXJhdGlvbj0iWUVTIi8+PC9zd0NvbmZpZ3VyYXRpb25MaXN0Pjwvc3dTb2xpZFdvcmtzPg==",
+          "kind": "inline"
+        },
+        "offset": 0,
+        "stream": "Contents/Features",
+        "untyped": [
+          "model",
+          "design"
+        ]
+      },
+      "sldprt:file:source-image#0": {
+        "bytes": {
+          "data": "AQAAAAAAAARmWn5WFAAGAAgAIAAAAMKW9SgqAgAADQYAABsAAAA09uZHVuZHN/I09uZmlnbSA9IFFidHlkeW9uadVE1vElEUPYNgIgzMAEprKTBQaKFTYCZGE7qwGK2xiRoj7BuX3agx3bjSlR9Jo/4Of5a/wK0xJp5358M3DhOMb/LuzDvnfpz37oMnCwDNQ2f59M7jxaOTpXP/5OGxM3z57NX52fnZi+cj0uXF3Qens9ns1L/hebegRgs2rQ0DZU7j6DtWjxaqtFX6VJRfBKf8W6jR1uhh6X4p/xrrQWoeiJ8duxjkKnxXYq6a4Cy+Ve6xcDWNq4r/ZTITRk9RpBrDJTwWeELagocS+gE8EfiAdBk+TLgBPJXEUz5lkkW1GhP2BPb4VBhRimBfYJ+PxYRmANsMg4RGI9jJVbFqtyViJY0PdnMt5k1ipsZPBG+EvEXd4FQnVJCeFLguaP6G7C2PuhuGGNLiPKk8v3KcBcEucdZpIV85wfIL1s4R8rVgY/55LqlvH7/+9M27OAxxGEaQM8pm4CYzgjOqwWPNGFn3LcIz72OHZwk5z+J/lsji43WH7YC0pLSmxNpUyCzRoFVdNf+xxN8p1pZ4hw3ajT9tdLGJ63jPydUHLtSlyUm7c8H92UIT27yRqq1bRz+6P5f3xptx4nAdF3gj4U1J8Va+t1eIaNO2dREdOBThBCI6aRFd9LATiujOrwRFU2/7y6+vvcZFKKKnidhZIWJAO9BF7GKPIvYCEbtpEUOMsB+KGCLriJE4iZEmYj/l+5H/SepfUhNRl+4gdujT9pMO7YSDuiRu0mGQ/On/BmZaflYUAAYACABCAAAAKIc340kAAABEAAAAFgAAADd3hdbGNPbmR1bmRzfytFaXdfYnRjcBRAC7/zxLZXl3b3Jkcz48Q29uZmlndXJhdGlvbiBOYW1lPSJEZWZhdWx0IiBTb3VyY2VJbmRleD0iMCIvPjwvS2V5d29yZHM+Zlp+VhQABgAIAEMAAAB9tibjmQAAAP0AAAARAAAANPbmR1bmRzfyZFYWR1cnVjdtj7sOgkAQRX+FTC9LtDMsjViYiAUUxnIDi2zch2GGjJ+vS+VGu8mc3HtyS+QuWDNcw/zA7OWsRwkT0XMvBDPnGCFHmPfBCeRtUewE9pN2CqoSuQmDtpkZJLh4bQrIkA/Bj+a+zIpM8BfltIRaj2qxBCKGEn42SD/PT8mplrC2rYpWj4miCUit7rWnJCfhduyiRPy1iO+51RuT/61HAAAUAAYACAAgAAAAwpb1KCoCAAANBgAAGwAAAAAAAAABAAAAAAAAAAAANPbmR1bmRzfyNPbmZpZ20gPSBRYnR5ZHlvbmk/+tRwAAFAAGAAgAQgAAACiHN+NJAAAARAAAABYAAAAAAAAAAQAAAAAAYwIAADd3hdbGNPbmR1bmRzfytFaXdfYnRjeT/61HAAAUAAYACABDAAAAfbYm45kAAAD9AAAAEQAAAAAAAAABAAAAAADgAgAANPbmR1bmRzfyZFYWR1cnVjcsNQcxAAAAAAMAAwDMAAAAqAMAAAAA",
+          "kind": "inline"
+        },
+        "offset": 0,
+        "stream": "source",
+        "untyped": []
+      }
+    },
+    "unrepresented": [
+      "model",
+      "design"
+    ]
+  }
+}

@@ -98,7 +98,55 @@ struct ReadOnlyMmap {
     len: usize,
 }
 
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateFileMappingW(file: *mut libc::c_void, security: *mut libc::c_void,
+        protect: u32, high: u32, low: u32, name: *const u16) -> *mut libc::c_void;
+    fn MapViewOfFile(mapping: *mut libc::c_void, access: u32,
+        high: u32, low: u32, bytes: usize) -> *mut libc::c_void;
+    fn UnmapViewOfFile(address: *const libc::c_void) -> i32;
+    fn CloseHandle(handle: *mut libc::c_void) -> i32;
+}
+
 impl ReadOnlyMmap {
+    #[cfg(windows)]
+    fn open(path: &Path, max_bytes: u64) -> Result<Self, String> {
+        use std::os::windows::io::AsRawHandle;
+        const PAGE_READONLY: u32 = 2;
+        const FILE_MAP_READ: u32 = 4;
+
+        let file = std::fs::File::open(path).map_err(|e| format!("Cannot open model file: {e}"))?;
+        let meta = file.metadata().map_err(|e| format!("Cannot stat model file: {e}"))?;
+        let size = meta.len();
+        if !meta.is_file() {
+            return Err("Model path is not a regular file".to_string());
+        }
+        if size == 0 {
+            return Err("Model file is empty".to_string());
+        }
+        if size > max_bytes || size > isize::MAX as u64 {
+            return Err(format!("Model size ({size} bytes) exceeds limit ({max_bytes} bytes)"));
+        }
+        let len = size as usize;
+        // 视图持有映射对象的引用，文件和映射句柄可在返回前关闭。
+        unsafe {
+            let mapping = CreateFileMappingW(file.as_raw_handle(), ptr::null_mut(),
+                PAGE_READONLY, 0, 0, ptr::null());
+            if mapping.is_null() {
+                return Err(format!("Cannot create model mapping: {}", std::io::Error::last_os_error()));
+            }
+            let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, len);
+            let error = view.is_null().then(std::io::Error::last_os_error);
+            CloseHandle(mapping);
+            if let Some(e) = error {
+                return Err(format!("Failed to memory-map model file: {e}"));
+            }
+            Ok(Self { ptr: view, len })
+        }
+    }
+
+    #[cfg(unix)]
     fn open(path: &Path, max_bytes: u64) -> Result<Self, String> {
         let c_path = CString::new(path.to_string_lossy().as_bytes())
             .map_err(|_| "File path contains null byte".to_string())?;
@@ -169,6 +217,9 @@ impl Drop for ReadOnlyMmap {
     fn drop(&mut self) {
         if !self.ptr.is_null() && self.len > 0 {
             unsafe {
+                #[cfg(windows)]
+                UnmapViewOfFile(self.ptr);
+                #[cfg(unix)]
                 libc::munmap(self.ptr, self.len);
             }
         }
@@ -917,12 +968,26 @@ endsolid unit_cube"
     }
 
     #[test]
+    fn opens_mapped_file_and_checks_size_limit() {
+        let path = repo_fixture("3mf/038_lib3mf_RadialRadiator.3mf");
+        let size = path.metadata().unwrap().len();
+        assert!(ReadOnlyMmap::open(&path, size - 1).is_err());
+        let name = CString::new(path.to_str().unwrap()).unwrap();
+        let doc = model3d_document_open_path(name.as_ptr(), ptr::null(), ptr::null(), ptr::null());
+        assert!(!doc.is_null(), "3MF failed: {:?}", unsafe { CStr::from_ptr(model3d_last_error()) });
+        let mut buffers: Model3dSceneBuffers = unsafe { std::mem::zeroed() };
+        assert!(model3d_document_scene_buffers(doc, &mut buffers));
+        assert!(buffers.index_count >= 36);
+        model3d_document_free(doc);
+    }
+
+    #[test]
     fn parses_real_repo_sldprt_and_3mf_fixtures() {
         let opts = OpenOptions::default();
 
         // Real 3MF fixture
         let path_3mf = repo_fixture("3mf/038_lib3mf_RadialRadiator.3mf");
-        if path_3mf.exists() {
+        {
             let bytes = std::fs::read(&path_3mf).unwrap();
             let doc = open_bytes(&bytes, "038_lib3mf_RadialRadiator.3mf", &opts, None, None).unwrap();
             assert!(doc.metrics.triangle_count >= 12);
@@ -930,7 +995,7 @@ endsolid unit_cube"
 
         // Real SolidWorks opaque fixture
         let path_ball = repo_fixture("ball-tip.sldprt");
-        if path_ball.exists() {
+        {
             let bytes = std::fs::read(&path_ball).unwrap();
             let doc = open_bytes(&bytes, "ball-tip.sldprt", &opts, None, None).unwrap();
             assert!(doc.metrics.triangle_count > 10);
@@ -938,7 +1003,7 @@ endsolid unit_cube"
 
         // Real SolidWorks glass/transparent fixture
         let path_glass = repo_fixture("glass-box.sldprt");
-        if path_glass.exists() {
+        {
             let bytes = std::fs::read(&path_glass).unwrap();
             let doc = open_bytes(&bytes, "glass-box.sldprt", &opts, None, None).unwrap();
             assert!(doc.metrics.triangle_count > 10);

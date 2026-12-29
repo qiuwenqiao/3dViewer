@@ -46,6 +46,9 @@ default-features = false
 
 [dev-dependencies]
 
+[dev-dependencies.cadmpeg-test-support]
+path = "../test-support"
+
 [lints.clippy]
 as_conversions = "deny"
 cast_lossless = "deny"

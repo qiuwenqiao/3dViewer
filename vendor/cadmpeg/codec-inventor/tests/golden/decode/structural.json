@@ -1,0 +1,429 @@
+{
+  "ir": {
+    "design": {
+      "arrangements": [],
+      "configurations": [],
+      "containers": [],
+      "evaluations": [],
+      "features": [],
+      "names": [],
+      "parameters": [],
+      "programs": [],
+      "publications": [],
+      "scopes": [],
+      "sheet_metal_rules": [],
+      "sketch_constraints": [],
+      "sketch_entities": [],
+      "sketches": [],
+      "spatial_sketch_constraints": [],
+      "spatial_sketch_entities": [],
+      "spatial_sketches": [],
+      "spreadsheets": []
+    },
+    "fragment": false,
+    "geometry": {
+      "bodies": [],
+      "coedges": [],
+      "curves": [],
+      "edges": [],
+      "faces": [],
+      "loops": [],
+      "pcurves": [],
+      "points": [],
+      "procedural_curves": [],
+      "procedural_surfaces": [],
+      "regions": [],
+      "shells": [],
+      "subds": [],
+      "surfaces": [],
+      "vertices": []
+    },
+    "ir_version": "11",
+    "model": {
+      "appearance_bindings": [],
+      "appearances": [],
+      "articulations": [],
+      "assets": [],
+      "attributes": [],
+      "colliders": [],
+      "declared_measures": [],
+      "drawings": [],
+      "mass_properties": [],
+      "occurrences": [],
+      "physical_materials": [],
+      "physics_scenes": [],
+      "pmi": [],
+      "point_clouds": [],
+      "presentation_layers": [],
+      "product_definitions": [
+        {
+          "bodies": [],
+          "bom_properties": {},
+          "id": "inventor:document:product#root",
+          "instance_bodies": [],
+          "occurrences": [],
+          "storage": {
+            "document": {},
+            "kind": "file"
+          }
+        }
+      ],
+      "rigid_bodies": [],
+      "solver_settings": [],
+      "tessellations": []
+    },
+    "native": {
+      "inventor": {
+        "active_carrier": [
+          {
+            "carrier_len": null,
+            "carrier_offset": null,
+            "carrier_sha256": null,
+            "delta_state": null,
+            "detail": null,
+            "enabled": null,
+            "family": null,
+            "header_kind": null,
+            "header_state": null,
+            "header_value": null,
+            "history_reference": null,
+            "id": "inventor:kernel:active-carrier#root",
+            "record_ordinal": null,
+            "schema": null,
+            "segment_token": null,
+            "segment_version_major": null,
+            "selected_key": null,
+            "state": "not_applicable"
+          }
+        ],
+        "assembly_groundings": [],
+        "assembly_occurrences": [],
+        "assembly_placements": [],
+        "assembly_record_issues": [],
+        "body_native_keys": [],
+        "database_issues": [],
+        "databases": [],
+        "design_record_issues": [],
+        "design_view_representations": [],
+        "design_view_visibility": [],
+        "edge_continuities": [],
+        "edge_ownerships": [],
+        "embedded_references": [],
+        "external_references": [],
+        "face_native_keys": [],
+        "face_sidedness": [],
+        "feature_record_issues": [],
+        "mesh_surface_sentinels": [],
+        "meta_sections": [],
+        "meta_types": [],
+        "pm_app_default_styles": [],
+        "pm_app_rendering_styles": [],
+        "pm_dc_directions": [],
+        "pm_dc_entity_style_links": [],
+        "pm_dc_expressions": [],
+        "pm_dc_feature_dimensions": [],
+        "pm_dc_feature_labels": [],
+        "pm_dc_feature_properties": [],
+        "pm_dc_feature_terminators": [],
+        "pm_dc_features": [],
+        "pm_dc_kernel_entity_links": [],
+        "pm_dc_model_roots": [],
+        "pm_dc_parameter_tables": [],
+        "pm_dc_parameters": [],
+        "pm_dc_pattern_features": [],
+        "pm_dc_sketch_constraints": [],
+        "pm_dc_sketch_entities": [],
+        "pm_dc_sketches": [],
+        "pm_dc_transforms": [],
+        "pm_dc_units": [],
+        "pm_dc_work_planes": [],
+        "pm_graphics_faces": [],
+        "pm_graphics_primary_color_styles": [],
+        "pm_graphics_style_collections": [],
+        "presentation_record_issues": [],
+        "properties": [],
+        "property_sections": [],
+        "property_set_issues": [],
+        "property_sets": [],
+        "protein": [
+          {
+            "declared_len": null,
+            "detail": null,
+            "directory_id": null,
+            "entry_count": 0,
+            "id": "inventor:protein:state#root",
+            "state": "absent"
+          }
+        ],
+        "protein_assets": [],
+        "protein_entries": [],
+        "protein_rejections": [],
+        "revisions": [],
+        "rse_records": [],
+        "segment_bulk": [],
+        "segment_bulk_issues": [],
+        "segment_meta": [],
+        "segment_meta_issues": [],
+        "segment_pairs": [],
+        "segment_registry": [],
+        "sketch_record_issues": [],
+        "storage_bands": [],
+        "structural_issues": [
+          {
+            "detail": "truncated input during segment count at space 0 offset 0",
+            "id": "inventor:rse:structural-issue#segment_registry",
+            "scope": "segment_registry"
+          }
+        ],
+        "tolerant_coedge_parameters": [],
+        "tolerant_edge_tails": [],
+        "tolerant_vertex_tails": [],
+        "transform_hints": [],
+        "ufrx": [
+          {
+            "caption": null,
+            "detail": null,
+            "directory_id": null,
+            "embedded_reference_count": 0,
+            "id": "inventor:ufrx:state#root",
+            "model_state_count": 0,
+            "occurrence_count": 0,
+            "original_file_name": null,
+            "reference_count": 0,
+            "representation": null,
+            "schema": null,
+            "section_versions": [],
+            "state": "absent",
+            "tail_len": 0,
+            "tail_sha256": null
+          }
+        ],
+        "ufrx_model_states": [],
+        "ufrx_occurrences": [],
+        "unknowns": [
+          {
+            "id": "inventor:source:part#45def9b0938caad03ad8fdf8015f161ab456dbb32804cb69b867452ded7261c4",
+            "links": []
+          }
+        ],
+        "unpaired_segments": [],
+        "vertex_ownerships": [],
+        "wire_topologies": []
+      }
+    },
+    "process": {
+      "features": [],
+      "groups": [],
+      "machines": [],
+      "operations": [],
+      "parameters": [],
+      "presets": [],
+      "programs": [],
+      "setups": [],
+      "states": [],
+      "toolpaths": [],
+      "tools": []
+    },
+    "scope": {
+      "design": true,
+      "model": true,
+      "process": false
+    },
+    "source": {
+      "attributes": {
+        "cfb_major_version": "3",
+        "document_kind": "unknown"
+      },
+      "identity": {
+        "dialects": {
+          "extra": [],
+          "primary": {
+            "admission": {
+              "kind": "unverified",
+              "using": "cfb3-rse31-meta8"
+            },
+            "declared": {
+              "cfb_major_version": "3"
+            },
+            "dialect": "inventor:unknown"
+          }
+        },
+        "kind": "classified"
+      }
+    },
+    "tolerances": {
+      "angular": 1e-10,
+      "linear": 1e-6
+    },
+    "units": {
+      "angle": "radian",
+      "length": "millimeter",
+      "mass": "kilogram",
+      "time": "second"
+    }
+  },
+  "report": {
+    "coverage": {
+      "active_kernel_carriers": 0,
+      "appearance_bindings_transferred": 0,
+      "assembly_occurrences": 0,
+      "assembly_occurrences_transferred": 0,
+      "assembly_placements": 0,
+      "assembly_record_issues": 0,
+      "design_parameters_transferred": 0,
+      "design_record_issues": 0,
+      "design_unproduced_bodies": 0,
+      "embedded_references": 0,
+      "external_references": 0,
+      "face_color_appearances": 0,
+      "feature_record_issues": 0,
+      "features_transferred": 0,
+      "kernel_unknown_records": 0,
+      "kernel_unknown_surface_faces": 0,
+      "pm_app_default_styles": 0,
+      "pm_app_rendering_styles": 0,
+      "pm_dc_directions": 0,
+      "pm_dc_entity_style_links": 0,
+      "pm_dc_expressions": 0,
+      "pm_dc_feature_labels": 0,
+      "pm_dc_feature_properties": 0,
+      "pm_dc_feature_terminators": 0,
+      "pm_dc_features": 0,
+      "pm_dc_model_roots": 0,
+      "pm_dc_parameter_tables": 0,
+      "pm_dc_parameters": 0,
+      "pm_dc_pattern_features": 0,
+      "pm_dc_sketch_constraints": 0,
+      "pm_dc_sketch_entities": 0,
+      "pm_dc_sketches": 0,
+      "pm_dc_spatial_sketches": 0,
+      "pm_dc_transforms": 0,
+      "pm_dc_units": 0,
+      "pm_graphics_faces": 0,
+      "pm_graphics_primary_color_styles": 0,
+      "pm_graphics_style_collections": 0,
+      "presentation_record_issues": 0,
+      "preview_assets": 0,
+      "properties": 0,
+      "property_sets": 0,
+      "protein_appearances": 0,
+      "protein_assets": 0,
+      "protein_entries": 0,
+      "protein_rejections": 0,
+      "rse_databases": 0,
+      "rse_meta_types": 0,
+      "rse_records": 0,
+      "rse_registry_entries": 0,
+      "rse_revisions": 0,
+      "rse_segment_bulk": 0,
+      "rse_segment_bulk_issues": 0,
+      "rse_segment_meta": 0,
+      "rse_segment_meta_issues": 0,
+      "rse_segment_pairs": 0,
+      "rse_storage_bands": 0,
+      "sketch_constraints_transferred": 0,
+      "sketch_entities_transferred": 0,
+      "sketch_record_issues": 0,
+      "sketches_transferred": 0,
+      "ufrx_model_states": 0,
+      "ufrx_occurrences": 0
+    },
+    "identity": {
+      "dialects": {
+        "extra": [],
+        "primary": {
+          "admission": {
+            "kind": "unverified",
+            "using": "cfb3-rse31-meta8"
+          },
+          "declared": {
+            "cfb_major_version": "3"
+          },
+          "dialect": "inventor:unknown"
+        }
+      },
+      "kind": "classified"
+    },
+    "losses": [
+      {
+        "code": {
+          "kind": "namespaced",
+          "value": {
+            "code": "source.dialect-unverified",
+            "kind": "source_dialect_unverified",
+            "namespace": "inventor"
+          }
+        },
+        "message": "no RSe database stream declares a schema; no RSe segment metadata stream declares a marker and version; this decode applied the only Inventor grammars this codec implements — RSe database schema 31 and RSe segment metadata marker \"RSe Meta Stream Version 8\" version 8 — to those streams, and what they did not frame is reported as an unavailable stream with its own issue record",
+        "severity": "warning"
+      },
+      {
+        "code": {
+          "kind": "namespaced",
+          "value": {
+            "code": "geometry.kernel-carrier-not-transferred",
+            "kind": "geometry_not_transferred",
+            "namespace": "inventor"
+          }
+        },
+        "message": "Inventor geometry is not available for this document kind.",
+        "severity": "blocking"
+      },
+      {
+        "code": {
+          "kind": "namespaced",
+          "value": {
+            "code": "record.unreadable",
+            "kind": "decode_diagnostic",
+            "namespace": "decode",
+            "strict_floor": "error"
+          }
+        },
+        "message": "part rse-table stream=\"inventor:RSeStorage/RSeSegInfo\" offset=0 length=0 record=inventor:source:part#45def9b0938caad03ad8fdf8015f161ab456dbb32804cb69b867452ded7261c4: malformed container: truncated input during segment count at space 0 offset 0; dropped=[]",
+        "provenance": {
+          "format": "inventor",
+          "offset": 0,
+          "stream": "inventor:RSeStorage/RSeSegInfo",
+          "tag": "rse-table"
+        },
+        "severity": "error"
+      }
+    ],
+    "notes": [],
+    "transfer": {
+      "geometry_transferred": false,
+      "kind": "design"
+    },
+    "transfer_ledger": {
+      "entries": []
+    }
+  },
+  "source_fidelity": {
+    "annotations": {
+      "exactness": {},
+      "provenance": {}
+    },
+    "codec_digests": {},
+    "content_digest": "<elided: digest over tolerantly compared geometry>",
+    "decode_digest": "41556a60229e345e81f4ea0992ff6594edba01e4010a3c3463218d5b7fbe371d",
+    "file_digests": {},
+    "retained_records": {
+      "inventor:source:part#45def9b0938caad03ad8fdf8015f161ab456dbb32804cb69b867452ded7261c4": {
+        "bytes": {
+          "data": "",
+          "kind": "inline"
+        },
+        "offset": 0,
+        "stream": "inventor:RSeStorage/RSeSegInfo",
+        "untyped": [
+          "model",
+          "design"
+        ]
+      }
+    },
+    "unrepresented": [
+      "model",
+      "design"
+    ]
+  }
+}

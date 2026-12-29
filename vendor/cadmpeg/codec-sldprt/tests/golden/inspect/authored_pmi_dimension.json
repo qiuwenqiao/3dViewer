@@ -1,0 +1,154 @@
+{
+  "container_kind": "sldprt-blocks",
+  "entries": [
+    {
+      "attributes": {
+        "family": "parasolid",
+        "offset": "12",
+        "parasolid_description": ": TRANSMIT FILE (partition)",
+        "parasolid_schema": "SCH_999_13006",
+        "sha256": "99bb0484b6f31dcadf06f7d61a88d78744c7853e58e8cfbbf398c5a01c379b28",
+        "type_id": "0x00000020"
+      },
+      "expanded": 746,
+      "kind": "deflate",
+      "name": "Contents/Config-0-Partition",
+      "role": "block",
+      "stored": 317
+    },
+    {
+      "attributes": {
+        "family": "unknown",
+        "offset": "386",
+        "sha256": "30e68f887a62b10c316d2e326c2953a3804d870628470d005c6fdd02936acfc3",
+        "type_id": "0x00000042"
+      },
+      "expanded": 114,
+      "kind": "deflate",
+      "name": "swXmlContents/KeyWords",
+      "role": "block",
+      "stored": 100
+    },
+    {
+      "attributes": {
+        "family": "unqlite",
+        "offset": "538",
+        "sha256": "23fe8ad82b26a6239a6c55db9a8a19151226214bc13d2c9cc11cba30363d5066",
+        "type_id": "0x00000049"
+      },
+      "expanded": 301,
+      "kind": "deflate",
+      "name": "Contents/PMISemanticDataDB",
+      "role": "block",
+      "stored": 216
+    },
+    {
+      "attributes": {
+        "family": "unknown",
+        "offset": "810",
+        "sha256": "a607e8d2c83c2f7280e62dfab609d47a3f5b4b72f22062db57ce0dcbbfc6f870",
+        "type_id": "0x00000043"
+      },
+      "expanded": 253,
+      "kind": "deflate",
+      "name": "Contents/Features",
+      "role": "block",
+      "stored": 153
+    },
+    {
+      "attributes": {
+        "offset": "1012",
+        "type_id": "0x00000020"
+      },
+      "kind": "none",
+      "name": "Contents/Config-0-Partition",
+      "role": "directory-entry",
+      "size": {
+        "kind": "payload_only",
+        "payload": 317
+      }
+    },
+    {
+      "attributes": {
+        "offset": "1085",
+        "type_id": "0x00000042"
+      },
+      "kind": "none",
+      "name": "swXmlContents/KeyWords",
+      "role": "directory-entry",
+      "size": {
+        "kind": "payload_only",
+        "payload": 100
+      }
+    },
+    {
+      "attributes": {
+        "offset": "1153",
+        "type_id": "0x00000049"
+      },
+      "kind": "none",
+      "name": "Contents/PMISemanticDataDB",
+      "role": "directory-entry",
+      "size": {
+        "kind": "payload_only",
+        "payload": 216
+      }
+    },
+    {
+      "attributes": {
+        "offset": "1225",
+        "type_id": "0x00000043"
+      },
+      "kind": "none",
+      "name": "Contents/Features",
+      "role": "directory-entry",
+      "size": {
+        "kind": "payload_only",
+        "payload": 153
+      }
+    }
+  ],
+  "identity": {
+    "dialects": {
+      "extra": [
+        {
+          "admission": {
+            "kind": "admitted"
+          },
+          "declared": {
+            "carrier": "block@12:Contents/Config-0-Partition+0",
+            "schema": "SCH_999_13006"
+          },
+          "dialect": "parasolid:format-13006"
+        }
+      ],
+      "primary": {
+        "admission": {
+          "kind": "residual"
+        },
+        "declared": {},
+        "dialect": "sldprt:unknown"
+      }
+    },
+    "kind": "classified"
+  },
+  "losses": [
+    {
+      "code": {
+        "kind": "namespaced",
+        "value": {
+          "code": "source.dialect-unverified",
+          "kind": "source_dialect_unverified",
+          "namespace": "sldprt"
+        }
+      },
+      "message": "the document carries no swSolidWorks swVersion declaration, so no declared identity was verified. The document is read on the `sldprt:unknown` residual path without substituting a declared dialect grammar: the feature-operation form-code padding filter is not applied, and an operation code binds only where the four- and eight-byte candidates agree. Agreement is consistency, not a declaration.",
+      "severity": "warning"
+    }
+  ],
+  "notes": [
+    "outer version word: 0x00000004; 4 CRC-validated block(s), 4 tail-directory entry/entries, 0 cache-cell(s), 0 compound stream(s)",
+    "active Parasolid B-rep candidate: Contents/Config-0-Partition (746 bytes, schema SCH_999_13006)",
+    "Parasolid body streams supply the typed topology and analytic carriers used by decode"
+  ]
+}

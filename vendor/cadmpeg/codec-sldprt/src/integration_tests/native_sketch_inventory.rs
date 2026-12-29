@@ -23,7 +23,6 @@ fn walk(path: &Path, files: &mut Vec<std::path::PathBuf>) {
 /// `SLDPRT_INVENTORY_DIRS` (colon-separated; default: the corpus). Prints
 /// counts only.
 #[test]
-#[ignore = "corpus measurement"]
 fn native_sketch_inventory() {
     let mut files = Vec::new();
     match std::env::var("SLDPRT_INVENTORY_DIRS") {
@@ -47,12 +46,8 @@ fn native_sketch_inventory() {
     let mut spatial_defined = 0usize;
     let mut decoded = 0usize;
     for path in &files {
-        let Ok(bytes) = std::fs::read(path) else {
-            continue;
-        };
-        let Ok(result) = std::panic::catch_unwind(|| super::decode(bytes)) else {
-            continue;
-        };
+        let bytes = std::fs::read(path).expect("read sketch specimen");
+        let result = super::decode(bytes);
         decoded += 1;
         let design = &result.ir().design;
         for entity in &design.sketch_entities {
@@ -72,6 +67,7 @@ fn native_sketch_inventory() {
             }
         }
     }
+    assert!(decoded > 0 && planar_defined > 0, "no planar sketches decoded");
     println!("NATIVE FILES {} DECODED {decoded}", files.len());
     println!("NATIVE PLANAR ENTITIES {planar_defined} BY KIND {planar:?}");
     println!("NATIVE SPATIAL ENTITIES {spatial_defined} BY KIND {spatial:?}");

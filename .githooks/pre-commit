@@ -7,10 +7,14 @@ tree=$(git write-tree)
 scope=$(node .githooks/commit-inputs.mjs)
 if test "$scope" = docs; then
   echo "仅提交文档，无需构建和功能测试。"
-elif test "$scope" = full; then
-  npm.cmd run test:commit
+elif test "$scope" = staged; then
+  if test "$OS" = Windows_NT; then
+    npm.cmd run test:commit
+  else
+    npm run test:commit
+  fi
   scope=$(node .githooks/commit-inputs.mjs)
-  test "$scope" = full
+  test "$scope" = staged
 else
   echo "无法判断提交检查范围，请检查 Node.js 版本和提交脚本。" >&2
   exit 1

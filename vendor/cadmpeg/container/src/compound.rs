@@ -2591,7 +2591,7 @@ mod tests {
     fn nested_storages_refuse_the_callers_depth_limit() {
         let file = fixture();
         let mut state = with_context(&file, &DecodePolicy::service(), |ctx| {
-            CompoundState::parse(ctx, &file).expect("allocation tables parse")
+            CompoundState::parse(ctx, &file, None).expect("allocation tables parse")
         });
         let mut directory = [0_u8; 384];
         directory_entry(
@@ -2727,7 +2727,7 @@ mod tests {
     fn storage_parent_path_prefixes_child_paths() {
         let file = fixture();
         let mut state = with_context(&file, &DecodePolicy::service(), |ctx| {
-            CompoundState::parse(ctx, &file).expect("allocation tables")
+            CompoundState::parse(ctx, &file, None).expect("allocation tables")
         });
         let mut directory = [0_u8; 384];
         let name = "A".repeat(31);
@@ -2815,7 +2815,7 @@ mod tests {
     fn sector_ownership_admits_a_realistic_regular_stream() {
         let file = large_regular_fixture();
         let state = with_context(&file, &DecodePolicy::service(), |ctx| {
-            CompoundState::parse(ctx, &file).expect("allocation tables")
+            CompoundState::parse(ctx, &file, None).expect("allocation tables")
         });
         let entries = with_context(&[], &DecodePolicy::service(), |ctx| {
             state.build_entries(ctx, 1).expect("stream directory")
@@ -2838,7 +2838,7 @@ mod tests {
         );
         directory[2 * 128 + 67] = 0;
         let state = with_context(&file, &DecodePolicy::service(), |ctx| {
-            CompoundState::parse(ctx, &file).expect("allocation tables")
+            CompoundState::parse(ctx, &file, None).expect("allocation tables")
         });
         let entries = with_context(&[], &DecodePolicy::service(), |ctx| {
             state.build_entries(ctx, 1)
@@ -2876,7 +2876,7 @@ mod tests {
         use cadmpeg_core::decode::ResourceDimension;
         let file = large_regular_fixture();
         let state = with_context(&file, &DecodePolicy::service(), |ctx| {
-            CompoundState::parse(ctx, &file).expect("allocation tables")
+            CompoundState::parse(ctx, &file, None).expect("allocation tables")
         });
         let build = |retained: u64| {
             let mut policy = DecodePolicy::service();
@@ -3144,7 +3144,7 @@ mod tests {
             put_u32(&mut file, 76 + index * 4, 11);
         }
         let error = with_context(&file, &DecodePolicy::service(), |ctx| {
-            CompoundState::parse(ctx, &file)
+            CompoundState::parse(ctx, &file, None)
         })
         .expect_err("second FAT id exceeds the declared count");
         assert!(matches!(error, CodecError::Malformed(detail)

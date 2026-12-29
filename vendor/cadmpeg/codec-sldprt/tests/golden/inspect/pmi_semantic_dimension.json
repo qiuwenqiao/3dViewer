@@ -1,0 +1,89 @@
+{
+  "container_kind": "sldprt-blocks",
+  "entries": [
+    {
+      "attributes": {
+        "family": "parasolid",
+        "offset": "8",
+        "parasolid_description": "partition body",
+        "parasolid_schema": "SCH_SW_33103_11000",
+        "sha256": "3660d0ac9ce4b3ae64f1237e1010509cb1f03acd6c0a30c6e0f67332bd763b71",
+        "type_id": "0x00000020"
+      },
+      "expanded": 544,
+      "kind": "deflate",
+      "name": "Contents/Config-0-Partition",
+      "role": "block",
+      "stored": 186
+    },
+    {
+      "attributes": {
+        "family": "unknown",
+        "offset": "247",
+        "sha256": "babf7e38baa147f4489ffef19d624ed0dfce42db5bf1a4582b4d9863bd5e6fee",
+        "type_id": "0x00000042"
+      },
+      "expanded": 67,
+      "kind": "deflate",
+      "name": "swXmlContents/KeyWords",
+      "role": "block",
+      "stored": 57
+    },
+    {
+      "attributes": {
+        "family": "unqlite",
+        "offset": "352",
+        "sha256": "23fe8ad82b26a6239a6c55db9a8a19151226214bc13d2c9cc11cba30363d5066",
+        "type_id": "0x00000049"
+      },
+      "expanded": 301,
+      "kind": "deflate",
+      "name": "Contents/PMISemanticDataDB",
+      "role": "block",
+      "stored": 216
+    }
+  ],
+  "identity": {
+    "dialects": {
+      "extra": [
+        {
+          "admission": {
+            "kind": "admitted"
+          },
+          "declared": {
+            "carrier": "block@8:Contents/Config-0-Partition+0",
+            "schema": "SCH_SW_33103_11000"
+          },
+          "dialect": "parasolid:sch-sw-33103"
+        }
+      ],
+      "primary": {
+        "admission": {
+          "kind": "residual"
+        },
+        "declared": {},
+        "dialect": "sldprt:unknown"
+      }
+    },
+    "kind": "classified"
+  },
+  "losses": [
+    {
+      "code": {
+        "kind": "namespaced",
+        "value": {
+          "code": "source.dialect-unverified",
+          "kind": "source_dialect_unverified",
+          "namespace": "sldprt"
+        }
+      },
+      "message": "the document carries no swSolidWorks swVersion declaration, so no declared identity was verified. The document is read on the `sldprt:unknown` residual path without substituting a declared dialect grammar: the feature-operation form-code padding filter is not applied, and an operation code binds only where the four- and eight-byte candidates agree. Agreement is consistency, not a declaration.",
+      "severity": "warning"
+    }
+  ],
+  "notes": [
+    "outer version word: 0x00000004; 3 CRC-validated block(s), 0 tail-directory entry/entries, 0 cache-cell(s), 0 compound stream(s)",
+    "active Parasolid B-rep candidate: Contents/Config-0-Partition (544 bytes, schema SCH_SW_33103_11000)",
+    "Parasolid body streams supply the typed topology and analytic carriers used by decode"
+  ]
+}

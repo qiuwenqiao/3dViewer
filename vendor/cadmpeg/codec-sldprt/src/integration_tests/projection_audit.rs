@@ -208,11 +208,14 @@ fn surface_group(surface: &cadmpeg_ir::geometry::SurfaceGeometry) -> String {
 }
 
 #[test]
-#[ignore = "requires CADMPEG_AUDIT_IR pointing to CADIR JSON"]
 fn projection_audit() {
-    let bytes = std::fs::read_to_string(std::env::var_os("CADMPEG_AUDIT_IR").expect("CADIR path"))
-        .expect("read CADIR");
-    let ir = cadmpeg_ir::CadIr::from_json(&bytes).expect("CADIR");
+    let external = std::env::var_os("CADMPEG_AUDIT_IR");
+    let ir = if let Some(path) = &external {
+        cadmpeg_ir::CadIr::from_json(&std::fs::read_to_string(path).expect("read CADIR")).expect("CADIR")
+    } else {
+        let part = include_bytes!("../../tests/golden/fixtures/authored_complete_cylinder.sldprt");
+        super::decode(part.to_vec()).ir().clone()
+    };
     let index = ModelIndex::build(&ir);
     println!(
         "missing_curves={} missing_ranges={} local_use_curves={}",
@@ -305,6 +308,10 @@ fn projection_audit() {
                 *count += usize::from(maximum > threshold);
             }
         }
+    }
+    if external.is_none() {
+        // 圆柱面共用接缝边，两侧加上圆形端边均须投影成功。
+        assert_eq!((uses, failed, above), (4, 0, [0; 3]));
     }
     for shell in &ir.geometry.shells {
         let faces: Vec<_> = ir
