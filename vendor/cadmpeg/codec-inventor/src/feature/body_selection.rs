@@ -189,6 +189,7 @@ pub(crate) fn body_map(
     keys: &[BodyNativeKey],
     geometry: &Topology,
     scope: &Scope<'_>,
+    preview_sheets: bool,
 ) -> HashMap<String, BodyId> {
     let mut bodies = HashMap::new();
     let ActiveCarrierRecord::Selected {
@@ -230,6 +231,16 @@ pub(crate) fn body_map(
             continue;
         }
         let Some(key) = base::current_body(wrapper, link, segment_token, *record_ordinal, keys)
+            .or_else(|| {
+                // 片体还可通过集合成员引用指向当前内核。只为预览解析该名称，
+                // 不把历史结果、线框或实体当作当前的曲面特征。
+                if !preview_sheets || link.selection_source != wrapper.header.source_index {
+                    return None;
+                }
+                let key = super::composite::current_body(link, segment_token, *record_ordinal, keys)?;
+                let body = model_bodies.get(&key.body)?.as_ref()?;
+                (body.kind == cadmpeg_ir::topology::BodyKind::Sheet).then_some(key)
+            })
         else {
             continue;
         };

@@ -198,7 +198,9 @@ pub(crate) fn preview_bodies(
     use cadmpeg_ir::topology::BodyKind;
 
     let mut entries = BTreeMap::new();
+    let mut sheet_entries = BTreeMap::new();
     let mut sheet_ids = std::collections::BTreeSet::new();
+    let mut unique_ids = true;
     let mut all_hidden = true;
     for segment in &document.segments {
         if segment.kind != SegmentKind::PmBrowser {
@@ -223,16 +225,19 @@ pub(crate) fn preview_bodies(
             let Ok([flags, kind, 0, 0, 1]) = cursor.take(5, "browser body state") else {
                 continue;
             };
-            if *kind == 2 {
-                // 片体在 BRep 中没有浏览器名称，记录顺序也不等于拓扑顺序。
-                // 只有全部片体都有独立编号且一致隐藏时才可整组判定。
-                all_hidden &= *flags == 4
-                    && !name.is_empty()
-                    && cursor
+            let records = match *kind {
+                2 => {
+                    unique_ids &= cursor
                         .u32("browser surface id")
                         .is_ok_and(|id| id != 0 && sheet_ids.insert(id));
-            } else if *kind == 4 && matches!(*flags, 0 | 4) && !name.is_empty() {
-                entries
+                    all_hidden &= *flags == 4 && !name.is_empty();
+                    &mut sheet_entries
+                }
+                4 => &mut entries,
+                _ => continue,
+            };
+            if matches!(*flags, 0 | 4) && !name.is_empty() {
+                records
                     .entry(name)
                     .and_modify(|unique| *unique = None)
                     .or_insert(Some(*flags == 4));
@@ -245,18 +250,22 @@ pub(crate) fn preview_bodies(
             *counts.entry(name.clone()).or_insert(0_usize) += 1;
         }
     }
+    // 无法取得名称的片体只接受完整且一致的整组隐藏记录。
     let hide_sheets = all_hidden
         && !sheet_ids.is_empty()
         && sheet_ids.len()
             == ir.geometry.bodies.iter().filter(|b| b.kind == BodyKind::Sheet).count();
     let fallback = library_style(inventory).and_then(diffuse);
     for body in &mut ir.geometry.bodies {
-        let hidden = if body.kind == BodyKind::Sheet {
-            hide_sheets
+        let sheet = body.kind == BodyKind::Sheet;
+        let records = if sheet { &sheet_entries } else { &entries };
+        let named_hidden = body.name.as_ref().is_some_and(|name| {
+            counts.get(name) == Some(&1) && records.get(name) == Some(&Some(true))
+        });
+        let hidden = if sheet {
+            unique_ids && (hide_sheets || named_hidden)
         } else {
-            body.name.as_ref().is_some_and(|name| {
-                counts.get(name) == Some(&1) && entries.get(name) == Some(&Some(true))
-            })
+            named_hidden
         };
         if hidden {
             body.visible = Some(false);
@@ -1431,6 +1440,14 @@ mod tests {
             super::preview_bodies(&ctx, &container.rse, &styles, &mut ir).unwrap();
             assert_eq!(ir.geometry.bodies[0].visible, None);
             assert!(ir.geometry.bodies[1..].iter().all(|body| body.visible == expected));
+            if sheets == 2 {
+                // 浏览器中的隐藏记录指向第二个片体，不能按遍历顺序配对。
+                ir.geometry.bodies[1].name = Some("Srf2".into());
+                ir.geometry.bodies[2].name = Some("Srf1".into());
+                super::preview_bodies(&ctx, &container.rse, &styles, &mut ir).unwrap();
+                assert_eq!(ir.geometry.bodies[1].visible, None);
+                assert_eq!(ir.geometry.bodies[2].visible, Some(false));
+            }
         }
     }
 

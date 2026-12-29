@@ -1013,6 +1013,7 @@ pub(crate) fn decode_with_sketch<'a>(
                 metadata: &segment_meta,
                 roots: &design_inventory.model_roots,
             },
+            preview.is_some() && document_kind == DocumentKind::Part,
         );
         joined.extend(composite.bodies);
         crate::feature::body_selection::project(

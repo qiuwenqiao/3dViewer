@@ -310,7 +310,7 @@ fn shared_body_join_requires_one_wrapper_link_key_and_document_body() {
                joins: &[WrapperLink],
                keys: &[BodyNativeKey],
                geometry: &Topology| {
-        body_map(wrappers, links, joins, &carrier(), keys, geometry, &scope)
+        body_map(wrappers, links, joins, &carrier(), keys, geometry, &scope, true)
     };
     assert_eq!(
         map(
@@ -323,6 +323,28 @@ fn shared_body_join_requires_one_wrapper_link_key_and_document_body() {
         .get(&wrapper.id()),
         Some(&key.body)
     );
+    let mut set_payload = (*link).clone();
+    set_payload.state = 3;
+    let set_link = Located::new(
+        set_payload,
+        RecordTypeId::from_bytes(KERNEL_ENTITY_LINK_TYPE),
+        cadmpeg_ir::identity_key!("seg"),
+        1,
+    );
+    let set_body = |geometry: &Topology| {
+        map(
+            std::slice::from_ref(&wrapper),
+            std::slice::from_ref(&set_link),
+            std::slice::from_ref(&join),
+            std::slice::from_ref(&key),
+            geometry,
+        )
+    };
+    geometry.bodies[0].kind = cadmpeg_ir::topology::BodyKind::Solid;
+    assert!(set_body(&geometry).is_empty());
+    geometry.bodies[0].kind = cadmpeg_ir::topology::BodyKind::Sheet;
+    assert_eq!(set_body(&geometry).get(&wrapper.id()), Some(&key.body));
+    geometry.bodies[0].kind = cadmpeg_ir::topology::BodyKind::default();
     let mut wrong_reference = join.clone();
     wrong_reference.reference = crate::pmdc::PmDcReference::from_packed(2);
     assert!(map(

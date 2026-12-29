@@ -198,7 +198,7 @@ impl<'a> Joins<'a> {
     }
 }
 
-fn current_body<'a>(
+pub(super) fn current_body<'a>(
     link: &PmDcKernelEntityLink,
     carrier_token: &str,
     carrier_ordinal: u32,
