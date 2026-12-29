@@ -256,7 +256,7 @@ pub(crate) fn preview_bodies(
         && !sheet_ids.is_empty()
         && sheet_ids.len()
             == ir.geometry.bodies.iter().filter(|b| b.kind == BodyKind::Sheet).count();
-    let fallback = library_style(inventory).and_then(diffuse);
+    let fallback = library_style(inventory).and_then(rendering_diffuse);
     for body in &mut ir.geometry.bodies {
         let sheet = body.kind == BodyKind::Sheet;
         let records = if sheet { &sheet_entries } else { &entries };
@@ -279,7 +279,9 @@ pub(crate) fn preview_bodies(
 
 // 库样式可只有材料标识而无内嵌 Protein 资产。扩展之后依次为环境、
 // 漫反射、镜面和自发光四组 RGBA。只采纳完整、规范的色组。
-fn library_style<'a>(inventory: &'a PresentationInventory<'_>) -> Option<&'a [u8]> {
+fn library_style<'a>(
+    inventory: &'a PresentationInventory<'_>,
+) -> Option<&'a PmAppRenderingStyle<'a>> {
     let [default] = inventory.default_styles.as_slice() else {
         return None;
     };
@@ -292,22 +294,47 @@ fn library_style<'a>(inventory: &'a PresentationInventory<'_>) -> Option<&'a [u8
             && style.identity.record_ordinal == ordinal
     });
     let style = styles.next()?;
-    let extension = style.extension.as_ref()?;
-    if styles.next().is_some()
-        || !extension.asset_guid.is_empty()
-        || extension.material_id.is_empty()
-    {
+    if styles.next().is_some() {
         return None;
     }
-    Some(style.suffix.window())
+    if style.segment_version_major > 16 {
+        let extension = style.extension.as_ref()?;
+        if !extension.asset_guid.is_empty() || extension.material_id.is_empty() {
+            return None;
+        }
+    }
+    Some(style)
+}
+
+fn rendering_diffuse(style: &PmAppRenderingStyle<'_>) -> Option<Color> {
+    let bytes = style.suffix.window();
+    if legacy_block_len(style.segment_version_major) == 0 {
+        return diffuse(bytes);
+    }
+    // 旧版每组 RGBA 后均保存本组长度，长度不能作为下一组的红色分量。
+    let mut rgba = [0; 64];
+    for (dst, group) in rgba.chunks_exact_mut(16).zip(bytes.get(..80)?.chunks_exact(20)) {
+        if group[16..] != 16_u32.to_le_bytes() {
+            return None;
+        }
+        dst.copy_from_slice(&group[..16]);
+    }
+    diffuse(&rgba)
 }
 
 // 镜面 RGB 独立于漫反射，不能通过提高深色零件的底色代替反射。
 pub(crate) fn library_finish(inventory: &PresentationInventory<'_>) -> Option<([f32; 4], [f32; 4])> {
-    let bytes = library_style(inventory)?;
-    let color = diffuse(bytes)?;
+    let style = library_style(inventory)?;
+    let color = rendering_diffuse(style)?;
+    let bytes = style.suffix.window();
+    let stride = 16 + legacy_block_len(style.segment_version_major);
     let read = |i: usize| Some(f32::from_le_bytes(bytes.get(i..i + 4)?.try_into().ok()?));
-    let specular = [read(32)?, read(36)?, read(40)?, read(64)?];
+    let specular = [
+        read(2 * stride)?,
+        read(2 * stride + 4)?,
+        read(2 * stride + 8)?,
+        read(4 * stride)?,
+    ];
     if !(0.0..=100.0).contains(&specular[3]) || specular[3] == 0.0
         || specular[..3].iter().all(|x| *x == 0.0)
     {
@@ -350,7 +377,7 @@ pub(crate) fn preview_colors(
         0x38, 0xe5, 0xcb, 0x46, 0x14, 0x4e, 0xcf, 0x3c, 0x14, 0x2c, 0xa1, 0x82, 0x35, 0x82, 0xbf,
         0x31,
     ];
-    let has_default = library_style(inventory).and_then(diffuse).or_else(|| {
+    let has_default = library_style(inventory).and_then(rendering_diffuse).or_else(|| {
         let binding = ir.model.appearance_bindings.iter().find(|binding| {
             matches!(binding.target.entity, AppearanceTarget::Body(_))
         })?;
@@ -358,12 +385,10 @@ pub(crate) fn preview_colors(
     }).is_some();
     let mut styles = BTreeMap::new();
     for style in &inventory.rendering_styles {
-        if style.extension.is_some() {
-            styles
-                .entry(style.name.as_str())
-                .and_modify(|v| *v = None)
-                .or_insert(diffuse(style.suffix.window()));
-        }
+        styles
+            .entry(style.name.as_str())
+            .and_modify(|v| *v = None)
+            .or_insert(rendering_diffuse(style));
     }
     let mut counts = BTreeMap::new();
     for key in keys.values() {
@@ -1610,7 +1635,7 @@ mod tests {
             DecodeContext::from_root_bytes(&style_bytes, &arena, &DecodePolicy::service())
                 .expect("rendering style view");
         let (inventory, appearance, body) =
-            default_binding_projection_fixture(&parse_ctx, default_root, style_root);
+            default_binding_projection_fixture(&parse_ctx, default_root, style_root, 26);
         let mut policy = DecodePolicy::service();
         policy.limits.max_entities = 0;
         let (ctx, _) = DecodeContext::from_root_bytes(&[], &arena, &policy)
@@ -1632,13 +1657,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn legacy_rendering_style_preserves_diffuse_and_specular_channels() {
+        let default = legacy_default_style_fixture(true);
+        let mut bytes = vec![0; 29];
+        utf16(&mut bytes, "Yellow (Flat)");
+        utf16(&mut bytes, "");
+        bytes.extend(0_u16.to_le_bytes());
+        utf16(&mut bytes, "1:Yellow (Flat)\n");
+        bytes.extend(101_u32.to_le_bytes());
+        let yellow = [0.83137256_f32, 0.8117647, 0.0, 1.0];
+        for rgba in [
+            [0.61960787, 0.6039216, 0.0, 1.0],
+            yellow,
+            [1.0, 0.9843137, 0.45882353, 1.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ] {
+            for value in rgba {
+                bytes.extend(value.to_le_bytes());
+            }
+            bytes.extend(16_u32.to_le_bytes());
+        }
+        bytes.extend(20_f32.to_le_bytes());
+        let arena = DecodeArena::new();
+        let (ctx, root) = DecodeContext::from_root_bytes(&default, &arena, &DecodePolicy::service())
+            .expect("legacy default");
+        let (_, style) = DecodeContext::from_root_bytes(&bytes, &arena, &DecodePolicy::service())
+            .expect("legacy rendering style");
+        let (inventory, _, _) = default_binding_projection_fixture(&ctx, root, style, 12);
+        assert_eq!(
+            super::library_finish(&inventory),
+            Some((yellow, [1.0, 0.9843137, 0.45882353, 20.0]))
+        );
+    }
+
     fn default_binding_projection_fixture<'a>(
         parse_ctx: &DecodeContext<'a>,
         default_root: View<'a>,
         style_root: View<'a>,
+        version: u8,
     ) -> (PresentationInventory<'a>, Appearance, BodyId) {
-        let default = parse_default_style(default_root, 26).expect("default style");
-        let style = parse_rendering_style(parse_ctx, style_root, 26).expect("rendering style");
+        let default = parse_default_style(default_root, version).expect("default style");
+        let style = parse_rendering_style(parse_ctx, style_root, version).expect("rendering style");
         let inventory = PresentationInventory {
             default_styles: vec![Located::new(
                 default,
