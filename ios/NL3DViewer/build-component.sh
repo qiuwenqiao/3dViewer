@@ -54,12 +54,16 @@ v3d_build_framework() {
             -I "$V3D_FFI_INCLUDE" \
             -framework Foundation -framework UIKit -framework Metal -framework MetalKit \
             -framework QuartzCore -framework CoreGraphics -framework ImageIO \
-            -lc++ -Wl,-dead_strip -install_name @rpath/NL3DViewer.framework/NL3DViewer \
+            -lc++ -Wl,-dead_strip \
+            -Wl,-exported_symbol,'_OBJC_CLASS_$_NL3DViewerController' \
+            -Wl,-exported_symbol,'_OBJC_METACLASS_$_NL3DViewerController' \
+            -install_name @rpath/NL3DViewer.framework/NL3DViewer \
             "$V3D_ROOT/NL3DViewerController.m" \
             "$V3D_ROOT/Native/NL3DNativeDocument.m" \
             "$V3D_ROOT/Native/NL3DMetalView.m" \
             "$V3D_FFI_TARGET_DIR/$V3D_RUST_TARGET/release/libmodel3d_ffi.a" \
             -o "$V3D_SLICE_ROOT/NL3DViewer-$V3D_ARCH"
+        xcrun strip -x "$V3D_SLICE_ROOT/NL3DViewer-$V3D_ARCH"
 
         # Guardrail: native component must never link WebKit or JavaScriptCore.
         if otool -L "$V3D_SLICE_ROOT/NL3DViewer-$V3D_ARCH" | grep -Eq 'WebKit|JavaScriptCore'; then

@@ -13,6 +13,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (BOOL)uploadDocument:(Model3dDocument *)doc
                metrics:(nullable NSDictionary *)metrics
+         hasAnimations:(BOOL)hasAnimations
                  error:(NSError **)error;
 
 - (void)detachDocument;
@@ -24,6 +25,10 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)orbitByDeltaX:(CGFloat)dx deltaY:(CGFloat)dy;
 - (void)panByDeltaX:(CGFloat)dx deltaY:(CGFloat)dy;
 - (void)setSectionPlaneEnabled:(BOOL)enabled axis:(NSInteger)axis normalizedOffset:(double)offset;
+- (void)setAnimationPlaying:(BOOL)playing;
+- (void)selectAnimationAtIndex:(NSInteger)index;
+- (void)pauseAnimationLoop;
+- (void)resumeAnimationLoop;
 - (void)requestDrawing;
 - (void)takeSnapshot:(void (^)(UIImage * _Nullable image, NSError * _Nullable error))completion;
 

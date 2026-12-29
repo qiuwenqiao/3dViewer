@@ -93,10 +93,15 @@
 
 @interface NL3DViewerController () <UIGestureRecognizerDelegate>
 @property (nonatomic, readwrite) NSURL *fileURL;
+@property (nonatomic, copy, nullable) NL3DOnlineGrantHandler grantHandler;
 @property (nonatomic, readwrite, getter=isLoading) BOOL loading;
 @property (nonatomic, readwrite, nullable) NSError *lastError;
 @property (nonatomic, readwrite) NSArray<NSDictionary *> *modelNodes;
+@property (nonatomic, readwrite) NSArray<NSDictionary *> *modelAnimations;
+@property (nonatomic, readwrite, getter=isAnimationPlaying) BOOL animationPlaying;
+@property (nonatomic, readwrite) NSInteger activeAnimationIndex;
 @property (nonatomic, readwrite, nullable) NSDictionary *renderStatistics;
+@property (nonatomic) BOOL loadedNotified;
 
 @property (nonatomic, strong, nullable) NL3DNativeDocument *document;
 @property (nonatomic, strong, nullable) NL3DMetalView *metalView;
@@ -142,7 +147,9 @@
     if ((self = [super initWithNibName:nil bundle:nil])) {
         _fileURL = [fileURL copy];
         _language = [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"] ? @"zh-CN" : @"en-US";
+        _showsBuiltInToolbar = YES;
         _modelNodes = @[];
+        _modelAnimations = @[];
         self.title = fileURL.lastPathComponent;
     }
     return self;
@@ -158,6 +165,19 @@
     return self;
 }
 
+- (instancetype)initWithProtectedFileURL:(NSURL *)fileURL
+                         displayFileName:(nullable NSString *)displayFileName
+                            grantHandler:(NL3DOnlineGrantHandler)grantHandler {
+    if ((self = [self initWithFileURL:fileURL displayFileName:displayFileName])) {
+        _grantHandler = [grantHandler copy];
+    }
+    return self;
+}
+
+- (BOOL)hasAnimations {
+    return self.modelAnimations.count > 0;
+}
+
 - (NSString *)effectiveFileName {
     return self.displayFileName.length > 0 ? self.displayFileName : self.fileURL.lastPathComponent;
 }
@@ -169,7 +189,9 @@
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.openedAt = CACurrentMediaTime();
-    self.view.backgroundColor = UIColor.systemBackgroundColor;
+    self.view.backgroundColor = self.showsBuiltInToolbar
+        ? UIColor.systemBackgroundColor
+        : [UIColor colorWithRed:30.0/255.0 green:41.0/255.0 blue:59.0/255.0 alpha:1.0];
 
     NSBundle *frameworkBundle = [NSBundle bundleForClass:NL3DViewerController.class];
     NSError *metalError = nil;
@@ -177,13 +199,17 @@
 
     self.activity = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleLarge];
     self.activity.hidesWhenStopped = YES;
+    if (!self.showsBuiltInToolbar) {
+        self.activity.color = UIColor.whiteColor;
+    }
     self.errorLabel = [UILabel new];
     self.errorLabel.numberOfLines = 0;
     self.errorLabel.textAlignment = NSTextAlignmentCenter;
     self.errorLabel.hidden = YES;
-    self.errorLabel.textColor = UIColor.labelColor;
+    self.errorLabel.textColor = self.showsBuiltInToolbar ? UIColor.labelColor : UIColor.whiteColor;
 
     [self configureToolbar];
+    self.toolbar.hidden = !self.showsBuiltInToolbar;
     self.toolbar.translatesAutoresizingMaskIntoConstraints = NO;
     self.metalView.translatesAutoresizingMaskIntoConstraints = NO;
     self.activity.translatesAutoresizingMaskIntoConstraints = NO;
@@ -206,14 +232,26 @@
         [self.errorLabel.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor],
     ]];
     if (self.metalView) {
-        [NSLayoutConstraint activateConstraints:@[
-            [self.metalView.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
-            [self.metalView.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
-            [self.metalView.topAnchor constraintEqualToAnchor:self.toolbar.bottomAnchor],
-            [self.metalView.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
-        ]];
+        if (self.showsBuiltInToolbar) {
+            [NSLayoutConstraint activateConstraints:@[
+                [self.metalView.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
+                [self.metalView.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
+                [self.metalView.topAnchor constraintEqualToAnchor:self.toolbar.bottomAnchor],
+                [self.metalView.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
+            ]];
+        } else {
+            [NSLayoutConstraint activateConstraints:@[
+                [self.metalView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+                [self.metalView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+                [self.metalView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+                [self.metalView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+            ]];
+        }
     }
     [self updateToolbar];
+
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(appWillResignActive) name:UIApplicationWillResignActiveNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(appDidBecomeActive) name:UIApplicationDidBecomeActiveNotification object:nil];
 
     NSString *logicalName = [self effectiveFileName];
     if (!self.metalView || !self.fileURL.isFileURL || ![NSFileManager.defaultManager isReadableFileAtPath:self.fileURL.path]) {
@@ -259,6 +297,10 @@
         NSMutableDictionary *merged = statistics ? [statistics mutableCopy] : [NSMutableDictionary new];
         merged[@"openedToFrameMs"] = @((CACurrentMediaTime() - self.openedAt) * 1000.0);
         self.renderStatistics = merged;
+        if (!self.loadedNotified) {
+            self.loadedNotified = YES;
+            if (self.onLoaded) self.onLoaded(self);
+        }
     };
 
     self.document = [NL3DNativeDocument new];
@@ -273,7 +315,7 @@
                                         userInfo:@{NSLocalizedDescriptionKey: [self localized:@"模型加载超时，请返回后重试。" english:@"The 3D model took too long to load. Please reopen it."]}]];
     }];
 
-    [self.document openURL:self.fileURL displayFileName:logicalName completion:^(NSArray<NSDictionary *> *nodes, NSDictionary *metrics, NSError *error) {
+    [self.document openURL:self.fileURL displayFileName:logicalName grantHandler:self.grantHandler completion:^(NSArray<NSDictionary *> *nodes, NSDictionary *metrics, NSArray<NSDictionary *> *animations, NSError *error) {
         typeof(self) self = weakSelf;
         if (!self || self.closing) return;
         if (error) {
@@ -281,9 +323,13 @@
             return;
         }
         self.modelNodes = nodes ?: @[];
+        self.modelAnimations = animations ?: @[];
+        self->_activeAnimationIndex = 0;
+        self->_animationPlaying = self.modelAnimations.count > 0;
         NSError *uploadError = nil;
-        BOOL uploaded = [self.metalView uploadDocument:self.document.document metrics:metrics error:&uploadError];
+        BOOL uploaded = [self.metalView uploadDocument:self.document.document metrics:metrics hasAnimations:self->_animationPlaying error:&uploadError];
         // Release large CPU vertex/index/texture arrays immediately after Metal upload.
+        // Keyframe animation hierarchy is retained in Rust for continuous playback.
         [self.document releaseCPUBuffers];
         if (!uploaded) {
             [self showError:uploadError];
@@ -342,6 +388,7 @@
     [self.metalView releaseScene];
     self.renderStatistics = nil;
     self.metalView.hidden = YES;
+    if (self.onError) self.onError(self, error);
 }
 
 - (UIButton *)toolbarButtonWithTitle:(nullable NSString *)title symbol:(nullable NSString *)symbol action:(nullable SEL)action identifier:(NSString *)identifier {
@@ -473,6 +520,27 @@
     [self updateToolbar];
 }
 
+- (void)setAnimationPlaying:(BOOL)playing {
+    if (!self.hasAnimations) return;
+    _animationPlaying = playing;
+    [self.metalView setAnimationPlaying:playing];
+}
+
+- (void)selectAnimationAtIndex:(NSInteger)index {
+    if (!self.hasAnimations) return;
+    NSInteger clamped = MAX(0, MIN((NSInteger)self.modelAnimations.count - 1, index));
+    _activeAnimationIndex = clamped;
+    [self.metalView selectAnimationAtIndex:clamped];
+}
+
+- (void)appWillResignActive {
+    [self.metalView pauseAnimationLoop];
+}
+
+- (void)appDidBecomeActive {
+    [self.metalView resumeAnimationLoop];
+}
+
 - (void)takeSnapshotWithCompletion:(void (^)(UIImage * _Nullable, NSError * _Nullable))completion {
     if (!self.metalView) {
         completion(nil, [NSError errorWithDomain:@"NL3DViewer" code:4 userInfo:@{NSLocalizedDescriptionKey: @"Metal view unavailable"}]);
@@ -527,12 +595,18 @@
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     [self suppressReturnGestures];
+    [self.metalView resumeAnimationLoop];
     [self.metalView requestDrawing];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
-    self.closing = self.isMovingFromParentViewController || self.isBeingDismissed || self.navigationController.isBeingDismissed;
+    [self.metalView pauseAnimationLoop];
+    self.closing = self.isMovingFromParentViewController
+        || self.isBeingDismissed
+        || self.parentViewController.isMovingFromParentViewController
+        || self.parentViewController.isBeingDismissed
+        || self.navigationController.isBeingDismissed;
     [self restoreReturnGestures];
 }
 
@@ -582,12 +656,14 @@
     self.timeout = nil;
     [self.metalView detachDocument];
     [self.metalView releaseScene];
+    self.grantHandler = nil;
     NSURL *disposable = self.deleteFileOnClose ? self.fileURL : nil;
     [self.document closeDeletingURL:disposable];
     self.document = nil;
 }
 
 - (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
     [self.timeout invalidate];
     [self restoreReturnGestures];
     if (!self.cleanedUp) {

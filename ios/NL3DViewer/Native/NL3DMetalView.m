@@ -32,6 +32,26 @@ static simd_float4x4 MatrixFromColumnMajor(const float m[16]) {
     );
 }
 
+@interface NL3DDisplayLinkProxy : NSObject
+@property (nonatomic, weak) id target;
+@property (nonatomic) SEL action;
+- (void)tick:(CADisplayLink *)link;
+@end
+
+@implementation NL3DDisplayLinkProxy
+- (void)tick:(CADisplayLink *)link {
+    id target = self.target;
+    if (target && [target respondsToSelector:self.action]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+        [target performSelector:self.action withObject:link];
+#pragma clang diagnostic pop
+    } else {
+        [link invalidate];
+    }
+}
+@end
+
 @interface NL3DMetalView ()
 @property (nonatomic, strong) id<MTLCommandQueue> commandQueue;
 @property (nonatomic, strong) id<MTLRenderPipelineState> opaquePipeline;
@@ -56,6 +76,14 @@ static simd_float4x4 MatrixFromColumnMajor(const float m[16]) {
 @property (nonatomic) BOOL sectionEnabled;
 @property (nonatomic) NSInteger sectionAxis;
 @property (nonatomic) double sectionOffset;
+@property (nonatomic) BOOL hasAnimations;
+@property (nonatomic) BOOL animationPlaying;
+@property (nonatomic) BOOL animationLoopSuspended;
+@property (nonatomic) NSInteger activeAnimationIndex;
+@property (nonatomic) float animationTimeSec;
+@property (nonatomic) CFTimeInterval lastAnimTimestamp;
+@property (nonatomic) BOOL reportedFirstFrame;
+@property (nonatomic, strong, nullable) CADisplayLink *displayLink;
 
 @property (nonatomic) NSUInteger sceneGeneration;
 @property (nonatomic) BOOL drawingInFlight;
@@ -170,6 +198,7 @@ static simd_float4x4 MatrixFromColumnMajor(const float m[16]) {
 
 - (BOOL)uploadDocument:(Model3dDocument *)doc
                metrics:(nullable NSDictionary *)metrics
+         hasAnimations:(BOOL)hasAnimations
                  error:(NSError **)error {
     if (!doc) {
         if (error) *error = NL3DMetalError(@"空三维文档句柄 / Null 3D document");
@@ -225,30 +254,110 @@ static simd_float4x4 MatrixFromColumnMajor(const float m[16]) {
     self.bboxMin = simd_make_float3(bufs.bbox_min[0], bufs.bbox_min[1], bufs.bbox_min[2]);
     self.bboxMax = simd_make_float3(bufs.bbox_max[0], bufs.bbox_max[1], bufs.bbox_max[2]);
     self.hasUploadedScene = YES;
+    self.hasAnimations = hasAnimations;
+    self.animationPlaying = hasAnimations;
+    self.activeAnimationIndex = 0;
+    self.animationTimeSec = 0.0f;
+    self.lastAnimTimestamp = 0.0;
+    self.reportedFirstFrame = NO;
     self.sceneGeneration++;
 
+    [self updateDisplayLinkState];
     [self resetViewWithPreset:MODEL3D_VIEW_ISO];
     return YES;
 }
 
 - (void)detachDocument {
     self.document = NULL;
+    [self stopDisplayLink];
 }
 
 - (void)releaseScene {
     self.sceneGeneration++;
+    [self stopDisplayLink];
     self.document = NULL;
     self.vertexBuffer = nil;
     self.indexBuffer = nil;
     self.textures = @[];
     self.metrics = nil;
     self.hasUploadedScene = NO;
+    self.hasAnimations = NO;
+    self.animationPlaying = NO;
+    self.activeAnimationIndex = 0;
+    self.animationTimeSec = 0.0f;
+    self.lastAnimTimestamp = 0.0;
+    self.reportedFirstFrame = NO;
     self.cameraInitialized = NO;
     self.redrawPending = NO;
     if (self.snapshotCompletion) {
         void (^cb)(UIImage *, NSError *) = self.snapshotCompletion;
         self.snapshotCompletion = nil;
         cb(nil, NL3DMetalError(@"预览已关闭 / Preview closed"));
+    }
+}
+
+- (void)dealloc {
+    [_displayLink invalidate];
+    _displayLink = nil;
+}
+
+- (void)stopDisplayLink {
+    if (self.displayLink) {
+        [self.displayLink invalidate];
+        self.displayLink = nil;
+    }
+    self.lastAnimTimestamp = 0.0;
+}
+
+- (void)updateDisplayLinkState {
+    BOOL shouldRun = self.hasUploadedScene && self.document && self.hasAnimations
+        && self.animationPlaying && !self.animationLoopSuspended;
+    if (shouldRun) {
+        if (!self.displayLink) {
+            NL3DDisplayLinkProxy *proxy = [NL3DDisplayLinkProxy new];
+            proxy.target = self;
+            proxy.action = @selector(handleDisplayLinkTick:);
+            self.displayLink = [CADisplayLink displayLinkWithTarget:proxy selector:@selector(tick:)];
+            [self.displayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+        }
+        self.displayLink.paused = NO;
+    } else {
+        [self stopDisplayLink];
+    }
+}
+
+- (void)handleDisplayLinkTick:(CADisplayLink *)link {
+    if (!self.hasUploadedScene || !self.document || !self.hasAnimations || !self.animationPlaying || self.animationLoopSuspended) {
+        return;
+    }
+    [self requestDrawing];
+}
+
+- (void)setAnimationPlaying:(BOOL)playing {
+    self->_animationPlaying = self.hasAnimations && playing;
+    self.lastAnimTimestamp = 0.0;
+    [self updateDisplayLinkState];
+    [self requestDrawing];
+}
+
+- (void)selectAnimationAtIndex:(NSInteger)index {
+    self.activeAnimationIndex = MAX(0, index);
+    self.animationTimeSec = 0.0f;
+    self.lastAnimTimestamp = 0.0;
+    [self requestDrawing];
+}
+
+- (void)pauseAnimationLoop {
+    self.animationLoopSuspended = YES;
+    [self updateDisplayLinkState];
+}
+
+- (void)resumeAnimationLoop {
+    self.animationLoopSuspended = NO;
+    self.lastAnimTimestamp = 0.0;
+    [self updateDisplayLinkState];
+    if (self.hasUploadedScene && self.document) {
+        [self requestDrawing];
     }
 }
 
@@ -403,6 +512,20 @@ static simd_float4x4 MatrixFromColumnMajor(const float m[16]) {
         return;
     }
 
+    if (self.hasAnimations) {
+        if (self.animationPlaying && !self.animationLoopSuspended) {
+            CFTimeInterval now = CACurrentMediaTime();
+            if (self.lastAnimTimestamp > 0.0) {
+                float dt = (float)MIN(now - self.lastAnimTimestamp, 0.1);
+                if (dt > 0.0f) {
+                    self.animationTimeSec += dt;
+                }
+            }
+            self.lastAnimTimestamp = now;
+        }
+        model3d_document_set_animation_time(self.document, (uint32_t)MAX(0, self.activeAnimationIndex), self.animationTimeSec);
+    }
+
     Model3dSceneBuffers bufs = {0};
     if (!model3d_document_scene_buffers(self.document, &bufs)) return;
 
@@ -529,6 +652,9 @@ static simd_float4x4 MatrixFromColumnMajor(const float m[16]) {
     stats[@"sampleCount"] = @(self.sampleCount);
     NSUInteger generation = self.sceneGeneration;
 
+    BOOL shouldNotifyCompleted = !self.reportedFirstFrame || !self.animationPlaying;
+    self.reportedFirstFrame = YES;
+
     [command presentDrawable:drawable];
     self.drawingInFlight = YES;
     __weak typeof(self) weakSelf = self;
@@ -560,7 +686,7 @@ static simd_float4x4 MatrixFromColumnMajor(const float m[16]) {
                 return;
             }
             self.drawingInFlight = NO;
-            if (generation == self.sceneGeneration && self.renderCompleted) {
+            if (generation == self.sceneGeneration && self.renderCompleted && (shouldNotifyCompleted || err != nil)) {
                 self.renderCompleted(stats, err);
             }
             if (snapshot) snapshot(image, err);
