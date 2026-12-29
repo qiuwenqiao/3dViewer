@@ -1116,8 +1116,9 @@ test('SLDPRT 与 SLDASM 的质心标记按文档坐标显示且保留同组线�
 //        [IN] dimension 为真时使用物理字高的尺寸，否则使用 12 点基准面名称
 //        [IN] flags 字体命令中的样式位，默认常规字形
 //        [IN] axis 为真时使用基准轴样式组
+//        [IN] lang 加载模型前设置的网页语言
 //Result: 字框实际高度，单位为毫米
-async function openLabel(page, font, text, widths, dimension, flags, axis = false) {
+async function openLabel(page, font, text, widths, dimension, flags, axis = false, lang) {
   const file = displayPart(Buffer.alloc(0));
   const start = 8 + 26 + 'Contents/DisplayLists'.length;
   const em = dimension ? .0035 * 4 / 3 : 12 * .0254 / 72;
@@ -1142,6 +1143,7 @@ async function openLabel(page, font, text, widths, dimension, flags, axis = fals
   const raw = Buffer.concat([file.subarray(0, 8), block('Contents/DisplayLists', data)]);
   await page.goto('/3d/website/index.html');
   await page.waitForFunction(() => Boolean(window.modelViewerTest));
+  if (lang) await page.evaluate(value => { document.documentElement.lang = value; }, lang);
   await page.evaluate(async bytes => {
     const input = new File([new Uint8Array(bytes)], 'plane.sldprt');
     await window.modelViewer.openFile(input, input.name);
@@ -1358,6 +1360,33 @@ async function mixedLabelInk(page, text, digit, offset) {
     return ink;
   }, {text, digit, offset});
 }
+
+test('SLDPRT 基准面汉字使用默认字形，不随网页语言替换笔画', async ({page}) => {
+  const em = 12 * .0254 / 72;
+  for (const lang of ['zh-CN', 'en']) {
+    const height = await openLabel(page, 'Century Gothic', '准1', [em, em / 2], false, 0, false, lang);
+    const strokes = await page.evaluate(height => {
+      const gl = document.getElementById('viewer').getContext('webgl2');
+      return [1, 4].map(scale => {
+        window.modelViewerTest.setOrthographicView({
+          center: [height / 2, -30 + height / 2, 0], up: [0, 1, 0], right: [1, 0, 0],
+          size: [640, 640], unit: height / (128 * scale), background: [0, 0, 0, 0],
+        });
+        // Arial Unicode MS 默认字形的第二撇在字框上方从右向左落笔。
+        const alpha = x => {
+          const pixel = new Uint8Array(4);
+          gl.readPixels(320 + (x - 64) * scale, 320 + 70 * scale, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+          return pixel[3];
+        };
+        return [alpha(81), alpha(98)];
+      });
+    }, height);
+    for (const [left, right] of strokes) {
+      expect.soft(left, lang).toBeLessThan(32);
+      expect.soft(right, lang).toBeGreaterThan(223);
+    }
+  }
+});
 
 test('SLDPRT 中文基准面名称按原字体保留数字并匹配汉字笔画', async ({page}) => {
   const em = 12 * .0254 / 72;

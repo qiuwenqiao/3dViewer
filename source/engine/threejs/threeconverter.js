@@ -2216,6 +2216,8 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		const ctx = canvas.getContext ('2d');
 		// Century Gothic 缺少汉字和韩文。只回退缺字，保留字母和数字的原有字距。
 		const mixedScript = gothic && /[\p{Script=Han}\p{Script=Hangul}]/u.test (label.text);
+		// 显示记录没有网页语言。让回退字体使用默认字形，避免界面语言替换汉字笔画。
+		if (mixedScript) canvas.lang = 'und';
 		// 常规基准轴名称按自然字距排版。尺寸、随视图旋转的注释和缺字回退另有自己的字度。
 		const axisName = label.axisName && natural && gothic && !label.bold && !mixedScript;
 		if (axisName) em = 133.8;
