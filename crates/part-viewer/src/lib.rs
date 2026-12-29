@@ -739,11 +739,11 @@ fn mesh_with_display(
     let mut result = PartMesh::default();
     let mut uncertain = 0;
     let missing = append_faces(ir, solidworks, 0..ir.geometry.faces.len(), &mut result, &mut uncertain,
-        #[cfg(feature = "inventor")] display);
+        #[cfg(feature = "inventor")] display, #[cfg(feature = "inventor")] false);
     #[cfg(feature = "inventor")]
     let missing = if !solidworks && !missing.is_empty() {
         inventor::restore_surfaces(ir, &missing);
-        append_faces(ir, false, missing, &mut result, &mut uncertain, display)
+        append_faces(ir, false, missing, &mut result, &mut uncertain, display, true)
     } else {
         missing
     };
@@ -768,6 +768,7 @@ fn append_faces(
     ir: &CadIr, solidworks: bool, faces: impl IntoIterator<Item = usize>,
     result: &mut PartMesh, uncertain: &mut usize,
     #[cfg(feature = "inventor")] display: &HashMap<FaceId, cadmpeg_codec_inventor::Facets>,
+    #[cfg(feature = "inventor")] retried: bool,
 ) -> Vec<usize> {
     let palette = ColorPalette::from_ir(ir);
     let options = Options::default();
@@ -863,6 +864,14 @@ fn append_faces(
                     && inventor::similar_area(&m, data)
                 {
                     Ok(m)
+                } else if !retried && existing.is_none() && matches!(surface, Some(
+                    SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(_) | SolvedSurfaceGeometry::Nurbs(_))
+                    | SurfaceGeometry::Procedural { .. }
+                )) {
+                    // 首轮缺面先用三维边界恢复参数环。直接采用原存网格会让
+                    // restore_surfaces 漏掉可重建的窄圆柱壁，留下粗糙的显示三角形。
+                    missing.push(i);
+                    continue;
                 } else {
                     stored.map_or(built, Ok)
                 }

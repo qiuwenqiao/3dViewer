@@ -337,7 +337,7 @@ mod tests {
         let (ir, _, _) = read(bytes).unwrap().0.into_parts();
         let i = ir.geometry.faces.iter().position(|face| face.loops.stated().count() == 22).unwrap();
         let mut mesh = PartMesh::default();
-        let missing = append_faces(&ir, false, [i], &mut mesh, &mut 0, &HashMap::new());
+        let missing = append_faces(&ir, false, [i], &mut mesh, &mut 0, &HashMap::new(), false);
         assert!(missing.is_empty(), "有交错开孔的圆柱壁缺失");
         assert!(mesh.indices.len() > 600);
         for p in mesh.positions.chunks_exact(3) {
@@ -639,8 +639,28 @@ mod tests {
         ir.geometry.coedges[0].pcurves.push(PcurveUse {
             pcurve: id, isoparametric: None, parameter_range: None,
         });
-        let mesh = mesh_faces(&mut ir, false);
+        // 开关的窄圆柱还带有低分辨率显示网格，不能因此跳过三维边界重建。
+        let mut facets = cadmpeg_codec_inventor::Facets {
+            positions: Vec::new(), normals: Vec::new(), triangles: Vec::new(),
+        };
+        for i in 0..8 {
+            let (s, c) = (i as f32 * std::f32::consts::TAU / 8.).sin_cos();
+            for z in [0., 0.2] {
+                facets.positions.push([100. * c, 100. * s, z]);
+                facets.normals.push([c, s, 0.]);
+            }
+            let (a, b) = (2 * i, (2 * i + 2) % 16);
+            facets.triangles.extend([[a, b, a+1], [b, b+1, a+1]]);
+        }
+        let display = HashMap::from([(ir.geometry.faces[0].id.clone(), facets)]);
+        let mesh = crate::mesh_with_display(&mut ir, false, &display);
         assert!(mesh.warning.is_empty(), "{}", mesh.warning);
+        for t in mesh.indices.chunks_exact(3) {
+            let [a,b,c] = [t[0],t[1],t[2]].map(|i| &mesh.positions[3 * i as usize..]);
+            let x = (a[0]+b[0]+c[0])/3.;
+            let y = (a[1]+b[1]+c[1])/3.;
+            assert!(100. - x.hypot(y) <= 0.01);
+        }
         assert!(!mesh.indices.is_empty());
         for p in mesh.positions.chunks_exact(3) {
             assert!((p[0].hypot(p[1]) - 100.).abs() <= 0.01);
