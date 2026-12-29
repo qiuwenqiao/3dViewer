@@ -218,9 +218,12 @@ fn label(record: &[u8], style: &LabelFont, view: &[u8], color: u32, note: bool, 
     let up = (y.scale(cos) - x.scale(sin)).scale(height * scale);
     let frame: Vec<_> = [origin, right, up].into_iter()
         .flat_map(|v| [v.x, v.y, v.z]).map(|v| (v * 1000.) as f32).collect();
+    // 扩展文字记录的宽度只定位字框。旧版宽度数组后直接结束的记录仍按文档宽度排版。
+    let natural_width = matches!(layout, 138 | 146)
+        && ["Arial", "Times New Roman", "Century Gothic"].iter().any(|font| style.name.eq_ignore_ascii_case(font));
     frame.iter().all(|v| v.is_finite()).then(|| PartLabel {
         text, font: style.name.clone(), bold: style.bold, color, frame, baseline: (0.22 / scale) as f32,
-        pivot: Vec::new(), natural_width: false, table: false, view_normal: Vec::new(),
+        pivot: Vec::new(), pivot_normal: Vec::new(), natural_width, table: false, view_normal: Vec::new(),
         view_axes: if note && offset == 48 {
             [x.x, x.y, x.z, y.x, y.y, y.z].map(|v| v as f32).to_vec()
         } else {
@@ -536,7 +539,7 @@ fn plane_name(record: &[u8], style: &LabelFont, view: &[u8], color: u32) -> Opti
         .flat_map(|v| [v.x, v.y, v.z]).map(|v| (v * 1000.) as f32).collect();
     frame.iter().all(|v| v.is_finite()).then(|| PartLabel {
         text, font: style.name.clone(), bold: style.bold, color, frame, baseline: 0.,
-        pivot: Vec::new(), natural_width: true, table: false, view_normal: Vec::new(), view_axes: Vec::new(),
+        pivot: Vec::new(), pivot_normal: Vec::new(), natural_width: true, table: false, view_normal: Vec::new(), view_axes: Vec::new(),
     })
 }
 
@@ -756,8 +759,12 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, picture: 
             // 锚点位于对应文字之后。正反两面共用锚点，文字起点不一定是尺寸中心。
             28 if dimension_start.is_some() && length(&record[80..]) == Some(1) => {
                 if let Some(p) = point(&record[8..]).filter(|p| p.norm() * 1000. <= f32::MAX as f64) {
+                    let normal = point(&record[32..]).and_then(|n| n.unit());
                     for label in &mut labels[label_start..] {
                         label.pivot = [p.x, p.y, p.z].map(|v| (v * 1000.) as f32).to_vec();
+                        if let Some(n) = normal {
+                            label.pivot_normal = vec![n.x as f32, n.y as f32, n.z as f32];
+                        }
                     }
                 }
                 label_start = labels.len();

@@ -50,11 +50,13 @@ pub struct PartLabel {
     pub baseline: f32,
     /// 背向观察时文字围绕此尺寸锚点翻转。普通标签为空。
     pub pivot: Vec<f32>,
+    /// 尺寸锚点的法向决定近侧视时文字的显隐，独立于标注视图和排版轴。
+    pub pivot_normal: Vec<f32>,
     /// 无引线注释保存视图的屏幕右向、上向。附着于几何的标注为空。
     pub view_axes: Vec<f32>,
     /// 尺寸关联标注视图的文档法向，未指定视图时为空。
     pub view_normal: Vec<f32>,
-    /// 旧版基准面未保存逐字宽度，使用字体本身的字距。
+    /// 使用字体自然字距，适用于无逐字宽度的基准面和仅用字宽定位的扩展标注。
     pub natural_width: bool,
     pub table: bool,
     pub color: u32,

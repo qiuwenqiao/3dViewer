@@ -2200,22 +2200,32 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		const up = new THREE.Vector3 ().fromArray (label.frame, 6);
 		const normal = new THREE.Vector3 ().crossVectors (right, up).normalize ();
 
-		// eDrawings 正交图中，宋体、长仿宋与 Times New Roman 的 128 像素字框均对应 144 像素字号。
-		// Century Gothic 粗体的字宽和字高已按字框记录，不能再套用常规字形的放大比例。
+		// 正交视图中以 128 像素高的字框测量，普通数字的字距分别约为
+		// Times New Roman 72.5、Arial 74.8、Century Gothic 74 像素。
 		const longFangSong = label.font === '汉仪长仿宋体';
 		const gothic = /^Century Gothic$/i.test (label.font);
-		const em = longFangSong || /^(宋体|SimSun|Times New Roman)$/i.test (label.font) ? 144 : (gothic && label.bold ? 128 : 134);
+		const times = /^Times New Roman$/i.test (label.font);
+		const natural = label.naturalWidth && !label.table;
+		let em = longFangSong || /^(宋体|SimSun)$/i.test (label.font) ? 144 : (gothic && label.bold ? 128 : 134);
+		if (times) {
+			em = natural ? 145 : 144;
+		} else if (natural && /^Arial$/i.test (label.font)) {
+			em = 134.5;
+		}
 		const canvas = document.createElement ('canvas');
 		const ctx = canvas.getContext ('2d');
-		const font = (label.bold ? 'bold ' : '') + em + 'px ' + JSON.stringify (label.font) + ', sans-serif';
+		// Century Gothic 不含韩文。保持数字使用原字体，韩文优先使用与 eDrawings 相同的字形。
+		const fallback = gothic && /\p{Script=Hangul}/u.test (label.text) ? ', "Arial Unicode MS", sans-serif' : ', sans-serif';
+		const font = (label.bold ? 'bold ' : '') + em + 'px ' + JSON.stringify (label.font) + fallback;
+		// Times New Roman 的西里尔字母按单字步进。浏览器自动收紧 к、о 时笔画会相连。
+		const kerning = times && natural ? 'none' : 'auto';
 		ctx.font = font;
+		ctx.fontKerning = kerning;
 		const metrics = ctx.measureText (label.text);
 		const width = 128 * right.length () / up.length ();
 		const advance = width * em / 128;
-		// 长仿宋的窄数字和西文字体回退的中韩文字形均按实际字距排版，
-		// 强制套用整行宽度会压扁字形。表格和普通西文标注仍遵循文档指定的宽度。
+		// 旧版文字遵循文档字宽。回退字体的中韩文字形和单个工程符号仍按实际字距排版。
 		const mixedScript = gothic && /[\p{Script=Han}\p{Script=Hangul}]/u.test (label.text);
-		// 单个工程符号的字框用于定位，按字体的自然宽度绘制，避免把求和符号或链接标记拉满字框。
 		const symbol = (label.font === 'Symbol' || label.font === 'SWLink') && label.text.length === 1;
 		const fitWidth = label.table || !(longFangSong || mixedScript || symbol || label.naturalWidth);
 		const scale = fitWidth && metrics.width > 0 ? advance / metrics.width : 1;
@@ -2225,7 +2235,9 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		const above = Math.max (0, Math.ceil (metrics.actualBoundingBoxAscent - baseline));
 		canvas.width = Math.max (1, Math.min (2048, Math.ceil (extent)));
 		canvas.height = above + Math.max (128, Math.ceil (baseline + metrics.actualBoundingBoxDescent));
+		// 重设画布尺寸会清空排版状态，测量和绘制必须使用相同的字偶距。
 		ctx.font = font;
+		ctx.fontKerning = kerning;
 		ctx.fillStyle = 'black';
 		ctx.fillRect (0, 0, canvas.width, canvas.height);
 		ctx.fillStyle = 'white';
@@ -2255,6 +2267,11 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		}
 		if (label.viewNormal?.length) {
 			mesh.userData.planeNormal = new THREE.Vector3 ().fromArray (label.viewNormal);
+		}
+		if (label.pivotNormal?.length) {
+			mesh.userData.pivotNormal = new THREE.Vector3 ().fromArray (label.pivotNormal);
+		}
+		if (mesh.userData.planeNormal || mesh.userData.pivotNormal) {
 			mesh.onBeforeRender = UpdateAnnotationProjection;
 		}
 		if (label.table) {
@@ -2443,8 +2460,13 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		// 带锚点的文字有独立的排版旋转和背面翻转，文档视图法向只随外层模型变换。
 		const model = this.userData.dimension ? this.parent : this;
 		const modelView = new THREE.Matrix4 ().multiplyMatrices (camera.matrixWorldInverse, model.matrixWorld);
-		const normal = this.userData.planeNormal.clone ().applyNormalMatrix (new THREE.Matrix3 ().getNormalMatrix (modelView));
-		const edgeOn = camera.isOrthographicCamera && Math.abs (normal.z) < 1e-6;
+		const matrix = new THREE.Matrix3 ().getNormalMatrix (modelView);
+		const {planeNormal, pivotNormal} = this.userData;
+		// 正交转到距锚点平面约 2.38° 以内时，eDrawings 隐去压成细线的数字，仍保留引线和箭头。
+		const edgeOn = camera.isOrthographicCamera && (
+			(planeNormal && Math.abs (planeNormal.clone ().applyNormalMatrix (matrix).z) < 1e-6) ||
+			(pivotNormal !== undefined && Math.abs (pivotNormal.clone ().applyNormalMatrix (matrix).z) < 0.0415)
+		);
 		if (this.userData.independentArrow) {
 			// 正交侧视时三角形投影面积为零，绘制三条边才能保留完整线段。
 			material.wireframe = edgeOn;
