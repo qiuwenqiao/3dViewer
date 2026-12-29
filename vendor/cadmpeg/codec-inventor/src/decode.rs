@@ -1121,7 +1121,7 @@ pub(crate) fn decode_with_sketch<'a>(
             }
             output.facets = crate::facets::read(ctx, &container.rse, &presentation_inventory, &face_keys)?;
             visible_surfaces = crate::presentation::preview_bodies(
-                ctx, &container.rse, &presentation_inventory, &mut ir,
+                ctx, &container.rse, &presentation_inventory, &mut ir, &body_keys, &face_keys,
             )?;
         }
     } else if active_geometry && !geometry_transferred && document_kind == DocumentKind::Part

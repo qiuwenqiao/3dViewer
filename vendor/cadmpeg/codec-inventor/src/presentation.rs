@@ -195,6 +195,8 @@ pub(crate) fn preview_bodies(
     document: &RseInventory<'_>,
     inventory: &PresentationInventory<'_>,
     ir: &mut cadmpeg_ir::CadIr,
+    body_keys: &[cadmpeg_asm::brep::records::BodyNativeKey],
+    face_keys: &std::collections::HashMap<FaceId, u64>,
 ) -> Result<bool, CodecError> {
     use cadmpeg_ir::topology::BodyKind;
 
@@ -245,6 +247,9 @@ pub(crate) fn preview_bodies(
             }
         }
     }
+    if unique_ids && sheet_ids.is_empty() && sheet_entries.is_empty() {
+        hide_construction_bodies(&mut ir.geometry, inventory, body_keys, face_keys, entries.len());
+    }
     let mut counts = BTreeMap::new();
     for body in &ir.geometry.bodies {
         if let Some(name) = &body.name {
@@ -285,6 +290,66 @@ pub(crate) fn preview_bodies(
         body.color = body.color.or(fallback);
     }
     Ok(unique_ids && sheet_entries.values().any(|value| *value == Some(false)))
+}
+
+// ASM 还会保存倒圆等操作的中间体，体和面均为负键。仅当浏览器没有
+// 独立曲面、当前实体的所有面都能与 PmGraphics 对应时，才排除这些中间体。
+fn hide_construction_bodies(
+    geometry: &mut cadmpeg_ir::document::Topology,
+    inventory: &PresentationInventory<'_>,
+    body_keys: &[cadmpeg_asm::brep::records::BodyNativeKey],
+    face_keys: &std::collections::HashMap<FaceId, u64>,
+    browser_solids: usize,
+) {
+    use cadmpeg_ir::topology::BodyKind;
+    use std::collections::{HashMap, HashSet};
+
+    if !body_keys.iter().any(|k| k.asm_body_key.is_none()) || face_keys.is_empty() {
+        return;
+    }
+    let mut keyed: HashMap<_, _> = body_keys.iter()
+        .map(|k| (&k.body, k.asm_body_key.is_some())).collect();
+    if keyed.len() != geometry.bodies.len() {
+        return;
+    }
+    for body in &geometry.bodies {
+        if body.kind == BodyKind::Wire {
+            keyed.remove(&body.id);
+            continue;
+        }
+        match keyed.get(&body.id) {
+            Some(true) if body.kind == BodyKind::Solid => {}
+            Some(false) if body.name.is_none() && body.visible.is_none()
+                && matches!(body.kind, BodyKind::Sheet | BodyKind::Solid) => {}
+            _ => return,
+        }
+    }
+    let current = keyed.values().filter(|v| **v).count();
+    if current == 0 || current < browser_solids {
+        return;
+    }
+    let displayed: HashSet<_> = inventory.graphics_faces.iter().map(|f| u64::from(f.key)).collect();
+    let regions: HashMap<_, _> = geometry.regions.iter().map(|r| (&r.id, &r.body)).collect();
+    let shells: HashMap<_, _> = geometry.shells.iter()
+        .filter_map(|s| Some((&s.id, *regions.get(&s.region)?))).collect();
+    let mut matched = HashSet::new();
+    for face in &geometry.faces {
+        let Some(&body) = shells.get(&face.shell) else { return };
+        match (keyed.get(body), face_keys.get(&face.id)) {
+            (Some(true), Some(key)) if displayed.contains(key) => {
+                matched.insert(body);
+            }
+            (Some(false), None) => {}
+            _ => return,
+        }
+    }
+    if matched.len() == current {
+        for body in &mut geometry.bodies {
+            if keyed.get(&body.id) == Some(&false) {
+                body.visible = Some(false);
+            }
+        }
+    }
 }
 
 // 库样式可只有材料标识而无内嵌 Protein 资产。扩展之后依次为环境、
@@ -1504,7 +1569,9 @@ mod tests {
                 });
             }
             let styles = inventory(&ctx, &container.rse).unwrap();
-            let visible = super::preview_bodies(&ctx, &container.rse, &styles, &mut ir).unwrap();
+            let visible = super::preview_bodies(
+                &ctx, &container.rse, &styles, &mut ir, &[], &Default::default(),
+            ).unwrap();
             assert_eq!(visible, kind == 2 && flags == 0);
             assert_eq!(ir.geometry.bodies[0].visible, None);
             assert!(ir.geometry.bodies[1..].iter().all(|body| body.visible == expected));
@@ -1514,7 +1581,9 @@ mod tests {
                 ir.geometry.bodies[1].visible = None;
                 ir.geometry.bodies[1].name = Some("Srf1".into());
                 ir.geometry.bodies[0].name = Some("Solid1".into());
-                super::preview_bodies(&ctx, &container.rse, &styles, &mut ir).unwrap();
+                super::preview_bodies(
+                    &ctx, &container.rse, &styles, &mut ir, &[], &Default::default(),
+                ).unwrap();
                 assert_eq!(ir.geometry.bodies[0].visible, None);
                 assert_eq!(ir.geometry.bodies[1].visible, expected);
             }
@@ -1522,11 +1591,83 @@ mod tests {
                 // 浏览器中的隐藏记录指向第二个片体，不能按遍历顺序配对。
                 ir.geometry.bodies[1].name = Some("Srf2".into());
                 ir.geometry.bodies[2].name = Some("Srf1".into());
-                super::preview_bodies(&ctx, &container.rse, &styles, &mut ir).unwrap();
+                super::preview_bodies(
+                    &ctx, &container.rse, &styles, &mut ir, &[], &Default::default(),
+                ).unwrap();
                 assert_eq!(ir.geometry.bodies[1].visible, None);
                 assert_eq!(ir.geometry.bodies[2].visible, Some(false));
             }
         }
+    }
+
+    #[test]
+    fn unkeyed_construction_faces_do_not_overlay_the_current_solid() {
+        use cadmpeg_asm::brep::records::{identity::NativeRecordNamespace, BodyNativeKey};
+        use cadmpeg_ir::ids::{RegionId, ShellId, SurfaceId};
+        use cadmpeg_ir::topology::{Body, BodyKind, Face, FaceLoops, Region, Sense, Shell};
+
+        let bytes = primary_envelope_fixture();
+        let arena = DecodeArena::new();
+        let (ctx, source) =
+            DecodeContext::from_root_bytes(&bytes, &arena, &DecodePolicy::service()).unwrap();
+        let container = InventorContainer::open(&ctx, source).unwrap();
+        let mut ir = cadmpeg_ir::CadIr::empty();
+        let mut keys = Vec::new();
+        for (i, kind) in [BodyKind::Solid, BodyKind::Sheet].into_iter().enumerate() {
+            let id = BodyId::mint(format!("inventor:test:body#{i}")).unwrap();
+            let region = RegionId::mint(format!("inventor:test:region#{i}")).unwrap();
+            let shell = ShellId::mint(format!("inventor:test:shell#{i}")).unwrap();
+            keys.push(BodyNativeKey {
+                source_namespace: NativeRecordNamespace::new(cadmpeg_asm::asm_format!("inventor")),
+                record_index: i as u32,
+                body_ordinal: i as u32,
+                body: id.clone(),
+                source_brep: Some("Bseg:record:0".into()),
+                asm_body_key: (i == 0).then_some(0),
+            });
+            ir.geometry.bodies.push(Body {
+                id: id.clone(), kind, name: None, color: None, transform: None,
+                visible: None, unstated: None,
+            });
+            ir.geometry.regions.push(Region::new(region.clone(), id, vec![shell.clone()]));
+            ir.geometry.shells.push(Shell::new(shell.clone(), region));
+            ir.geometry.faces.push(Face {
+                id: FaceId::mint(format!("inventor:test:face#{i}")).unwrap(),
+                shell,
+                surface: SurfaceId::mint(format!("inventor:test:surface#{i}")).unwrap(),
+                sense: Sense::Forward,
+                loops: FaceLoops::Unspecified { loops: Vec::new() },
+                name: None, color: None, tolerance: None,
+            });
+        }
+        let faces = std::collections::HashMap::from([(ir.geometry.faces[0].id.clone(), 42)]);
+        for (graphics_key, other_key, expected) in [
+            (17, None, None),
+            (42, Some(7), None),
+            (42, None, Some(false)),
+        ] {
+            keys[1].asm_body_key = other_key;
+            let styles = face_override_inventory(graphics_key, false);
+            super::preview_bodies(&ctx, &container.rse, &styles, &mut ir, &keys, &faces).unwrap();
+            assert_eq!(ir.geometry.bodies[0].visible, None);
+            assert_eq!(ir.geometry.bodies[1].visible, expected);
+        }
+        // 有些零件还保留独立线框，它没有面，不能参与显示面归属判定。
+        ir.geometry.bodies[1].visible = None;
+        ir.geometry.bodies[1].kind = BodyKind::Solid;
+        let mut wire = ir.geometry.bodies[1].clone();
+        wire.id = BodyId::mint("inventor:test:body#wire").unwrap();
+        wire.kind = BodyKind::Wire;
+        let mut key = keys[1].clone();
+        key.body = wire.id.clone();
+        key.record_index = 2;
+        key.body_ordinal = 2;
+        keys.push(key);
+        ir.geometry.bodies.push(wire);
+        let styles = face_override_inventory(42, false);
+        super::preview_bodies(&ctx, &container.rse, &styles, &mut ir, &keys, &faces).unwrap();
+        assert_eq!(ir.geometry.bodies[1].visible, Some(false));
+        assert_eq!(ir.geometry.bodies[2].visible, None);
     }
 
     #[test]
