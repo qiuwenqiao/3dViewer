@@ -13,6 +13,9 @@ import {ExporterStl} from '../../source/engine/export/exporterstl.js';
 import {FileFormat, FileSource} from '../../source/engine/io/fileutils.js';
 import {RGBColor} from '../../source/engine/model/color.js';
 import {ImporterObj} from '../../source/engine/import/importerobj.js';
+import {ImporterOcct} from '../../source/engine/import/importerocct.js';
+import {ColorToMaterialConverter} from '../../source/engine/import/importerutils.js';
+import {Model} from '../../source/engine/model/model.js';
 import {ImporterPly} from '../../source/engine/import/importerply.js';
 import {ImporterOff} from '../../source/engine/import/importeroff.js';
 import {ImporterStl} from '../../source/engine/import/importerstl.js';
@@ -79,6 +82,37 @@ function convert(model) {
   return new Promise(resolve => ConvertModelToThreeObject(model, new ModelToThreeConversionParams(),
     new ModelToThreeConversionOutput(), {onTextureLoaded: () => {}, onModelLoaded: resolve}));
 }
+
+test('零件网格保留共享顶点索引、法线和各面材质，避免按三角形重复展开', async () => {
+  const model = new Model();
+  const source = {
+    attributes: {
+      position: {array: new Float32Array([0,0,0, 2,0,0, 2,3,0, 0,3,0])},
+      normal: {array: new Float32Array([0,0,1, 0,0,1, 0,0,1, 0,0,1])},
+    },
+    index: {array: new Uint32Array([0,1,2, 0,2,3])},
+    brep_faces: [{first: 0, last: 0, color: [1,0,0]}, {first: 1, last: 1, color: [0,1,0]}],
+  };
+  const colors = new ColorToMaterialConverter(model);
+  colors.GetMaterialIndex(0, 255, 0);
+  const mesh = new ImporterOcct().ImportMesh(source, colors);
+  model.GetRootNode().AddMeshIndex(model.AddMesh(mesh));
+  assert.equal(CalculateSurfaceArea(mesh), 6);
+  assert.equal(mesh.GetTriangle(1).n2, 3);
+  assert.equal(mesh.GetNormal(3).z, 1);
+  assert.equal(mesh.Clone().GetTriangle(1).mat, 0);
+  const root = await convert(model);
+  const surfaces = [];
+  root.traverse(o => { if (o.isMesh) surfaces.push(o); });
+  assert.equal(surfaces.length, 1);
+  const {geometry, material} = surfaces[0];
+  assert.equal(geometry.attributes.position.count, 4);
+  assert.deepEqual([...geometry.index.array], [0,2,3, 0,1,2]);
+  assert.deepEqual([...source.index.array], [0,1,2, 0,2,3]);
+  assert.deepEqual([...geometry.attributes.normal.array], [...source.attributes.normal.array]);
+  assert.deepEqual(geometry.groups.map(g => [g.start, g.count, material[g.materialIndex].color.getHex()]),
+    [[0,3,0x00ff00], [3,3,0xff0000]]);
+});
 
 test('URL 中编码的百分号只解码一次', () => {
   const files = new ImporterFileList();

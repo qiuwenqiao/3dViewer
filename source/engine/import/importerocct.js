@@ -2,6 +2,9 @@
 //Desc:  将 OCCT 解析的 STEP、IGES 和 BREP 装配、网格与面材质导入查看器。
 import { Direction } from '../geometry/geometry.js';
 import { Node } from '../model/node.js';
+import { Mesh } from '../model/mesh.js';
+import { Triangle } from '../model/triangle.js';
+import { Coord3D } from '../geometry/coord3d.js';
 import { LinearToSRGB, RGBColorFromFloatComponents } from '../model/color.js';
 import { ConvertThreeGeometryToMesh } from '../threejs/threeutils.js';
 import { ImporterBase } from './importerbase.js';
@@ -9,6 +12,86 @@ import { ImportIgesCurves } from './igescurves.js';
 import { ColorToMaterialConverter, CreateOcctWorker } from './importerutils.js';
 import { Unit } from '../model/unit.js';
 import { Loc } from '../core/localization.js';
+
+// 解析线程已经生成逐顶点法线和索引。保留原始数组，按需为测量和导出读取几何，
+// 避免同时持有数千万个坐标、三角形对象以及按面角展开的绘制副本。
+class IndexedPartMesh extends Mesh
+{
+    constructor (positions, normals, indices, ranges)
+    {
+        super ();
+        this.indexedFaces = {positions, normals, indices, ranges};
+    }
+
+    VertexCount () { return this.indexedFaces.positions.length / 3; }
+    NormalCount () { return this.VertexCount (); }
+    TriangleCount () { return this.indexedFaces.indices.length / 3; }
+
+    GetVertex (i)
+    {
+        const p = this.indexedFaces.positions;
+        return new Coord3D (p[3*i], p[3*i+1], p[3*i+2]);
+    }
+
+    GetNormal (i)
+    {
+        const n = this.indexedFaces.normals;
+        return new Coord3D (n[3*i], n[3*i+1], n[3*i+2]);
+    }
+
+    SetVertex (i, p) { this.indexedFaces.positions.set ([p.x, p.y, p.z], 3*i); }
+    SetNormal (i, n) { this.indexedFaces.normals.set ([n.x, n.y, n.z], 3*i); }
+
+    GetTriangle (i)
+    {
+        const {indices, ranges} = this.indexedFaces;
+        let lo = 0, hi = ranges.length - 1;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (ranges[mid].last < i) lo = mid + 1;
+            else hi = mid;
+        }
+        const t = new Triangle (indices[3*i], indices[3*i+1], indices[3*i+2]);
+        t.SetNormals (t.v0, t.v1, t.v2);
+        t.SetMaterial (ranges[lo].mat);
+        t.curve = 0;
+        return t;
+    }
+
+    EnumerateVertices (visit)
+    {
+        for (let i = 0; i < this.VertexCount (); i++) visit (this.GetVertex (i));
+    }
+
+    EnumerateTriangleVertexIndices (visit)
+    {
+        const {indices} = this.indexedFaces;
+        for (let i = 0; i < indices.length; i += 3) visit (indices[i], indices[i+1], indices[i+2]);
+    }
+
+    EnumerateTriangleVertices (visit)
+    {
+        this.EnumerateTriangleVertexIndices ((a, b, c) => visit (this.GetVertex (a), this.GetVertex (b), this.GetVertex (c)));
+    }
+}
+
+// 只接收法线与位置共用索引、材质完整且不需要按相机重排的纯色面。
+function CanKeepIndices (source)
+{
+    const {position, normal, color, uv} = source.attributes;
+    if (!(position.array instanceof Float32Array) || !(normal?.array instanceof Float32Array) ||
+        !(source.index?.array instanceof Uint32Array) || position.array.length !== normal.array.length ||
+        (position.itemSize ?? 3) !== 3 || (normal.itemSize ?? 3) !== 3 || color || uv ||
+        source.displayOpacity !== undefined || source.threadRanges?.length || source.images?.length ||
+        source.lineEnds?.length || !source.brep_faces?.length) return false;
+    let next = 0;
+    for (const face of source.brep_faces) {
+        if (!face.color || face.first !== next || face.last < next || (face.alpha ?? 255) < 255 ||
+            (face.color[3] ?? 1) < 1) return false;
+        next = face.last + 1;
+    }
+    return next * 3 === source.index.array.length;
+}
 
 export class ImporterOcct extends ImporterBase
 {
@@ -152,6 +235,16 @@ export class ImporterOcct extends ImporterBase
     //Result: 已分配材质的网格
     ImportMesh (occtMesh, colorToMaterial)
     {
+        if (CanKeepIndices (occtMesh)) {
+            const ranges = occtMesh.brep_faces.map (face => ({
+                first: face.first, last: face.last, mat: this.GetMaterialIndex (face, colorToMaterial)
+            }));
+            const mesh = new IndexedPartMesh (occtMesh.attributes.position.array, occtMesh.attributes.normal.array,
+                occtMesh.index.array, ranges);
+            if (occtMesh.renderOrder !== undefined) mesh.renderOrder = occtMesh.renderOrder;
+            if (occtMesh.name) mesh.SetName (occtMesh.name);
+            return mesh;
+        }
         let materialIndex = null;
         if (occtMesh.color) {
             materialIndex = this.GetMaterialIndex (occtMesh, colorToMaterial);

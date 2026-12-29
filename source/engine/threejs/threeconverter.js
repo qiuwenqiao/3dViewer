@@ -2135,6 +2135,13 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		if (isSkinned) {
 			threeMesh.frustumCulled = false;
 		}
+		SetMeshMaterials (threeMesh, meshInstance, meshMaterialHandler, subsetHasTangents);
+		if (mesh.implicitSurface) RenderImplicitSurface (threeMesh, mesh.implicitSurface);
+		return threeMesh;
+	}
+
+	function SetMeshMaterials (threeMesh, meshInstance, meshMaterialHandler, subsetHasTangents)
+	{
 		let hasVariants = meshMaterialHandler.meshVariantMaterials.some ((v) => v !== null);
 		threeMesh.userData = {
 			originalMeshInstance : meshInstance,
@@ -2145,9 +2152,6 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 			geometryType : MaterialGeometryType.Face,
 			hasTangents : subsetHasTangents
 		};
-
-		if (mesh.implicitSurface) RenderImplicitSurface (threeMesh, mesh.implicitSurface);
-		return threeMesh;
 	}
 
 	function CreateThreeTriangleMeshes (meshInstance, materialHandler)
@@ -2156,6 +2160,32 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		let triangleCount = mesh.TriangleCount ();
 		if (triangleCount === 0) {
 			return [];
+		}
+		if (mesh.indexedFaces) {
+			const {positions, normals, indices, ranges} = mesh.indexedFaces;
+			const geometry = new THREE.BufferGeometry ();
+			const materials = new ThreeMeshMaterialHandler (geometry, MaterialGeometryType.Face, materialHandler, false);
+			// 保持与普通不透明面相同的材质顺序，只移动索引区间。
+			const sorted = ranges.slice ().sort ((a, b) => a.mat - b.mat);
+			const order = sorted.every ((range, i) => range === ranges[i]) ? indices : new Uint32Array (indices.length);
+			let start = 0;
+			for (const {first, last, mat} of sorted) {
+				materials.ProcessItem (start, mat);
+				if (order !== indices) order.set (indices.subarray (3*first, 3*(last+1)), 3*start);
+				start += last - first + 1;
+			}
+			materials.Finalize (start);
+			const vertices = positions.slice ();
+			const center = CenterDistantVertices (vertices);
+			geometry.setAttribute ('position', new THREE.BufferAttribute (vertices, 3));
+			geometry.setAttribute ('normal', new THREE.BufferAttribute (normals, 3));
+			geometry.setIndex (new THREE.BufferAttribute (order, 1));
+			geometry.computeBoundingSphere ();
+			const surface = new THREE.Mesh (geometry, materials.meshThreeMaterials);
+			surface.name = mesh.GetName ();
+			surface.position.copy (center);
+			SetMeshMaterials (surface, meshInstance, materials, false);
+			return [surface];
 		}
 
 		let opaqueIndices = [];
