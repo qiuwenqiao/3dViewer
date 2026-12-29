@@ -946,6 +946,42 @@ for (const storage of ['inline', 'separate', 'external', 'tree']) {
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  长构造线从视口外起划。只改变视口尺寸，检查中心附近的长划、间隔和短划。
+test('SLDPRT 长点划线按正交视口短边的像素中心间距保持划点位置', async ({page}) => {
+  const file = displayPart(Buffer.alloc(0));
+  const start = 8 + 26 + 'Contents/DisplayLists'.length;
+  const data = Buffer.concat([
+    Buffer.alloc(68), words(0xfffeff, 1, 3, 1, 2 << 16),
+    words(60, 9, 15, 15, 0, 6, 0), Buffer.from([128, 191]), words(99, 0, 0),
+    words(80, 4), Buffer.from(new Float64Array([-1.024, -.0299375, 0, 1.024, -.0299375, 0]).buffer), Buffer.alloc(1),
+    words(1, 1), Buffer.from([4, 0, 255, 255, 1, 0, 16, 0]), Buffer.from('moAmbientLight_c'),
+    inflateRawSync(file.subarray(start)),
+  ]);
+  const raw = Buffer.concat([file.subarray(0, 8), block('Contents/DisplayLists', data)]);
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => Boolean(window.modelViewerTest));
+  const rows = await page.evaluate(async bytes => {
+    const input = new File([new Uint8Array(bytes)], 'axis.sldprt');
+    await window.modelViewer.openFile(input, input.name);
+    return [[512, 256], [256, 512], [512, 512]].map(([w, h]) => {
+      window.modelViewerTest.setOrthographicView({
+        center: [0, -30, 0], up: [0, 1, 0], right: [1, 0, 0], size: [w, h],
+        unit: .125, background: [0, 0, 0, 0],
+      });
+      const gl = document.getElementById('viewer').getContext('webgl2');
+      const pixel = new Uint8Array(4);
+      return [1, 3, 4, 5, 7].map(mm => {
+        gl.readPixels(w / 2 + mm * 8, h / 2, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+        return pixel[3];
+      });
+    });
+  }, [...raw]);
+  expect(rows[0]).toEqual([255, 0, 255, 0, 255]);
+  expect(rows[1]).toEqual(rows[0]);
+  expect(rows[2]).toEqual([0, 0, 0, 255, 255]);
+});
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  在实体范围外读取草图像素，检查组默认色、显式覆盖、切组恢复、CENTER 线型及基准面转角的点划线。
 //Params: [IN] page 已启用查看器测试接口的浏览器页面
 test('SLDPRT 与 SLDASM 按显示组还原浅灰基准线和黑色圆弧组线色', async ({page}) => {
@@ -1072,15 +1108,15 @@ test('SLDPRT 与 SLDASM 的质心标记按文档坐标显示且保留同组线�
 });
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  在实体外渲染一行标注，用实际像素检查首字上沿和末字右缘。
+//Desc:  生成并打开含一行标注的最小零件。
 //Params: [IN] page 查看器页面
 //        [IN] font 显示列表字体名
 //        [IN] text 包括两端空格的原文
 //        [IN] widths 文档逐字宽度，单位为米
 //        [IN] dimension 为真时使用物理字高的尺寸，否则使用 12 点基准面名称
 //        [IN] flags 字体命令中的样式位，默认常规字形
-//Result: 字框高为 128 像素、左下角为 (32, 64) 时的墨迹边界及像素数
-async function labelBounds(page, font, text, widths, dimension = false, flags = 0) {
+//Result: 字框实际高度，单位为毫米
+async function openLabel(page, font, text, widths, dimension, flags) {
   const file = displayPart(Buffer.alloc(0));
   const start = 8 + 26 + 'Contents/DisplayLists'.length;
   const em = dimension ? .0035 * 4 / 3 : 12 * .0254 / 72;
@@ -1104,9 +1140,17 @@ async function labelBounds(page, font, text, widths, dimension = false, flags = 
   const raw = Buffer.concat([file.subarray(0, 8), block('Contents/DisplayLists', data)]);
   await page.goto('/3d/website/index.html');
   await page.waitForFunction(() => Boolean(window.modelViewerTest));
-  return page.evaluate(async ({bytes, height}) => {
+  await page.evaluate(async bytes => {
     const input = new File([new Uint8Array(bytes)], 'plane.sldprt');
     await window.modelViewer.openFile(input, input.name);
+  }, [...raw]);
+  return em * 1000;
+}
+
+// 在实体外以 128 像素字高渲染一行标注，读取墨迹边界及像素数。
+async function labelBounds(page, font, text, widths, dimension = false, flags = 0) {
+  const size = await openLabel(page, font, text, widths, dimension, flags);
+  return page.evaluate(height => {
     // 字框原点位于左下角起算的 (32, 64)，一个字框高占 128 像素。
     window.modelViewerTest.setOrthographicView({
       center: [2 * height, -30 + height / 2, 0], up: [0, 1, 0], right: [1, 0, 0],
@@ -1123,8 +1167,29 @@ async function labelBounds(page, font, text, widths, dimension = false, flags = 
       right = Math.max(right, i % 576);
     }
     return {top, right, ink};
-  }, {bytes: [...raw], height: em * 1000});
+  }, size);
 }
+
+test('SLDPRT 放大基准面名称时直笔画边缘保持清晰', async ({page}) => {
+  const em = 12 * 0.0254 / 72;
+  const height = await openLabel(page, 'Century Gothic', 'I', [em * .25], false, 0);
+  // 在字干中部读取横截面。放大后笔画变宽，但两侧的半透明过渡仍只占少数像素。
+  const rows = await page.evaluate(height => [128, 1024, 128].map(pixels => {
+    window.modelViewerTest.setOrthographicView({
+      center: [height / 8, -30 + height / 2, 0], up: [0, 1, 0], right: [1, 0, 0],
+      size: [512, 256], unit: height / pixels, background: [0, 0, 0, 0], unlit: false,
+    });
+    const gl = document.getElementById('viewer').getContext('webgl2');
+    const rgba = new Uint8Array(512 * 4);
+    gl.readPixels(0, 128, 512, 1, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+    const alpha = rgba.filter((_, i) => i % 4 === 3);
+    return {ink: alpha.filter(a => a >= 128).length, edge: alpha.filter(a => a > 12 && a < 243).length};
+  }), height);
+  expect(rows[0].ink).toBeGreaterThan(4);
+  expect(Math.abs(rows[1].ink - 8 * rows[0].ink)).toBeLessThanOrEqual(8);
+  expect(rows[1].edge).toBeLessThanOrEqual(6);
+  expect(rows[2]).toEqual(rows[0]);
+});
 
 test('SLDPRT 倾斜尺寸的文字箭头和引线跟随关联标注视图显隐', async ({page}) => {
   const file = displayPart(Buffer.alloc(0));
@@ -1224,27 +1289,39 @@ test('SLDPRT 尺寸和基准面文字不随存档字宽拉伸或压缩', async (
   }
 });
 
-test('SLDPRT 韩文基准面名称末尾数字保留混排字距', async ({page}) => {
-  // Century Gothic 的数字与回退字体的韩文字形共用一条基线。
-  const bounds = await labelBounds(page, 'Century Gothic', '평면2', [.0037747, .0037747, .002346]);
-  // 면 的左框与右侧两横应分开。按本机字库独立绘制参照，避免依赖外部图片。
-  const expectedInk = await page.evaluate(() => {
+// 分两次独立排字，检查回退字形与原字体数字的墨迹总量。
+async function mixedLabelInk(page, text, digit, offset) {
+  return page.evaluate(({text, digit, offset}) => {
     const canvas = document.createElement('canvas');
-    canvas.width = 400;
+    canvas.width = 540;
     canvas.height = 160;
     const ctx = canvas.getContext('2d');
     ctx.fillStyle = 'white';
     ctx.font = '134px "Arial Unicode MS", sans-serif';
-    ctx.fillText('평면', 0, 130);
+    ctx.fillText(text, 0, 130);
     ctx.font = '134px "Century Gothic", sans-serif';
-    ctx.fillText('2', 280, 130);
+    ctx.fillText(digit, offset, 130);
     const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
     let ink = 0;
     for (let i = 3; i < pixels.length; i += 4) {
       if (pixels[i] >= 128) ink++;
     }
     return ink;
-  });
+  }, {text, digit, offset});
+}
+
+test('SLDPRT 中文基准面名称按原字体保留数字并匹配汉字笔画', async ({page}) => {
+  const em = 12 * .0254 / 72;
+  const bounds = await labelBounds(page, 'Century Gothic', '基准面1', [em, em, em, em / 2]);
+  const ink = await mixedLabelInk(page, '基准面', '1', 402);
+  expect(Math.abs(bounds.ink - ink)).toBeLessThan(ink * .01);
+});
+
+test('SLDPRT 韩文基准面名称末尾数字保留混排字距', async ({page}) => {
+  // Century Gothic 的数字与回退字体的韩文字形共用一条基线。
+  const bounds = await labelBounds(page, 'Century Gothic', '평면2', [.0037747, .0037747, .002346]);
+  // 면 的左框与右侧两横应分开。按本机字库独立绘制参照，避免依赖外部图片。
+  const expectedInk = await mixedLabelInk(page, '평면', '2', 280);
   expect(Math.abs(bounds.ink - expectedInk)).toBeLessThan(expectedInk * .01);
   expect(bounds.right).toBeGreaterThanOrEqual(365);
   expect(bounds.right).toBeLessThanOrEqual(373);

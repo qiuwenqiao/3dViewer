@@ -78,6 +78,9 @@
     "tests::merges_adjacent_same_color_ranges"
   ],
   "playwright": [
+    "SLDPRT 长点划线按正交视口短边的像素中心间距保持划点位置",
+    "SLDPRT 中文基准面名称按原字体保留数字并匹配汉字笔画",
+    "SLDPRT 放大基准面名称时直笔画边缘保持清晰",
     "SLDASM 超过 64 MiB 的原生显示列表保留实例网格和面色",
     "SLDASM 正交回放只采集模型像素并保留缺件告警",
     "SLDPRT 长杆装饰螺纹在两档取景下保留明暗条带和间距",

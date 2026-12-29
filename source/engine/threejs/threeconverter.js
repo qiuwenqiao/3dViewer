@@ -2214,8 +2214,9 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		}
 		const canvas = document.createElement ('canvas');
 		const ctx = canvas.getContext ('2d');
-		// Century Gothic 不含韩文。保持数字使用原字体，韩文优先使用与 eDrawings 相同的字形。
-		const fallback = gothic && /\p{Script=Hangul}/u.test (label.text) ? ', "Arial Unicode MS", sans-serif' : ', sans-serif';
+		// Century Gothic 缺少汉字和韩文。只回退缺字，保留字母和数字的原有字距。
+		const mixedScript = gothic && /[\p{Script=Han}\p{Script=Hangul}]/u.test (label.text);
+		const fallback = mixedScript ? ', "Arial Unicode MS", sans-serif' : ', sans-serif';
 		const font = (label.bold ? 'bold ' : '') + em + 'px ' + JSON.stringify (label.font) + fallback;
 		// Times New Roman 的西里尔字母按单字步进。浏览器自动收紧 к、о 时笔画会相连。
 		const kerning = times && natural ? 'none' : 'auto';
@@ -2225,7 +2226,6 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		const width = 128 * right.length () / up.length ();
 		const advance = width * em / 128;
 		// 旧版文字遵循文档字宽。回退字体的中韩文字形和单个工程符号仍按实际字距排版。
-		const mixedScript = gothic && /[\p{Script=Han}\p{Script=Hangul}]/u.test (label.text);
 		const symbol = (label.font === 'Symbol' || label.font === 'SWLink') && label.text.length === 1;
 		const fitWidth = label.table || !(longFangSong || mixedScript || symbol || label.naturalWidth);
 		const scale = fitWidth && metrics.width > 0 ? advance / metrics.width : 1;
@@ -2233,20 +2233,26 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		// 汉字顶部和字母降部都可能超出字框。扩大纹理时同步移动平面，保留文档基线。
 		const baseline = 128 * (1 - label.baseline);
 		const above = Math.max (0, Math.ceil (metrics.actualBoundingBoxAscent - baseline));
-		canvas.width = Math.max (1, Math.min (2048, Math.ceil (extent)));
-		canvas.height = above + Math.max (128, Math.ceil (baseline + metrics.actualBoundingBoxDescent));
-		// 重设画布尺寸会清空排版状态，测量和绘制必须使用相同的字偶距。
-		ctx.font = font;
-		ctx.fontKerning = kerning;
-		ctx.fillStyle = 'black';
-		ctx.fillRect (0, 0, canvas.width, canvas.height);
-		ctx.fillStyle = 'white';
-		ctx.scale (canvas.width * scale / extent, 1);
-		ctx.fillText (label.text, 0, baseline + above);
-
-		const geometry = new THREE.PlaneGeometry (extent / width, canvas.height / 128);
-		geometry.translate (0.5 * extent / width, 1 + above / 128 - canvas.height / 256, 0);
-		const mesh = CreateThreeAnnotation (meshInstance, geometry, label.color, new THREE.CanvasTexture (canvas));
+		const baseWidth = Math.max (1, Math.min (2048, Math.ceil (extent)));
+		const baseHeight = above + Math.max (128, Math.ceil (baseline + metrics.actualBoundingBoxDescent));
+		// 保持排版和几何尺寸不变，只在投影尺寸跨档时重绘字形。限制单张文字纹理的开销。
+		function drawText (scaleFactor)
+		{
+			canvas.width = baseWidth * scaleFactor;
+			canvas.height = baseHeight * scaleFactor;
+			ctx.font = font;
+			ctx.fontKerning = kerning;
+			ctx.fillStyle = 'black';
+			ctx.fillRect (0, 0, canvas.width, canvas.height);
+			ctx.fillStyle = 'white';
+			ctx.scale (canvas.width * scale / extent, scaleFactor);
+			ctx.fillText (label.text, 0, baseline + above);
+		}
+		drawText (1);
+		const geometry = new THREE.PlaneGeometry (extent / width, baseHeight / 128);
+		geometry.translate (0.5 * extent / width, 1 + above / 128 - baseHeight / 256, 0);
+		const map = new THREE.CanvasTexture (canvas);
+		const mesh = CreateThreeAnnotation (meshInstance, geometry, label.color, map);
 		if (label.pivot?.length) {
 			// 将局部原点移到尺寸锚点，反向观察时只翻转文字横轴，保留与引线的间距。
 			mesh.position.fromArray (label.pivot);
@@ -2271,9 +2277,27 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		if (label.pivotNormal?.length) {
 			mesh.userData.pivotNormal = new THREE.Vector3 ().fromArray (label.pivotNormal);
 		}
-		if (mesh.userData.planeNormal || mesh.userData.pivotNormal) {
-			mesh.onBeforeRender = UpdateAnnotationProjection;
-		}
+		mesh.onBeforeRender = function (renderer, scene, camera, geometry, material) {
+			if (this.userData.planeNormal || this.userData.pivotNormal) {
+				UpdateAnnotationProjection.call (this, renderer, scene, camera, geometry, material);
+				if (geometry.drawRange.count === 0) return;
+			}
+			// 文字平面前三个顶点分别为左上、右上和左下。两条边独立投影，兼顾斜视和旋转。
+			const viewport = renderer.getCurrentViewport (new THREE.Vector4 ());
+			const corner = i => new THREE.Vector3 ().fromBufferAttribute (geometry.attributes.position, i)
+				.applyMatrix4 (this.matrixWorld).project (camera);
+			const origin = corner (0);
+			const pixels = point => Math.hypot ((point.x - origin.x) * viewport.z, (point.y - origin.y) * viewport.w) / 2;
+			const ratio = Math.max (pixels (corner (1)) / baseWidth, pixels (corner (2)) / baseHeight);
+			const limit = Math.min (8, Math.floor (Math.min (4096, renderer.capabilities.maxTextureSize) / Math.max (baseWidth, baseHeight)));
+			let factor = 1;
+			while (factor < limit && ratio > factor * 1.25) factor = Math.min (limit, factor * 2);
+			if (canvas.width !== baseWidth * factor) {
+				map.dispose ();
+				drawText (factor);
+				map.needsUpdate = true;
+			}
+		};
 		if (label.table) {
 			mesh.material[0].depthTest = false;
 			mesh.renderOrder = 3;
@@ -2533,6 +2557,14 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 			color : source.color, opacity : source.opacity, transparent : source.transparent,
 			dashSize, gapSize : 3.81
 		});
+		// 正交视图按短边首末像素中心之间的间隔排布点划。长构造线从视口外
+		// 起划，少计这一像素的比例差会在可见区累积成整段错位。
+		const viewport = new THREE.Vector4 ();
+		material.onBeforeRender = (renderer, scene, camera) => {
+			renderer.getCurrentViewport (viewport);
+			const span = Math.min (viewport.z, viewport.w);
+			material.scale = camera.isOrthographicCamera && span > 1 ? (span - 1) / span : 1;
+		};
 		material.onBeforeCompile = shader => {
 			shader.fragmentShader = shader.fragmentShader.replace (
 				'mod( vLineDistance, totalSize ) > dashSize',
