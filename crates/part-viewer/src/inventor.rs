@@ -375,6 +375,22 @@ mod tests {
             }
         }
         let mesh = mesh_with_display(&mut ir, false, &preview.facets);
+        assert_closed_rolling_solid(&mesh);
+    }
+
+    #[test]
+    fn nested_rolling_ball_contacts_extend_beyond_both_support_rails() {
+        let bytes = include_bytes!("../../../tests/fixtures/rolling-conrod-cap.ipt");
+        let (part, preview) = read(bytes).unwrap();
+        let (mut ir, _, _) = part.into_parts();
+        assert_eq!(ir.geometry.faces.len(), 54);
+        // 两个六边圆角的端部由另一层圆角裁剪，不能只取两侧接触线的共同区间。
+        let mesh = mesh_with_display(&mut ir, false, &preview.facets);
+        assert_closed_rolling_solid(&mesh);
+    }
+
+    fn assert_closed_rolling_solid(mesh: &PartMesh) {
+        assert!(!mesh.indices.is_empty());
         assert!(mesh.warning.is_empty(), "{}", mesh.warning);
         let mut edges = HashSet::new();
         let point = |p: &[f32], i: u32| {

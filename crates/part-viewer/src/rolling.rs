@@ -179,15 +179,74 @@ fn support<'a>(idx: &ModelIndex<'a>, co: &Coedge) -> Option<&'a Surface> {
     let mate = idx.coedges(co.radial_next.as_str(), StandardIndex)?;
     let lp = idx.loops(mate.owner_loop.as_str(), StandardIndex)?;
     let f = idx.faces(lp.face.as_str(), StandardIndex)?;
-    let s = idx.surfaces(f.surface.as_str(), StandardIndex)?;
-    matches!(
-        s.geometry,
-        SurfaceGeometry::Solved(S::Plane(_) | S::Torus(_) | S::Cylinder(_))
-    )
-    .then_some(s)
+    idx.surfaces(f.surface.as_str(), StandardIndex)
 }
 
-fn foot(idx: &ModelIndex, s: &Surface, p: Point3, r: f64) -> Option<Point3> {
+// 先粗定位，再在相邻区间内缩小球心到点的距离。调用方另验球半径和拓扑端点。
+fn nearest(g: &NurbsCurve, p: Point3) -> Option<(f64, Point3)> {
+    let knots = g.knots().as_slice();
+    let (lo, hi) = (knots[0], *knots.last()?);
+    let point = |t: f64| {
+        nurbs_curve_point_at(Standard, g, t.clamp(lo, hi))
+            .ok()
+            .map(|v| v.get())
+    };
+    let mut d = f64::INFINITY;
+    let mut j = 0;
+    for k in 0..=32 {
+        let dist = point(lo + (hi - lo) * k as f64 / 32.)?.distance(p);
+        if dist < d {
+            d = dist;
+            j = k;
+        }
+    }
+    let step = (hi - lo) / 32.;
+    let mut a = (lo + (j as f64 - 1.) * step).max(lo);
+    let mut b = (lo + (j as f64 + 1.) * step).min(hi);
+    for _ in 0..36 {
+        let u = (2. * a + b) / 3.;
+        let v = (a + 2. * b) / 3.;
+        if point(u)?.distance(p) < point(v)?.distance(p) {
+            b = v
+        } else {
+            a = u
+        }
+    }
+    let t = (a + b) / 2.;
+    Some((t, point(t)?))
+}
+
+// 内切和外切都沿球心连线接触。内切时若支撑球较大，接触点在反向延长线上。
+fn rolling_foot(g: &NurbsCurve, radius: f64, p: Point3, r: f64) -> Option<Point3> {
+    let (_, q) = nearest(g, p)?;
+    let d = p.distance(q);
+    let n = q.vector_from(p).unit()?;
+    let contact = p.translated(n, if radius > r && d < radius { -r } else { r });
+    ((contact.distance(q) - radius).abs() <= CONTACT).then_some(contact)
+}
+
+fn foot(
+    idx: &ModelIndex,
+    s: &Surface,
+    p: Point3,
+    r: f64,
+    spines: &HashMap<usize, Spine>,
+) -> Option<Point3> {
+    if let SurfaceGeometry::Solved(S::Unknown { record: Some(id) }) = &s.geometry {
+        let (g, rad) = spines.get(
+            &id.as_str()
+                .strip_prefix("inventor:brep:spline#")?
+                .parse::<usize>()
+                .ok()?,
+        )?;
+        return rolling_foot(g, *rad, p, r);
+    }
+    if !matches!(
+        s.geometry,
+        SurfaceGeometry::Solved(S::Plane(_) | S::Torus(_) | S::Cylinder(_))
+    ) {
+        return None;
+    }
     let uv = analytic_surface_parameters(&s.geometry, p)?.get();
     let q = model_surface_point_by_id(Standard, idx, &s.id, uv.u, uv.v)
         .ok()?
@@ -212,14 +271,17 @@ fn recover(
     idx: &ModelIndex,
     f: &Face,
     (spine, r): &Spine,
+    spines: &HashMap<usize, Spine>,
 ) -> Option<(NurbsSurface, Vec<(EdgeId, Curve, EdgeCarrier)>)> {
     let lp = idx.loops(f.loops.stated().next()?.as_str(), StandardIndex)?;
     let LoopBoundary::Ring(ring) = &lp.boundary else {
         return None;
     };
-    if f.loops.stated().count() != 1 || !(3..=4).contains(&ring.coedges().len()) {
+    if f.loops.stated().count() != 1 || !(3..=6).contains(&ring.coedges().len()) {
         return None;
     }
+    let k = spine.knots().as_slice();
+    let (lo, hi) = (k[0], *k.last()?);
     let mut rails = vec![];
     for id in ring.coedges() {
         let co = idx.coedges(id.as_str(), StandardIndex)?;
@@ -234,13 +296,59 @@ fn recover(
             }
             continue;
         }
-        rails.push((co, e, support(idx, co)?));
+        let surf = support(idx, co)?;
+        let [u, v] = ends(idx, e)?;
+        let [a, b] = e.param_range()?.get();
+        // ASM 的拓扑边可能反向引用轨迹。仅把两个端点都落在接触线上的区间
+        // 视为本面的侧边，其余相交边由对应的相邻圆角构造。
+        for sign in [1., -1.] {
+            let (x, y) = (sign * a, sign * b);
+            if x == y || x.min(y) < lo - 1e-8 || x.max(y) > hi + 1e-8 {
+                continue;
+            }
+            let pos = |t: f64| {
+                foot(
+                    idx,
+                    surf,
+                    nurbs_curve_point_at(Standard, spine, t.clamp(lo, hi))
+                        .ok()?
+                        .get(),
+                    *r,
+                    spines,
+                )
+            };
+            if pos(x).is_some_and(|p| p.distance(u) < CONTACT)
+                && pos(y).is_some_and(|p| p.distance(v) < CONTACT)
+            {
+                rails.push((co, e, surf, x, y));
+                break;
+            }
+        }
     }
     let [a, b] = rails.as_slice() else {
         return None;
     };
-    let k = spine.knots().as_slice();
-    let (lo, hi) = (k[0], *k.last()?);
+    // 相邻圆角裁掉侧边后，接触弧的端点可能越出这两段区间。
+    // 反投影所有端部顶点，保留实际裁剪需要的球心范围。
+    let (mut lo, mut hi) = (
+        a.3.min(a.4).min(b.3.min(b.4)),
+        a.3.max(a.4).max(b.3.max(b.4)),
+    );
+    for id in ring.coedges() {
+        let co = idx.coedges(id.as_str(), StandardIndex)?;
+        let e = idx.edges(co.edge.as_str(), StandardIndex)?;
+        if rails.iter().any(|(_, edge, _, _, _)| edge.id == e.id) {
+            continue;
+        }
+        for p in ends(idx, e)? {
+            let (t, q) = nearest(spine, p)?;
+            if (p.distance(q) - r).abs() > CONTACT {
+                return None;
+            }
+            lo = lo.min(t);
+            hi = hi.max(t);
+        }
+    }
     // 在两支撑面上投影球心。以接触点为端点，用有理二次圆弧表示每个截面。
     // 沿球心轨迹逐次加密，在相邻截面的中间复算两条接触线及弧中点。
     let section = |u: f64| {
@@ -248,8 +356,8 @@ fn recover(
         let c = nurbs_curve_point_at(Standard, spine, t.clamp(lo, hi))
             .ok()?
             .get();
-        let p = foot(idx, a.2, c, *r)?;
-        let q = foot(idx, b.2, c, *r)?;
+        let p = foot(idx, a.2, c, *r, spines)?;
+        let q = foot(idx, b.2, c, *r, spines)?;
         let m = (p.vector_from(c) + q.vector_from(c)).scale(0.5);
         let w = m.norm() / r;
         if w <= 1e-8 || !w.is_finite() {
@@ -294,16 +402,17 @@ fn recover(
         .collect::<Vec<_>>();
     let mut curves = vec![];
     let mut reverse = false;
-    for (j, (co, e, _)) in rails.iter().enumerate() {
+    for (j, (co, e, _, u, v)) in rails.iter().enumerate() {
         let mut pts = points.iter().map(|row| row[j * 2]).collect::<Vec<_>>();
-        let [u, v] = ends(idx, e)?;
-        let backward = u.distance(pts[n]) < u.distance(pts[0]);
-        if backward {
-            pts.reverse()
-        }
-        if u.distance(pts[0]) > CONTACT || v.distance(pts[n]) > CONTACT {
-            return None;
-        }
+        let (u, v) = ((u - lo) / (hi - lo), (v - lo) / (hi - lo));
+        let backward = u > v;
+        let range = if backward {
+            pts.reverse();
+            [1. - u, 1. - v]
+        } else {
+            [u, v]
+        };
+        let range = range.map(|x| x.clamp(0., 1.));
         if j == 0 {
             reverse = backward ^ (co.sense != f.sense);
         }
@@ -312,7 +421,7 @@ fn recover(
             e.id.as_str().strip_prefix("inventor:brep:entity#")?
         ))
         .ok()?;
-        let carrier = EdgeCarrier::new(Some(id.clone()), Some([0., 1.])).ok()?;
+        let carrier = EdgeCarrier::new(Some(id.clone()), Some(range)).ok()?;
         let curve = NurbsCurve::new(
             1,
             knots.clone(),
@@ -363,7 +472,7 @@ pub(super) fn build(ir: &mut CadIr, spines: &HashMap<usize, Spine>) {
         else {
             continue;
         };
-        if let Some((surf, curves)) = recover(&idx, f, spine) {
+        if let Some((surf, curves)) = recover(&idx, f, spine, spines) {
             surfaces.insert(s.id.clone(), surf);
             for (e, c, b) in curves {
                 edges.insert(e, (c, b));
