@@ -8,6 +8,7 @@ const inputFiles = new Set([
   'tools/build-wasm.mjs', 'tools/build-web.mjs', 'tools/dev-server.mjs', 'tools/preview.html',
   'tools/model-visual/lint.mjs', 'tools/model-visual/reviews.jsonl', 'tools/model-visual/audit.mjs',
   'tools/model-visual/formats.mjs', 'tools/model-visual/compare.mjs', 'tools/model-visual/library.mjs',
+  'tools/model-visual/inventor/plan.mjs', 'tools/model-visual/inventor/validate.mjs',
   'tools/model-visual/policy.mjs', 'tools/model-visual/replay.mjs',
 ]);
 

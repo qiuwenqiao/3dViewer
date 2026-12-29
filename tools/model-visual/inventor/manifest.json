@@ -1,0 +1,18 @@
+[
+  {
+    "file": "tests/fixtures/springs.ipt",
+    "sha256": "a60735856b6c9ab1d2456bcc7519a392e88ecfd766a0dd45c7a3c72720389f8a"
+  },
+  {
+    "file": "tests/fixtures/swept-wire.ipt",
+    "sha256": "00c75369923b79d2a0a4d724729ea7c5b5dea987ea275afc93d71b1063033513"
+  },
+  {
+    "file": "sample/ipt/net100_2/093_evoarm_Arm_-_mounting_v2.ipt",
+    "sha256": "f7f87028a19f9c476ff2fd492ef5a02ccfaa6423a2c6d32a52dfaaccf1730184"
+  },
+  {
+    "file": "sample/ipt/net100_2/097_evoarm_Camera_mounting_side.ipt",
+    "sha256": "c6a7e8fc5a5d32c779deadd4b804fd54dbf80f354086940c791ff8955e13a054"
+  }
+]

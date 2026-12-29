@@ -163,7 +163,7 @@ export function auditModels(manifestItems, options = {}) {
     const rule = formatRule(item.file);
     let primaryRef;
     try {
-      primaryRef = loadReference(item, libraryDir);
+      primaryRef = loadReference(item, libraryDir, options.plans?.get(item.sha256));
     } catch (err) {
       batchIssues.push({file: item.file, id, error: err.message});
       continue;

@@ -2,7 +2,7 @@
 //Desc:  在相同正交取景下执行三维分层比对（前景轮廓与孔洞掩码 + 去光照本征色/色相 + 无光照纯色通道），输出局部区块证据。
 import {BACKGROUND_RGB, isEdrawingsEngine} from './formats.mjs';
 
-const TILE_SIZE = 32;
+export const TILE_SIZE = 32;
 const HUE_TOLERANCE_DEG = 32;
 
 //////////////////////////////////////////////////////////////////////////

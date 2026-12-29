@@ -15,6 +15,7 @@
     "test:commit": "node --test .githooks/commit-tests.test.mjs && node .githooks/commit-tests.mjs lint-and-test-rust && npm run lint:visual && npm run build:wasm && npm run build:web && node .githooks/commit-tests.mjs node-test && node .githooks/commit-tests.mjs playwright test --config=playwright.commit.config.ts",
     "collect:models": "node tools/model-visual/capture.mjs",
     "replay:models": "npm run build:web && node tools/model-visual/replay.mjs",
+    "visual:ipt": "npm run build:web && node tools/model-visual/inventor/adaptive.mjs",
     "audit:models": "node tools/model-visual/audit.mjs"
   },
   "dependencies": {

@@ -8,7 +8,7 @@ import { startStaticServer } from '../dev-server.mjs';
 import { BACKGROUND_RGB, formatRule, isEdrawingsEngine } from './formats.mjs';
 import { defaultLibraryDir, loadAlternateReference, loadReference, sha256Bytes } from './library.mjs';
 
-const CHROME_EXE = join(
+const CHROME_EXE = process.env.SWZ_CHROME_EXE || join(
   process.env.ProgramFiles ?? 'C:\\Program Files',
   'Google',
   'Chrome',
@@ -136,9 +136,27 @@ function adaptViewForIfc(view, summary) {
   };
 }
 
+export function captureModelPng(page, width, height) {
+  return page.screenshot({
+    type: 'png',
+    // 告警由 summary.warning 单独审计，不让横幅覆盖零件像素。
+    style: '#part_warning { visibility: hidden !important; }',
+    omitBackground: true,
+    clip: {x: 0, y: 0, width, height},
+  });
+}
+
+export function verifyInventorMesh(bytes, hash) {
+  if (sha256Bytes(bytes) !== hash) throw new Error('场景网格哈希不符');
+  if (bytes.length < 134 || bytes.readUInt32LE(80) * 50 + 84 !== bytes.length)
+    throw new Error('场景网格为空或三角面记录不完整');
+}
+
 export async function replayModel(page, origin, item, ref, outDir, tierLabel = 'primary') {
   const rule = formatRule(item.file);
-  const mainBytes = readFileSync(item.file);
+  if (ref.meshError) throw new Error(ref.meshError);
+  const mainBytes = readFileSync(ref.meshPath || item.file);
+  if (ref.meshPath) verifyInventorMesh(mainBytes, ref.meshHash);
   const extras = companionAssets(item.file).map(c => ({
     name: c.name,
     b64: readFileSync(c.path).toString('base64'),
@@ -147,21 +165,26 @@ export async function replayModel(page, origin, item, ref, outDir, tierLabel = '
   await page.goto(`${origin}/3d/website/index.html`, {waitUntil: 'load'});
   await page.waitForFunction(() => Boolean(window.modelViewer && window.modelViewerTest));
 
-  await page.evaluate(
-    async ({mainName, mainB64, extraList}) => {
+  // 本地文件交给浏览器读取，避免大型装配的 Base64 消息超出调试协议上限。
+  const input = await page.evaluateHandle(() => {
+    const element = document.createElement('input');
+    element.type = 'file';
+    return element;
+  });
+  try {
+    await input.setInputFiles(resolve(ref.meshPath || item.file));
+    await page.evaluate(async ({input, extraList}) => {
       const toBytes = b64 => Uint8Array.from(atob(b64), c => c.charCodeAt(0));
-      const file = new File([toBytes(mainB64)], mainName);
+      const file = input.files[0];
       const extraFiles = extraList.map(e => new File([toBytes(e.b64)], e.name));
-      await window.modelViewer.openFile(file, mainName, {extraFiles});
-    },
-    {
-      mainName: basename(item.file),
-      mainB64: mainBytes.toString('base64'),
-      extraList: extras,
-    },
-  );
+      await window.modelViewer.openFile(file, file.name, {extraFiles});
+    }, {input, extraList: extras});
+  } finally {
+    await input.dispose();
+  }
 
   const summary = await page.evaluate(() => window.modelViewerTest.getModelSummary());
+  if (ref.meshPath) summary.warning = 'Inventor 场景网格回放，原件解析与材质待复核';
   const modelOutDir = join(outDir, 'viewer', tierLabel, item.sha256);
   mkdirSync(modelOutDir, {recursive: true});
 
@@ -196,14 +219,7 @@ export async function replayModel(page, origin, item, ref, outDir, tierLabel = '
     );
     verifyProjection(targetView, projection, unitScale, effectiveSpace);
 
-    // 宿主浮层会遮挡模型并被误判为额外几何。仅截图期间移除其像素，完整性检查仍读取 summary.warning。
-    const screenshot = {
-      type: 'png',
-      omitBackground: true,
-      clip: {x: 0, y: 0, width, height},
-      style: '#part_warning { visibility: hidden !important; }',
-    };
-    const shadedBytes = await page.screenshot(screenshot);
+    const shadedBytes = await captureModelPng(page, width, height);
     writeFileSync(join(modelOutDir, `${view.view}.png`), shadedBytes);
 
     let unlitHash = null;
@@ -222,7 +238,7 @@ export async function replayModel(page, origin, item, ref, outDir, tierLabel = '
           unlit: true,
         },
       );
-      const unlitBytes = await page.screenshot(screenshot);
+      const unlitBytes = await captureModelPng(page, width, height);
       writeFileSync(join(modelOutDir, `${view.view}.unlit.png`), unlitBytes);
       unlitHash = sha256Bytes(unlitBytes);
     }
@@ -243,47 +259,56 @@ export async function replayModel(page, origin, item, ref, outDir, tierLabel = '
   };
 }
 
+async function openReplaySession() {
+  const browser = await chromium.launch({executablePath: CHROME_EXE, headless: true});
+  try {
+    const page = await browser.newPage({
+      locale: 'zh-CN', deviceScaleFactor: 1, viewport: {width: 800, height: 800},
+    });
+    return {page, close: () => browser.close()};
+  } catch (err) {
+    await browser.close();
+    throw err;
+  }
+}
+
 export async function replayBatch(manifestItems, options = {}) {
   const libraryDir = resolve(options.libraryDir || defaultLibraryDir());
   const outDir = resolve(options.outDir || 'target/model-replay/latest');
   mkdirSync(outDir, {recursive: true});
 
   const {origin, close} = await startStaticServer(0);
-  const browser = await chromium.launch({
-    executablePath: CHROME_EXE,
-    headless: true,
+  const openSession = options.openSession ?? openReplaySession;
+  const replayItem = options.replayItem ?? (async (page, item) => {
+    const ref = loadReference(item, libraryDir, options.plans?.get(item.sha256));
+    const primary = await replayModel(page, origin, item, ref, outDir);
+    const alt = loadAlternateReference(item, libraryDir);
+    return alt ? {primary, alternate: await replayModel(page, origin, item, alt, outDir, 'alternate')} : {primary};
   });
 
   const results = [];
+  let session;
   try {
-    const context = await browser.newContext({
-      locale: 'zh-CN',
-      deviceScaleFactor: 1,
-      viewport: {width: 800, height: 800},
-    });
-    const page = await context.newPage();
-
     for (const item of manifestItems) {
       const row = {sha256: item.sha256, file: item.file, status: 'ok'};
       try {
-        const primaryRef = loadReference(item, libraryDir);
-        row.primary = await replayModel(page, origin, item, primaryRef, outDir, 'primary');
-        const altRef = loadAlternateReference(item, libraryDir);
-        if (altRef) {
-          row.alternate = await replayModel(page, origin, item, altRef, outDir, 'alternate');
-        }
+        session ??= await openSession();
+        Object.assign(row, await replayItem(session.page, item));
         console.log(`[replay] OK ${item.sha256.slice(0, 12)} ${item.file}`);
       } catch (err) {
         row.status = 'error';
         row.error = err.message;
+        const failed = session;
+        session = undefined;
+        try { await failed?.close(); } catch (closeError) {
+          row.error += ' / ' + closeError.message;
+        }
         console.error(`[replay] FAILED ${item.file}: ${err.message}`);
       }
       results.push(row);
     }
-    await context.close();
   } finally {
-    await browser.close();
-    await close();
+    try { await session?.close(); } finally { await close(); }
   }
 
   const jsonl = results.map(r => JSON.stringify(r)).join('\n') + '\n';

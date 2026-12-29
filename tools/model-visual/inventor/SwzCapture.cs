@@ -1,5 +1,5 @@
 //////////////////////////////////////////////////////////////////////////
-//Desc:  在 Inventor 2027.2 只读进程中逐件打开 IPT，输出四向正交 PNG 与毫米制取景记录。
+//Desc:  在 Inventor 2027.2 只读进程中逐件打开 IPT、IAM、IPN，输出四向正交 PNG 与毫米制取景记录。
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -16,6 +16,8 @@ public sealed class SwzCapture : ApplicationAddInServer
     private Application app;
     private Timer timer;
     private string root;
+    private string inbox;
+    private string staging;
     private const string Engine = "Inventor 2027.2 Read-Only";
 
     //////////////////////////////////////////////////////////////////////////
@@ -26,6 +28,9 @@ public sealed class SwzCapture : ApplicationAddInServer
     {
         root = System.Environment.GetEnvironmentVariable("SWZ_INVENTOR_CAPTURE");
         if (string.IsNullOrEmpty(root)) return;
+        inbox = System.Environment.GetEnvironmentVariable("SWZ_INVENTOR_SESSION");
+        staging = Path.GetDirectoryName(root);
+        File.WriteAllText(Path.Combine(root, "activated.txt"), "activated");
         app = site.Application;
         // 激活时 Inventor 还在加载其他插件，必须回到宿主界面线程后再打开零件。
         timer = new Timer { Interval = 500 };
@@ -34,66 +39,242 @@ public sealed class SwzCapture : ApplicationAddInServer
     }
 
     //////////////////////////////////////////////////////////////////////////
-    //Desc:  宿主就绪后只运行一次，拒绝使用专业版或旧版的输出充当只读版证据。
+    //Desc:  在宿主界面线程串行处理任务，执行期间停止轮询，防止 COM 消息重入。
     //Params: [IN] sender 界面定时器
     //        [IN] args 消息循环事件参数
     private void OnReady(object sender, EventArgs args)
     {
         timer.Stop();
         try {
-            if (!app.Ready) {
-                timer.Start();
-                return;
+            if (!app.Ready) return;
+            if (root == null) {
+                if (File.Exists(Path.Combine(inbox, "stop"))) {
+                    if (app.Documents.Count != 0) return;
+                    app.Quit();
+                    return;
+                }
+                var request = Path.Combine(inbox, "request");
+                if (!File.Exists(request)) return;
+                var next = Path.GetFullPath(File.ReadAllText(request));
+                if (!string.Equals(Path.GetDirectoryName(next), staging, StringComparison.OrdinalIgnoreCase) ||
+                    !Path.GetFileName(next).StartsWith("inventor-", StringComparison.Ordinal) ||
+                    !File.Exists(Path.Combine(next, "job.json")))
+                    throw new InvalidOperationException("批次目录无效");
+                File.Move(request, Path.Combine(next, "accepted.txt"));
+                root = next;
             }
-            var version = app.SoftwareVersion;
-            var build = version.BuildIdentifier;
-            var edition = version.ProductEdition;
-            File.WriteAllText(Path.Combine(root, "host.json"), JsonSerializer.Serialize(new {
-                version.DisplayName, version.Major, version.Minor, build, edition = edition.ToString()
-            }));
-            if (edition != ProductEditionEnum.kProductEditionInventorRO || version.Major != 31 || build != 334)
-                throw new InvalidOperationException($"要求 2027.2 只读版，实际为 {version.DisplayName} {edition} / {build}");
-            if (app.Documents.Count != 0)
-                throw new InvalidOperationException("仅在空白独立会话中采集，当前已有打开的文档。");
-
-            using var job = JsonDocument.Parse(File.ReadAllText(Path.Combine(root, "job.json")));
-            var options = app.DisplayOptions;
-            bool indicator = options.Show3DIndicator;
-            bool silent = app.SilentOperation;
-            try {
-                app.SilentOperation = true;
-                options.Show3DIndicator = false;
-                foreach (var item in job.RootElement.GetProperty("items").EnumerateArray())
-                    CapturePart(item, job.RootElement, build);
-            } finally {
-                try { options.Show3DIndicator = indicator; }
-                finally { app.SilentOperation = silent; }
-            }
-            File.WriteAllText(Path.Combine(root, "done.json"), JsonSerializer.Serialize(new { build }));
+            RunJob();
+            root = null;
         } catch (Exception ex) {
-            File.WriteAllText(Path.Combine(root, "error.txt"), ex.ToString());
+            File.WriteAllText(Path.Combine(root ?? inbox, "error.txt"), ex.ToString());
+            root = null;
+        } finally {
+            if (app != null && (root != null || !string.IsNullOrEmpty(inbox))) timer.Start();
         }
     }
 
+    private void RunJob()
+    {
+        var version = app.SoftwareVersion;
+        var internalBuild = version.BuildIdentifier;
+        var build = internalBuild == 312334000 && version.Major == 31 && version.Minor == 2 && version.DisplayName.Contains("334") ? 334 : -1;
+        var edition = version.ProductEdition;
+        File.WriteAllText(Path.Combine(root, "host.json"), JsonSerializer.Serialize(new {
+            version.DisplayName, version.Major, version.Minor, internalBuild, build, edition = edition.ToString(),
+            processId = System.Environment.ProcessId
+        }));
+        if (edition != ProductEditionEnum.kProductEditionInventorRO || version.Major != 31 || build != 334)
+            throw new InvalidOperationException($"要求 2027.2 只读版，实际为 {version.DisplayName} {edition} / {build}");
+        if (app.Documents.Count != 0)
+            throw new InvalidOperationException("仅在空白独立会话中采集，当前已有打开的文档。");
+
+        using var job = JsonDocument.Parse(File.ReadAllText(Path.Combine(root, "job.json")));
+        var options = app.DisplayOptions;
+        bool indicator = options.Show3DIndicator;
+        bool silent = app.SilentOperation;
+        try {
+            app.SilentOperation = true;
+            options.Show3DIndicator = false;
+            foreach (var item in job.RootElement.GetProperty("items").EnumerateArray())
+                CaptureModel(item, job.RootElement, build);
+        } finally {
+            try { options.Show3DIndicator = indicator; }
+            finally { app.SilentOperation = silent; }
+        }
+        File.WriteAllText(Path.Combine(root, "done.tmp"), JsonSerializer.Serialize(new { build }));
+        File.Move(Path.Combine(root, "done.tmp"), Path.Combine(root, "done.json"));
+    }
+
     //////////////////////////////////////////////////////////////////////////
-    //Desc:  读取实体精确包围盒，逐视角记录错误并关闭本次打开的零件，避免修改原件。
-    //Params: [IN] item 原件路径与输出目录
-    //        [IN] job 仓库标准视角、分辨率与背景
-    //        [IN] build 实际运行的 Inventor 构建号
-    private void CapturePart(JsonElement item, JsonElement job, int build)
+    // 装配代理实体使用顶层装配坐标，避免重复应用零件变换。
+    private static void AddOccurrence(ComponentOccurrence occurrence, List<SurfaceBody> bodies)
+    {
+        if (occurrence.Suppressed || !occurrence.Visible) return;
+        if (occurrence.DefinitionDocumentType == DocumentTypeEnum.kAssemblyDocumentObject) {
+            foreach (ComponentOccurrence child in occurrence.SubOccurrences) AddOccurrence(child, bodies);
+        } else if (occurrence.DefinitionDocumentType == DocumentTypeEnum.kPartDocumentObject) {
+            foreach (SurfaceBody body in occurrence.SurfaceBodies)
+                if (body.Visible) bodies.Add(body);
+        }
+    }
+
+    private Box ExplodedBounds(PresentationDocument doc, List<SurfaceBody> parts, List<Matrix> transforms)
+    {
+        var exploded = doc.ActiveExplodedView;
+        var assembly = (AssemblyDocument)exploded.ReferencedDocumentDescriptor.ReferencedDocument;
+        Box bounds = null;
+        foreach (ComponentOccurrence leaf in assembly.ComponentDefinition.Occurrences.AllLeafOccurrences) {
+            if (leaf.Suppressed || !exploded.GetVisibility(leaf)) continue;
+            var transform = exploded.GetTransform(leaf);
+            foreach (SurfaceBody body in ((PartComponentDefinition)leaf.Definition).SurfaceBodies) {
+                if (!body.Visible) continue;
+                var copy = app.TransientBRep.Copy(body);
+                app.TransientBRep.Transform(copy, transform);
+                parts.Add(body);
+                transforms.Add(transform);
+                if (bounds == null) bounds = copy.RangeBox.Copy();
+                bounds.Extend(copy.RangeBox.MinPoint);
+                bounds.Extend(copy.RangeBox.MaxPoint);
+            }
+        }
+        return bounds ?? throw new InvalidOperationException("爆炸视图没有可见实体");
+    }
+
+    private static void AddScene(PresentationComponent component, List<PresentationBody> bodies)
+    {
+        if (!component.Visible) return;
+        foreach (PresentationBody body in component.SurfaceBodies) bodies.Add(body);
+        foreach (PresentationComponent child in component.SubComponents) AddScene(child, bodies);
+    }
+
+    // STL 仅供浏览器回放，基准始终由原件 Camera.SaveAsBitmap 生成。
+    private static void ExportMesh(string dir, List<SurfaceBody> parts, List<PresentationBody> scene, List<Matrix> transforms)
+    {
+        try {
+            using var writer = new BinaryWriter(File.Create(Path.Combine(dir, "scene.stl")));
+            writer.Write(new byte[84]);
+            int total = 0;
+            void Write(double[] coordinates, int[] indices) {
+                for (int i = 0; i < indices.Length; i += 3) {
+                    writer.Write(0f); writer.Write(0f); writer.Write(0f);
+                    for (int j = i; j < i + 3; ++j)
+                        for (int k = 0; k < 3; ++k)
+                            writer.Write((float)(10 * coordinates[3 * (indices[j] - 1) + k]));
+                    writer.Write((ushort)0);
+                    ++total;
+                }
+            }
+            void Tessellate(object body, Matrix transform = null) {
+                object[] args = { .005, 0, 0, new double[0], new double[0], new int[0] };
+                var modifier = new System.Reflection.ParameterModifier(args.Length);
+                for (int i = 1; i < args.Length; i++) modifier[i] = true;
+                body.GetType().InvokeMember("CalculateFacets", System.Reflection.BindingFlags.InvokeMethod,
+                    null, body, args, new[] { modifier }, null, null);
+                var points = (double[])args[3];
+                if (transform != null) {
+                    var m = new double[3,4];
+                    for (int r = 0; r < 3; r++)
+                        for (int c = 0; c < 4; c++) m[r,c] = transform.Cell[r+1,c+1];
+                    for (int i = 0; i < points.Length; i += 3) {
+                        double x = points[i], y = points[i+1], z = points[i+2];
+                        for (int r = 0; r < 3; r++)
+                            points[i+r] = m[r,0]*x + m[r,1]*y + m[r,2]*z + m[r,3];
+                    }
+                }
+                Write(points, (int[])args[5]);
+            }
+            for (int i = 0; i < parts.Count; i++) Tessellate(parts[i], transforms.Count == 0 ? null : transforms[i]);
+            foreach (var body in scene) Tessellate(body);
+            if (total == 0) throw new InvalidOperationException("场景没有可见三角面");
+            writer.Seek(80, SeekOrigin.Begin);
+            writer.Write(total);
+        } catch (Exception ex) {
+            File.WriteAllText(Path.Combine(dir, "mesh.error.txt"), ex.ToString());
+        }
+    }
+
+    // 独立批次必须包含完整的四个标准视角。局部复核按每个模型的计划取景。
+    private static JsonElement CaptureShots(JsonElement item, JsonElement job)
+    {
+        bool planned = item.TryGetProperty("shots", out var shots);
+        if (!planned) shots = job.GetProperty("views");
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var shot in shots.EnumerateArray()) {
+            string name = shot.GetProperty("view").GetString();
+            if (string.IsNullOrWhiteSpace(name) || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+                !names.Add(name))
+                throw new InvalidDataException($"视角名称无效或重复：{name}");
+        }
+        if (names.Count == 0 || (!planned && !names.SetEquals(new[] { "iso", "front", "right", "top" })))
+            throw new InvalidDataException("缺少采集视角或默认四视角不完整");
+        return shots;
+    }
+
+    // 原件只读打开，逐视角保留真实相机与失败记录。
+    private void CaptureModel(JsonElement item, JsonElement job, int build)
     {
         string file = item.GetProperty("file").GetString();
         string dir = item.GetProperty("outDir").GetString();
-        string stage = "open";
+        string stage = "views";
         try {
+            var shots = CaptureShots(item, job);
+            stage = "open";
             var doc = app.Documents.Open(file, true);
             try {
                 stage = "prepare";
-                var part = (PartDocument)doc;
-                var box = part.ComponentDefinition.PreciseRangeBox;
+                var parts = new List<SurfaceBody>();
+                var scene = new List<PresentationBody>();
+                var transforms = new List<Matrix>();
+                Box box;
+                var ext = Path.GetExtension(file).ToLowerInvariant();
+                if (ext == ".ipt") box = ((PartDocument)doc).ComponentDefinition.PreciseRangeBox;
+                else {
+                    if (doc.HasReferencesMissing) throw new InvalidOperationException("缺少模型引用");
+                    if (ext == ".iam") {
+                        var assembly = ((AssemblyDocument)doc).ComponentDefinition;
+                        box = assembly.PreciseRangeBox;
+                        foreach (ComponentOccurrence occurrence in assembly.Occurrences) AddOccurrence(occurrence, parts);
+                    } else {
+                        var presentation = (PresentationDocument)doc;
+                        try {
+                            var selected = presentation.Scenes.Count == 1 ? presentation.Scenes[1] : presentation.ActiveScene;
+                            AddScene(selected.TopSceneComponent, scene);
+                            if (scene.Count == 0) throw new InvalidOperationException("当前演示场景没有可见实体");
+                            box = scene[0].RangeBox.Copy();
+                            foreach (var body in scene) {
+                                box.Extend(body.RangeBox.MinPoint);
+                                box.Extend(body.RangeBox.MaxPoint);
+                            }
+                        } catch (COMException ex) {
+                            File.WriteAllText(Path.Combine(dir, "scene-api.txt"), ex.ToString());
+                            scene.Clear();
+                            box = ExplodedBounds(presentation, parts, transforms);
+                        }
+                    }
+                }
                 var min = Millimeters(box.MinPoint);
                 var max = Millimeters(box.MaxPoint);
-                var view = part.Views[1];
+                var view = doc.Views[1];
+                var defs = app.CommandManager.ControlDefinitions;
+                var settings = new List<string>();
+                foreach (var name in new[] {
+                    "AppAllWorkfeaturesCmd", "AppSketchesVisibilityCmd", "App3DSketchesVisibilityCmd",
+                    "App3DAnnotationsVisibilityCmd", "AppUCSTriadsVisibilityCmd"
+                }) {
+                    var cmd = (ButtonDefinition)defs[name];
+                    var before = cmd.Pressed;
+                    if (before && cmd.Enabled) {
+                        try { cmd.Execute(); }
+                        // 只读宿主可能在实际关闭后返回 E_FAIL，必须再次核对状态。
+                        catch (COMException ex) when (ex.HResult == unchecked((int)0x80004005) && !cmd.Pressed) {
+                            settings.Add(name + " 0x80004005, verified off");
+                        }
+                    }
+                    if (cmd.Pressed) throw new InvalidOperationException(name + " remains enabled");
+                    settings.Add(name + " " + before + " -> " + cmd.Pressed);
+                    File.WriteAllLines(Path.Combine(dir, "settings.txt"), settings);
+                }
+                view.Update();
                 view.DisplayMode = DisplayModeEnum.kShadedRendering;
                 view.ShowAmbientShadows = false;
                 view.ShowGroundPlane = false;
@@ -106,7 +287,7 @@ public sealed class SwzCapture : ApplicationAddInServer
                     throw new InvalidOperationException("显示设置回读与采集要求不符。");
 
                 var frames = new List<object>();
-                foreach (var axes in job.GetProperty("views").EnumerateArray()) {
+                foreach (var axes in shots.EnumerateArray()) {
                     string name = axes.GetProperty("view").GetString();
                     try {
                         frames.Add(CaptureView(view, min, max, job, axes, Path.Combine(dir, name + ".png")));
@@ -115,10 +296,11 @@ public sealed class SwzCapture : ApplicationAddInServer
                     }
                 }
                 // 部分视角失败时仍保留其他视角的真实取景数据，单独标记为不完整。
-                string receipt = frames.Count == 4 ? "frames.json" : "partial.json";
+                string receipt = frames.Count == shots.GetArrayLength() ? "frames.json" : "partial.json";
                 File.WriteAllText(Path.Combine(dir, receipt), JsonSerializer.Serialize(new {
                     engine = Engine, build, file, bbox = new { min, max }, frames
                 }));
+                if (ext != ".ipt") ExportMesh(dir, parts, scene, transforms);
                 stage = "close";
             } finally {
                 doc.Close(true);
@@ -145,7 +327,7 @@ public sealed class SwzCapture : ApplicationAddInServer
     //Result: 与回放器一致的取景数据，无法确认正交相机时抛出异常
     private object CaptureView(View view, double[] min, double[] max, JsonElement job, JsonElement axes, string path)
     {
-        var size = job.GetProperty("size").Deserialize<int[]>();
+        var size = (axes.TryGetProperty("size", out var pixels) ? pixels : job.GetProperty("size")).Deserialize<int[]>();
         var rgb = job.GetProperty("rgb").Deserialize<int[]>();
         var normal = axes.GetProperty("normal").Deserialize<double[]>();
         var right = axes.GetProperty("right").Deserialize<double[]>();
@@ -162,6 +344,13 @@ public sealed class SwzCapture : ApplicationAddInServer
         double diag = Math.Sqrt(squared);
         if (!(diag > 0)) throw new InvalidDataException("零件包围盒为空。");
         double unit = 1.12 * Math.Max(spanX / size[0], Math.Max(spanY, diag * 0.25) / size[1]);
+        // 局部中心用原全图左上角为原点的归一化坐标表示，向下为负 up。
+        if (axes.TryGetProperty("zoom", out var zoom)) {
+            double dx = (axes.GetProperty("x").GetDouble() - 0.5) * unit * size[0];
+            double dy = (0.5 - axes.GetProperty("y").GetDouble()) * unit * size[1];
+            for (int i = 0; i < 3; i++) center[i] += right[i] * dx + up[i] * dy;
+            unit /= zoom.GetDouble();
+        }
         var geo = app.TransientGeometry;
         var camera = view.Camera;
         camera.Perspective = false;
@@ -186,8 +375,16 @@ public sealed class SwzCapture : ApplicationAddInServer
                 throw new InvalidOperationException("相机中心或朝向回读异常。");
         }
         var background = app.TransientObjects.CreateColor((byte)rgb[0], (byte)rgb[1], (byte)rgb[2]);
+        camera.ApplyWithoutTransition();
+        view.Update();
+        var active = view.Camera;
+        active.GetExtents(out double aw, out double ah);
+        var ae = Millimeters(active.Eye);
+        var at = Millimeters(active.Target);
+        var au = active.UpVector;
+        var actual = new { eye = ae, target = at, up = new[]{au.X,au.Y,au.Z}, perspective = active.Perspective, width = aw * 10, height = ah * 10 };
         camera.SaveAsBitmap(path, size[0], size[1], background);
-        return new { view = axes.GetProperty("view").GetString(), size, center, right, up, normal, unit,
+        return new { view = axes.GetProperty("view").GetString(), size, center, right, up, normal, unit, actual,
             planarEdgeOn = Math.Min(spanX, spanY) < diag * 1e-5 };
     }
 

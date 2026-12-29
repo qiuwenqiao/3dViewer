@@ -1,12 +1,13 @@
 //////////////////////////////////////////////////////////////////////////
-//Desc:  按文件格式调度四大参照引擎（eDrawings / Blender / FreeCAD / F3D），采集多视角正交无损基准并写入哈希回执。
+//Desc:  按文件格式调度权威参照软件，采集多视角正交无损基准并写入哈希回执。
 import {execFileSync} from 'node:child_process';
 import {copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {captureInventor} from './inventor/capture.mjs';
 import {captureWithF3d} from './capture-f3d.mjs';
-import {ENGINES, formatRule, FRAME_SIZE} from './formats.mjs';
-import {defaultLibraryDir, sha256File} from './library.mjs';
+import {DEFAULT_VIEWS, ENGINES, formatRule, FRAME_SIZE} from './formats.mjs';
+import {defaultLibraryDir, loadReference, sha256File} from './library.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '..', '..');
@@ -62,10 +63,10 @@ function ensureEdCaptureExe() {
 //Params: [IN] item 采集任务
 //        [IN] workDir 采集器输出目录
 //        [IN] destDir 基准库中对应原件的目录
-function finalizeReferenceDir(item, workDir, destDir) {
-  const framesMeta = JSON.parse(readFileSync(join(workDir, 'frames.json'), 'utf8'));
+function finalizeReferenceDir(item, workDir, destDir, verified) {
+  const framesMeta = verified ?? JSON.parse(readFileSync(join(workDir, 'frames.json'), 'utf8'));
   // COM 可能指向其他年份的控件，不能仅凭互操作程序集名称认定新基准版本。
-  if (item.engine === ENGINES.EDRAWINGS && framesMeta.engine !== item.engine) {
+  if ([ENGINES.EDRAWINGS, ENGINES.INVENTOR].includes(item.engine) && framesMeta.engine !== item.engine) {
     throw new Error(`实际采集版本为 ${framesMeta.engine}，要求 ${item.engine}`);
   }
   const frames = framesMeta.frames.map(f => {
@@ -80,6 +81,7 @@ function finalizeReferenceDir(item, workDir, destDir) {
       normal: f.normal,
       unit: f.unit,
       planarEdgeOn: Boolean(f.planarEdgeOn),
+      ...(item.engine === ENGINES.INVENTOR ? {actual: f.actual} : {}),
       png: sha256File(pngPath),
     };
     if (f.hasUnlit && existsSync(unlitPath)) {
@@ -99,13 +101,23 @@ function finalizeReferenceDir(item, workDir, destDir) {
       copyFileSync(join(workDir, `${f.view}.unlit.png`), join(destDir, `${f.view}.unlit.png`));
     }
   }
+  const scene = {};
+  if (['iam', 'ipn'].includes(item.ext)) {
+    const mesh = join(workDir, 'scene.stl');
+    if (existsSync(mesh) && !existsSync(join(workDir, 'mesh.error.txt'))) {
+      scene.meshHash = sha256File(mesh);
+      copyFileSync(mesh, join(destDir, 'scene.stl'));
+    } else scene.meshError = readFileSync(join(workDir, 'mesh.error.txt'), 'utf8');
+  }
   const reference = {
+    ...scene,
     engine: framesMeta.engine,
     build: framesMeta.build || '',
     sha256: item.sha256,
     extension: formatRule(item.file).extension,
     readOnly: true,
     bbox: framesMeta.bbox || null,
+    ...(item.engine === ENGINES.INVENTOR ? {host: framesMeta.host} : {}),
     captured: new Date().toISOString(),
     frames,
   };
@@ -145,14 +157,22 @@ export function captureModels(manifestItems, options = {}) {
 
       const destDir = join(libraryDir, tier, normalized.sha256);
       const recordPath = join(destDir, 'reference.json');
-      if (!force && existsSync(recordPath) &&
+      const shots = options.plans?.get(actualHash);
+      if (!shots && !force && engine === ENGINES.INVENTOR && existsSync(recordPath)) {
+        try {
+          loadReference(normalized, libraryDir);
+          skipped.push(actualHash);
+          continue;
+        } catch { /* 无效的缓存必须重新采集 */ }
+      }
+      if (!force && engine !== ENGINES.INVENTOR && existsSync(recordPath) &&
           (engine !== ENGINES.EDRAWINGS || JSON.parse(readFileSync(recordPath, 'utf8')).engine === engine)) {
         skipped.push(normalized.sha256);
         continue;
       }
 
       const job = {
-        ...normalized,
+        ...normalized, shots,
         ext: rule.extension,
         expectedUp: rule.expectedUp,
         engine,
@@ -163,8 +183,18 @@ export function captureModels(manifestItems, options = {}) {
       if (!byEngine.has(engine)) byEngine.set(engine, []);
       byEngine.get(engine).push(job);
     } catch (err) {
-      failures.push({file: item.file, sha256: item.sha256, engine: 'router', error: err.message});
+      if (/\.(ipt|iam|ipn)$/i.test(item.file)) {
+        for (const view of options.plans?.get(item.sha256)?.map(s => s.view) ?? DEFAULT_VIEWS)
+          failures.push({file: item.file, sha256: item.sha256, engine: ENGINES.INVENTOR, view, error: err.message});
+      } else {
+        failures.push({file: item.file, sha256: item.sha256, engine: 'router', error: err.message});
+      }
     }
+  }
+
+  const iptJobs = byEngine.get(ENGINES.INVENTOR);
+  if (iptJobs) {
+    failures.push(...captureInventor(iptJobs, tmpRoot, options.inventorBatch, finalizeReferenceDir, options.inventorSession));
   }
 
   // 1. eDrawings 2027（每个模型在独立非输入桌面采集，绝不干扰前台）
@@ -279,6 +309,7 @@ if (import.meta.main) {
   let alternate = false;
   let force = false;
   let engine = null;
+  let inventorBatch;
   let limit = 0;
 
   for (let i = 0; i < args.length; i++) {
@@ -287,14 +318,16 @@ if (import.meta.main) {
     else if (args[i] === '--alternate') alternate = true;
     else if (args[i] === '--force') force = true;
     else if (args[i] === '--engine' && args[i + 1]) engine = args[++i];
+    else if (args[i] === '--inventor-batch' && args[i + 1]) inventorBatch = args[++i];
     else if (args[i] === '--limit' && args[i + 1]) limit = Number(args[++i]);
   }
 
   let items = JSON.parse(readFileSync(manifestPath, 'utf8'));
   if (limit > 0) items = items.slice(0, limit);
-  const {skipped, failures} = captureModels(items, {libraryDir, alternate, force, engine});
+  const {skipped, failures} = captureModels(items, {libraryDir, alternate, force, engine, inventorBatch});
   console.log(`Capture finished: total=${items.length}, skipped=${skipped}, failed=${failures.length}`);
   if (failures.length) {
+    for (const failure of failures) console.error(JSON.stringify(failure));
     process.exit(1);
   }
 }

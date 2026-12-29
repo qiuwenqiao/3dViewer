@@ -1,29 +1,60 @@
-##########################################################################
-# Desc: 用 VS 2022 的 Roslyn 和本机 .NET 8 运行库编译只读采集插件，无需改动查看器依赖。
-# Params: [IN] Interop Inventor 2027 自带的接口程序集
-#         [IN] OutputDir 输出插件 DLL 和注册清单的目录
+# 默认使用 PowerShell 7 的 Roslyn，Windows PowerShell 可使用 VS 2022。
 param(
     [string]$Interop = "$env:ProgramFiles\Autodesk\Inventor 2027\Bin\Autodesk.Inventor.Interop.dll",
-    [string]$OutputDir = "$PSScriptRoot\..\..\..\target\model-tools\SwzCapture"
+    [string]$OutputDir = "$PSScriptRoot\..\..\..\target\model-tools\SwzCapture",
+    [ValidateSet("Auto","PowerShell","VisualStudio")][string]$Compiler = "Auto"
 )
 $ErrorActionPreference = 'Stop'
-$compiler = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -find 'MSBuild\Current\Bin\Roslyn\csc.exe' |
-    Select-Object -First 1
-if (!$compiler) { throw '未找到 Visual Studio 的 Roslyn 编译器' }
 $runtime = "$env:ProgramFiles\dotnet\shared"
-$core = Get-ChildItem "$runtime\Microsoft.NETCore.App" -Directory -Filter '8.0.*' |
-    Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
-$desktop = Get-ChildItem "$runtime\Microsoft.WindowsDesktop.App" -Directory -Filter '8.0.*' |
-    Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
-if (!$core -or !$desktop) { throw '未找到 .NET 8 桌面运行库' }
+foreach ($version in '10.0.*','8.0.*') {
+    $core = Get-ChildItem "$runtime\Microsoft.NETCore.App" -Directory -Filter $version |
+        Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+    $desktop = Get-ChildItem "$runtime\Microsoft.WindowsDesktop.App" -Directory -Filter $version |
+        Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+    if ($core -and $desktop) { break }
+}
+if (!$core -or !$desktop) { throw '未找到 .NET 10 或 8 桌面运行库' }
 if ((Get-Item -LiteralPath $Interop).VersionInfo.FileMajorPart -ne 31) { throw '请使用 Inventor 2027 接口程序集' }
 $dest = (New-Item -ItemType Directory -Force -Path $OutputDir).FullName
+$source = Join-Path $PSScriptRoot "SwzCapture.cs"
 $refs = 'System.Private.CoreLib','System.Runtime','System.Runtime.InteropServices','System.Collections',
     'System.ComponentModel.Primitives','System.ComponentModel','System.Text.Json','System.Memory',
-    'mscorlib','netstandard' | ForEach-Object { "/r:$($core.FullName)\$_.dll" }
-& $compiler /nologo /noconfig /nostdlib /platform:x64 /optimize+ /target:library @refs `
-    "/r:$($desktop.FullName)\System.Windows.Forms.dll" "/r:$Interop" "/out:$dest\SwzCapture.dll" `
-    "$PSScriptRoot\SwzCapture.cs"
-if ($LASTEXITCODE -ne 0) { throw "采集插件编译失败，退出码 $LASTEXITCODE" }
+    'mscorlib','netstandard','System.Threading','System.Windows.Forms.Primitives','System.Windows.Forms' |
+    ForEach-Object {
+        $path = Join-Path $core.FullName "$_.dll"
+        if (Test-Path -LiteralPath $path) { $path } else { Join-Path $desktop.FullName "$_.dll" }
+    }
+if ($Compiler -eq 'Auto') {
+    $Compiler = if ($PSVersionTable.PSVersion -ge [version]'7.2') { 'PowerShell' } else { 'VisualStudio' }
+}
+if ($Compiler -eq 'VisualStudio') {
+    $vswhere = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+    $csc = & $vswhere -latest -products '*' -find 'MSBuild\Current\Bin\Roslyn\csc.exe' | Select-Object -First 1
+    if (!$csc) { throw '未找到 Visual Studio 的 Roslyn 编译器' }
+    $argsRef = ($refs + $Interop) | ForEach-Object { "/r:$_" }
+    & $csc /nologo /noconfig /nostdlib /platform:x64 /optimize+ /target:library @argsRef "/out:$dest\SwzCapture.dll" $source
+    if ($LASTEXITCODE -ne 0) { throw "采集插件编译失败，退出码 $LASTEXITCODE" }
+} else {
+    $code = Get-Content -Raw -Encoding UTF8 -LiteralPath $source
+    $references = [Microsoft.CodeAnalysis.MetadataReference[]]@(
+        foreach ($path in ($refs + $Interop)) {
+            [Microsoft.CodeAnalysis.MetadataReference]::CreateFromFile($path)
+        }
+    )
+    $tree = [Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree]::ParseText($code)
+    $options = [Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions]::new(
+        [Microsoft.CodeAnalysis.OutputKind]::DynamicallyLinkedLibrary).WithPlatform(
+        [Microsoft.CodeAnalysis.Platform]::X64).WithOptimizationLevel([Microsoft.CodeAnalysis.OptimizationLevel]::Release)
+    $compilation = [Microsoft.CodeAnalysis.CSharp.CSharpCompilation]::Create(
+        'SwzCapture', [Microsoft.CodeAnalysis.SyntaxTree[]]@($tree), $references, $options)
+    $stream = [IO.MemoryStream]::new()
+    try {
+        $result = $compilation.Emit($stream)
+        if (!$result.Success) { throw ($result.Diagnostics -join [Environment]::NewLine) }
+        [IO.File]::WriteAllBytes("$dest\SwzCapture.dll", $stream.ToArray())
+    } finally {
+        $stream.Dispose()
+    }
+}
 Copy-Item -LiteralPath "$PSScriptRoot\SwzCapture.addin" -Destination $dest
 Write-Output $dest

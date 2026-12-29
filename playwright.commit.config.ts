@@ -3,7 +3,7 @@
 import {defineConfig, devices} from '@playwright/test';
 import path from 'node:path';
 
-const chromeExecutablePath = path.join(
+const chromeExecutablePath = process.env.SWZ_CHROME_EXE || path.join(
   process.env.ProgramFiles ?? 'C:\\Program Files',
   'Google',
   'Chrome',

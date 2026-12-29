@@ -8,6 +8,7 @@ export const FRAME_SIZE = [512, 512];
 export const DEFAULT_VIEWS = ['iso', 'front', 'right', 'top'];
 
 export const ENGINES = {
+  INVENTOR: 'Inventor 2027.2 Read-Only',
   EDRAWINGS: 'eDrawings 2027',
   BLENDER: 'Blender 4.2',
   FREECAD: 'FreeCAD 26.3',
@@ -30,8 +31,18 @@ const STL_RULE = {
   space: 'file',
 };
 
-// 按模型格式指定主基准软件、双核复核软件及查看器规范默认上方向（排除本阶段暂不处理的 ipt 与 3dm）
+// 按模型格式指定主基准软件、双核复核软件及查看器规范默认上方向（排除本阶段暂不处理的 3dm）
+const INVENTOR_RULE = {
+  primary: ENGINES.INVENTOR,
+  alternate: null,
+  expectedUp: 'Y',
+  viewerUnitScale: 1,
+  space: 'file',
+};
 const FORMAT_RULES = {
+  ipt: INVENTOR_RULE,
+  iam: INVENTOR_RULE,
+  ipn: INVENTOR_RULE,
   sldprt: {
     primary: ENGINES.EDRAWINGS,
     alternate: null,

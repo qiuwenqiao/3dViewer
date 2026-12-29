@@ -3,6 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
+import {validateHost, validateFrame, views} from './inventor/validate.mjs';
 import {PNG} from 'pngjs';
 import {BACKGROUND_RGB, ENGINES, enginesCompatible, formatRule, isEdrawingsEngine, orthonormalBasis} from './formats.mjs';
 import {classifyForeground, compareModelImages} from './compare.mjs';
@@ -25,7 +26,7 @@ function makeSolidImage(w, h, drawFn) {
   return png;
 }
 
-test('formatRule 按三维格式精确路由主基准与双核仲裁基准，并拒绝暂未启用的 ipt/3dm', () => {
+test('formatRule 按三维格式精确路由主基准与双核仲裁基准，并拒绝暂未启用的 3dm', () => {
   assert.equal(formatRule('gear.SLDPRT').primary, ENGINES.EDRAWINGS);
   assert.equal(formatRule('gear.SLDPRT').expectedUp, 'Y');
   assert.equal(formatRule('assy.step').primary, ENGINES.EDRAWINGS);
@@ -39,7 +40,10 @@ test('formatRule 按三维格式精确路由主基准与双核仲裁基准，并
   assert.equal(formatRule('helmet.glb').primary, ENGINES.BLENDER);
   assert.equal(formatRule('house.ifc').primary, ENGINES.FREECAD);
   assert.equal(formatRule('part.3mf').primary, ENGINES.F3D);
-  assert.throws(() => formatRule('part.ipt'), /未启用或不支持/);
+  assert.deepEqual(formatRule('part.IPT'), {
+    extension: 'ipt', primary: 'Inventor 2027.2 Read-Only', alternate: null,
+    expectedUp: 'Y', viewerUnitScale: 1, space: 'file',
+  });
   assert.throws(() => formatRule('curve.3dm'), /未启用或不支持/);
 });
 
@@ -357,4 +361,24 @@ test('无产品定义的 STEP 回放使用首个几何表示实际引用的长�
     #6=MANIFOLD_SURFACE_SHAPE_REPRESENTATION('part',(#8),#5);
     #9=MANIFOLD_SURFACE_SHAPE_REPRESENTATION('root',(#10),#3);`);
   assert.equal(detectCadUnitScaleToMm(units, formatRule('part.step'), {engine: ENGINES.EDRAWINGS}), 1);
+});
+
+test('IPT 只接受 2027.2 Build 334 只读宿主回执', () => {
+  const host = {edition: 'kProductEditionInventorRO', Major: 31, Minor: 2, internalBuild: 312334000, build: 334};
+  validateHost(host);
+  for (const change of [{edition: 'kProductEditionInventor'}, {Minor: 0}, {internalBuild: 334}, {build: 192}])
+    assert.throws(() => validateHost({...host, ...change}), /只读版/);
+});
+
+test('IPT 回读核对相机两轴范围、方向、中心和工作平面污染', () => {
+  const axes = views.find(v => v.view === 'front');
+  const bbox = {min: [-5,-1,-1], max: [5,1,1]};
+  const actual = {perspective: false, width: 11.2, height: 11.2, target: [0,0,0], up: [0,1,0], eye: [0,0,20]};
+  const frame = {...axes, actual, center: actual.target, size: [512,512], unit: 11.2/512};
+  const image = y => PNG.sync.write(makeSolidImage(512, 512, (x,j) => x === 250 && j === y ? [255,255,255] : null));
+  const png = image(256);
+  assert.equal(validateFrame(frame, bbox, png), 1);
+  for (const change of [{eye: [20,0,0]}, {target: [0,0,1]}, {perspective: true}, {width: 22.4}, {height: 22.4}])
+    assert.throws(() => validateFrame({...frame, actual: {...actual, ...change}}, bbox, png), /相机|正交/);
+  assert.throws(() => validateFrame(frame, bbox, image(50)), /包围盒投影/);
 });

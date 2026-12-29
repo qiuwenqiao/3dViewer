@@ -3,7 +3,8 @@
 import {createHash} from 'node:crypto';
 import {existsSync, readFileSync} from 'node:fs';
 import {join, resolve} from 'node:path';
-import {DEFAULT_VIEWS, enginesCompatible, formatRule} from './formats.mjs';
+import {validateReference} from './inventor/validate.mjs';
+import {ENGINES, DEFAULT_VIEWS, enginesCompatible, formatRule} from './formats.mjs';
 
 const SHA256_RE = /^[a-f0-9]{64}$/;
 
@@ -19,7 +20,7 @@ export function defaultLibraryDir() {
   return resolve(process.env.SWZ_MODEL_LIBRARY || 'target/model-library');
 }
 
-function readCheckedEngineRecord(dir, sha256) {
+function readCheckedEngineRecord(dir, sha256, shots) {
   const refPath = join(dir, 'reference.json');
   if (!existsSync(refPath)) {
     throw new Error(`缺少三维原生基准记录: ${refPath}`);
@@ -53,28 +54,37 @@ function readCheckedEngineRecord(dir, sha256) {
     }
     return {view: frame, bytes, unlitBytes};
   });
-  for (const required of DEFAULT_VIEWS) {
+  for (const required of shots?.map(s => s.view) ?? DEFAULT_VIEWS) {
     if (!seen.has(required)) {
       throw new Error(`基准缺少标准正交视角 ${required}: ${sha256}`);
     }
+  }
+  if (ref.engine === ENGINES.INVENTOR) {
+    validateReference(ref, name => frames.find(f => f.view.view === name).bytes, shots);
   }
   return {
     engine: ref.engine,
     build: ref.build || '',
     sha256: ref.sha256,
     bbox: ref.bbox || null,
+    extension: ref.extension,
+    meshHash: ref.meshHash,
+    meshError: ref.meshError,
     digest: sha256Bytes(Buffer.from(raw, 'utf8')),
     frames,
   };
 }
 
-export function loadReference(item, libraryDir = defaultLibraryDir()) {
+export function loadReference(item, libraryDir = defaultLibraryDir(), shots) {
   if (!item?.sha256 || !SHA256_RE.test(item.sha256)) {
     throw new Error(`清单项缺少有效原件 SHA-256: ${JSON.stringify(item)}`);
   }
   const rule = formatRule(item.file);
   const primaryDir = join(libraryDir, 'primary', item.sha256);
-  const ref = readCheckedEngineRecord(primaryDir, item.sha256);
+  const ref = readCheckedEngineRecord(primaryDir, item.sha256, shots);
+  if (rule.primary === ENGINES.INVENTOR && ref.extension !== rule.extension)
+    throw new Error('Inventor 原件与基准扩展名不符');
+  if (['iam', 'ipn'].includes(rule.extension)) ref.meshPath = join(primaryDir, 'scene.stl');
   if (!enginesCompatible(ref.engine, rule.primary)) {
     throw new Error(`主基准软件不符 (${item.file}): 记录为 ${ref.engine}，规则要求 ${rule.primary}`);
   }
