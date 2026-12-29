@@ -195,7 +195,11 @@ pub(crate) fn preview_bodies(
     inventory: &PresentationInventory<'_>,
     ir: &mut cadmpeg_ir::CadIr,
 ) -> Result<(), CodecError> {
+    use cadmpeg_ir::topology::BodyKind;
+
     let mut entries = BTreeMap::new();
+    let mut sheet_ids = std::collections::BTreeSet::new();
+    let mut all_hidden = true;
     for segment in &document.segments {
         if segment.kind != SegmentKind::PmBrowser {
             continue;
@@ -216,10 +220,18 @@ pub(crate) fn preview_bodies(
                 Err(error @ CodecError::ResourceLimit(_)) => return Err(error),
                 Err(_) => continue,
             };
-            let Ok([flags @ (0 | 4), 4, 0, 0, 1]) = cursor.take(5, "browser solid state") else {
+            let Ok([flags, kind, 0, 0, 1]) = cursor.take(5, "browser body state") else {
                 continue;
             };
-            if !name.is_empty() {
+            if *kind == 2 {
+                // 片体在 BRep 中没有浏览器名称，记录顺序也不等于拓扑顺序。
+                // 只有全部片体都有独立编号且一致隐藏时才可整组判定。
+                all_hidden &= *flags == 4
+                    && !name.is_empty()
+                    && cursor
+                        .u32("browser surface id")
+                        .is_ok_and(|id| id != 0 && sheet_ids.insert(id));
+            } else if *kind == 4 && matches!(*flags, 0 | 4) && !name.is_empty() {
                 entries
                     .entry(name)
                     .and_modify(|unique| *unique = None)
@@ -233,11 +245,20 @@ pub(crate) fn preview_bodies(
             *counts.entry(name.clone()).or_insert(0_usize) += 1;
         }
     }
+    let hide_sheets = all_hidden
+        && !sheet_ids.is_empty()
+        && sheet_ids.len()
+            == ir.geometry.bodies.iter().filter(|b| b.kind == BodyKind::Sheet).count();
     let fallback = library_style(inventory).and_then(diffuse);
     for body in &mut ir.geometry.bodies {
-        if body.name.as_ref().is_some_and(|name| {
-            counts.get(name) == Some(&1) && entries.get(name) == Some(&Some(true))
-        }) {
+        let hidden = if body.kind == BodyKind::Sheet {
+            hide_sheets
+        } else {
+            body.name.as_ref().is_some_and(|name| {
+                counts.get(name) == Some(&1) && entries.get(name) == Some(&Some(true))
+            })
+        };
+        if hidden {
             body.visible = Some(false);
         }
         // 面覆盖及显式外观绑定在查看器中仍优先于实体色。
@@ -1367,6 +1388,53 @@ mod tests {
     use cadmpeg_ir::appearance::Appearance;
     use cadmpeg_ir::ids::{BodyId, FaceId};
     use cadmpeg_ir::topology::Color;
+
+    #[test]
+    fn browser_visibility_requires_complete_unambiguous_sheet_records() {
+        use cadmpeg_ir::topology::{Body, BodyKind};
+
+        for (flags, kind, sheets, expected) in [
+            (4, 2, 1, Some(false)),
+            (0, 2, 1, None),
+            (4, 2, 2, None),
+            (4, 4, 1, None),
+        ] {
+            let bytes = primary_envelope_fixture();
+            let mut payload = 4_u32.to_le_bytes().to_vec();
+            payload.extend("Srf1".encode_utf16().flat_map(u16::to_le_bytes));
+            payload.extend([flags, kind, 0, 0, 1, 1, 0, 0, 0]);
+            let arena = DecodeArena::new();
+            let (ctx, source) =
+                DecodeContext::from_root_bytes(&bytes, &arena, &DecodePolicy::service()).unwrap();
+            let mut container = InventorContainer::open(&ctx, source).unwrap();
+            let segment = &mut container.rse.segments[0];
+            segment.kind = SegmentKind::PmBrowser;
+            let SegmentBulkState::Framed(bulk) = &mut segment.bulk else {
+                panic!("framed bulk fixture");
+            };
+            let RecordFrameState::Framed(table) = &mut bulk.records else {
+                panic!("framed record fixture");
+            };
+            table.records[0].type_id = super::BROWSER_BODY_TYPE;
+            table.records[0].payload = View::over_retained(&payload);
+            let mut ir = cadmpeg_ir::CadIr::empty();
+            for i in 0..=sheets {
+                ir.geometry.bodies.push(Body {
+                    id: BodyId::mint(format!("inventor:test:body#{i}")).unwrap(),
+                    kind: if i == 0 { BodyKind::Solid } else { BodyKind::Sheet },
+                    name: None,
+                    color: None,
+                    transform: None,
+                    visible: None,
+                    unstated: None,
+                });
+            }
+            let styles = inventory(&ctx, &container.rse).unwrap();
+            super::preview_bodies(&ctx, &container.rse, &styles, &mut ir).unwrap();
+            assert_eq!(ir.geometry.bodies[0].visible, None);
+            assert!(ir.geometry.bodies[1..].iter().all(|body| body.visible == expected));
+        }
+    }
 
     #[test]
     fn presentation_utf16_local_ceiling_is_malformed_for_complete_payload() {
