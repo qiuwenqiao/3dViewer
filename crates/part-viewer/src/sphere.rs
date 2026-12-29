@@ -3,7 +3,9 @@ use cadmpeg_ir::index::{ModelIndex, StandardIndex};
 use cadmpeg_ir::math::{Point3, Vector3};
 use cadmpeg_ir::topology::{Face, Sense};
 use cadmpeg_tessellate::{FaceMesh, Options};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
+#[cfg(feature = "inventor")]
+use std::collections::{HashSet, VecDeque};
 use std::f64::consts::{PI, TAU};
 
 // 无裁剪的整球在经度缝两侧共用同一列，每极只放一个顶点。
@@ -262,6 +264,7 @@ pub(super) fn band(
 
 // 从球面有向边 ab 向左找空外接圆。单位球上的圆平面法向量可写为
 // a+b+t(a×b)，取最小的 t 就是该侧首个碰到的点，避免在极点展开经度。
+#[cfg(feature = "inventor")]
 fn neighbor(dirs: &[Vector3], i: usize, j: usize) -> Option<usize> {
     let (a, b) = (dirs[i], dirs[j]);
     let pole = a.cross(b);
@@ -287,6 +290,7 @@ fn neighbor(dirs: &[Vector3], i: usize, j: usize) -> Option<usize> {
     found
 }
 
+#[cfg(feature = "inventor")]
 fn triangulate(
     dirs: &[Vector3],
     rings: usize,
@@ -331,6 +335,7 @@ fn triangulate(
 
 // 只接受原始弦段能构成球面三角网边的多环修剪。每条内部边必须
 // 反向抵消，接触点可以是退化环，但不能将接触槽封口。
+#[cfg(feature = "inventor")]
 pub(super) fn perforated(
     sphere: &cadmpeg_ir::geometry::analytic::SphereSurface,
     sense: Sense,
@@ -418,6 +423,54 @@ pub(super) fn perforated(
         }
         todo = triangulate(&dirs, rings, queue, pending)?;
     }
+    refine(sphere, sense, old, options, positions, todo)
+}
+
+// 原网格器检查边中点和参数重心，漏掉三角形内部的最大弦高。
+// 只重分不合格的解析球面，不改变修剪边和原有精度告警。
+pub(super) fn check_trimmed(
+    sphere: &cadmpeg_ir::geometry::analytic::SphereSurface,
+    sense: Sense,
+    mesh: &mut FaceMesh,
+    options: Options,
+) {
+    let center = sphere.center().get();
+    let radius = sphere.radius().get();
+    let cos = options.angle.cos();
+    if mesh.triangles.iter().all(|t| {
+        within(
+            t.map(|i| rounded(mesh.positions[i], center)),
+            radius,
+            options.chord,
+            cos,
+        )
+    }) {
+        return;
+    }
+    let mut todo = mesh.triangles.clone();
+    if sense == Sense::Reversed {
+        for t in &mut todo {
+            t.swap(0, 1);
+        }
+    }
+    match refine(sphere, sense, mesh, options, mesh.positions.clone(), todo) {
+        Some(m) => *mesh = m,
+        None => mesh.refinement_exhausted = true,
+    }
+}
+
+fn refine(
+    sphere: &cadmpeg_ir::geometry::analytic::SphereSurface,
+    sense: Sense,
+    old: &FaceMesh,
+    options: Options,
+    mut positions: Vec<Point3>,
+    mut todo: Vec<[usize; 3]>,
+) -> Option<FaceMesh> {
+    let origin = sphere.center().get();
+    let radius = sphere.radius().get();
+    let sign = if sense == Sense::Forward { 1. } else { -1. };
+    let cos = options.angle.cos();
     let mut triangles = Vec::new();
     let mut mids = HashMap::new();
     while let Some([a, b, c]) = todo.pop() {
@@ -445,25 +498,34 @@ pub(super) fn perforated(
             .filter(|&(_, _, _, x, y)| !edge_ok(x, y, radius, options.chord, cos))
             .max_by(|x, y| (x.3 - x.4).norm().total_cmp(&(y.3 - y.4).norm()));
         if let Some((i, j, k, x, y)) = split {
-            let m = *mids
-                .entry((i.min(j), i.max(j)))
-                .or_insert_with(|| positions.len());
-            if m == positions.len() {
+            let m = if let Some(m) = mids.remove(&(j, i)) {
+                m
+            } else {
+                let m = positions.len();
+                if mids.insert((i, j), m).is_some() {
+                    return None;
+                }
                 let n = (x + y).unit()?;
                 positions.push(origin.translated(n, radius));
-                dirs.push(n);
-            }
+                m
+            };
             todo.extend([[i, m, k], [m, j, k]]);
         } else {
             // 三边都合格而球心到面内垂足的距离仍不足时，只在面内补点。
             let m = positions.len();
             let n = normal.unit()?;
             positions.push(origin.translated(n, radius));
-            dirs.push(n);
             todo.extend([[a, b, m], [b, c, m], [c, a, m]]);
         }
     }
-    let normals = dirs.into_iter().map(|d| d.scale(sign)).collect();
+    // 每条二分边必须在反向三角形上使用同一中点。单侧分裂会与邻面开缝。
+    if !mids.is_empty() {
+        return None;
+    }
+    let normals = positions
+        .iter()
+        .map(|p| Some(p.vector_from(origin).unit()?.scale(sign)))
+        .collect::<Option<Vec<_>>>()?;
     Some(FaceMesh {
         positions,
         normals,

@@ -935,6 +935,14 @@ fn append_faces(
                 sldprt::restore_seam(ir, model, face, &mut mesh, options);
             }
         }
+        if !mesh.refinement_exhausted && mesh.deviation <= options.chord && !mesh.coedges.is_empty() {
+            let model = index.get_or_init(|| cadmpeg_ir::index::ModelIndex::new_model_only(ir));
+            if let Some(SurfaceGeometry::Solved(SolvedSurfaceGeometry::Sphere(s))) = model
+                .surfaces(face.surface.as_str(), cadmpeg_ir::index::StandardIndex).map(|s| &s.geometry)
+            {
+                sphere::check_trimmed(s, face.sense, &mut mesh, options);
+            }
+        }
         // 三角化会剔除退化片却保留其采样点，密集细分时单个面可遗留数十万个点。
         // 以实际输出的单精度坐标判定零面积，不丢弃仍有面积的小三角形。
         let mut indices = vec![u32::MAX; mesh.positions.len()];

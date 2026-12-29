@@ -407,12 +407,9 @@ mod tests {
         mesh_faces(&mut ir, false)
     }
 
-    #[test]
-    fn concave_spherical_corner_near_pole_keeps_its_shared_arcs() {
+    fn spherical_triangle(origin: Point3, radius: f64, corners: [Vector3; 3]) -> CadIr {
         let mut ir = CadIr::empty();
         let g = &mut ir.geometry;
-        let origin = Point3::new(-31.75, -7.80529, 10.66946);
-        let radius = 1.27;
         let surface = SurfaceId::mint("test:ipt:corner#sphere").unwrap();
         let face = FaceId::mint("test:ipt:corner#face").unwrap();
         let ring = LoopId::mint("test:ipt:corner#rim").unwrap();
@@ -422,12 +419,6 @@ mod tests {
                 SphereSurface::try_new(origin, Vector3::new(0.,0.,1.), Vector3::new(1.,0.,0.), radius).unwrap(),
             )),
         });
-        // 三段大圆弧围成凹球角，第一条弧接近北极，经度变化很快。
-        let corners = [
-            Vector3::new(2., -45_f64.sqrt(), 0.).unit().unwrap(),
-            Vector3::new(-0.048, 0.222, 0.974).unit().unwrap(),
-            Vector3::new(1., 0., 0.),
-        ];
         let vertex = |i| VertexId::mint(&format!("test:ipt:corner#{i}")).unwrap();
         for (i, &a) in corners.iter().enumerate() {
             let next = (i+1)%3;
@@ -467,6 +458,51 @@ mod tests {
             sense: Sense::Reversed, loops: FaceLoops::unspecified(vec![ring]),
             name: None, color: None, tolerance: None,
         });
+        ir
+    }
+
+    #[test]
+    fn sphere_interior_sag_can_exceed_both_edge_and_centroid_sag() {
+        let origin = Point3::new(0., 0., 0.);
+        let radius = 5.;
+        // 三段大圆弧细分后有一片的边和重心均合格，但面内垂足处
+        // 偏差为 0.0100284 mm，原网格未触发精度告警。
+        let x = 1. - 0.04 / radius;
+        let r = (1_f64 - x*x).sqrt();
+        let corners = [0_f64, -140., -280.].map(|a| {
+            let (s,c) = a.to_radians().sin_cos();
+            Vector3::new(x, r*c, r*s)
+        });
+        let mut ir = spherical_triangle(origin, radius, corners);
+        let mesh = mesh_faces(&mut ir, false);
+        assert!(!mesh.indices.is_empty());
+        assert!(mesh.warning.is_empty(), "{}", mesh.warning);
+        for t in mesh.indices.chunks_exact(3) {
+            let [a,b,c] = [t[0],t[1],t[2]].map(|i| {
+                let p = &mesh.positions[3*i as usize..];
+                Vector3::new(p[0].into(), p[1].into(), p[2].into())
+            });
+            let n = (b-a).cross(c-a);
+            assert!(n.dot(a) < 0.);
+            let d = n.scale(n.dot(a)/n.dot(n));
+            if [(a,b),(b,c),(c,a)].iter().all(|&(p,q)| (q-p).cross(d-p).dot(n)>=0.) {
+                let sag = radius - d.norm();
+                assert!(sag.abs() <= 0.01, "球面内偏差 {sag}");
+            }
+        }
+    }
+
+    #[test]
+    fn concave_spherical_corner_near_pole_keeps_its_shared_arcs() {
+        let origin = Point3::new(-31.75, -7.80529, 10.66946);
+        let radius = 1.27;
+        // 三段大圆弧围成凹球角，第一条弧接近北极，经度变化很快。
+        let corners = [
+            Vector3::new(2., -45_f64.sqrt(), 0.).unit().unwrap(),
+            Vector3::new(-0.048, 0.222, 0.974).unit().unwrap(),
+            Vector3::new(1., 0., 0.),
+        ];
+        let mut ir = spherical_triangle(origin, radius, corners);
         let sampling = crate::tolerance::sampling(&ir, Options::default());
         let raw = Tessellator::new(&ir, sampling).face(&ir.geometry.faces[0].id).unwrap();
         let xyz = |p: Point3| [p.x, p.y, p.z].map(|x| (x as f32).to_bits());
