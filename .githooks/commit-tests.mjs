@@ -8,6 +8,7 @@ import {join, resolve, dirname, relative} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {commitScope, stagedPlan, stagedPaths, localPaths, cargoInputs} from './commit-inputs.mjs';
 import * as acorn from 'acorn';
+import {lockBuild} from './build-lock.mjs';
 
 // 用已确认的回归用例名校验实际发现的测试，避免文件改名或参数列表缩短造成静默漏测。
 const requiredSldprt = JSON.parse(readFileSync(new URL('./sldprt-tests.json', import.meta.url), 'utf8'));
@@ -393,8 +394,13 @@ if (import.meta.main) {
     if (flag !== '--plan') {
       const check = () => commitScope(mode === 'full' ? [] : staged,localPaths(),plan);
       if (check() !== 'docs') {
-        await runPlan(plan);
-        check();
+        const lock = await lockBuild();
+        try {
+          await runPlan(plan);
+          check();
+        } finally {
+          lock.close();
+        }
       }
     }
   } else if (mode === 'android' || mode === 'ios') {
