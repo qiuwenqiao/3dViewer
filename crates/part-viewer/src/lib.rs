@@ -786,10 +786,11 @@ fn append_faces(
     }
     #[cfg(feature = "inventor")]
     if !solidworks && ir.geometry.surfaces.iter().any(|s| {
-        matches!(s.geometry, SurfaceGeometry::Solved(SolvedSurfaceGeometry::Sphere(_)))
+        matches!(s.geometry, SurfaceGeometry::Solved(
+            SolvedSurfaceGeometry::Sphere(_) | SolvedSurfaceGeometry::Torus(_)))
     }) {
         let model = index.get_or_init(|| cadmpeg_ir::index::ModelIndex::new_model_only(ir));
-        sphere::sample_trim(ir, model, &mut builder, options);
+        tolerance::sample_trim(ir, model, &mut builder, options);
     }
     #[cfg(not(feature = "solidworks"))]
     debug_assert!(!solidworks);

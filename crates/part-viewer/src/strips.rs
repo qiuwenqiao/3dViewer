@@ -497,6 +497,43 @@ fn torus_band(
     crate::sphere::matches_trim(&m).then_some(m)
 }
 
+// 孔边加密后圆柱展开可能在窄三角形上提前停止。沿轴投影到圆盘，
+// 半径最大值在顶点，最小值在边上（各径向向量两两成锐角，排除轴心）。
+// 对输出精度和全部有向裁剪边独立验证，避免改用不共边的分条网格。
+fn verified_cylinder(
+    c: &cadmpeg_ir::geometry::analytic::CylinderSurface,
+    sense: Sense,
+    mesh: &FaceMesh,
+    options: Options,
+) -> bool {
+    use crate::sphere::{edge_ok, rounded};
+    let origin = c.origin().get();
+    let axis = *c.frame().axis().as_raw();
+    let radius = c.radius().get();
+    let cos = options.angle.cos().max(0.);
+    let sign = if sense == Sense::Forward { 1. } else { -1. };
+    !mesh.triangles.is_empty()
+        && mesh.triangles.iter().all(|t| {
+            let p = t.map(|i| rounded(mesh.positions[i], origin));
+            let radial = p.map(|v| axis.cross(v.cross(axis)));
+            let n = (p[1] - p[0]).cross(p[2] - p[0]);
+            (0..3).all(|i| {
+                let j = (i + 1) % 3;
+                let a = radial[i];
+                n.dot(a) * sign > 0.
+                    && n.dot(mesh.normals[t[i]]) > 0.
+                    && mesh.normals[t[i]].dot(mesh.normals[t[j]]) >= cos
+                    && a.norm() <= radius + options.chord
+                    && if a == radial[j] {
+                        a.norm() >= radius - options.chord
+                    } else {
+                        edge_ok(a, radial[j], radius, options.chord, cos)
+                    }
+            })
+        })
+        && crate::sphere::matches_trim(mesh)
+}
+
 pub(super) fn repair(
     ir: &cadmpeg_ir::CadIr,
     index: &ModelIndex,
@@ -567,6 +604,12 @@ pub(super) fn repair(
             SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(c))
                 if old.refinement_exhausted && old.coedges.len() > 2 =>
             {
+                if verified_cylinder(c, face.sense, old, options) {
+                    return Some(FaceMesh {
+                        refinement_exhausted: false,
+                        ..old.clone()
+                    });
+                }
                 return perforated_cylinder(index, face, c, options, Some(old));
             }
             _ => {}

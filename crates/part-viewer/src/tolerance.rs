@@ -20,6 +20,80 @@ pub(crate) fn sampling(ir: &CadIr, limits: Options) -> Options {
     }
 }
 
+// 曲线本身可能偏离支撑面，单独按曲线弦高采样会把两种误差叠加。
+// 先在独立缓存检查共享边，给面内插值保留剩余弦高的四分之一。
+#[cfg(feature = "inventor")]
+pub(super) fn sample_trim(
+    ir: &CadIr,
+    model: &cadmpeg_ir::index::ModelIndex,
+    builder: &mut cadmpeg_tessellate::Tessellator<'_>,
+    limits: Options,
+) {
+    use crate::sphere::{edge_ok, rounded};
+    use cadmpeg_ir::geometry::{SolvedSurfaceGeometry as Surface, SurfaceGeometry};
+    use cadmpeg_ir::index::StandardIndex;
+    let saved = builder.options();
+    let probe = Options {
+        max_vertices: 0,
+        ..saved
+    };
+    let mut trial = cadmpeg_tessellate::Tessellator::new(ir, probe);
+    let mut pending = Vec::new();
+    for face in &ir.geometry.faces {
+        let Some(SurfaceGeometry::Solved(surface)) = model
+            .surfaces(face.surface.as_str(), StandardIndex)
+            .map(|s| &s.geometry)
+        else {
+            continue;
+        };
+        let (origin, radius, tube) = match surface {
+            Surface::Sphere(s) => (s.center().get(), s.radius().get(), None),
+            Surface::Torus(t) if t.major_radius().get() > t.minor_radius().get().abs() => (
+                t.center().get(),
+                t.major_radius().get(),
+                Some((*t.frame().axis().as_raw(), t.minor_radius().get().abs())),
+            ),
+            _ => continue,
+        };
+        if face.loops.stated().next().is_none() {
+            continue;
+        }
+        let Ok(m) = trial.face(&face.id) else {
+            continue;
+        };
+        let mut offset = 0_f64;
+        let mut over = false;
+        for e in &m.coedges {
+            for pair in e.points.windows(2) {
+                let p = rounded(pair[0], origin);
+                let q = rounded(pair[1], origin);
+                if let Some((axis, r)) = tube {
+                    let gap = |v: cadmpeg_ir::math::Vector3| {
+                        ((v.cross(axis).norm() - radius).hypot(v.dot(axis)) - r).abs()
+                    };
+                    offset = offset.max(gap(p)).max(gap(q));
+                    over |= gap((p + q).scale(0.5)) > limits.chord;
+                } else {
+                    offset = offset
+                        .max((radius - p.norm()).abs())
+                        .max((radius - q.norm()).abs());
+                    over |= p != q && !edge_ok(p, q, radius, limits.chord, limits.angle.cos());
+                }
+            }
+        }
+        if over && offset < saved.chord {
+            pending.push(((saved.chord - offset) * 0.75, &face.id));
+        }
+    }
+    // 缓存以拓扑边为键，两侧需要不同密度时先生成较密的一侧。
+    pending.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (chord, id) in pending {
+        builder.set_options(Options { chord, ..probe });
+        let _ = builder.face(id);
+    }
+    builder.set_options(saved);
+}
+
 // 两条不同的柱面母线可在零件公差内共用两端的拓扑点。若仅采端点，
 // 整个环会坍缩成直线。以小于半宽的弦高预采两侧中点，所有邻面复用这些点。
 pub(super) fn sample_narrow_walls(

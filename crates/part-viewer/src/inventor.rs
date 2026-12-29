@@ -354,6 +354,27 @@ mod tests {
     use cadmpeg_ir::units::FinitePoint3;
 
     #[test]
+    fn cylinder_keeps_shared_edges_after_local_refinement_stops() {
+        let bytes = include_bytes!("../../../tests/fixtures/vertex-blend.ipt");
+        let (ir, _, _) = read(bytes).unwrap().0.into_parts();
+        let model = cadmpeg_ir::index::ModelIndex::new_model_only(&ir);
+        let options = Options::default();
+        let mut builder = cadmpeg_tessellate::Tessellator::new(
+            &ir,
+            crate::tolerance::sampling(&ir, options),
+        );
+        for i in [675, 676] {
+            let face = &ir.geometry.faces[i];
+            let original = builder.face(&face.id).unwrap();
+            assert!(original.refinement_exhausted);
+            let m = crate::strips::repair(&ir, &model, face, Some(&original), options).unwrap();
+            assert!(!m.refinement_exhausted);
+            assert_eq!(m.coedges.len(), original.coedges.len(), "丢失共享边，面 {i}");
+            assert!(crate::sphere::matches_trim(&m), "网格边与孔口不符，面 {i}");
+        }
+    }
+
+    #[test]
     fn cylinder_wall_keeps_twenty_staggered_holes_across_the_seam() {
         let bytes = include_bytes!("../../../tests/fixtures/perforated-hub.ipt");
         let (ir, _, _) = read(bytes).unwrap().0.into_parts();
@@ -1428,6 +1449,46 @@ mod tests {
             assert!(((p.x.hypot(p.y) + major).hypot(p.z) - minor).abs() <= 0.01);
         }
         assert_eq!(poles, [true, true]);
+    }
+
+    #[test]
+    fn fitted_torus_rim_keeps_the_chord_within_preview_tolerance() {
+        let axis = Vector3::new(0., 0., 1.);
+        let torus = TorusSurface::try_new(
+            Point3::new(0., 0., 0.),
+            axis,
+            Vector3::new(1., 0., 0.),
+            20.,
+            2.,
+        )
+        .unwrap();
+        // 修剪圆在支撑面内侧约 0.008 mm。单独按圆弧弦高采点时，
+        // 两种误差会在外圆弦的中点叠加。
+        let r = 20. + (4_f64 - 0.25).sqrt() - 0.008;
+        let mut ir = circular_band_ir(SolvedSurfaceGeometry::Torus(torus), r, [-0.5, 0.5]);
+        let m = mesh_faces(&mut ir, false);
+        assert!(!m.indices.is_empty());
+        let mut edges = 0;
+        for t in m.indices.chunks_exact(3) {
+            for i in 0..3 {
+                let p = |k: usize| {
+                    let j = 3 * t[k] as usize;
+                    Vector3::new(
+                        m.positions[j].into(),
+                        m.positions[j + 1].into(),
+                        m.positions[j + 2].into(),
+                    )
+                };
+                let (a, b) = (p(i), p((i + 1) % 3));
+                if a.z == b.z && a.z.abs() == 0.5 {
+                    edges += 1;
+                    let mid = (a + b).scale(0.5);
+                    let d = (mid.x.hypot(mid.y) - 20.).hypot(mid.z) - 2.;
+                    assert!(d.abs() <= 0.01, "环面共享边偏差 {d}");
+                }
+            }
+        }
+        assert!(edges > 0);
     }
 
     #[test]

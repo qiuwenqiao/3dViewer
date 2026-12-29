@@ -109,66 +109,6 @@ pub(super) fn rounded(p: Point3, center: Point3) -> Vector3 {
     Point3::new(p.x as f32 as f64, p.y as f32 as f64, p.z as f32 as f64).vector_from(center)
 }
 
-// 拟合曲线本身可能已偏离球面，按曲线弦高采出的共享边不一定满足
-// 球面弦高。先在独立缓存检查三维弦段，只对超差的边所在面预采。
-#[cfg(feature = "inventor")]
-pub(super) fn sample_trim(
-    ir: &cadmpeg_ir::CadIr,
-    model: &ModelIndex,
-    builder: &mut cadmpeg_tessellate::Tessellator<'_>,
-    limits: Options,
-) {
-    let saved = builder.options();
-    let probe = Options {
-        max_vertices: 0,
-        ..saved
-    };
-    let mut trial = cadmpeg_tessellate::Tessellator::new(ir, probe);
-    let mut pending = Vec::new();
-    for face in &ir.geometry.faces {
-        let Some(SurfaceGeometry::Solved(SolvedSurfaceGeometry::Sphere(s))) = model
-            .surfaces(face.surface.as_str(), StandardIndex)
-            .map(|s| &s.geometry)
-        else {
-            continue;
-        };
-        if face.loops.stated().next().is_none() {
-            continue;
-        }
-        let Ok(m) = trial.face(&face.id) else {
-            continue;
-        };
-        let origin = s.center().get();
-        let radius = s.radius().get();
-        let mut offset = 0_f64;
-        let mut over = false;
-        for e in &m.coedges {
-            for pair in e.points.windows(2) {
-                let p = rounded(pair[0], origin);
-                let q = rounded(pair[1], origin);
-                offset = offset
-                    .max((radius - p.norm()).abs())
-                    .max((radius - q.norm()).abs());
-                if p != q && !edge_ok(p, q, radius, limits.chord, limits.angle.cos()) {
-                    over = true;
-                }
-            }
-        }
-        if over && offset < saved.chord {
-            // 球冠三角形的最长边平方至多为 3 倍容许的半径平方差，
-            // 对应弦段的 4 倍上界。按 3/4 给面内插值保留余量。
-            pending.push(((saved.chord - offset) * 0.75, &face.id));
-        }
-    }
-    // 缓存以拓扑边为键，两侧球面需要不同密度时先生成较密的一侧。
-    pending.sort_by(|a, b| a.0.total_cmp(&b.0));
-    for (chord, id) in pending {
-        builder.set_options(Options { chord, ..probe });
-        let _ = builder.face(id);
-    }
-    builder.set_options(saved);
-}
-
 // 大球带在缝附近反复二分会先耗尽单面预算，另一侧仍横跨几百毫米。
 // 只处理两条同轴整圆，保留原来的共享边，沿经线分成四个独立网格。
 pub(super) fn band(
@@ -731,7 +671,7 @@ fn refine(
     })
 }
 
-fn edge_ok(p: Vector3, q: Vector3, radius: f64, chord: f64, min_cos: f64) -> bool {
+pub(super) fn edge_ok(p: Vector3, q: Vector3, radius: f64, chord: f64, min_cos: f64) -> bool {
     let d = q - p;
     let t = (-p.dot(d) / d.dot(d)).clamp(0., 1.);
     p.dot(q) >= min_cos * p.norm() * q.norm() && (p + d.scale(t)).norm() >= radius - chord
