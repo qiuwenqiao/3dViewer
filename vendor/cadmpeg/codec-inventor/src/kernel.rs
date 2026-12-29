@@ -140,6 +140,48 @@ fn parse_kernel_header(family: KernelFamily, bytes: &[u8]) -> Result<BinaryHeade
     parsed.ok_or_else(|| absent.to_owned())
 }
 
+// ASM 的采样参数表不含三维曲面控制网。只读取圆角自己记录的球心轨迹，
+// 不把支撑面的内嵌曲线或 blend_int_cur 上的二维参数线当成三维边界。
+fn rolling_spine(t: &[sab::Token]) -> Option<(cadmpeg_ir::geometry::nurbs::NurbsCurve, f64)> {
+    use cadmpeg_asm::nurbs::{core::curve_cache_resolving_refs, toks::SubtypeTable};
+    use sab::Token::*;
+    let mut depth = 0;
+    let mut start = None;
+    for (k, token) in t.iter().enumerate() {
+        match token {
+            SubtypeOpen => {
+                if depth == 1
+                    && matches!(t.get(k+1), Some(Ident(s) | SubIdent(s)) if s == "off_int_cur")
+                {
+                    start = Some(k);
+                }
+                depth += 1;
+            }
+            SubtypeClose => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+                if depth != 1 {
+                    continue;
+                }
+                let Some(a) = start.take() else { continue };
+                // 无额外轨迹裁剪，等半径，截面参数 [0,1]，尾部为采样表。
+                let [False, False, Double(r), Double(end), Enum(-1), True, Double(0.),
+                    True, Double(1.), False, False, Long(1), Double(_), Double(_), Long(1),
+                    Enum(1), ..] = &t[k+1..] else { continue };
+                if r != end || !r.is_finite() || *r == 0. {
+                    continue;
+                }
+                let spine = curve_cache_resolving_refs(&t[a..=k], &SubtypeTable::from_records(&[]))?;
+                return Some((spine, 10. * r.abs()));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 // 旧版 ASM 的变半径圆角有时只解出了支撑面，过渡面仍为 Unknown。
 // 按流中的定义次序解析 {ref N}。仅使用过渡面自己携带的双次数控制网，
 // 不能把子作用域内的导线、支撑面或外层的单次数参数曲线当成面。
@@ -147,6 +189,7 @@ fn recover_blend_patches(
     ctx: &DecodeContext<'_>,
     records: &[sab::Record],
     brep: &mut AsmBrep,
+    mut preview: Option<&mut crate::SketchPreview>,
 ) -> Result<(), CodecError> {
     use cadmpeg_asm::nurbs::{core::untyped_surface_cache_resolving_refs, toks::SubtypeTable};
     use cadmpeg_asm::sab::Token;
@@ -172,6 +215,7 @@ fn recover_blend_patches(
         return Ok(());
     }
     let mut definitions = Vec::new();
+    let mut rolling = HashMap::new();
     let mut uses = Vec::new();
     for rec in records {
         let tokens = &rec.tokens[..];
@@ -183,6 +227,11 @@ fn recover_blend_patches(
                         Some(Token::Ident(name) | Token::SubIdent(name)) if name != "ref" => {
                             let index = definitions.len();
                             definitions.push(None);
+                            if preview.is_some() && name == "rb_blend_spl_sur" {
+                                if let Some(spine) = rolling_spine(&tokens[pos..]) {
+                                    rolling.insert(index, spine);
+                                }
+                            }
                             if stack.is_empty() && missing.contains_key(&rec.index) {
                                 uses.push((rec.index, index));
                             }
@@ -230,6 +279,10 @@ fn recover_blend_patches(
     }
     let table = SubtypeTable::from_records(&[]);
     for (key, index) in uses {
+        if let (Some(output), Some(value)) = (preview.as_deref_mut(), rolling.get(&index)) {
+            ctx.charge_entities(value.0.pole_rows().count() as u64, "Inventor rolling-ball spine")?;
+            output.rolling.insert(key, value.clone());
+        }
         let Some(Some(patch)) = definitions.get(index) else {
             continue;
         };
@@ -251,6 +304,7 @@ pub(crate) fn decode_kernel_carrier(
     ctx: &DecodeContext<'_>,
     carrier: &ActiveCarrier<'_>,
     header: &BinaryHeader,
+    preview: Option<&mut crate::SketchPreview>,
 ) -> Result<DecodedKernelCarrier, CarrierFailure> {
     let unreadable = |error: CodecError| CarrierFailure {
         cause: Cause::Unreadable,
@@ -271,7 +325,7 @@ pub(crate) fn decode_kernel_carrier(
         cause: Cause::Undecoded,
         error,
     })?;
-    recover_blend_patches(ctx, records, &mut brep).map_err(unreadable)?;
+    recover_blend_patches(ctx, records, &mut brep, preview).map_err(unreadable)?;
     if carrier.segment_version_major == 13
         && carrier.schema == 29
         && header.metadata.save_format_major() == Some(214)
@@ -794,7 +848,7 @@ mod tests {
             .header
             .as_ref()
             .map_err(|detail| CodecError::Malformed(detail.clone()))?;
-        Ok(decode_kernel_carrier(ctx, carrier, header)?)
+        Ok(decode_kernel_carrier(ctx, carrier, header, None)?)
     }
 
     #[test]

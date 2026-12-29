@@ -32,6 +32,8 @@ compile_error!("请指定零件解析器 solidworks 或 inventor");
 #[cfg(feature = "inventor")]
 mod inventor;
 #[cfg(feature = "inventor")]
+mod rolling;
+#[cfg(feature = "inventor")]
 mod strips;
 #[cfg(feature = "inventor")]
 mod trimmed;
@@ -833,7 +835,9 @@ fn append_faces(
             builder.face(&face.id)
         } else {
             let model = index.get_or_init(|| cadmpeg_ir::index::ModelIndex::new_model_only(ir));
-            if let Some(strip) = strips::mesh(model, face, options) {
+            if let Some(mesh) = rolling::tip(model, face, &mut builder, options) {
+                Ok(mesh)
+            } else if let Some(strip) = strips::mesh(model, face, options) {
                 let edges = planar.get_or_init(|| strips::planar_edges(ir, model));
                 Ok(strips::shared_rim(model, face, edges, &strip, &mut builder).unwrap_or(strip))
             } else if let Some(m) = trimmed::mesh(model, face, options, true, ir) {

@@ -35,6 +35,7 @@ pub(super) fn preview<'a>(
     root: cadmpeg_core::decode::View<'a>,
 ) -> Result<(Decoded, SketchPreview), cadmpeg_core::CodecError> {
     let (mut decoded, sketch) = InventorCodec::preview(ctx, snapshot, root)?;
+    crate::rolling::build(&mut decoded.ir, &sketch.rolling);
     orient_spindles(&mut decoded.ir, ctx)?;
     Ok((decoded, sketch))
 }
@@ -352,6 +353,45 @@ mod tests {
         Coedge, Edge, EdgeCarrier, EdgeEnds, Face, FaceLoops, Loop, LoopBoundary, LoopRing, Point, Vertex,
     };
     use cadmpeg_ir::units::FinitePoint3;
+
+    #[test]
+    fn rolling_ball_fillets_share_the_trimmed_bore_without_open_edges() {
+        let bytes = include_bytes!("../../../tests/fixtures/rolling-bore.ipt");
+        let (part, preview) = read(bytes).unwrap();
+        let (mut ir, _, _) = part.into_parts();
+        // 原件中该环面有四条接触线。直接使用存储的 43 个三角形时弦高达 0.087 mm。
+        let mut rim = PartMesh::default();
+        let missing = append_faces(&ir, false, [58], &mut rim, &mut 0, &preview.facets, false);
+        assert!(missing.is_empty() && !rim.indices.is_empty());
+        for tri in rim.indices.chunks_exact(3) {
+            for j in 0..3 {
+                let a = tri[j] as usize * 3;
+                let b = tri[(j + 1) % 3] as usize * 3;
+                let [x, y, z] = [0, 1, 2].map(|k| {
+                    (f64::from(rim.positions[a + k]) + f64::from(rim.positions[b + k])) * 0.5
+                });
+                let error = ((x.hypot(y) - 50.5).hypot(z - 68.) - 4.).abs();
+                assert!(error <= 0.01, "缸孔圆角弦高 {error} mm");
+            }
+        }
+        let mesh = mesh_with_display(&mut ir, false, &preview.facets);
+        assert!(mesh.warning.is_empty(), "{}", mesh.warning);
+        let mut edges = HashSet::new();
+        let point = |p: &[f32], i: u32| {
+            let a = i as usize * 3;
+            Vector3::new(p[a].into(), p[a + 1].into(), p[a + 2].into())
+        };
+        for tri in mesh.indices.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|k| point(&mesh.positions, tri[k]));
+            let [u, v, w] = [0, 1, 2].map(|k| point(&mesh.normals, tri[k]));
+            assert!((b - a).cross(c - a).dot(u + v + w) > 0., "圆角三角形反向");
+            let key = |p: Vector3| [p.x, p.y, p.z].map(|x| if x == 0. { 0 } else { x.to_bits() });
+            for (a, b) in [(key(a), key(b)), (key(b), key(c)), (key(c), key(a))] {
+                assert!(edges.remove(&(b, a)) || edges.insert((a, b)), "重复有向边");
+            }
+        }
+        assert!(edges.is_empty(), "有 {} 段边界未闭合", edges.len());
+    }
 
     #[test]
     fn cylinder_keeps_shared_edges_after_local_refinement_stops() {

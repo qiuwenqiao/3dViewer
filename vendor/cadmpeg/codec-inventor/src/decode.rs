@@ -80,7 +80,7 @@ pub(crate) fn decode_with_sketch<'a>(
     ctx: &DecodeContext<'a>,
     root: View<'a>,
     container: &InventorContainer<'a>,
-    preview: Option<&mut crate::SketchPreview>,
+    mut preview: Option<&mut crate::SketchPreview>,
 ) -> Result<Decoded, CodecError> {
     // One predicate, read once from the parsed declarations: it decides the
     // admission in `primary` and the dialect-unverified loss below, and neither
@@ -745,7 +745,7 @@ pub(crate) fn decode_with_sketch<'a>(
         ActiveCarrierState::Selected(carrier) => match carrier.header.as_ref() {
             Ok(header) => {
                 match ctx.run_part(|| {
-                    crate::kernel::decode_kernel_carrier(ctx, carrier, header).map_err(|failure| {
+                    crate::kernel::decode_kernel_carrier(ctx, carrier, header, preview.as_deref_mut()).map_err(|failure| {
                         carrier_cause = failure.cause;
                         failure.error
                     })
