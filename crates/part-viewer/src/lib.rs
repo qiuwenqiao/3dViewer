@@ -39,6 +39,7 @@ mod trimmed;
 mod vertex_blend;
 mod preview;
 mod rims;
+mod tolerance;
 #[cfg(feature = "solidworks")]
 mod sldasm;
 #[cfg(feature = "solidworks")]
@@ -752,7 +753,7 @@ fn append_faces(
     let hidden: HashSet<_> = ir.geometry.bodies.iter()
         .filter(|body| !solidworks && body.visible == Some(false))
         .map(|body| &body.id).collect();
-    let mut builder = Tessellator::new(ir, options);
+    let mut builder = Tessellator::new(ir, tolerance::sampling(ir, options));
     #[cfg(not(feature = "solidworks"))]
     debug_assert!(!solidworks);
     #[cfg(feature = "solidworks")]

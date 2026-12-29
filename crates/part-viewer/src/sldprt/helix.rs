@@ -204,7 +204,7 @@ pub(super) fn mesh_slot(
             .ok()?;
         loops.push(ring.clone());
         g.faces.iter_mut().find(|f| f.id == face.id)?.loops = FaceLoops::Unspecified { loops };
-        let wall = Tessellator::new(&part, options).face(&face.id).ok()?;
+        let wall = Tessellator::new(&part, crate::tolerance::sampling(ir, options)).face(&face.id).ok()?;
         if wall.refinement_exhausted || wall.deviation > options.chord || wall.triangles.is_empty()
         {
             return None;

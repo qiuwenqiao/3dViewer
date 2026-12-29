@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {gunzipSync} from 'node:zlib';
-import {Triangle, Vector3} from 'three';
+import {Ray, Triangle, Vector3} from 'three';
 import {decode, initSync} from '../../libs/part/swz_inventor.js';
 
 initSync({module: gunzipSync(readFileSync(new URL('../../libs/part/swz_inventor_bg.wasm.gz', import.meta.url)))});
@@ -16,10 +16,41 @@ function part(name) {
   }
 }
 
+function checkNormalGap(positions, indices, samples) {
+  const tri = new Triangle(), hit = new Vector3();
+  for (const [point, normal] of samples) {
+    const ray = new Ray(new Vector3(...point), new Vector3(...normal).normalize());
+    let gap = Infinity;
+    for (let i = 0; i < indices.length; i += 3) {
+      tri.a.fromArray(positions, indices[i] * 3);
+      tri.b.fromArray(positions, indices[i+1] * 3);
+      tri.c.fromArray(positions, indices[i+2] * 3);
+      if (ray.intersectTriangle(tri.a, tri.b, tri.c, false, hit)) {
+        gap = Math.min(gap, hit.distanceTo(ray.origin));
+      }
+    }
+    assert.ok(gap <= .01, '曲面法向偏差 ' + gap + ' mm');
+  }
+}
+
 test('IPT 支架的七个变半径过渡面均生成网格，包括引用式缓存', () => {
-  const {indices, warning} = part('mount-blends');
+  const {indices, normals, warning} = part('mount-blends');
   assert.doesNotMatch(warning, /无法显示/);
   assert.ok(indices.length / 3 > 1614);
+  // 仅检查面内共边。固定修剪边的端点法线可以跨越尖角。
+  const edges = new Set(), a = new Vector3(), b = new Vector3();
+  let maxAngle = 0;
+  for (let i = 0; i < indices.length; i += 3) {
+    for (let j = 0; j < 3; j++) {
+      const p = indices[i+j], q = indices[i+(j+1)%3];
+      if (edges.has(q + ',' + p)) {
+        const angle = a.fromArray(normals, 3*p).angleTo(b.fromArray(normals, 3*q));
+        maxAngle = Math.max(maxAngle, angle);
+      }
+      edges.add(p + ',' + q);
+    }
+  }
+  assert.ok(maxAngle > 0 && maxAngle <= .25, '支架面内法线转角 ' + maxAngle);
 });
 
 test('IPT 半椭球两极闭合并保留 25 mm 的凸起', () => {
@@ -45,6 +76,10 @@ test('IPT 平面螺旋加热管不跨圈补片', () => {
     assert.ok(Math.hypot(x, y) > 85, '三角形落入线圈中心 ' + [x, y]);
   }
   assert.ok(indices.length / 3 > 6000);
+  // 7 号面超限点位于三角形重心，单测边中点无法发现。
+  checkNormalGap(positions, indices, [
+    [[-.136953692, 151.723484573, 3.607054839], [.03423841, -.43087118, -.90176369]],
+  ]);
 });
 
 test('IPT 窄平面线圈的三角形都在内径以外', () => {
@@ -252,10 +287,19 @@ test('IPT 涡轮的二十片周期放样均收敛，保留叶尖且不耗尽细�
   assert.ok(blades > 1000);
 });
 
-test('IPT 控制器的裁剪放样和拉伸面达到预览精度', () => {
-  const {warning, positions} = part('controller-trims');
+test('IPT 控制器的裁剪放样、拉伸和扫掠面达到预览精度', () => {
+  const {warning, positions, indices} = part('controller-trims');
   assert.equal(warning, '');
   assert.ok(positions.some((x, i) => i % 3 === 0 && x > 76 && positions[i+1] < -65));
+  // 130 号扫掠面上四条共边中点在原始控制网上的垂足及法线（毫米）。
+  // 沿法线量到输出网格的距离，避免最近三角形落在相邻斜片上而低估弦高。
+  const samples = [
+    [[19.904774274, 94.155904246, -7.827607734], [.20036805, -.45530982, -.86749387]],
+    [[56.765230056, 102.970253877, -8.170598081], [-.15352599, .66975764, -.72653594]],
+    [[30.151096478, 95.988256814, -12.335146754], [-.12308940, .33534851, .93401840]],
+    [[53.043308480, 102.707703029, -12.245846570], [-.10468360, .42546939, .89889774]],
+  ];
+  checkNormalGap(positions, indices, samples);
 });
 
 test('IPT 飞行器扭转直纹面沿两条母线之间的对角线满足弦高和转角要求', () => {

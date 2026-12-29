@@ -388,7 +388,7 @@ pub(super) fn repair(
                 chord: options.chord * scale,
                 ..options
             };
-            if let Ok(mesh) = Tessellator::new(ir, fine).face(&face.id)
+            if let Ok(mesh) = Tessellator::new(ir, crate::tolerance::sampling(ir, fine)).face(&face.id)
                 && area_matches(&mesh)
             {
                 return Some(mesh);
@@ -445,7 +445,7 @@ pub(super) fn repair(
     } else {
         Sense::Forward
     };
-    let mesh = Tessellator::new(&alternate, options).face(&face.id).ok()?;
+    let mesh = Tessellator::new(&alternate, crate::tolerance::sampling(ir, options)).face(&face.id).ok()?;
     if mesh.refinement_exhausted || mesh.deviation > options.chord || mesh.triangles.is_empty() {
         return None;
     }

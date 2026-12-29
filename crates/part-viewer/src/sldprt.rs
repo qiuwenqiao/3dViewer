@@ -2715,7 +2715,7 @@ pub(super) fn restore_seam(
         target.boundary = LoopBoundary::Ring(
             cadmpeg_ir::topology::LoopRing::new(edges, ring.vertex_uses().to_vec()).ok()?,
         );
-        if let Ok(wall) = Tessellator::new(&part, options).face(&face.id)
+        if let Ok(wall) = Tessellator::new(&part, crate::tolerance::sampling(ir, options)).face(&face.id)
             && !wall.refinement_exhausted
             && wall.deviation <= options.chord
             && wall.coedges.len() == traces.len()
@@ -2761,7 +2761,7 @@ pub(super) fn mesh_band(
                 edge.pcurves.clear();
             }
         }
-        if let Ok(wall) = Tessellator::new(&part, options).face(&face.id)
+        if let Ok(wall) = Tessellator::new(&part, crate::tolerance::sampling(ir, options)).face(&face.id)
             && !wall.refinement_exhausted
             && wall.deviation <= options.chord
             && !wall.triangles.is_empty()

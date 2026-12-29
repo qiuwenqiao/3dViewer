@@ -18,6 +18,9 @@ use cadmpeg_tessellate::{Options as TessOptions, Tessellator};
 use std::collections::HashMap;
 use std::time::Instant;
 
+#[path = "../../../part-viewer/src/tolerance.rs"]
+mod tolerance;
+
 const VISUAL_MARKER: &[u8] = b"moVisualProperties_c";
 const NATIVE_BLOCK_MARKER: [u8; 6] = [0x14, 0x00, 0x06, 0x00, 0x08, 0x00];
 const OLE_MAGIC: [u8; 8] = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
@@ -429,7 +432,7 @@ where
         .collect();
 
     let node_id = builder.add_node(None, "SolidWorks Part");
-    let mut tessellator = Tessellator::new(ir, TessOptions::default());
+    let mut tessellator = Tessellator::new(ir, tolerance::sampling(ir, TessOptions::default()));
     let mut per_rgba: HashMap<[u8; 4], (Vec<Vertex>, Vec<u32>)> = HashMap::new();
 
     for face in &ir.geometry.faces {

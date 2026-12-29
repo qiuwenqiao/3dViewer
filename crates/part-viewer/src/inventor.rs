@@ -390,6 +390,28 @@ mod tests {
     }
 
     #[test]
+    fn large_rim_meets_chord_tolerance_after_float_conversion() {
+        // 1024 段整圆在双精度下弦高约 0.009977 mm，输出 f32 后部分弦会超限。
+        let radius = 2120.0;
+        let c = CylinderSurface::try_new(
+            Point3::new(0.0, 0.0, 0.0), Vector3::new(0.0, 0.0, 1.0),
+            Vector3::new(1.0, 0.0, 0.0), radius,
+        ).unwrap();
+        let mesh = circular_band(SolvedSurfaceGeometry::Cylinder(c), radius, [0.0, 5.0]);
+        assert!(!mesh.indices.is_empty());
+        let mut worst = 0.0_f64;
+        for tri in mesh.indices.chunks_exact(3) {
+            for j in 0..3 {
+                let a = tri[j] as usize * 3;
+                let b = tri[(j + 1) % 3] as usize * 3;
+                let mid = |k: usize| f64::midpoint(mesh.positions[a+k].into(), mesh.positions[b+k].into());
+                worst = worst.max((radius - mid(0).hypot(mid(1))).abs());
+            }
+        }
+        assert!(worst <= 0.01, "大圆柱网格弦高 {worst} mm");
+    }
+
+    #[test]
     fn spindle_keeps_the_trimmed_band_and_outward_normals() {
         for (minor, radius) in [(5.0, 2.0), (-5.0, 2.0), (5.0, 8.0)] {
             let torus = TorusSurface::try_new(
