@@ -979,7 +979,7 @@ test('SLDPRT 与 SLDASM 按显示组还原浅灰基准线和黑色圆弧组线�
       inflateRawSync(file.subarray(start, end)),
     ]);
     const raw = Buffer.concat([file.subarray(0, 8), block('Contents/DisplayLists', data), file.subarray(end)]);
-    const {colors, axis, center} = await page.evaluate(async ({bytes, ext}) => {
+    const {colors, axis, center, chain} = await page.evaluate(async ({bytes, ext}) => {
       const input = new File([new Uint8Array(bytes)], 'groups.' + ext);
       await window.modelViewer.openFile(input, input.name);
       window.modelViewerTest.setOrthographicView({
@@ -989,7 +989,8 @@ test('SLDPRT 与 SLDASM 按显示组还原浅灰基准线和黑色圆弧组线�
       const gl = document.getElementById('viewer').getContext('webgl2');
       const colors = [34, 54, 74, 94].map(y => {
         const pixel = new Uint8Array(4);
-        gl.readPixels(64, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+        // 第四条为短点划线，原取色点 x=64 位于间隙，改在第一段长划上核对组色。
+        gl.readPixels(y === 94 ? 40 : 64, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
         return [...pixel];
       });
       // 从起点累计 14.25、16、17.25、18.5、19.5 mm，依次落在长划、间隙、短划、间隙和下一长划。
@@ -1003,8 +1004,16 @@ test('SLDPRT 与 SLDASM 按显示组还原浅灰基准线和黑色圆弧组线�
         gl.readPixels(x, 84, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
         return pixel[3];
       });
-      return {colors, axis, center};
+      // 从起点沿线投影 5.125、7.125、8.125、9.625、10.125 和 11.125 mm。
+      // 分别覆盖第一段长划、两侧间隙、短划和下一段长划，保留原取样点的透明度检查。
+      const chain = [44, 52, 56, 62, 64, 68].map(x => {
+        const pixel = new Uint8Array(4);
+        gl.readPixels(x, 94, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+        return pixel[3];
+      });
+      return {colors, axis, center, chain};
     }, {bytes: [...raw], ext});
+    expect.soft(chain, ext).toEqual([255, 0, 255, 0, 0, 255]);
     expect.soft(center, ext).toEqual([255, 0, 255, 0, 255]);
     expect.soft(axis, ext).toEqual([255, 0, 255, 0, 255]);
     expect.soft(colors, ext).toEqual([[192, 192, 192, 255], [0, 0, 0, 255], [0, 0, 255, 255], [192, 192, 192, 255]]);

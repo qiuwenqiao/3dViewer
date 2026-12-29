@@ -121,6 +121,7 @@ struct LabelFont {
     name: String,
     height: f64,
     physical: bool,
+    angle: f64,
     axis_group: bool,
     bold: bool,
 }
@@ -133,13 +134,14 @@ struct LabelFont {
 fn font(record: &[u8], axis_group: bool) -> Option<LabelFont> {
     let (name, _) = read_utf16(record.get(40..)?)?;
     let mut height = f64::from_le_bytes(record[8..16].try_into().ok()?);
+    let angle = f64::from_le_bytes(record[20..28].try_into().ok()?);
     let physical = height != -1.;
     if !physical {
         height = length(&record[16..])? as f64 * 0.0254 / 72.;
     }
     // 同一行标注在字体标志 0x08 下使用粗体，字宽仍由后续文字记录给出。
     let bold = length(record.get(36..)?)? & 8 != 0;
-    (height.is_finite() && height > 0.).then_some(LabelFont { name, height, physical, axis_group, bold })
+    (height.is_finite() && height > 0.).then_some(LabelFont { name, height, physical, angle, axis_group, bold })
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -230,9 +232,10 @@ fn label(record: &[u8], style: &LabelFont, view: &[u8], color: u32, note: bool, 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  在标注平面展开没有子图元的直径或角焊缝符号。
 //Params: [IN] record 完整符号命令
+//        [IN] text_angle 紧邻符号的前一段文字的字体角度，单位为弧度，无前置文字时为零
 //        [OUT] points 圆周或闭合三角形的折线顶点
 //Result: 直径符号另返回一条独立斜线。未知符号和无效尺寸不输出图元。
-fn dimension_symbol(record: &[u8], points: &mut Vec<Vector3>) -> Option<[Vector3; 2]> {
+fn dimension_symbol(record: &[u8], text_angle: f64, points: &mut Vec<Vector3>) -> Option<[Vector3; 2]> {
     let weld = if record.ends_with(b"\xff\xfe\xff\x04W\0E\0L\0D\0\xff\xfe\xff\x04F\0I\0L\0L\0\0\0\0\0") {
         Some((0.18, 0.64, 0.72))
     } else if record.ends_with(b"\xff\xfe\xff\x04A\0W\0L\0D\0\xff\xfe\xff\x04F\0I\0L\0L\0\0\0\0\0") {
@@ -265,9 +268,14 @@ fn dimension_symbol(record: &[u8], points: &mut Vec<Vector3>) -> Option<[Vector3
         return None;
     }
     // MOD DIAM 的完整记录以符号框中心为圆心，半径为边长的 28%，斜线为另一笔。
-    // 无平面矩阵时仅符号框的 10% 留边沿文字方向偏移，圆和斜线仍在文档 XY 平面内正放。
+    // 留边随符号自身旋转。没有显式平面时，圆心和斜线使用前一段文字的字体方向。
     let inset = origin + (right + up).scale(0.1);
-    let (right, up) = if record[36] == 1 { (right, up) } else { (x.scale(size), y.scale(size)) };
+    let (right, up) = if record[36] == 1 {
+        (right, up)
+    } else {
+        let (sin, cos) = text_angle.sin_cos();
+        ((x.scale(cos) + y.scale(sin)).scale(size), (y.scale(cos) - x.scale(sin)).scale(size))
+    };
     let center = inset + (right + up).scale(0.4);
     for i in 0..=120 {
         let (sin, cos) = (std::f64::consts::TAU * i as f64 / 120.).sin_cos();
@@ -635,6 +643,7 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, picture: 
     };
     let mut labels = Vec::new();
     let mut style = None;
+    let mut text_angle = None;
     let mut axis_group = false;
     let mut chain_style = 0;
     let mut plane_color = 0xc0c0c0;
@@ -660,6 +669,7 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, picture: 
             return;
         };
         rest = tail;
+        let previous_angle = text_angle.take().unwrap_or(0.);
         match kind {
             // 两个样式编号均为 -2 时沿用当前样式。符号字体与字符之间也有此命令。
             9 if record[8..16] == [254, 255, 255, 255, 254, 255, 255, 255] => continue,
@@ -678,8 +688,8 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, picture: 
                 axis_group = record[8..16] == [255; 8] && length(&record[20..]) == Some(2)
                     && length(&record[30..]) == Some(34);
                 // 参考轴及同组的平面框共用长点划线。显式线型可覆盖组默认值。
-                // 旧版中心线仅在样式头指定线型 6，未附加 CHAIN 名称。
-                chain_style = if length(record) == Some(36) && length(&record[20..]) == Some(6) {
+                // 两版中心线都可能仅在样式头指定线型 6，未附加 CHAIN 名称。
+                chain_style = if matches!(length(record), Some(36 | 60)) && length(&record[20..]) == Some(6) {
                     1
                 } else if record[8..16] == [255; 8] && length(&record[20..]) == Some(2)
                     && matches!(length(&record[30..]), Some(33 | 34))
@@ -696,9 +706,11 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, picture: 
                 }
             }
             19 if !hidden_dimension && matches!(length(record), Some(146 | 164)) => {
-                curves.push((kind, record, color, None, 0));
+                curves.push((kind, record, color, None, 0, previous_angle));
             }
             18 if !hidden_dimension => {
+                // 尺寸开头的空格不产生可见标签，但紧随其后的直径符号仍需沿用字体方向。
+                text_angle = style.as_ref().map(|f| f.angle).filter(|a| a.is_finite());
                 let text = style.as_ref().and_then(|f| label(record, f, view, color, note, table_start.is_some(), assembly));
                 if let Some(mut text) = text {
                     if !screen_note || table_start.is_some() {
@@ -764,7 +776,7 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, picture: 
                         continue;
                     }
                     // 只有网格线才能参与确定明细表底板范围。
-                    if !curves[first_line..].iter().all(|&(kind, _, _, _, _)| kind == 4) {
+                    if !curves[first_line..].iter().all(|&(kind, ..)| kind == 4) {
                         continue;
                     }
                     for (i, curve) in curves[first_line..].iter_mut().enumerate() {
@@ -779,7 +791,7 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, picture: 
                 // 装配后续基准面沿用已绘尺寸的末段线色。辅助点自己的线型不改变此默认色。
                 if assembly && !hidden_dimension && !note
                     && let Some((start, _)) = dimension_start
-                    && let Some((_, _, last_color, _, _)) = curves[start..].last()
+                    && let Some((_, _, last_color, ..)) = curves[start..].last()
                 {
                     plane_color = *last_color;
                 }
@@ -788,7 +800,7 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, picture: 
                 if let Some((start, false)) = dimension_start.take()
                     && let Some(n) = dimension_normal.or_else(|| point(&record[8..]).and_then(|p| p.unit()))
                 {
-                    for (_, _, _, normal, _) in &mut curves[start..] {
+                    for (_, _, _, normal, ..) in &mut curves[start..] {
                         *normal = Some(n);
                     }
                 }
@@ -800,14 +812,14 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, picture: 
             19 if !hidden_dimension && length(record) == Some(370) => {
                 // 子命令与引线共用颜色和尺寸结束记录中的法向量。
                 let children = &record[size - 108 - 57..];
-                curves.push((2, &children[8..108], color, None, 0));
-                curves.push((4, &children[116..], color, None, 0));
+                curves.push((2, &children[8..108], color, None, 0, 0.));
+                curves.push((4, &children[116..], color, None, 0, 0.));
             }
-            31 if !hidden_dimension => curves.push((kind, record, 0, None, 0)),
+            31 if !hidden_dimension => curves.push((kind, record, 0, None, 0, 0.)),
             33 if !hidden_dimension => {
                 // 质心符号只存一个文档坐标。保留已知的黑白、黄色及绿色样式，未知样式不影响后续草图。
                 if let Some(style @ (0 | 2 | 4)) = length(&record[32..]) {
-                    curves.push((kind, &record[8..], color, None, 5 + style as u8 / 2));
+                    curves.push((kind, &record[8..], color, None, 5 + style as u8 / 2, 0.));
                 }
             }
             2..=6 if !hidden_dimension => {
@@ -815,7 +827,7 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, picture: 
                 let filled = kind == 6 && length(&record[8..]) == Some(1)
                     && record.get(12..).and_then(length) == Some(3);
                 let line_style = if filled { 2 } else { chain_style };
-                curves.push((kind, &record[8..], color, None, line_style));
+                curves.push((kind, &record[8..], color, None, line_style, 0.));
             }
             _ => {}
         }
@@ -827,12 +839,12 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, picture: 
     mesh.labels = labels;
     let mut points = Vec::new();
     mesh.line_start = (mesh.positions.len() / 3) as u32;
-    for (kind, payload, color, normal, line_style) in curves {
+    for (kind, payload, color, normal, line_style, angle) in curves {
         points.clear();
         let mut slash = None;
         let mut weld_radius = None;
         if kind == 19 {
-            slash = dimension_symbol(payload, &mut points);
+            slash = dimension_symbol(payload, angle, &mut points);
             if points.is_empty() { continue; }
         } else if kind == 31 {
             // 装饰焊缝依次存放路径采样点、同数目的切向量和特征名。
