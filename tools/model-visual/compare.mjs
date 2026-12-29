@@ -1,6 +1,6 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  在相同正交取景下执行三维分层比对（前景轮廓与孔洞掩码 + 去光照本征色/色相 + 无光照纯色通道），输出局部区块证据。
-import {BACKGROUND_RGB, isEdrawingsEngine} from './formats.mjs';
+import {BACKGROUND_RGB, ENGINES, INVENTOR_BACKGROUND_TOLERANCE, isEdrawingsEngine} from './formats.mjs';
 
 export const TILE_SIZE = 32;
 const HUE_TOLERANCE_DEG = 32;
@@ -108,7 +108,10 @@ export function classifyForeground(image, options = {}) {
         Math.abs(b - r - bgChromaBR),
         Math.abs(b - g - bgChromaBG),
       );
-      if (options.exactBackground ? diff > 0 : diff >= 18 || chromaDiff >= 14) {
+      const foreground = options.engine === ENGINES.INVENTOR
+        ? diff > INVENTOR_BACKGROUND_TOLERANCE
+        : options.exactBackground ? diff > 0 : diff >= 18 || chromaDiff >= 14;
+      if (foreground) {
         mask[p] = 1;
         ink++;
       }
@@ -202,7 +205,7 @@ export function compareModelImages(nativeImg, viewerImg, options = {}) {
   // EdCapture 关闭渐变并指定纯色，PNG 保留原始色值。深蓝背光面可能只差几个色阶，
   // 对应的透明回放也可能只有很低的非零 Alpha，两侧均按实际覆盖范围提取轮廓。
   const maskOptions = {excludeEdrawingsTriad, exactBackground: edrawings};
-  const expected = classifyForeground(nativeImg, maskOptions);
+  const expected = classifyForeground(nativeImg, {...maskOptions, engine: options.engine});
   const actual = classifyForeground(viewerImg, maskOptions);
   if (edrawings) excludeTableHandles(nativeImg, expected, actual);
 

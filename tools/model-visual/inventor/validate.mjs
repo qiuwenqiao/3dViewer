@@ -1,5 +1,5 @@
 import {PNG} from 'pngjs';
-import {BACKGROUND_RGB, canonicalViewAxes, ENGINES, FRAME_SIZE, orthonormalBasis} from '../formats.mjs';
+import {BACKGROUND_RGB, canonicalViewAxes, ENGINES, FRAME_SIZE, INVENTOR_BACKGROUND_TOLERANCE, orthonormalBasis} from '../formats.mjs';
 
 export const views = Object.entries(canonicalViewAxes('Y')).map(([view, {normal, upHint}]) => ({
   view, ...orthonormalBasis(normal, upHint),
@@ -57,7 +57,7 @@ export function validateFrame(frame, bbox, bytes, shot = {view: frame.view}) {
       const diff = Math.max(Math.abs(data[k] - r), Math.abs(data[k+1] - g), Math.abs(data[k+2] - b));
       if (data[k+3] !== 255 || (!local && diff > 1 && (!x || !y || x === width-1 || y === height-1)))
         throw new Error('背景不透明度异常、边界背景异常或模型被裁切');
-      if (diff <= 8) continue;
+      if (diff <= INVENTOR_BACKGROUND_TOLERANCE) continue;
       pixels++;
       if (Math.abs(x + .5 - width/2 + dx/unit) > maxX ||
           Math.abs(y + .5 - height/2 - dy/unit) > maxY)

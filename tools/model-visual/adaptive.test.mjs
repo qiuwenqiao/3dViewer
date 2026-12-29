@@ -119,6 +119,27 @@ test('装配回放页面关闭后，下一件使用新页面，原失败仍保�
   assert.equal(rows[1].primary.summary.triangleCount, 27);
 });
 
+test('Inventor 暗色半透明面在比较和局部取景中都保留前景，空白仍拒绝', async () => {
+  const {compareModelImages} = await import('./compare.mjs');
+  const image = new PNG({width: 2048, height: 2048});
+  const viewer = new PNG({width: 2048, height: 2048});
+  const engine = ENGINES.INVENTOR;
+  image.data.fill(Buffer.from([30, 41, 59, 255]));
+  assert.throws(() => compareModelImages(image, viewer, {engine}), /前景像素过少/);
+  for (let y = 800; y < 864; y++) for (let x = 800; x < 864; x++) {
+    const i = (y * 2048 + x) * 4;
+    image.data.set([46, 52, 62, 255], i);
+    viewer.data.set([46, 52, 62, 255], i);
+  }
+  const result = compareModelImages(image, viewer, {engine});
+  assert.equal(result.metrics.nativeInk, 4096);
+  assert.equal(result.metrics.iou, 100);
+  const shots = localPlan({view:'front', evidence:{regions:[25 * 64 + 25]}}, {}, image, viewer);
+  assert.ok(shots.some(s => !s.allowEmpty && s.nativeInk === 4096));
+  viewer.data.fill(0);
+  assert.ok(compareModelImages(image, viewer, {engine}).findings.missing);
+});
+
 test('IPT 局部取景在保留差异区的同时带入最近原生轮廓，孤立多画有独立证据', () => {
   const image = new PNG({width: 2048, height: 2048});
   const viewer = new PNG({width: 2048, height: 2048});

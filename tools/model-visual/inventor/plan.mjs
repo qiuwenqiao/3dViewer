@@ -1,4 +1,5 @@
 import {classifyForeground, TILE_SIZE} from '../compare.mjs';
+import {ENGINES} from '../formats.mjs';
 import {views} from './validate.mjs';
 
 export function hdPlan(summary, frames) {
@@ -15,7 +16,7 @@ export function hdPlan(summary, frames) {
 // 用高清图的二值轮廓定位细节，避免将高光当成几何缺损。
 function detailTile(image, other) {
   const {width: w, height: h} = image;
-  const {mask} = classifyForeground(image);
+  const {mask} = classifyForeground(image, {engine: ENGINES.INVENTOR});
   const viewer = classifyForeground(other).mask;
   const scores = new Uint32Array(64);
   const errors = new Uint32Array(64);
@@ -51,9 +52,9 @@ function detailTile(image, other) {
 }
 
 // 用高清掩码预测局部取景。积分图只用于选相机，比较时两端仍须原生重绘。
-function inkInWindow(image) {
+function inkInWindow(image, engine) {
   const {width: w, height: h} = image;
-  const {mask} = classifyForeground(image);
+  const {mask} = classifyForeground(image, {engine});
   const stride = w + 1;
   const sums = new Uint32Array(stride * (h + 1));
   for (let y = 0; y < h; y++) {
@@ -107,7 +108,7 @@ export function localPlan(frame, global, image, viewer) {
     }
   }
   const shots = [];
-  const nativeInk = image && inkInWindow(image);
+  const nativeInk = image && inkInWindow(image, ENGINES.INVENTOR);
   const viewerInk = viewer && inkInWindow(viewer);
   while (points.length) {
     const seed = points[0];
