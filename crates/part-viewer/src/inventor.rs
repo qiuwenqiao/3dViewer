@@ -678,6 +678,176 @@ mod tests {
     }
 
     #[test]
+    fn concave_spherical_patch_does_not_fill_the_notch() {
+        use cadmpeg_tessellate::{CoedgeTrace, FaceMesh};
+        let center = Point3::new(0., 0., 0.);
+        let sphere = SphereSurface::try_new(
+            center,
+            Vector3::new(0., 0., 1.),
+            Vector3::new(1., 0., 0.),
+            1.,
+        )
+        .unwrap();
+        let points = [
+            (-8., -8.),
+            (8., -8.),
+            (8., 8.),
+            (4., 8.),
+            (4., -4.),
+            (-4., -4.),
+            (-4., 8.),
+            (-8., 8.),
+            (-8., -8.),
+        ]
+        .map(|(x, y)| center.translated(Vector3::new(x, y, 100.).unit().unwrap(), 1.));
+        let old = FaceMesh {
+            positions: vec![],
+            normals: vec![],
+            triangles: vec![],
+            coedges: vec![CoedgeTrace {
+                coedge: CoedgeId::mint("test:ipt:rim#notch").unwrap(),
+                uv: vec![],
+                points: points.to_vec(),
+                from_pcurve: false,
+                derived: None,
+            }],
+            deviation: 0.,
+            refinement_exhausted: true,
+        };
+        let mesh = crate::sphere::perforated(&sphere, Sense::Forward, &old, Options::default())
+            .expect("面积向量落入缺口时仍应能重建球面");
+        assert!(crate::sphere::matches_trim(&mesh));
+        assert_eq!(mesh.triangles.len(), 6);
+        for t in mesh.triangles {
+            let [a, b, c] = t.map(|i| mesh.positions[i].vector_from(center));
+            assert!((b - a).cross(c - a).dot(a) > 0.);
+            let d = a + b + c;
+            assert!(d.x.abs() > 0.04 * d.z || d.y < -0.04 * d.z);
+        }
+    }
+
+    #[test]
+    fn dense_rims_on_a_large_sphere_fit_the_vertex_budget() {
+        use cadmpeg_tessellate::{CoedgeTrace, FaceMesh};
+        let radius = 20.;
+        let center = Point3::new(0., 0., 0.);
+        let sphere = SphereSurface::try_new(
+            center,
+            Vector3::new(0., 0., 1.),
+            Vector3::new(1., 0., 0.),
+            radius,
+        )
+        .unwrap();
+        let mut old = FaceMesh {
+            positions: vec![],
+            normals: vec![],
+            triangles: vec![],
+            coedges: vec![],
+            deviation: 0.,
+            refinement_exhausted: true,
+        };
+        for (k, side) in [-1., 1.].into_iter().enumerate() {
+            let mut points: Vec<_> = (0..256)
+                .map(|i| {
+                    let (y, x) = (-side * TAU * i as f64 / 256.).sin_cos();
+                    center.translated(
+                        Vector3::new(x * 0.91_f64.sqrt(), y * 0.91_f64.sqrt(), side * 0.3),
+                        radius,
+                    )
+                })
+                .collect();
+            points.push(points[0]);
+            old.coedges.push(CoedgeTrace {
+                coedge: CoedgeId::mint(&format!("test:ipt:rim#{k}")).unwrap(),
+                uv: vec![],
+                points,
+                from_pcurve: false,
+                derived: None,
+            });
+        }
+        let options = Options {
+            max_vertices: 20000,
+            ..Options::default()
+        };
+        let mesh = crate::sphere::perforated(&sphere, Sense::Forward, &old, options)
+            .expect("长弧之间应先补点，避免在每一对边界点之间重复二分");
+        assert!(crate::sphere::matches_trim(&mesh));
+        assert!(mesh.positions.len() <= options.max_vertices);
+        assert!(!mesh.refinement_exhausted);
+        for t in mesh.triangles {
+            let [a, b, c] = t.map(|i| mesh.positions[i].vector_from(center));
+            assert!((b - a).cross(c - a).dot(a) > 0.);
+            assert!(((a + b + c).scale(1. / 3.).norm() - radius).abs() <= options.chord);
+        }
+    }
+
+    #[test]
+    fn tangent_sphere_rims_retain_the_hole_and_the_hemisphere() {
+        use cadmpeg_ir::index::ModelIndex;
+        use cadmpeg_tessellate::{CoedgeTrace, FaceMesh};
+        let center = Point3::new(0., 0., 0.);
+        let sphere = SphereSurface::try_new(
+            center,
+            Vector3::new(0., 0., 1.),
+            Vector3::new(1., 0., 0.),
+            1.175,
+        )
+        .unwrap();
+        let ir = circular_band_ir(SolvedSurfaceGeometry::Sphere(sphere), 1.175, [0., 0.]);
+        // 两个环共用南极，外环保留 +X 半球，小圆环挖去相切的孔。
+        let (s, c) = 0.022_f64.sin_cos();
+        let mut old = FaceMesh {
+            positions: vec![],
+            normals: vec![],
+            triangles: vec![],
+            coedges: vec![],
+            deviation: 0.,
+            refinement_exhausted: true,
+        };
+        for (edge, count) in ir.geometry.coedges.iter().zip([40, 32]) {
+            let mut points: Vec<_> = (0..count)
+                .map(|i| {
+                    let (y, z) = (TAU * i as f64 / count as f64).sin_cos();
+                    let d = if count == 40 {
+                        Vector3::new(0., y, -z)
+                    } else {
+                        Vector3::new(s * c * (1. - z), -s * y, -c * c - s * s * z)
+                    };
+                    center.translated(d, 1.175)
+                })
+                .collect();
+            points.push(points[0]);
+            old.coedges.push(CoedgeTrace {
+                coedge: edge.id.clone(),
+                uv: vec![],
+                points,
+                from_pcurve: false,
+                derived: None,
+            });
+        }
+        let index = ModelIndex::new_model_only(&ir);
+        let mesh = crate::strips::repair(
+            &ir,
+            &index,
+            &ir.geometry.faces[0],
+            Some(&old),
+            Options::default(),
+        )
+        .expect("相切点必须能同时连接两个裁剪环");
+        assert!(!mesh.refinement_exhausted);
+        assert!(crate::sphere::matches_trim(&mesh));
+        let mut area = 0.;
+        for t in mesh.triangles {
+            let [a, b, d] = t.map(|i| mesh.positions[i].vector_from(center));
+            let n = (b - a).cross(d - a);
+            assert!(n.dot(a) > 0.);
+            assert!(a.x >= 0. && b.x >= 0. && d.x >= 0.);
+            area += n.norm() * 0.5;
+        }
+        assert!((0.98..1.).contains(&(area / (TAU * 1.175_f64.powi(2)))));
+    }
+
+    #[test]
     fn bearing_sphere_with_two_contact_slots_preserves_both_holes() {
         use cadmpeg_ir::index::ModelIndex;
         use cadmpeg_tessellate::{FaceMesh, CoedgeTrace};

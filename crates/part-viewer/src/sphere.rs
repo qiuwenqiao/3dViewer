@@ -493,7 +493,7 @@ pub(super) fn perforated(
     let mut ids = HashMap::new();
     let mut queue = VecDeque::new();
     let mut pending = HashSet::new();
-    let mut next = HashMap::new();
+    let mut next = HashMap::<usize, (usize, Vec<usize>)>::new();
     for trace in &old.coedges {
         let mut last = None;
         for &p in &trace.points {
@@ -516,23 +516,28 @@ pub(super) fn perforated(
                     radius,
                     options.chord,
                     cos,
-                ) || next.insert(a, b).is_some()
+                ) || !pending.insert((a, b))
                 {
                     return None;
                 }
-                pending.insert((a, b));
+                next.entry(a).or_default().1.push(b);
+                next.entry(b).or_default().0 += 1;
                 queue.push_back((a, b));
             }
             last = Some(i);
         }
     }
-    let mut rings = 0;
+    // 内孔可以和外环相切。同一点允许多条出边，但每个顶点都须入出平衡。
+    // 独立环数为边数减顶点数加连通分量数，孤立的接触点不计入边界。
+    if next.values().any(|(incoming, out)| *incoming != out.len()) {
+        return None;
+    }
+    let mut rings = pending.len() - next.len();
     while let Some(&first) = next.keys().next() {
-        let mut v = first;
-        loop {
-            v = next.remove(&v)?;
-            if v == first {
-                break;
+        let mut stack = vec![first];
+        while let Some(v) = stack.pop() {
+            if let Some((_, neighbors)) = next.remove(&v) {
+                stack.extend(neighbors);
             }
         }
         rings += 1;
@@ -545,38 +550,60 @@ pub(super) fn perforated(
             .map(|&(a, b)| dirs[a].cross(dirs[b]))
             .reduce(|a, b| a + b)?
             .unit()?;
-        positions.push(origin.translated(pole, radius));
-        dirs.push(pole);
+        // 轮廓全在同一半球时，凹口可能把面积向量指向的点留在面外。
+        // 投影到垂直于极点的平面，只有环绕一周才加入这个内部点。
+        if dirs.iter().any(|d| d.dot(pole) <= 0.)
+            || queue.iter().map(|&(i, j)| {
+                let (a, b) = (dirs[i], dirs[j]);
+                a.cross(b).dot(pole).atan2(a.dot(b) - a.dot(pole) * b.dot(pole))
+            }).sum::<f64>() > PI
+        {
+            positions.push(origin.translated(pole, radius));
+            dirs.push(pole);
+        }
     }
     if rings == 0 || positions.len() > options.max_vertices {
         return None;
     }
     let mut todo = triangulate(&dirs, rings, queue.clone(), pending.clone())?;
-    // 两个槽分处球的两侧时，跨槽的近对径长弦二分后仍会留下极瘦的三角形。
-    // 在距离所有采样点至少 45° 的长弧中点补点，再重新求空圆三角网。
-    let count = dirs.len();
-    for &[a, b, c] in &todo {
-        for (i, j) in [(a, b), (b, c), (c, a)] {
-            if dirs[i].dot(dirs[j]) >= 0. {
-                continue;
-            }
-            let mid = (dirs[i] + dirs[j]).unit()?;
-            if dirs
-                .iter()
-                .all(|d| d.dot(mid) < std::f64::consts::FRAC_1_SQRT_2)
-            {
-                positions.push(origin.translated(mid, radius));
-                dirs.push(mid);
+    // 先分开跨越近对径点的长弧。密集修剪边之间即便不足 90°，也可能
+    // 因大量平行的长边反复二分而耗尽预算。此时按弦高和法线转角推算
+    // 单段允许的圆心角，在跨度超过八段的长边中间布点，重新连接邻域。
+    let step = (2. * (1. - (options.chord / radius).min(1.)).acos()).min(options.angle);
+    let spacing = 4. * step;
+    let mut retry = false;
+    loop {
+        let count = dirs.len();
+        let limit = if retry { (2. * spacing).cos() } else { 0. };
+        let near = if retry { spacing.cos() } else { std::f64::consts::FRAC_1_SQRT_2 };
+        for &[a, b, c] in &todo {
+            for (i, j) in [(a, b), (b, c), (c, a)] {
+                if dirs[i].dot(dirs[j]) >= limit {
+                    continue;
+                }
+                let mid = (dirs[i] + dirs[j]).unit()?;
+                if dirs.iter().all(|d| d.dot(mid) < near) {
+                    if dirs.len() >= options.max_vertices {
+                        return None;
+                    }
+                    positions.push(origin.translated(mid, radius));
+                    dirs.push(mid);
+                }
             }
         }
-    }
-    if dirs.len() != count {
-        if dirs.len() > options.max_vertices {
+        if dirs.len() != count {
+            todo = triangulate(&dirs, rings, queue.clone(), pending.clone())?;
+        } else if retry {
             return None;
         }
-        todo = triangulate(&dirs, rings, queue, pending)?;
+        if retry || spacing >= PI / 4. {
+            return refine(sphere, sense, old, options, positions, todo);
+        }
+        if let Some(mesh) = refine(sphere, sense, old, options, positions.clone(), todo.clone()) {
+            return Some(mesh);
+        }
+        retry = true;
     }
-    refine(sphere, sense, old, options, positions, todo)
 }
 
 // 原网格器检查边中点和参数重心，漏掉三角形内部的最大弦高。
