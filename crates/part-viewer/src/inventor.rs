@@ -1054,6 +1054,91 @@ mod tests {
     }
 
     #[test]
+    fn spindle_with_both_poles_keeps_the_side_around_the_opening() {
+        use cadmpeg_ir::index::ModelIndex;
+        use cadmpeg_tessellate::{CoedgeTrace, FaceMesh};
+        let center = Point3::new(0., 0., 0.);
+        let (major, minor) = (0.072, 1.175);
+        let torus = TorusSurface::try_new(
+            center,
+            Vector3::new(0., 0., 1.),
+            Vector3::new(1., 0., 0.),
+            major,
+            minor,
+        )
+        .unwrap();
+        let mut ir = circular_band_ir(SolvedSurfaceGeometry::Torus(torus), 1., [0., 0.]);
+        let third = LoopId::mint("test:ipt:rim#2").unwrap();
+        ir.geometry.faces[0].loops = FaceLoops::unspecified(vec![
+            ir.geometry.loops[0].id.clone(),
+            ir.geometry.loops[1].id.clone(),
+            third,
+        ]);
+        let h = (minor * minor - major * major).sqrt();
+        let tip = |z| Point3::new(0., 0., z);
+        let mut rim: Vec<_> = (0..40)
+            .map(|i| {
+                let (s, c) = (TAU * i as f64 / 40.).sin_cos();
+                let v = Vector3::new(-0.5, 0.75_f64.sqrt() * c, -0.75_f64.sqrt() * s);
+                let k = major * v.x.hypot(v.y);
+                center.translated(v, (h * h + k * k).sqrt() - k)
+            })
+            .collect();
+        rim.push(rim[0]);
+        // 原网格只生成 -X 一侧的封口，遗漏另外两个退化环所标记的极点。
+        let mut positions = rim[..40].to_vec();
+        positions.push(Point3::new(major - minor, 0., 0.));
+        let old = FaceMesh {
+            normals: positions
+                .iter()
+                .map(|p| p.vector_from(center).unit().unwrap())
+                .collect(),
+            positions,
+            triangles: (0..40).map(|i| [i, (i + 1) % 40, 40]).collect(),
+            coedges: [rim, vec![tip(h); 2], vec![tip(-h); 2]]
+                .into_iter()
+                .enumerate()
+                .map(|(i, points)| CoedgeTrace {
+                    coedge: CoedgeId::mint(&format!("test:ipt:rim#{i}")).unwrap(),
+                    points,
+                    uv: vec![],
+                    from_pcurve: false,
+                    derived: None,
+                })
+                .collect(),
+            deviation: 0.,
+            refinement_exhausted: false,
+        };
+        let model = ModelIndex::new_model_only(&ir);
+        let mesh = crate::strips::repair(
+            &ir,
+            &model,
+            &ir.geometry.faces[0],
+            Some(&old),
+            Options::default(),
+        )
+        .expect("不能把两个轴上极点都留在裁剪区外");
+        assert!(!mesh.refinement_exhausted);
+        assert!(crate::sphere::matches_trim(&mesh));
+        let mut poles = [false; 2];
+        for t in mesh.triangles {
+            let [a, b, c] = t.map(|i| {
+                let p = mesh.positions[i].vector_from(center);
+                assert!(p.x > -0.60, "环面封闭了侧孔 {p:?}");
+                assert!(mesh.normals[i].dot(p) < 0.);
+                if p.z.abs() >= h - 1e-6 {
+                    poles[usize::from(p.z > 0.)] = true;
+                }
+                p
+            });
+            assert!((b - a).cross(c - a).dot(a) < 0.);
+            let p = (a + b + c).scale(1. / 3.);
+            assert!(((p.x.hypot(p.y) + major).hypot(p.z) - minor).abs() <= 0.01);
+        }
+        assert_eq!(poles, [true, true]);
+    }
+
+    #[test]
     fn spindle_keeps_the_trimmed_band_and_outward_normals() {
         for (minor, radius) in [(5.0, 2.0), (-5.0, 2.0), (5.0, 8.0)] {
             let torus = TorusSurface::try_new(

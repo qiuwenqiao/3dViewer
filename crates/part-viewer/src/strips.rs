@@ -437,6 +437,13 @@ pub(super) fn repair(
         }
         return None;
     }
+    if let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Torus(t)) = surface
+        && face.loops.boundary()?.len() == 3
+        && let Some(old) = original
+        && let Some(m) = spindle(t, old, options)
+    {
+        return Some(m);
+    }
     let torus = match surface {
         SurfaceGeometry::Solved(SolvedSurfaceGeometry::Torus(t))
             if t.major_radius().get() < t.minor_radius().get().abs()
@@ -489,6 +496,175 @@ pub(super) fn repair(
         }
     }
     (!mesh.triangles.is_empty()).then_some(mesh)
+}
+
+// 自交环面的内叶由两极和绕轴的弧面组成。若侧孔是唯一非退化环，
+// 生成的网格却不包含任何一个极点，说明网格器把孔口当成了保留区。
+fn spindle(
+    torus: &cadmpeg_ir::geometry::analytic::TorusSurface,
+    old: &FaceMesh,
+    options: Options,
+) -> Option<FaceMesh> {
+    use cadmpeg_ir::math::Vector3;
+    use std::collections::{HashSet, VecDeque};
+    let origin = torus.center().get();
+    let axis = *torus.frame().axis().as_raw();
+    let major = torus.major_radius().get();
+    let minor = torus.minor_radius().get().abs();
+    let h2 = minor * minor - major * major;
+    if h2 <= 0. || old.coedges.len() != 3 || old.deviation > options.chord {
+        return None;
+    }
+    let mut tips = [None; 2];
+    let mut rim = None;
+    for e in &old.coedges {
+        let p = *e.points.first()?;
+        if p.distance(*e.points.last()?) > EPS {
+            return None;
+        }
+        if e.points.iter().all(|q| p.distance(*q) <= EPS) {
+            let v = p.vector_from(origin);
+            let z = axis.dot(v);
+            if axis.cross(v).norm() > EPS || (z.abs() - h2.sqrt()).abs() > EPS {
+                return None;
+            }
+            tips[usize::from(z > 0.)] = Some(p);
+        } else if rim.replace(e).is_some() {
+            return None;
+        }
+    }
+    let [Some(south), Some(north)] = tips else {
+        return None;
+    };
+    if old.triangles.iter().flatten().any(|&i| {
+        let v = old.positions[i].vector_from(origin);
+        axis.cross(v).norm() <= EPS
+    }) {
+        return None;
+    }
+    let mut positions = rim?.points.clone();
+    positions.pop()?;
+    let count = positions.len();
+    if count < 3 {
+        return None;
+    }
+    // 侧孔与保留区域使用同一条有向边，两侧三角形的径向朝向相反。
+    let i = old.triangles.first()?[0];
+    let inward = old.normals[i].dot(old.positions[i].vector_from(origin)) > 0.;
+    let queue: VecDeque<_> = (0..count)
+        .map(|i| {
+            let j = (i + 1) % count;
+            if inward { (j, i) } else { (i, j) }
+        })
+        .collect();
+    let edges: HashSet<_> = queue.iter().copied().collect();
+    positions.extend([north, south]);
+    let mut dirs: Vec<_> = positions
+        .iter()
+        .map(|p| p.vector_from(origin).unit())
+        .collect::<Option<_>>()?;
+    let pole = queue
+        .iter()
+        .map(|&(i, j)| dirs[i].cross(dirs[j]))
+        .reduce(|a, b| a + b)?
+        .unit()?;
+    // 沿球心射线解内叶方程 (rho + R)^2 + z^2 = r^2。
+    let project = |d: Vector3| {
+        let k = major * axis.cross(d).norm();
+        origin.translated(d, (h2 + k * k).sqrt() - k)
+    };
+    dirs.push(pole);
+    positions.push(project(pole));
+    let normal = |v: Vector3| {
+        let u = v - axis.scale(v.dot(axis));
+        if u.norm() < EPS {
+            v.unit()
+        } else {
+            (v + u.unit()?.scale(major)).unit()
+        }
+    };
+    let distance = |v: Vector3| (axis.cross(v).norm() + major).hypot(v.dot(axis));
+    // 内叶方程左侧开根号是凸函数，最大值在顶点。
+    // 对任一单位方向 n，n·p + R |轴×n| 是其线性下界。
+    let support = |n: Vector3, p: Vector3| n.dot(p) + major * axis.cross(n).norm();
+    let cos = options.angle.cos();
+    while positions.len() <= options.max_vertices {
+        let xyz: Vec<_> = positions
+            .iter()
+            .map(|&p| crate::sphere::rounded(p, origin))
+            .collect();
+        if xyz
+            .iter()
+            .any(|&v| (distance(v) - minor).abs() > options.chord)
+        {
+            return None;
+        }
+        let mut normals: Vec<_> = positions
+            .iter()
+            .map(|p| normal(p.vector_from(origin)))
+            .collect::<Option<_>>()?;
+        let mut triangles = crate::sphere::triangulate(&dirs, 1, queue.clone(), edges.clone())?;
+        let mut split = HashSet::new();
+        let mut added = Vec::new();
+        for &[a, b, c] in &triangles {
+            let mut ready = true;
+            for (i, j) in [(a, b), (b, c), (c, a)] {
+                let n = (normals[i] + normals[j]).unit()?;
+                if normals[i].dot(normals[j]) < cos
+                    || support(n, xyz[i]).min(support(n, xyz[j])) < minor - options.chord
+                {
+                    if edges.contains(&(i, j)) || edges.contains(&(j, i)) {
+                        return None;
+                    }
+                    if split.insert((i.min(j), i.max(j))) {
+                        added.push((xyz[i] + xyz[j]).unit()?);
+                    }
+                    ready = false;
+                }
+            }
+            if !ready {
+                continue;
+            }
+            let (p, q, v) = (xyz[a], xyz[b], xyz[c]);
+            let n = (q - p).cross(v - p).unit()?;
+            if n.dot(p) <= 0. || [a, b, c].iter().any(|&i| n.dot(normals[i]) <= 0.) {
+                return None;
+            }
+            let mid = (normals[a] + normals[b] + normals[c]).unit()?;
+            if ![n, mid, normals[a], normals[b], normals[c]]
+                .iter()
+                .any(|&d| {
+                    [p, q, v]
+                        .iter()
+                        .all(|&x| support(d, x) >= minor - options.chord)
+                })
+            {
+                added.push((p + q + v).unit()?);
+            }
+        }
+        if added.is_empty() {
+            if inward {
+                for n in &mut normals {
+                    *n = n.scale(-1.);
+                }
+                for t in &mut triangles {
+                    t.swap(0, 1);
+                }
+            }
+            let m = FaceMesh {
+                positions,
+                normals,
+                triangles,
+                coedges: old.coedges.clone(),
+                deviation: old.deviation,
+                refinement_exhausted: false,
+            };
+            return crate::sphere::matches_trim(&m).then_some(m);
+        }
+        positions.extend(added.iter().copied().map(project));
+        dirs.extend(added);
+    }
+    None
 }
 
 // 圆柱的每一条母线都可能穿孔。沿圆周分段，在相邻角度之间按奇偶规则

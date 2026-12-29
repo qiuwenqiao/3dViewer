@@ -351,7 +351,7 @@ fn neighbor(dirs: &[Vector3], i: usize, j: usize) -> Option<usize> {
 }
 
 #[cfg(feature = "inventor")]
-fn triangulate(
+pub(super) fn triangulate(
     dirs: &[Vector3],
     rings: usize,
     mut queue: VecDeque<(usize, usize)>,
