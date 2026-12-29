@@ -32,6 +32,7 @@ compile_error!("请指定零件解析器 solidworks 或 inventor");
 #[cfg(feature = "inventor")]
 mod inventor;
 mod preview;
+mod rims;
 #[cfg(feature = "solidworks")]
 mod sldasm;
 #[cfg(feature = "solidworks")]
@@ -736,7 +737,6 @@ fn append_faces(
     if solidworks {
         sldprt::sample_sphere_edges(ir, &mut builder);
     }
-    #[cfg(feature = "solidworks")]
     let index = std::cell::OnceCell::new();
     let mut missing = Vec::new();
     for i in faces {
@@ -745,6 +745,20 @@ fn append_faces(
             missing.push(i);
             continue;
         };
+        // IPT 的两条同轴圆边有时会在周期缝上反复细分。仅在两圈边界段
+        // 可以逐段反向配对、弦高和法线转角均达标时替换侧壁网格。
+        #[cfg(feature = "inventor")]
+        if !solidworks && mesh.refinement_exhausted && mesh.deviation <= options.chord
+            && face.loops.boundary().is_some_and(|rings| rings.len() == 2)
+        {
+            use cadmpeg_ir::index::{ModelIndex, StandardIndex};
+            let model = index.get_or_init(|| ModelIndex::new_model_only(ir));
+            if let Some(surface) = model.surfaces(face.surface.as_str(), StandardIndex)
+                && matches!(surface.geometry, SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(_)))
+            {
+                rims::mesh_rims(model, &surface.geometry, face.sense, &mut mesh, options);
+            }
+        }
         #[cfg(feature = "solidworks")]
         if solidworks && mesh.refinement_exhausted && mesh.deviation <= options.chord {
             let model = index.get_or_init(|| cadmpeg_ir::index::ModelIndex::new_model_only(ir));

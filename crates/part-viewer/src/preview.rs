@@ -133,7 +133,7 @@ fn parse(
         #[cfg(feature = "inventor")]
         "ipt" => {
             let snapshot = cadmpeg_container::compound::CompoundSnapshot::from_input(&ctx, file)?;
-            let (decoded, sketch) = InventorCodec::preview(
+            let (decoded, sketch) = inventor::preview(
                 &ctx, snapshot, cadmpeg_core::decode::View::over_retained(identity),
             )?;
             (decoded, InventorCodec::FORMAT, Attributes { sketch, ..Default::default() })

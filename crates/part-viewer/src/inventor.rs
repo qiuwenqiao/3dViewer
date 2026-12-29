@@ -2,10 +2,11 @@
 //Desc:  生成 Inventor 独立草图的线框，恢复不能直接三角化的参数曲面。
 use super::*;
 use cadmpeg_codec_inventor::SketchPreview;
-use cadmpeg_ir::codec::CodecBackend;
+use cadmpeg_ir::codec::{CodecBackend, Decoded};
 use cadmpeg_ir::design::ops::sketch::PlanarCurve;
 use cadmpeg_ir::eval::helix_nurbs::helix_surface_nurbs;
 use cadmpeg_ir::geometry::procedural_surfaces::ProceduralSurfaceDefinition;
+use cadmpeg_ir::geometry::torus_sheet::{Sheet, spindle_sheet_selections};
 use cadmpeg_ir::scalar::PositiveLength;
 use std::f64::consts::TAU;
 
@@ -19,12 +20,46 @@ pub(super) fn read(bytes: &[u8]) -> Result<(DecodeResult, SketchPreview), Decode
     let demand = DecodeDemand::at(DecodeDepth::Geometry).with_native(NativeDemand::None);
     let (ctx, root) = DecodeContext::from_root_bytes_at(bytes, &arena, &policy, demand)?;
     let snapshot = cadmpeg_container::compound::CompoundSnapshot::new(&ctx, root)?;
-    let (decoded, sketch) = InventorCodec::preview(&ctx, snapshot, root)?;
+    let (decoded, sketch) = preview(&ctx, snapshot, root)?;
     let part = DecodeResult::from_decoded_with(
         &ctx, decoded, InventorCodec::FORMAT, &Default::default(), ContentDigest::Omit,
     )?;
     ctx.finish_session()?;
     Ok((part, sketch))
+}
+
+// 本地和范围读取共用解码预算，在进入网格器前统一校正曲面方向。
+pub(super) fn preview<'a>(
+    ctx: &DecodeContext<'a>,
+    snapshot: cadmpeg_container::compound::CompoundSnapshot<'a>,
+    root: cadmpeg_core::decode::View<'a>,
+) -> Result<(Decoded, SketchPreview), cadmpeg_core::CodecError> {
+    let (mut decoded, sketch) = InventorCodec::preview(ctx, snapshot, root)?;
+    orient_spindles(&mut decoded.ir, ctx)?;
+    Ok((decoded, sketch))
+}
+
+// 自交环面的内叶上，经线绕轴的有向半径为负，参数法线与 Inventor 的面方向相反。
+// 若沿用原方向，两个纬圈之间的窄带会被解释为跨过两极的补面。
+// 仅在共享此曲面的边界采样都确认位于内叶时翻转，不根据管半径的符号猜测。
+fn orient_spindles(ir: &mut CadIr, ctx: &DecodeContext<'_>) -> Result<(), cadmpeg_core::CodecError> {
+    let inner: HashSet<_> = spindle_sheet_selections(ir, ctx)?
+        .into_iter()
+        .filter(|s| s.sheet == Ok(Sheet::Inner) && s.assumption.is_none())
+        .map(|s| s.surface)
+        .collect();
+    if inner.is_empty() {
+        return Ok(());
+    }
+    for face in &mut ir.geometry.faces {
+        if inner.contains(&face.surface) {
+            face.sense = match face.sense {
+                Sense::Forward => Sense::Reversed,
+                Sense::Reversed => Sense::Forward,
+            };
+        }
+    }
+    Ok(())
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -135,4 +170,108 @@ pub(super) fn sketch_mesh(sketch: SketchPreview) -> Result<PartMesh, String> {
         "文件中没有三维实体，仅显示草图线条。"
     }.into();
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cadmpeg_ir::geometry::analytic::{CircleCurve, CylinderSurface, TorusSurface};
+    use cadmpeg_ir::geometry::{Curve, CurveGeometry, SolvedCurveGeometry, Surface};
+    use cadmpeg_ir::ids::{CoedgeId, CurveId, EdgeId, LoopId, PointId, ShellId, SurfaceId, VertexId};
+    use cadmpeg_ir::math::{Point3, Vector3};
+    use cadmpeg_ir::topology::{
+        Coedge, Edge, EdgeCarrier, EdgeEnds, Face, FaceLoops, Loop, LoopBoundary, LoopRing, Point, Vertex,
+    };
+    use cadmpeg_ir::units::FinitePoint3;
+
+    // 与滚轮和摇杆轴套相同，两条反向整圆围成一圈侧壁，未提供二维裁剪线。
+    fn circular_band(surface_geometry: SolvedSurfaceGeometry, radius: f64, heights: [f64; 2]) -> PartMesh {
+        let mut ir = CadIr::empty();
+        let g = &mut ir.geometry;
+        let face = FaceId::mint("test:ipt:face#band").unwrap();
+        let surface = SurfaceId::mint("test:ipt:surface#spindle").unwrap();
+        let axis = Vector3::new(0.0, 0.0, 1.0);
+        let reference = Vector3::new(1.0, 0.0, 0.0);
+        g.surfaces.push(Surface {
+            id: surface.clone(),
+            source_object: None,
+            geometry: SurfaceGeometry::Solved(surface_geometry),
+        });
+        let mut loops = Vec::new();
+        for (z, sense) in [(heights[0], Sense::Forward), (heights[1], Sense::Reversed)] {
+            let label = format!("test:ipt:rim#{}", loops.len());
+            let ring = LoopId::mint(&label).unwrap();
+            let curve = CurveId::mint(&label).unwrap();
+            let edge = EdgeId::mint(&label).unwrap();
+            let coedge = CoedgeId::mint(&label).unwrap();
+            let vertex = VertexId::mint(&label).unwrap();
+            let point = PointId::mint(&label).unwrap();
+            g.curves.push(Curve {
+                id: curve.clone(), source_object: None, parameter_range: None,
+                geometry: CurveGeometry::Solved(SolvedCurveGeometry::Circle(
+                    CircleCurve::try_new(Point3::new(0.0, 0.0, z), axis, reference, radius).unwrap(),
+                )),
+            });
+            g.points.push(Point::new(point.clone(),
+                FinitePoint3::new(Point3::new(radius, 0.0, z)).unwrap(), None));
+            g.vertices.push(Vertex { id: vertex.clone(), point, tolerance: None });
+            g.edges.push(Edge {
+                id: edge.clone(), tolerance: None,
+                carrier: EdgeCarrier::new(Some(curve), Some([0.0, TAU])).unwrap(),
+                ends: Some(EdgeEnds::new(vertex.clone(), vertex)),
+            });
+            g.coedges.push(Coedge {
+                id: coedge.clone(), owner_loop: ring.clone(), edge, radial_next: coedge.clone(),
+                sense, pcurves: vec![], use_curve: None,
+            });
+            g.loops.push(Loop {
+                id: ring.clone(), face: face.clone(),
+                boundary: LoopBoundary::Ring(LoopRing::new(vec![coedge], vec![]).unwrap()),
+            });
+            loops.push(ring);
+        }
+        g.faces.push(Face {
+            id: face, shell: ShellId::mint("test:ipt:shell#body").unwrap(), surface,
+            sense: Sense::Forward, loops: FaceLoops::unspecified(loops),
+            name: None, color: None, tolerance: None,
+        });
+        let arena = DecodeArena::new();
+        let ctx = DecodeContext::new(&arena, &DecodePolicy::default(), DecodeDemand::at(DecodeDepth::Geometry));
+        orient_spindles(&mut ir, &ctx).unwrap();
+        mesh_faces(&mut ir, false)
+    }
+
+    #[test]
+    fn cylinder_with_aligned_rims_has_a_complete_wall() {
+        let c = CylinderSurface::try_new(
+            Point3::new(0.0, 0.0, 0.0), Vector3::new(0.0, 0.0, 1.0),
+            Vector3::new(1.0, 0.0, 0.0), 9.4,
+        ).unwrap();
+        let mesh = circular_band(SolvedSurfaceGeometry::Cylinder(c), 9.4, [0.0, 1.845048964534]);
+        assert!(mesh.warning.is_empty(), "{}", mesh.warning);
+        assert_eq!(mesh.indices.len() / 3, 256);
+        assert!(mesh.positions.chunks_exact(3).all(|p| (p[0].hypot(p[1]) - 9.4).abs() < 1e-5));
+    }
+
+    #[test]
+    fn spindle_keeps_the_trimmed_band_and_outward_normals() {
+        for (minor, radius) in [(5.0, 2.0), (-5.0, 2.0), (5.0, 8.0)] {
+            let torus = TorusSurface::try_new(
+                Point3::new(0.0, 0.0, 0.0), Vector3::new(0.0, 0.0, 1.0),
+                Vector3::new(1.0, 0.0, 0.0), 3.0, minor,
+            ).unwrap();
+            // 截面半径 5，距中面 1.4 处的径向分量为 4.8。
+            let mesh = circular_band(SolvedSurfaceGeometry::Torus(torus), f64::from(radius) - 0.2, [-1.4, 1.4]);
+            assert!(!mesh.indices.is_empty());
+            let mut max_radius = 0.0_f32;
+            for (p, n) in mesh.positions.chunks_exact(3).zip(mesh.normals.chunks_exact(3)) {
+                let rho = p[0].hypot(p[1]);
+                assert!(p[2].abs() <= 1.401 && (radius - 0.201..=radius + 0.001).contains(&rho),
+                    "环面越过裁剪圆，顶点 {p:?}，目标半径 {radius}");
+                assert!(p[0] * n[0] + p[1] * n[1] > 0.95 * rho, "侧壁法线反向 {p:?} {n:?}");
+                max_radius = max_radius.max(rho);
+            }
+            assert!((max_radius - radius).abs() < 0.02);
+        }
+    }
 }
