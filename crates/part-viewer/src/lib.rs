@@ -35,6 +35,8 @@ mod inventor;
 mod strips;
 #[cfg(feature = "inventor")]
 mod trimmed;
+#[cfg(feature = "inventor")]
+mod vertex_blend;
 mod preview;
 mod rims;
 #[cfg(feature = "solidworks")]
@@ -804,7 +806,11 @@ fn append_faces(
                 let offset = multiple && surface.is_some_and(|s| inventor::is_offset(ir, s));
                 let stored = inventor::display_mesh(data, built.as_ref().ok(), sphere, offset, complex);
                 let model = index.get().unwrap();
-                if stored.is_some() && complex
+                if stored.is_some()
+                    && let Some(m) = vertex_blend::mesh(ir, model, face, display, options)
+                {
+                    Ok(m)
+                } else if stored.is_some() && complex
                     && let Some(SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(c))) = surface
                     && let Ok(old) = &built
                     && old.deviation <= options.chord

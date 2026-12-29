@@ -257,7 +257,24 @@ test('IPT 控制器的裁剪放样和拉伸面达到预览精度', () => {
   assert.ok(positions.some((x, i) => i % 3 === 0 && x > 76 && positions[i+1] < -65));
 });
 
-test('IPT 飞行器的长放样和分段圆柱收敛，无控制网的过渡面仍提示精度', () => {
-  const {warning} = part('vertex-blend');
-  assert.equal(warning, '有 2 个面的预览精度未确认。');
+test('IPT 飞行器的镜像八边过渡面保留内部采样，长放样和分段圆柱均收敛', () => {
+  const {positions, normals, indices, warning} = part('vertex-blend');
+  for (const sign of [-1, 1]) {
+    // 两个过渡面上同一对称内点，原网格分别有 0.42 和 0.54 rad 的长边。
+    const anchor = [sign * 9.468571, -66.404221, 35.986698];
+    let incident = 0;
+    for (let j = 0; j < indices.length; j++) {
+      const k = indices[j] * 3;
+      if (Math.abs(positions[k] - anchor[0]) > 1e-5 ||
+          !anchor.every((x, i) => Math.abs(positions[k + i] - x) < 1e-5)) continue;
+      incident++;
+      for (let l = j - j % 3; l < j - j % 3 + 3; l++) {
+        const v = indices[l] * 3;
+        const dot = normals[k] * normals[v] + normals[k+1] * normals[v+1] + normals[k+2] * normals[v+2];
+        assert.ok(dot >= Math.cos(.25) - 1e-6, '过渡面法线转角超限');
+      }
+    }
+    assert.ok(incident >= 3, '保留原件内点及其相邻面片');
+  }
+  assert.equal(warning, '');
 });
