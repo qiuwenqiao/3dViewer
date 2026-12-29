@@ -38,6 +38,8 @@ static NEXT_COMPOUND_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(1);
 pub enum CompoundDeviation {
     /// 兄弟树的链接与名称顺序有效，但相邻节点同时标为红色。
     AdjacentRedNodes,
+    /// 所有有效目录项（包括根目录）的颜色字节都为零。
+    ZeroDirectoryColors,
     /// The final DIFAT sector links to FREESECT instead of ENDOFCHAIN. Admitted
     /// only when the chain walked exactly the header DIFAT count, that count is
     /// the number of DIFAT sectors the declared FAT count requires, and the
@@ -57,6 +59,7 @@ impl CompoundDeviation {
     pub const fn description(self) -> &'static str {
         match self {
             Self::AdjacentRedNodes => "CFB sibling tree contains adjacent red nodes",
+            Self::ZeroDirectoryColors => "CFB directory color fields are all zero",
             Self::DifatChainEndsWithFreeSector => {
                 "CFB DIFAT chain ended with FREESECT instead of ENDOFCHAIN"
             }
@@ -74,7 +77,9 @@ impl CompoundDeviation {
     #[must_use]
     pub const fn stream(self) -> Option<CompoundStreamId> {
         match self {
-            Self::DifatChainEndsWithFreeSector | Self::AdjacentRedNodes => None,
+            Self::DifatChainEndsWithFreeSector
+            | Self::AdjacentRedNodes
+            | Self::ZeroDirectoryColors => None,
             Self::StreamChainUnterminated(id) | Self::StreamChainBroken(id) => Some(id),
         }
     }
@@ -400,6 +405,7 @@ enum DirectoryKind {
 enum DirectoryColor {
     Red,
     Black,
+    Unspecified,
 }
 
 #[derive(Debug, Clone)]
@@ -613,6 +619,8 @@ impl<'a> CompoundSnapshot<'a> {
         // 完整遍历已经验证了根、链接、环、名称顺序和所有权。保留非规范记录，
         // 使只读解码器可以报告偏差，要求规范目录的调用方仍会拒绝该文件。
         let directory = &self.parsed.directory;
+        let zero_colors = directory.first().and_then(DirectorySlot::live)
+            .is_some_and(|root| root.color == DirectoryColor::Unspecified);
         let adjacent_red = directory.iter().filter_map(DirectorySlot::live).any(|entry| {
             entry.color == DirectoryColor::Red && [entry.left, entry.right].iter().any(|&id| {
                 directory.get(cadmpeg_core::decode::index_from_u32(id))
@@ -624,6 +632,7 @@ impl<'a> CompoundSnapshot<'a> {
             .difat_deviation
             .into_iter()
             .chain(adjacent_red.then_some(CompoundDeviation::AdjacentRedNodes))
+            .chain(zero_colors.then_some(CompoundDeviation::ZeroDirectoryColors))
             .chain(stream_deviations(&self.entries))
     }
 
@@ -2024,6 +2033,10 @@ fn parse_directory(
     if !remainder.is_empty() {
         return malformed("CFB directory stream has a partial entry");
     }
+    // 部分 IPT 从根目录到所有子项均未写颜色。仅在整份目录都为零时
+    // 单独记录此偏差，仍按原链接验证每棵树的顺序、所有权和环。
+    let zero_colors = records.iter().any(|raw| matches!(raw[66], 1 | 2))
+        && records.iter().all(|raw| raw[66] == 0 || raw[67] == 0);
     let mut entries = Vec::new();
     for raw in records {
         let object_type = raw[66];
@@ -2052,6 +2065,7 @@ fn parse_directory(
             DirectoryName::new(name)?
         };
         let color = match raw[67] {
+            0 if zero_colors => DirectoryColor::Unspecified,
             0 => DirectoryColor::Red,
             1 => DirectoryColor::Black,
             _ => return malformed("invalid CFB directory node color"),
@@ -2117,7 +2131,7 @@ fn validate_sibling_tree(
     let root_entry = root_entry.live().ok_or_else(|| {
         CodecError::Malformed("CFB sibling-tree root points to a free directory slot".into())
     })?;
-    if root_entry.color != DirectoryColor::Black {
+    if root_entry.color == DirectoryColor::Red {
         return malformed("CFB sibling-tree root is not black");
     }
     let mut seen = BTreeSet::new();
@@ -3419,6 +3433,35 @@ mod tests {
                 deviations[0],
                 CompoundDeviation::StreamChainUnterminated(_)
             ));
+        }
+    }
+
+    #[test]
+    fn all_zero_directory_colors_preserve_streams_and_report_deviation() {
+        let mut file = fixture();
+        for entry in sector_mut(&mut file, 0).chunks_exact_mut(128) {
+            entry[67] = 0;
+        }
+        let (streams, deviations) = opened_streams(&file);
+        assert_eq!(
+            streams,
+            [
+                ("Small".to_owned(), Some(b"small".to_vec())),
+                ("Store/Large".to_owned(), Some(vec![0x5a; 4096])),
+            ]
+        );
+        assert_eq!(deviations.len(), 1);
+        assert_eq!(deviations[0].description(), "CFB directory color fields are all zero");
+
+        // 颜色全零不改变兄弟链的结构约束，混合颜色也不能放过红色子树根。
+        let mut cycle = file.clone();
+        put_u32(sector_mut(&mut cycle, 0), 128 + super::DIRECTORY_RIGHT, 1);
+        sector_mut(&mut file, 0)[67] = 1;
+        for invalid in [cycle, file] {
+            let arena = DecodeArena::new();
+            let (ctx, root) =
+                DecodeContext::from_root_bytes(&invalid, &arena, &DecodePolicy::default()).unwrap();
+            assert!(matches!(CompoundSnapshot::new(&ctx, root), Err(CodecError::Malformed(_))));
         }
     }
 
