@@ -6,7 +6,7 @@ import {run as runTests} from 'node:test';
 import {mkdirSync, writeFileSync, existsSync, readdirSync, readFileSync} from 'node:fs';
 import {join, resolve, dirname, relative} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {commitScope, testPlan, stagedPaths, localPaths} from './commit-inputs.mjs';
+import {commitScope, stagedPlan, stagedPaths, localPaths, cargoInputs} from './commit-inputs.mjs';
 import * as acorn from 'acorn';
 
 // 用已确认的回归用例名校验实际发现的测试，避免文件改名或参数列表缩短造成静默漏测。
@@ -112,8 +112,18 @@ export function checkSldprtTests(runner, names) {
   }
 }
 
-//////////////////////////////////////////////////////////////////////////
-// 每个库单独核对实跑清单，不给第三方测试传入更新基准或选择外部样本的环境变量。
+// libtest 同时输出收集数、每个通过的测试名和最终统计。只做清单检查时才使用 --list。
+export function rustPassedNames(output) {
+  const total = output.match(/^running (\d+) tests?\r?$/m);
+  const names = Array.from(output.matchAll(/^test (.+) \.\.\. ok\r?$/gm), match => match[1]);
+  const summary = output.match(/^test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;.*$/m);
+  if (!total || !summary || Number(total[1]) !== names.length || Number(summary[1]) !== names.length ||
+      new Set(names).size !== names.length || !names.length) {
+    throw new Error('Rust 实跑清单或通过数不完整\n' + output.slice(-2000));
+  }
+  return names;
+}
+
 function rustTests(job, execute = true) {
   const target = job === 'ffi' ? ['--manifest-path','crates/model3d-ffi/Cargo.toml']
     : ['-p', 'swz-part-viewer'];
@@ -122,16 +132,11 @@ function rustTests(job, execute = true) {
     const ignored = rustNames(run('cargo', [...args,'--ignored','--list']));
     if (ignored.length) throw new Error('存在未批准的 #[ignore] 用例: ' + ignored.join(', '));
   }
-  const names = rustNames(run('cargo', [...args,'--list']));
+  const output = run('cargo', [...args,...(execute ? ['--format','pretty','--color','never'] : ['--list'])]);
+  const names = execute ? rustPassedNames(output) : rustNames(output);
   if (job === 'part') checkSldprtTests('rust', names);
   if (!names.length || (job === 'ffi' && names.length < 6)) throw new Error(job + ' Rust 用例清单不完整');
-  if (!execute) return;
-  const output = run('cargo', [...args,'--quiet']);
-  const summary = output.match(/^test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;.*$/m);
-  if (!summary || Number(summary[1]) !== names.length) {
-    throw new Error(job + ' Rust 通过数与清单不符\n' + output.slice(-2000));
-  }
-  console.log(job, summary[0]);
+  if (execute) console.log(job, names.length, 'passed, 0 ignored, 0 filtered out');
 }
 
 // 同一条 Cargo 命令共享测试特性和编译成果，逐库要求非空、零忽略、零过滤。
@@ -262,25 +267,66 @@ function phoenixRevision() {
   if (rev !== readFileSync('.githooks/phoenix-io.rev','utf8').trim()) throw new Error('phoenix-io 版本不匹配: '+rev);
 }
 
-// 只有编译输入、同级仓库版本和全部输出内容均与上次成功构建一致时才复用。
-function buildWasm(force) {
-  const receipt = 'target/commit-wasm.sha256';
-  const artifacts = ['libs/phoenix/phoenix_io.js','libs/phoenix/phoenix_io_bg.wasm','libs/phoenix/preview-key.js',
-    ...['solidworks','inventor'].flatMap(name => ['libs/part/swz_'+name+'.js','libs/part/swz_'+name+'_bg.wasm.gz'])];
-  const source = run('git',['ls-files','--stage','-z','--','Cargo.toml','Cargo.lock','crates/part-viewer',
-    'vendor/cadmpeg','tools/build-wasm.mjs','.githooks/phoenix-io.rev']);
-  function digest() {
-    const hash = createHash('sha256').update(source);
-    for (const path of artifacts) hash.update(createHash('sha256').update(readFileSync(path)).digest());
-    return hash.digest('hex');
+// 与 part-viewer 的 cfg(feature) 保持一致，未明确归属的零件源码由两种格式共享。
+export function wasmDigest(name, entries, toolchain, outputs) {
+  const hash = createHash('sha256').update(name).update(toolchain);
+  for (const entry of entries) {
+    const path = entry.slice(entry.indexOf('\t') + 1);
+    if (name === 'phoenix' && /^(?:crates\/|vendor\/|Cargo\.)/.test(path)) continue;
+    if (name === 'solidworks' && /^(?:crates\/part-viewer\/src\/inventor[./]|vendor\/cadmpeg\/codec-inventor\/)/.test(path)) continue;
+    if (name === 'inventor' && /^(?:crates\/part-viewer\/src\/sld(?:prt|asm)[./]|vendor\/cadmpeg\/codec-sldprt\/)/.test(path)) continue;
+    hash.update('\0').update(entry);
   }
-  if (!force && existsSync(receipt) && artifacts.every(f => existsSync(f)) && readFileSync(receipt,'utf8') === digest()) {
-    console.log('WASM 输入和产物校验通过，复用已有构建');
+  for (const bytes of outputs) hash.update(createHash('sha256').update(bytes).digest());
+  return hash.digest('hex');
+}
+
+function wasmToolchain() {
+  const hash = createHash('sha256').update(JSON.stringify(process.versions));
+  for (const [command,flag] of [['cargo','-V'],['rustc','-vV'],['wasm-bindgen','--version']])
+    hash.update(run(command,[flag]));
+  for (const key of Object.keys(childEnv).filter(k => /^(?:RUST|CARGO_)/i.test(k)).sort())
+    hash.update(JSON.stringify([key,childEnv[key]]));
+  // Cargo 从调用目录逐级查找配置，最后读取 CARGO_HOME。
+  const dirs = new Set([process.env.CARGO_HOME || dirname(cargoBin)]);
+  for (let dir = process.cwd(); ; dir = dirname(dir)) {
+    dirs.add(join(dir,'.cargo'));
+    if (dir === dirname(dir)) break;
+  }
+  for (const dir of dirs) for (const file of ['config','config.toml']) {
+    const path = join(dir,file);
+    if (existsSync(path)) hash.update(path).update(readFileSync(path));
+  }
+  return hash.digest('hex');
+}
+
+function buildWasm() {
+  const entries = run('git',['ls-files','--stage','-z','--','Cargo.toml','Cargo.lock','crates/part-viewer',
+    'vendor/cadmpeg','tools/build-wasm.mjs','.githooks/phoenix-io.rev']).split('\0').filter(Boolean);
+  // dev/test 的调试信息不影响 release 产物。
+  const manifest = entries.findIndex(entry => entry.endsWith('\tCargo.toml'));
+  if (manifest !== -1) {
+    const release = cargoInputs(run('git',['show',':Cargo.toml']),true);
+    entries[manifest] = createHash('sha256').update(release).digest('hex') + '\tCargo.toml';
+  }
+  const toolchain = wasmToolchain();
+  const artifacts = {
+    solidworks: ['libs/part/swz_solidworks.js','libs/part/swz_solidworks_bg.wasm.gz'],
+    inventor: ['libs/part/swz_inventor.js','libs/part/swz_inventor_bg.wasm.gz'],
+    phoenix: ['libs/phoenix/phoenix_io.js','libs/phoenix/phoenix_io_bg.wasm','libs/phoenix/preview-key.js'],
+  };
+  const receipt = name => 'target/commit-wasm-' + name + '.sha256';
+  const digest = name => wasmDigest(name, entries, toolchain, artifacts[name].map(file => readFileSync(file)));
+  const rebuild = Object.keys(artifacts).filter(name => !existsSync(receipt(name)) ||
+    !artifacts[name].every(file => existsSync(file)) || readFileSync(receipt(name),'utf8') !== digest(name));
+  if (!rebuild.length) {
+    console.log('WASM 输入、工具链和产物一致，复用全部模块');
     return;
   }
-  execute(process.execPath,['tools/build-wasm.mjs']);
+  console.log('重建 WASM 模块',rebuild.join(', '));
+  execute(process.execPath,['tools/build-wasm.mjs', ...rebuild]);
   mkdirSync('target',{recursive:true});
-  writeFileSync(receipt,digest());
+  for (const name of rebuild) writeFileSync(receipt(name),digest(name));
 }
 
 async function runPlan(plan) {
@@ -288,6 +334,11 @@ async function runPlan(plan) {
   const external = ['wasm','part','ffi','android','ios'].some(has);
   if (external) phoenixRevision();
   lintSources();
+  if (has('install')) execute(process.execPath,['--check','.githooks/install.mjs']);
+  for (const path of plan.manifests) {
+    run('cargo',['metadata','--locked','--no-deps','--format-version','1','--manifest-path',path]);
+    console.log('Cargo 清单校验通过',path);
+  }
   for (const job of ['ios','android']) if (has(job)) mobile(job);
   const vendors = ['test-support','container','codec-inventor','codec-sldprt'].filter(has);
   if (vendors.length) vendorTests(vendors);
@@ -321,7 +372,7 @@ async function runPlan(plan) {
     if (process.platform === 'win32') execute('cmd.exe',['/d','/c','tools\\kernels\\build.cmd', ...plan.kernels]);
     else execute('python3',['tools/kernels/build.py', ...plan.kernels]);
   }
-  if (has('wasm')) buildWasm(plan.full || has('part'));
+  if (has('wasm')) buildWasm();
   if (has('web')) execute(process.execPath,['tools/build-web.mjs']);
   if (has('pack')) execute(process.execPath,['tools/pack-dist.mjs','--check']);
   if (plan.units.length || has('visual')) await runNodeTests(plan);
@@ -337,7 +388,7 @@ if (import.meta.main) {
     playwright(['*'],true);
   } else if (mode === 'staged' || mode === 'full') {
     const staged = stagedPaths();
-    const plan = testPlan(mode === 'full' ? [...staged,'package.json'] : staged);
+    const plan = stagedPlan(staged, mode === 'full');
     console.log('提交检查', JSON.stringify(plan));
     if (flag !== '--plan') {
       const check = () => commitScope(mode === 'full' ? [] : staged,localPaths(),plan);

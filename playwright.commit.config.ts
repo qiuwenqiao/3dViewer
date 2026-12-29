@@ -2,6 +2,7 @@
 //Desc:  在专用本地静态服务上运行断言三维模型加载、量测、材质、主题及相机同步的浏览器回归用例。
 import {defineConfig, devices} from '@playwright/test';
 import path from 'node:path';
+import {availableParallelism} from 'node:os';
 
 const chromeExecutablePath = process.env.SWZ_CHROME_EXE || path.join(
   process.env.ProgramFiles ?? 'C:\\Program Files',
@@ -19,7 +20,8 @@ export default defineConfig({
   testDir: './tests/e2e',
   testMatch: ['*.spec.mjs'],
   timeout: 90_000,
-  workers: 1,
+  // 只在文件之间并行，保留同文件用例的执行顺序。
+  workers: availableParallelism() >= 4 ? 2 : 1,
   forbidOnly: true,
   use: {
     ...devices['Desktop Chrome'],

@@ -5,6 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {readFileSync} from 'node:fs';
+import * as gate from './commit-tests.mjs';
 import {checkCounts, checkSldprtTests, checkSource, passedPlaywright, rustNames} from './commit-tests.mjs';
 import {commitScope} from './commit-inputs.mjs';
 
@@ -118,4 +119,78 @@ test('新克隆得到可执行的 LF 钩子，npm 安装后会启用它', () => 
   assert.match(readFileSync(hook,'utf8'), /^#!\/bin\/sh\n/);
   const {scripts} = JSON.parse(readFileSync('package.json','utf8'));
   assert.equal(scripts.prepare, 'node .githooks/install.mjs');
+});
+
+test('Rust 一次实跑同时核对用例名、收集数、通过数和跳过状态', () => {
+  const report = 'running 2 tests\ntest tests::b ... ok\ntest tests::a ... ok\n\n' +
+    'test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n';
+  assert.deepEqual(gate.rustPassedNames(report), ['tests::b','tests::a']);
+  for (const [from,to] of [['running 2','running 3'],['2 passed','1 passed'],['0 ignored','1 ignored'],
+    ['0 filtered','1 filtered'],['tests::b','tests::a'],['tests::a ... ok','tests::a ... ignored']])
+    assert.throws(() => gate.rustPassedNames(report.replace(from,to)), /Rust/);
+});
+
+test('WASM 仅重建输入或产物改变的模块，共享输入与工具链变更使相关模块失效', () => {
+  const modules = ['solidworks','inventor','phoenix'];
+  const changed = (file, tool = 'v1', edited = '') => modules.filter(name => {
+    const key = (version, env, output) => gate.wasmDigest(name, [version + '\t' + file], env, [Buffer.from(output)]);
+    return key('a','v1','ok') !== key(file ? 'b' : 'a',tool,edited === name ? 'bad' : 'ok');
+  });
+  assert.deepEqual(changed(''), []);
+  assert.deepEqual(changed('crates/part-viewer/src/sldprt/sketch.rs'), ['solidworks']);
+  assert.deepEqual(changed('vendor/cadmpeg/codec-inventor/src/lib.rs'), ['inventor']);
+  for (const path of ['crates/part-viewer/src/lib.rs','vendor/cadmpeg/container/src/lib.rs','Cargo.lock'])
+    assert.deepEqual(changed(path), ['solidworks','inventor']);
+  for (const path of ['tools/build-wasm.mjs','.githooks/phoenix-io.rev']) assert.deepEqual(changed(path), modules);
+  assert.deepEqual(changed('','v2'), modules);
+  assert.deepEqual(changed('','v1','phoenix'), ['phoenix']);
+});
+
+test('只改 dev/test 调试信息时校验变更清单，混入业务代码仍要测试对应模块', () => {
+  const paths = ['Cargo.toml','crates/model3d-core/Cargo.toml','crates/model3d-ffi/Cargo.toml'];
+  const base = '[profile.release]\nopt-level = 2\n';
+  const after = '[profile.dev]\ndebug = 0\n\n[profile.test]\ndebug = 0\n\n' + base;
+  const changes = new Map(paths.map(path => [path,[base,after]]));
+  assert.equal(inputs.cargoInputs(base,true),inputs.cargoInputs(after,true));
+  const plan = inputs.testPlan(paths,{changes});
+  assert.equal(plan.full, false);
+  assert.deepEqual(plan.manifests,paths);
+  assert.deepEqual([plan.jobs,plan.specs,plan.units],[[],[],[]]);
+  const mixed = inputs.testPlan([...paths,'crates/model3d-core/src/scene.rs'],{changes});
+  assert.deepEqual(mixed.jobs,['ffi']);
+  assert.throws(() => commitScope(paths,['Cargo.toml'],plan), /Cargo.toml/);
+  for (const line of ['debug-assertions = false','overflow-checks = true','opt-level = 1']) {
+    const change = new Map([['Cargo.toml',[base,after.replace('debug = 0',line)]]]);
+    const affected = inputs.testPlan(['Cargo.toml'],{changes:change});
+    assert.ok(affected.jobs.includes('part') && affected.jobs.includes('codec-sldprt'));
+    assert.deepEqual(affected.specs,[]);
+  }
+  const both = new Map([['Cargo.toml',[base,after.replace('opt-level = 2','opt-level = 3')]]]);
+  assert.ok(inputs.testPlan(['Cargo.toml'],{changes:both}).jobs.includes('wasm'));
+});
+
+test('全仓、工作区和 Web 全套各有独立触发条件', () => {
+  for (const path of ['Cargo.lock','Cargo.toml']) {
+    const plan = inputs.testPlan([path]);
+    assert.ok(!plan.full && plan.jobs.includes('part') && plan.jobs.includes('container'));
+    assert.ok(!plan.jobs.includes('ffi') && !plan.jobs.includes('step'));
+    assert.ok(plan.specs.includes('inventor') && plan.specs.includes('sldprt'));
+  }
+  for (const path of ['package-lock.json','playwright.commit.config.ts','.githooks/test-counts.json']) {
+    const plan = inputs.testPlan([path]);
+    assert.deepEqual(plan.specs,['*']);
+    assert.ok(!plan.full && !plan.jobs.includes('part') && !plan.jobs.includes('codec-sldprt'));
+  }
+  const npmPlan = (scripts, deps = {}) => inputs.testPlan(['package.json'], {
+    changes:new Map([['package.json',['{"scripts":{},"deps":{}}',JSON.stringify({scripts,deps})]]]),
+  });
+  assert.ok(npmPlan({'test:commit':'node gate.mjs'}).full);
+  assert.deepEqual(npmPlan({prepare:'node install.mjs'}).jobs,['install']);
+  assert.deepEqual(npmPlan({}, {three:'1'}).specs,['*']);
+  assert.deepEqual(inputs.testPlan(['vendor/corpus/sample.ipt']).jobs,['codec-inventor']);
+  assert.ok(!inputs.testPlan(['tests/fixtures/.gitattributes']).full);
+  const forced = inputs.testPlan(['ios/NL3DViewer/test.m'],{forceFull:true});
+  assert.ok(forced.full && forced.jobs.includes('ios') && forced.jobs.includes('ffi'));
+  assert.ok(inputs.testPlan(['.githooks/commit-tests.mjs']).full);
+  assert.ok(inputs.testPlan(['unknown.xyz']).fullReasons.some(r => r.includes('unknown.xyz')));
 });

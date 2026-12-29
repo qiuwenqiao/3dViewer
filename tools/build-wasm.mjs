@@ -18,9 +18,13 @@ const output = join(root, 'libs', 'part');
 const pkg = join(target, 'part-web');
 const wasm = join(target, 'wasm32-unknown-unknown', 'release', 'swz_part_viewer.wasm');
 
-// 两次构建共用 Cargo 缓存，每次在下一次链接覆盖产物之前生成独立的绑定和压缩包。
+// 两个特性共用同一链接输出。只构建需要更新的模块，手动构建默认更新全部。
+const modules = ['solidworks','inventor','phoenix'];
+const selected = new Set(process.argv.length > 2 ? process.argv.slice(2) : modules);
+for (const name of selected) if (!modules.includes(name)) throw new Error('未知 WASM 模块 ' + name);
 mkdirSync(output, {recursive: true});
 for (const format of ['solidworks', 'inventor']) {
+  if (!selected.has(format)) continue;
   const name = 'swz_' + format;
   execFileSync('cargo', [
     'build', '--locked', '--release', '--target', 'wasm32-unknown-unknown',
@@ -38,12 +42,14 @@ for (const format of ['solidworks', 'inventor']) {
 }
 
 // GLB 等导入器独立使用同一读取层，不加载零件解析器。
-const input = resolve(root, '../phoenix-io/Cargo.toml');
-const model = resolve(output, '../phoenix');
-// 两个工作区的编译选项不同，复用同一输出目录会覆盖零件解析器链接的 libphoenix_io.rlib。
-const modelTarget = join(target, 'model-input');
-execFileSync('cargo', ['build', '--locked', '--release', '--target', 'wasm32-unknown-unknown',
-    '--features', 'model', '--manifest-path', input, '--target-dir', modelTarget], {stdio: 'inherit', env});
-execFileSync('wasm-bindgen', ['--target', 'web', '--no-typescript', '--remove-name-section',
-    '--out-dir', model, join(modelTarget, 'wasm32-unknown-unknown/release/phoenix_io.wasm')], {stdio: 'inherit', env});
-copyFileSync(resolve(root, '../phoenix-io/preview-key.js'), join(model, 'preview-key.js'));
+if (selected.has('phoenix')) {
+  const input = resolve(root, '../phoenix-io/Cargo.toml');
+  const model = resolve(output, '../phoenix');
+  // 两个工作区的编译选项不同，复用同一输出目录会覆盖零件解析器链接的 libphoenix_io.rlib。
+  const modelTarget = join(target, 'model-input');
+  execFileSync('cargo', ['build', '--locked', '--release', '--target', 'wasm32-unknown-unknown',
+      '--features', 'model', '--manifest-path', input, '--target-dir', modelTarget], {stdio: 'inherit', env});
+  execFileSync('wasm-bindgen', ['--target', 'web', '--no-typescript', '--remove-name-section',
+      '--out-dir', model, join(modelTarget, 'wasm32-unknown-unknown/release/phoenix_io.wasm')], {stdio: 'inherit', env});
+  copyFileSync(resolve(root, '../phoenix-io/preview-key.js'), join(model, 'preview-key.js'));
+}
