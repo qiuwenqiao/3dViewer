@@ -251,14 +251,24 @@ pub(crate) fn preview_bodies(
             *counts.entry(name.clone()).or_insert(0_usize) += 1;
         }
     }
+    // 曲面闭合后可能具有实体拓扑。只接受唯一的浏览器曲面名，避免
+    // 同名实体被误隐藏，也不能拿该曲面的编号去配对另一个无名片体。
+    let is_surface = |body: &cadmpeg_ir::topology::Body| {
+        body.kind == BodyKind::Sheet
+            || (body.kind == BodyKind::Solid && body.name.as_ref().is_some_and(|name| {
+                counts.get(name) == Some(&1)
+                    && !entries.contains_key(name)
+                    && sheet_entries.contains_key(name)
+            }))
+    };
     // 无法取得名称的片体只接受完整且一致的整组隐藏记录。
     let hide_sheets = all_hidden
         && !sheet_ids.is_empty()
         && sheet_ids.len()
-            == ir.geometry.bodies.iter().filter(|b| b.kind == BodyKind::Sheet).count();
+            == ir.geometry.bodies.iter().filter(|b| is_surface(b)).count();
     let fallback = library_style(inventory).and_then(rendering_diffuse);
     for body in &mut ir.geometry.bodies {
-        let sheet = body.kind == BodyKind::Sheet;
+        let sheet = is_surface(body);
         let records = if sheet { &sheet_entries } else { &entries };
         let named_hidden = body.name.as_ref().is_some_and(|name| {
             counts.get(name) == Some(&1) && records.get(name) == Some(&Some(true))
@@ -1498,6 +1508,16 @@ mod tests {
             assert_eq!(visible, kind == 2 && flags == 0);
             assert_eq!(ir.geometry.bodies[0].visible, None);
             assert!(ir.geometry.bodies[1..].iter().all(|body| body.visible == expected));
+            if kind == 2 && sheets == 1 {
+                // 浏览器唯一命名的闭合曲面也是实体拓扑。另一实体不能随之隐藏。
+                ir.geometry.bodies[1].kind = BodyKind::Solid;
+                ir.geometry.bodies[1].visible = None;
+                ir.geometry.bodies[1].name = Some("Srf1".into());
+                ir.geometry.bodies[0].name = Some("Solid1".into());
+                super::preview_bodies(&ctx, &container.rse, &styles, &mut ir).unwrap();
+                assert_eq!(ir.geometry.bodies[0].visible, None);
+                assert_eq!(ir.geometry.bodies[1].visible, expected);
+            }
             if sheets == 2 {
                 // 浏览器中的隐藏记录指向第二个片体，不能按遍历顺序配对。
                 ir.geometry.bodies[1].name = Some("Srf2".into());

@@ -310,7 +310,7 @@ fn shared_body_join_requires_one_wrapper_link_key_and_document_body() {
                joins: &[WrapperLink],
                keys: &[BodyNativeKey],
                geometry: &Topology| {
-        body_map(wrappers, links, joins, &carrier(), keys, geometry, &scope, true)
+        body_map(wrappers, links, joins, &carrier(), keys, geometry, &scope, Some(&mut HashMap::new()))
     };
     assert_eq!(
         map(
@@ -342,6 +342,19 @@ fn shared_body_join_requires_one_wrapper_link_key_and_document_body() {
     };
     geometry.bodies[0].kind = cadmpeg_ir::topology::BodyKind::Solid;
     assert!(set_body(&geometry).is_empty());
+    let mut closed = HashMap::new();
+    let operands = body_map(
+        std::slice::from_ref(&wrapper),
+        std::slice::from_ref(&set_link),
+        std::slice::from_ref(&join),
+        &carrier(),
+        std::slice::from_ref(&key),
+        &geometry,
+        &scope,
+        Some(&mut closed),
+    );
+    assert!(operands.is_empty());
+    assert_eq!(closed.get(&wrapper.id()), Some(&key.body));
     geometry.bodies[0].kind = cadmpeg_ir::topology::BodyKind::Sheet;
     assert_eq!(set_body(&geometry).get(&wrapper.id()), Some(&key.body));
     geometry.bodies[0].kind = cadmpeg_ir::topology::BodyKind::default();

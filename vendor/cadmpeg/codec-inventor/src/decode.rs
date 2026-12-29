@@ -995,6 +995,7 @@ pub(crate) fn decode_with_sketch<'a>(
             .set_arena(ctx, "composite_member_links", &composite_links)?;
     }
     let mut joined = HashMap::new();
+    let mut closed_surfaces = HashMap::new();
     if delivered >= DecodeDepth::Geometry {
         let links = crate::feature::body_selection::links(
             ctx,
@@ -1013,7 +1014,8 @@ pub(crate) fn decode_with_sketch<'a>(
                 metadata: &segment_meta,
                 roots: &design_inventory.model_roots,
             },
-            preview.is_some() && document_kind == DocumentKind::Part,
+            (preview.is_some() && document_kind == DocumentKind::Part)
+                .then_some(&mut closed_surfaces),
         );
         joined.extend(composite.bodies);
         crate::feature::body_selection::project(
@@ -1110,6 +1112,13 @@ pub(crate) fn decode_with_sketch<'a>(
     if body_preview {
         if let Some(output) = preview {
             output.library_finish = crate::presentation::library_finish(&presentation_inventory);
+            if !closed_surfaces.is_empty() {
+                crate::feature::body_selection::name_bodies(
+                    &mut ir.geometry,
+                    &closed_surfaces,
+                    &feature_inventory,
+                );
+            }
             output.facets = crate::facets::read(ctx, &container.rse, &presentation_inventory, &face_keys)?;
             visible_surfaces = crate::presentation::preview_bodies(
                 ctx, &container.rse, &presentation_inventory, &mut ir,
