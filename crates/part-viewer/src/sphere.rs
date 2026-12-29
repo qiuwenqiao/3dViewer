@@ -3,6 +3,7 @@ use cadmpeg_ir::index::{ModelIndex, StandardIndex};
 use cadmpeg_ir::math::{Point3, Vector3};
 use cadmpeg_ir::topology::{Face, Sense};
 use cadmpeg_tessellate::{FaceMesh, Options};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::f64::consts::{PI, TAU};
 
 // 无裁剪的整球在经度缝两侧共用同一列，每极只放一个顶点。
@@ -259,16 +260,231 @@ pub(super) fn band(
     Some(out)
 }
 
+// 从球面有向边 ab 向左找空外接圆。单位球上的圆平面法向量可写为
+// a+b+t(a×b)，取最小的 t 就是该侧首个碰到的点，避免在极点展开经度。
+fn neighbor(dirs: &[Vector3], i: usize, j: usize) -> Option<usize> {
+    let (a, b) = (dirs[i], dirs[j]);
+    let pole = a.cross(b);
+    let edge = b - a;
+    let mut best = f64::INFINITY;
+    let mut secondary = f64::INFINITY;
+    let mut found = None;
+    for (k, &c) in dirs.iter().enumerate() {
+        let d = pole.dot(c);
+        if k == i || k == j || d <= 1e-14 {
+            continue;
+        }
+        let t = (a + b).dot(a - c) / d;
+        // 共圆时按采样序号作符号扰动，同一四边形从各边得到一致的对角线。
+        let u = (c - a).dot(edge) / edge.dot(edge);
+        let tie = (k as f64 - i as f64 + (i as f64 - j as f64) * u) / d;
+        if t < best - 1e-8 || ((t - best).abs() <= 1e-8 && tie < secondary) {
+            best = t;
+            secondary = tie;
+            found = Some(k);
+        }
+    }
+    found
+}
+
+fn triangulate(
+    dirs: &[Vector3],
+    rings: usize,
+    mut queue: VecDeque<(usize, usize)>,
+    mut pending: HashSet<(usize, usize)>,
+) -> Option<Vec<[usize; 3]>> {
+    // 欧拉示性数为 2 - 孔数，额外的孤立接触点也是网格顶点。
+    let expected = 2 * dirs.len() + 2 * rings - 4 - pending.len();
+    let mut todo = Vec::new();
+    let mut used = HashSet::new();
+    let mut area = 0.;
+    while let Some((a, b)) = queue.pop_front() {
+        if !pending.remove(&(a, b)) {
+            continue;
+        }
+        let c = neighbor(dirs, a, b)?;
+        if todo.len() >= expected {
+            return None;
+        }
+        for pair in [(a, b), (b, c), (c, a)] {
+            if !used.insert(pair) {
+                return None;
+            }
+        }
+        let (u, v, w) = (dirs[a], dirs[b], dirs[c]);
+        area += 2. * u.cross(v).dot(w).atan2(1. + u.dot(v) + v.dot(w) + w.dot(u));
+        todo.push([a, b, c]);
+        for (x, y) in [(a, c), (c, b)] {
+            if !pending.remove(&(y, x)) {
+                if !pending.insert((x, y)) {
+                    return None;
+                }
+                queue.push_back((x, y));
+            }
+        }
+    }
+    if todo.len() != expected || area > 2. * TAU || !pending.is_empty() {
+        return None;
+    }
+    Some(todo)
+}
+
+// 只接受原始弦段能构成球面三角网边的多环修剪。每条内部边必须
+// 反向抵消，接触点可以是退化环，但不能将接触槽封口。
+pub(super) fn perforated(
+    sphere: &cadmpeg_ir::geometry::analytic::SphereSurface,
+    sense: Sense,
+    old: &FaceMesh,
+    options: Options,
+) -> Option<FaceMesh> {
+    let origin = sphere.center().get();
+    let radius = sphere.radius().get();
+    let sign = if sense == Sense::Forward { 1. } else { -1. };
+    let cos = options.angle.cos();
+    let mut positions = Vec::new();
+    let mut dirs = Vec::new();
+    let mut ids = HashMap::new();
+    let mut queue = VecDeque::new();
+    let mut pending = HashSet::new();
+    let mut next = HashMap::new();
+    for trace in &old.coedges {
+        let mut last = None;
+        for &p in &trace.points {
+            let key = [p.x, p.y, p.z].map(|x| (x as f32).to_bits());
+            let i = *ids.entry(key).or_insert(positions.len());
+            if i == positions.len() {
+                if (rounded(p, origin).norm() - radius).abs() > options.chord {
+                    return None;
+                }
+                positions.push(p);
+                dirs.push(p.vector_from(origin).unit()?);
+            }
+            if let Some(j) = last
+                && i != j
+            {
+                let (a, b) = if sign > 0. { (j, i) } else { (i, j) };
+                if !edge_ok(
+                    rounded(positions[a], origin),
+                    rounded(positions[b], origin),
+                    radius,
+                    options.chord,
+                    cos,
+                ) || next.insert(a, b).is_some()
+                {
+                    return None;
+                }
+                pending.insert((a, b));
+                queue.push_back((a, b));
+            }
+            last = Some(i);
+        }
+    }
+    let mut rings = 0;
+    while let Some(&first) = next.keys().next() {
+        let mut v = first;
+        loop {
+            v = next.remove(&v)?;
+            if v == first {
+                break;
+            }
+        }
+        rings += 1;
+    }
+    if rings < 2 || positions.len() > options.max_vertices {
+        return None;
+    }
+    let mut todo = triangulate(&dirs, rings, queue.clone(), pending.clone())?;
+    // 两个槽分处球的两侧时，跨槽的近对径长弦二分后仍会留下极瘦的三角形。
+    // 在距离所有采样点至少 45° 的长弧中点补点，再重新求空圆三角网。
+    let count = dirs.len();
+    for &[a, b, c] in &todo {
+        for (i, j) in [(a, b), (b, c), (c, a)] {
+            if dirs[i].dot(dirs[j]) >= 0. {
+                continue;
+            }
+            let mid = (dirs[i] + dirs[j]).unit()?;
+            if dirs
+                .iter()
+                .all(|d| d.dot(mid) < std::f64::consts::FRAC_1_SQRT_2)
+            {
+                positions.push(origin.translated(mid, radius));
+                dirs.push(mid);
+            }
+        }
+    }
+    if dirs.len() != count {
+        if dirs.len() > options.max_vertices {
+            return None;
+        }
+        todo = triangulate(&dirs, rings, queue, pending)?;
+    }
+    let mut triangles = Vec::new();
+    let mut mids = HashMap::new();
+    while let Some([a, b, c]) = todo.pop() {
+        let [p, q, r] = [a, b, c].map(|i| rounded(positions[i], origin));
+        if [p, q, r]
+            .iter()
+            .any(|v| (v.norm() - radius).abs() > options.chord)
+        {
+            return None;
+        }
+        let normal = (q - p).cross(r - p);
+        if normal.dot(p) <= 0. {
+            return None;
+        }
+        if within([p, q, r], radius, options.chord, cos) {
+            triangles.push(if sign > 0. { [a, b, c] } else { [b, a, c] });
+            continue;
+        }
+        if positions.len() >= options.max_vertices {
+            return None;
+        }
+        // 先二分最长的超差内部边，相邻的两个三角形共享同一中点。
+        let split = [(a, b, c, p, q), (b, c, a, q, r), (c, a, b, r, p)]
+            .into_iter()
+            .filter(|&(_, _, _, x, y)| !edge_ok(x, y, radius, options.chord, cos))
+            .max_by(|x, y| (x.3 - x.4).norm().total_cmp(&(y.3 - y.4).norm()));
+        if let Some((i, j, k, x, y)) = split {
+            let m = *mids
+                .entry((i.min(j), i.max(j)))
+                .or_insert_with(|| positions.len());
+            if m == positions.len() {
+                let n = (x + y).unit()?;
+                positions.push(origin.translated(n, radius));
+                dirs.push(n);
+            }
+            todo.extend([[i, m, k], [m, j, k]]);
+        } else {
+            // 三边都合格而球心到面内垂足的距离仍不足时，只在面内补点。
+            let m = positions.len();
+            let n = normal.unit()?;
+            positions.push(origin.translated(n, radius));
+            dirs.push(n);
+            todo.extend([[a, b, m], [b, c, m], [c, a, m]]);
+        }
+    }
+    let normals = dirs.into_iter().map(|d| d.scale(sign)).collect();
+    Some(FaceMesh {
+        positions,
+        normals,
+        triangles,
+        coedges: old.coedges.clone(),
+        deviation: old.deviation,
+        refinement_exhausted: false,
+    })
+}
+
+fn edge_ok(p: Vector3, q: Vector3, radius: f64, chord: f64, min_cos: f64) -> bool {
+    let d = q - p;
+    let t = (-p.dot(d) / d.dot(d)).clamp(0., 1.);
+    p.dot(q) >= min_cos * p.norm() * q.norm() && (p + d.scale(t)).norm() >= radius - chord
+}
+
 // 凸三角形最远点必在顶点，最近点可能在边上或球心向面内的垂足。
 fn within([a, b, c]: [Vector3; 3], radius: f64, chord: f64, min_cos: f64) -> bool {
     let inner = (radius - chord).max(0.);
     for (p, q) in [(a, b), (b, c), (c, a)] {
-        if p.norm() > radius + chord || p.dot(q) < min_cos * p.norm() * q.norm() {
-            return false;
-        }
-        let edge = q + p.scale(-1.);
-        let t = (-p.dot(edge) / edge.dot(edge)).clamp(0., 1.);
-        if (p + edge.scale(t)).norm() < inner {
+        if p.norm() > radius + chord || !edge_ok(p, q, radius, chord, min_cos) {
             return false;
         }
     }

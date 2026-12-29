@@ -403,6 +403,11 @@ pub(super) fn repair(
             {
                 return spherical_cap(s, face.sense, old, crate::tolerance::sampling(ir, options));
             }
+            SurfaceGeometry::Solved(SolvedSurfaceGeometry::Sphere(s))
+                if face.loops.boundary()?.len() > 1 =>
+            {
+                return crate::sphere::perforated(s, face.sense, old, options);
+            }
             SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(c))
                 if old.coedges.len() > 2 =>
             {
@@ -450,6 +455,13 @@ pub(super) fn repair(
     let mesh = Tessellator::new(&alternate, crate::tolerance::sampling(ir, options)).face(&face.id).ok()?;
     if mesh.refinement_exhausted || mesh.deviation > options.chord || mesh.triangles.is_empty() {
         return None;
+    }
+    // 球面在经度缝处可能仅反向展开时才能连通内外环。沿用其原始三维
+    // 边界，重新按原面的朝向求解，避免保留反向展开得到的补域。
+    if let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Sphere(s)) = surface
+        && let Some(m) = crate::sphere::perforated(s, face.sense, &mesh, options)
+    {
+        return Some(m);
     }
     if let Some(t) = torus {
         let axis = *t.frame().axis().as_raw();

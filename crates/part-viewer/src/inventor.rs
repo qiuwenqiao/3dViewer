@@ -496,6 +496,58 @@ mod tests {
     }
 
     #[test]
+    fn bearing_sphere_with_two_contact_slots_preserves_both_holes() {
+        use cadmpeg_ir::index::ModelIndex;
+        use cadmpeg_tessellate::{FaceMesh, CoedgeTrace};
+        let center = Point3::new(21.2132, -21.2132, 9.);
+        let sphere = SphereSurface::try_new(center, Vector3::new(0., 0., 1.),
+            Vector3::new(1., 0., 0.), 6.).unwrap();
+        let ir = circular_band_ir(SolvedSurfaceGeometry::Sphere(sphere), 6., [0., 0.]);
+        let mut old = FaceMesh {
+            positions: vec![], normals: vec![], triangles: vec![], coedges: vec![],
+            deviation: 0., refinement_exhausted: true,
+        };
+        // 两条接触槽各约 0.05 mm 宽，沿球面跨过赤道，位于相反的经度。
+        for (edge, side) in ir.geometry.coedges.iter().zip([1., -1.]) {
+            let arc = |i: usize, phi: f64| {
+                let (z, r) = ((i as f64 - 10.) * 0.09).sin_cos();
+                center.translated(Vector3::new(side*r*phi.cos(), side*r*phi.sin(), z), 6.)
+            };
+            let mut points: Vec<_> = (0..=20).map(|i| arc(i, -0.004))
+                .chain((0..=20).rev().map(|i| arc(i, 0.004))).collect();
+            points.push(points[0]);
+            old.coedges.push(CoedgeTrace {
+                coedge: edge.id.clone(), uv: vec![], points, from_pcurve: false, derived: None,
+            });
+        }
+        let index = ModelIndex::new_model_only(&ir);
+        let mesh = crate::strips::repair(&ir, &index, &ir.geometry.faces[0], Some(&old),
+            Options::default()).expect("接触槽周围的球面必须可重建");
+        let key = |p: Point3| [p.x, p.y, p.z].map(|x| (x as f32).to_bits());
+        let expected: HashSet<_> = old.coedges.iter().flat_map(|e| {
+            e.points.windows(2).map(|w| (key(w[0]), key(w[1])))
+        }).collect();
+        let mut boundary = HashSet::new();
+        let mut area = 0.;
+        for tri in mesh.triangles {
+            let vertices = tri.map(|i| key(mesh.positions[i]));
+            for i in 0..3 {
+                let (a, b) = (vertices[i], vertices[(i+1)%3]);
+                if !boundary.remove(&(b,a)) { assert!(boundary.insert((a,b))); }
+            }
+            let [a,b,c] = vertices.map(|v| {
+                let [x,y,z] = v.map(|x| f64::from(f32::from_bits(x)));
+                Point3::new(x,y,z).vector_from(center)
+            });
+            assert!((b-a).cross(c-a).dot(a) > 0.);
+            assert!(6. - (a+b+c).norm()/3. <= 0.01);
+            area += (b-a).cross(c-a).norm()/2.;
+        }
+        assert_eq!(boundary, expected);
+        assert!((0.99..1.).contains(&(area / (2.*TAU*36.))), "球面面积 {area}");
+    }
+
+    #[test]
     fn large_spherical_band_does_not_bridge_the_opening() {
         let radius = 1981.2_f64;
         let bore = 127_f64;
