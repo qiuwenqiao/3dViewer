@@ -855,8 +855,10 @@ fn append_faces(
                 m.surfaces(face.surface.as_str(), cadmpeg_ir::index::StandardIndex)
             }).map(|s| &s.geometry);
             let multiple = face.loops.stated().count() > 1;
-            let sphere = multiple && matches!(surface,
-                Some(SurfaceGeometry::Solved(SolvedSurfaceGeometry::Sphere(_))));
+            let sphere = match surface {
+                Some(SurfaceGeometry::Solved(SolvedSurfaceGeometry::Sphere(s))) if multiple => Some(s),
+                _ => None,
+            };
             let complex = built.as_ref().is_ok_and(|m| m.coedges.len() >= 8) && match surface {
                 Some(SurfaceGeometry::Procedural { .. } | SurfaceGeometry::Solved(
                     SolvedSurfaceGeometry::Nurbs(_) | SolvedSurfaceGeometry::Unknown { .. }
@@ -867,7 +869,7 @@ fn append_faces(
             // 参数环退化时网格器也可能返回 Ok，空网格没有可保留的解析三角形。
             let existing = built.as_ref().ok().filter(|m| !m.triangles.is_empty());
             let uncertain = existing.is_none_or(|m| m.refinement_exhausted || m.deviation > options.chord);
-            if complex || sphere || uncertain {
+            if complex || sphere.is_some() || uncertain {
                 let offset = multiple && surface.is_some_and(|s| inventor::is_offset(ir, s));
                 let stored = inventor::display_mesh(data, existing, sphere, offset, complex);
                 let model = index.get().unwrap();

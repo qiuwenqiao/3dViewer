@@ -333,6 +333,34 @@ fn triangulate(
     Some(todo)
 }
 
+// 逐段抵消共享边。跨经度缝时同一个三维点可能对应不同索引，
+// 因此使用最终顶点坐标，剩余有向边必须与原始修剪环完全相同。
+#[cfg(feature = "inventor")]
+pub(super) fn matches_trim(mesh: &FaceMesh) -> bool {
+    let key = |p: Point3| [p.x, p.y, p.z].map(|v| (v as f32).to_bits());
+    let mut edges = HashSet::new();
+    for t in &mesh.triangles {
+        let [a, b, c] = t.map(|i| key(mesh.positions[i]));
+        if a == b || b == c || c == a {
+            continue;
+        }
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            if !edges.remove(&(v, u)) && !edges.insert((u, v)) {
+                return false;
+            }
+        }
+    }
+    for e in &mesh.coedges {
+        for pair in e.points.windows(2) {
+            let (a, b) = (key(pair[0]), key(pair[1]));
+            if a != b && !edges.remove(&(a, b)) {
+                return false;
+            }
+        }
+    }
+    edges.is_empty()
+}
+
 // 只接受原始弦段能构成球面三角网边的多环修剪。每条内部边必须
 // 反向抵消，接触点可以是退化环，但不能将接触槽封口。
 #[cfg(feature = "inventor")]

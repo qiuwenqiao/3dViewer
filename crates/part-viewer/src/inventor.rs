@@ -121,7 +121,7 @@ fn crosses_trim(mesh: &cadmpeg_tessellate::FaceMesh, stored: &cadmpeg_tessellate
 pub(super) fn display_mesh(
     facets: &cadmpeg_codec_inventor::Facets,
     old: Option<&cadmpeg_tessellate::FaceMesh>,
-    multi_ring_sphere: bool,
+    multi_ring_sphere: Option<&cadmpeg_ir::geometry::analytic::SphereSurface>,
     multi_ring_offset: bool,
     complex_trim: bool,
 ) -> Option<cadmpeg_tessellate::FaceMesh> {
@@ -159,7 +159,7 @@ pub(super) fn display_mesh(
         let ratio = area(mesh) / area(&stored);
         // 球面跨极点时，多个闭环围成的补域也可能满足弦高。
         // 仅当球冠越过原件所有显示顶点，且偏差远大于弦高时替换。
-        if multi_ring_sphere {
+        if let Some(sphere) = multi_ring_sphere {
             let mut lo = [f64::INFINITY; 3];
             let mut hi = [f64::NEG_INFINITY; 3];
             for p in &stored.positions {
@@ -169,8 +169,30 @@ pub(super) fn display_mesh(
                 }
             }
             let margin = (0..3).map(|j| hi[j]-lo[j]).fold(0., f64::max) * 0.02 + Options::default().chord;
-            let outside = mesh.positions.iter().any(|p| [p.x,p.y,p.z].into_iter().enumerate()
-                .any(|(j,x)| x > hi[j]+margin || x < lo[j]-margin));
+            let center = sphere.center().get();
+            let mut verified = None;
+            let outside = mesh.positions.iter().any(|p| {
+                if ![p.x,p.y,p.z].into_iter().enumerate()
+                    .any(|(j,x)| x > hi[j]+margin || x < lo[j]-margin) {
+                    return false;
+                }
+                // 粗网格的弦三角形可以跨过球面极值而未采到极值点。
+                // 从球心沿该方向的射线命中原件三角形，就仍在相同的裁剪域。
+                if !*verified.get_or_insert_with(|| !mesh.refinement_exhausted
+                    && mesh.deviation <= Options::default().chord
+                    && !mesh.coedges.is_empty() && crate::sphere::matches_trim(mesh)) {
+                    return true;
+                }
+                let d = p.vector_from(center);
+                !stored.triangles.iter().any(|t| {
+                    let [a,b,c] = t.map(|i| stored.positions[i].vector_from(center));
+                    let det = a.cross(b).dot(c);
+                    if det == 0. { return false; }
+                    let sign = det.signum();
+                    a.cross(b).dot(d)*sign >= 0. && b.cross(c).dot(d)*sign >= 0.
+                        && c.cross(a).dot(d)*sign >= 0.
+                })
+            });
             if !outside { return None; }
         } else if !(complex_trim && crosses_trim(mesh, &stored)) {
             if !mesh.refinement_exhausted && mesh.deviation <= Options::default().chord { return None; }
@@ -532,6 +554,66 @@ mod tests {
     }
 
     #[test]
+    fn inside_sphere_preserves_rings_when_alternate_mesh_exhausts() {
+        use cadmpeg_ir::index::ModelIndex;
+        let radius = 1.175;
+        let h = 0.25;
+        let center = Point3::new(0., 0., 0.);
+        let sphere = SphereSurface::try_new(center, Vector3::new(0.,1.,0.),
+            Vector3::new(1.,0.,0.), radius).unwrap();
+        let mut ir = circular_band_ir(SolvedSurfaceGeometry::Sphere(sphere),
+            (radius*radius-h*h).sqrt(), [h,-h]);
+        ir.geometry.faces[0].sense = Sense::Reversed;
+        let model = ModelIndex::new_model_only(&ir);
+        // 正向展开无网格时走反向重建。反向网格的面内细分耗尽，
+        // 但两条原始圆边可用，必须恢复圆边之间的内球带。
+        let mesh = crate::strips::repair(&ir, &model, &ir.geometry.faces[0], None,
+            Options::default()).expect("未恢复两环之间的球带");
+        assert!(!mesh.refinement_exhausted);
+        assert_eq!(mesh.coedges.len(), 2);
+        let mut area = 0.;
+        for t in mesh.triangles {
+            let [a,b,c] = t.map(|k| mesh.positions[k].vector_from(center));
+            assert!([a,b,c].iter().all(|p| p.z.abs() <= h+0.01));
+            let normal = (b-a).cross(c-a);
+            assert!(normal.dot(a) < 0.);
+            area += normal.norm()/2.;
+        }
+        assert!((area/(2.*TAU*radius*h)-1.).abs() < 0.02, "球带面积 {area}");
+    }
+
+    #[test]
+    fn stored_sphere_triangle_can_span_a_pole_without_sampling_it() {
+        use cadmpeg_tessellate::FaceMesh;
+        let z = 0.75_f64.sqrt() as f32;
+        let positions = vec![[0.5, 0., z], [-0.25, z*0.5, z], [-0.25, -z*0.5, z]];
+        let facets = cadmpeg_codec_inventor::Facets {
+            normals: positions.clone(), positions, triangles: vec![[0,1,2]],
+        };
+        // 原件的三个采样点都在 z = 0.866，解析面内确实包含北极。
+        // 跨到南极则属于错误补域，仍需保留原件网格。
+        for pole in [-1., 1.] {
+            let mut vertices: Vec<_> = facets.positions.iter()
+                .map(|&[x,y,z]| Point3::new(x.into(), y.into(), z.into())).collect();
+            vertices.push(Point3::new(0., 0., pole));
+            let rim = cadmpeg_tessellate::CoedgeTrace {
+                coedge: CoedgeId::mint("test:ipt:polar#rim").unwrap(),
+                uv: vec![], points: vec![vertices[0],vertices[1],vertices[2],vertices[0]],
+                from_pcurve: false, derived: None,
+            };
+            let mesh = FaceMesh {
+                normals: vertices.iter().map(|p| Vector3::new(p.x,p.y,p.z)).collect(),
+                positions: vertices, triangles: vec![[0,1,3],[1,2,3],[2,0,3]],
+                coedges: vec![rim], deviation: 0., refinement_exhausted: false,
+            };
+            let sphere = SphereSurface::try_new(Point3::new(0.,0.,0.),
+                Vector3::new(0.,0.,1.), Vector3::new(1.,0.,0.), 1.).unwrap();
+            let stored = super::display_mesh(&facets, Some(&mesh), Some(&sphere), false, false);
+            assert_eq!(stored.is_some(), pole < 0., "极点 z={pole}");
+        }
+    }
+
+    #[test]
     fn bearing_sphere_with_two_contact_slots_preserves_both_holes() {
         use cadmpeg_ir::index::ModelIndex;
         use cadmpeg_tessellate::{FaceMesh, CoedgeTrace};
@@ -557,8 +639,14 @@ mod tests {
             });
         }
         let index = ModelIndex::new_model_only(&ir);
-        let mesh = crate::strips::repair(&ir, &index, &ir.geometry.faces[0], Some(&old),
+        let mut mesh = crate::strips::repair(&ir, &index, &ir.geometry.faces[0], Some(&old),
             Options::default()).expect("接触槽周围的球面必须可重建");
+        // 原网格器可能在所有弦高合格时仍跨过槽口或漏掉一片。
+        // 无精度告警的破洞同样需要重建，下面的边界检查验证没有新裂缝。
+        mesh.triangles.pop().unwrap();
+        assert!(!mesh.refinement_exhausted);
+        let mesh = crate::strips::repair(&ir, &index, &ir.geometry.faces[0], Some(&mesh),
+            Options::default()).expect("未报告超差的球面仍须闭合到槽边");
         let key = |p: Point3| [p.x, p.y, p.z].map(|x| (x as f32).to_bits());
         let expected: HashSet<_> = old.coedges.iter().flat_map(|e| {
             e.points.windows(2).map(|w| (key(w[0]), key(w[1])))

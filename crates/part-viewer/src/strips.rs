@@ -396,20 +396,21 @@ pub(super) fn repair(
         }
         return None;
     }
-    if let Some(old) = original.filter(|m| m.refinement_exhausted && m.deviation <= options.chord) {
+    if let Some(old) = original.filter(|m| m.deviation <= options.chord) {
         match surface {
             SurfaceGeometry::Solved(SolvedSurfaceGeometry::Sphere(s))
-                if face.loops.boundary()?.len() == 1 =>
+                if old.refinement_exhausted && face.loops.boundary()?.len() == 1 =>
             {
                 return spherical_cap(s, face.sense, old, crate::tolerance::sampling(ir, options));
             }
             SurfaceGeometry::Solved(SolvedSurfaceGeometry::Sphere(s))
-                if face.loops.boundary()?.len() > 1 =>
+                if face.loops.boundary()?.len() > 1
+                    && (old.refinement_exhausted || !crate::sphere::matches_trim(old)) =>
             {
                 return crate::sphere::perforated(s, face.sense, old, options);
             }
             SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(c))
-                if old.coedges.len() > 2 =>
+                if old.refinement_exhausted && old.coedges.len() > 2 =>
             {
                 return perforated_cylinder(index, face, c, options, Some(old));
             }
@@ -453,15 +454,19 @@ pub(super) fn repair(
         Sense::Forward
     };
     let mesh = Tessellator::new(&alternate, crate::tolerance::sampling(ir, options)).face(&face.id).ok()?;
-    if mesh.refinement_exhausted || mesh.deviation > options.chord || mesh.triangles.is_empty() {
+    if mesh.deviation > options.chord {
         return None;
     }
     // 球面在经度缝处可能仅反向展开时才能连通内外环。沿用其原始三维
-    // 边界，重新按原面的朝向求解，避免保留反向展开得到的补域。
+    // 边界，重新按原面的朝向求解。补域的内部细分耗尽不影响共享边，
+    // 新网格仍需独立通过边界配对和面内精度校验。
     if let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Sphere(s)) = surface
         && let Some(m) = crate::sphere::perforated(s, face.sense, &mesh, options)
     {
         return Some(m);
+    }
+    if mesh.refinement_exhausted || mesh.triangles.is_empty() {
+        return None;
     }
     if let Some(t) = torus {
         let axis = *t.frame().axis().as_raw();
