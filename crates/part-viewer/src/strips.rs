@@ -620,10 +620,137 @@ fn verified_torus(
         && crate::sphere::matches_trim(mesh)
 }
 
+// 周期缝两侧独立细分，一侧的整段可能与另一侧的两个半段相邻。
+// 仅在修剪边全部存在，且第三点确为环面参数中点时拆开长边。
+// 不跨越开口补三角形，也不移动已有边界。
+fn split_seam(t: &cadmpeg_ir::geometry::analytic::TorusSurface, mesh: &mut FaceMesh) -> Option<()> {
+    use std::collections::HashMap;
+    let edges = crate::sphere::unpaired(mesh)?;
+    if edges.is_empty() {
+        return Some(());
+    }
+    let key = |i: usize| {
+        let p = mesh.positions[i];
+        [p.x, p.y, p.z].map(|x| (x as f32).to_bits())
+    };
+    let mut next = HashMap::new();
+    for (j, tri) in mesh.triangles.iter().enumerate() {
+        for i in 0..3 {
+            let [a, b, c] = [tri[i], tri[(i + 1) % 3], tri[(i + 2) % 3]];
+            if edges.contains(&(key(a), key(b))) && next.insert(key(a), (j, a, b, c)).is_some() {
+                return None;
+            }
+        }
+    }
+    let o = t.center().get();
+    let axis = *t.frame().axis().as_raw();
+    let major = t.major_radius().get();
+    let minor = t.minor_radius().get().abs();
+    let coords = |i: usize| {
+        let p = mesh.positions[i].vector_from(o);
+        let h = p.dot(axis);
+        let r = p - axis.scale(h);
+        (r, cadmpeg_ir::math::Vector3::new(r.norm() - major, h, 0.))
+    };
+    let mut splits = Vec::new();
+    for &(j, a, b, c) in next.values() {
+        let &(_, _, k, _) = next.get(&key(b))?;
+        if !edges.contains(&(key(k), key(a))) {
+            continue;
+        }
+        let (u, v) = coords(a);
+        let (w, z) = coords(b);
+        let Some(radial) = (u.unit()? + w.unit()?).unit() else {
+            continue;
+        };
+        let Some(section) = (v.unit()? + z.unit()?).unit() else {
+            continue;
+        };
+        let middle = radial.scale(major + minor * section.x) + axis.scale(minor * section.y);
+        if (mesh.positions[k].vector_from(o) - middle).norm() <= 1e-9 {
+            splits.push((j, a, b, c, k));
+        }
+    }
+    if splits.len() * 3 != edges.len() {
+        return None;
+    }
+    splits.sort_unstable();
+    for (j, a, b, c, k) in splits {
+        mesh.triangles[j] = [a, k, c];
+        mesh.triangles.push([k, b, c]);
+    }
+    Some(())
+}
+
+// 周期展开从第一条边的起点向另一圈连缝。若第一条边沿管截面上行
+// 或反向折回，这条缝可能穿过槽口。把起点移到顺着环向的第一条边，
+// 原来的边、方向和三维采样必须全部保留。
+fn move_seam(
+    ir: &cadmpeg_ir::CadIr,
+    index: &ModelIndex,
+    face: &Face,
+    mesh: &FaceMesh,
+    sampling: Options,
+) -> Option<FaceMesh> {
+    use cadmpeg_tessellate::Tessellator;
+    use std::collections::HashMap;
+    let traces: HashMap<_, _> = mesh.coedges.iter().map(|e| (&e.coedge, e)).collect();
+    for id in face.loops.stated() {
+        let lp = index.loops(id.as_str(), StandardIndex)?;
+        let LoopBoundary::Ring(ring) = &lp.boundary else {
+            continue;
+        };
+        if ring.coedges().len() < 2 {
+            continue;
+        }
+        let mut spans = Vec::new();
+        for edge in ring.coedges() {
+            let uv = &traces.get(edge)?.uv;
+            spans.push(uv.last()?[0] - uv.first()?[0]);
+        }
+        let angle = spans.iter().sum::<f64>();
+        if angle.abs() < std::f64::consts::PI || spans[0] * angle > 0. {
+            continue;
+        }
+        let start = spans.iter().position(|d| *d * angle > 0.)?;
+        let mut edges = ring.coedges().to_vec();
+        edges.rotate_left(start);
+        let mut part = ir.clone();
+        let target = part.geometry.loops.iter_mut().find(|l| l.id == *id)?;
+        target.boundary = LoopBoundary::Ring(
+            cadmpeg_ir::topology::LoopRing::new(edges, ring.vertex_uses().to_vec()).ok()?,
+        );
+        let mut builder = Tessellator::new(
+            &part,
+            Options {
+                max_vertices: 0,
+                ..sampling
+            },
+        );
+        let _ = builder.face(&face.id);
+        builder.set_options(Options {
+            chord: sampling.chord * 0.75,
+            ..sampling
+        });
+        let alt = builder.face(&face.id).ok()?;
+        if alt.coedges.len() == traces.len()
+            && alt.coedges.iter().all(|e| {
+                traces
+                    .get(&e.coedge)
+                    .is_some_and(|old| old.points == e.points)
+            })
+        {
+            return Some(alt);
+        }
+    }
+    None
+}
+
 // 裁剪边已固定时，跨窄缺口的长边可能无法继续二分。沿用共享边，
 // 以三角形重心弦高相对边弦高的 4/3 比例收紧面内采样，并对最终
 // 网格独立检查。
 pub(super) fn refine_torus(
+    ir: &cadmpeg_ir::CadIr,
     index: &ModelIndex,
     face: &Face,
     mesh: &mut FaceMesh,
@@ -642,7 +769,11 @@ pub(super) fn refine_torus(
     if t.major_radius().get() <= t.minor_radius().get().abs() {
         return;
     }
-    if verified_torus(t, face.sense, mesh, options) {
+    if !mesh.refinement_exhausted {
+        if face.loops.stated().count() != 2 || crate::sphere::matches_trim(mesh) {
+            return;
+        }
+    } else if verified_torus(t, face.sense, mesh, options) {
         mesh.refinement_exhausted = false;
         return;
     }
@@ -655,10 +786,17 @@ pub(super) fn refine_torus(
     builder.set_options(saved);
     if let Ok(mut refined) = retry
         && refined.coedges == mesh.coedges
+        && split_seam(t, &mut refined).is_some()
         && verified_torus(t, face.sense, &refined, options)
     {
         refined.refinement_exhausted = false;
         *mesh = refined;
+    } else if face.loops.stated().count() == 2 && !crate::sphere::matches_trim(mesh)
+        && let Some(mut alt) = move_seam(ir, index, face, mesh, saved)
+        && verified_torus(t, face.sense, &alt, options)
+    {
+        alt.refinement_exhausted = false;
+        *mesh = alt;
     }
 }
 

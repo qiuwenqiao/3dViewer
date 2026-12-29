@@ -391,13 +391,18 @@ fn near_circular_slot_keeps_the_same_diagonal_from_every_rim_edge() {
 // 跨经度缝时同一个三维点可能对应不同索引，因此使用最终顶点坐标。
 #[cfg(feature = "inventor")]
 pub(super) fn matches_trim(mesh: &FaceMesh) -> bool {
+    unpaired(mesh).is_some_and(|edges| edges.is_empty())
+}
+
+#[cfg(feature = "inventor")]
+pub(super) fn unpaired(mesh: &FaceMesh) -> Option<HashSet<([u32; 3], [u32; 3])>> {
     let key = |p: Point3| [p.x, p.y, p.z].map(|v| (v as f32).to_bits());
     let mut trim = HashSet::new();
     for e in &mesh.coedges {
         for pair in e.points.windows(2) {
             let (a, b) = (key(pair[0]), key(pair[1]));
             if a != b && !trim.insert((a, b)) {
-                return false;
+                return None;
             }
         }
     }
@@ -409,11 +414,11 @@ pub(super) fn matches_trim(mesh: &FaceMesh) -> bool {
         }
         for (u, v) in [(a, b), (b, c), (c, a)] {
             if !trim.remove(&(u, v)) && !edges.remove(&(v, u)) && !edges.insert((u, v)) {
-                return false;
+                return None;
             }
         }
     }
-    trim.is_empty() && edges.is_empty()
+    trim.is_empty().then_some(edges)
 }
 
 // 只有原始弦段能构成球面三角网边时才重建。每条内部边必须

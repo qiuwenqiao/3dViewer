@@ -1662,6 +1662,177 @@ mod tests {
         }
     }
 
+    fn open_mesh_edges(m: &PartMesh) -> std::collections::HashSet<([u32; 3], [u32; 3])> {
+        let mut edges = std::collections::HashSet::new();
+        for tri in m.indices.chunks_exact(3) {
+            let p = [tri[0], tri[1], tri[2]].map(|i| {
+                let j = i as usize * 3;
+                [m.positions[j], m.positions[j + 1], m.positions[j + 2]].map(f32::to_bits)
+            });
+            for j in 0..3 {
+                let (a, b) = (p[j], p[(j + 1) % 3]);
+                if !edges.remove(&(b, a)) {
+                    assert!(edges.insert((a, b)));
+                }
+            }
+        }
+        edges
+    }
+
+    #[test]
+    fn torus_seam_has_two_incident_triangles_on_every_interior_edge() {
+        let origin = Point3::new(0., 0., 0.);
+        let axis = Vector3::new(0., 0., 1.);
+        let x = Vector3::new(1., 0., 0.);
+        let t = TorusSurface::try_new(origin, axis, x, 40., 20.).unwrap();
+        let mut ir = circular_band_ir(SolvedSurfaceGeometry::Torus(t), 60., [0., 0.]);
+        let g = &mut ir.geometry;
+        let radial = Vector3::new(0.123_f64.cos(), 0.123_f64.sin(), 0.);
+        let r = 40. + 20. * 0.5_f64.cos();
+        let center = origin.translated(axis, 20. * 0.5_f64.sin());
+        g.curves[1].geometry = CurveGeometry::Solved(SolvedCurveGeometry::Circle(
+            CircleCurve::try_new(center, axis, radial, r).unwrap(),
+        ));
+        g.points[1] = Point::new(
+            g.points[1].id.clone(),
+            FinitePoint3::new(center.translated(radial, r)).unwrap(),
+            None,
+        );
+        let m = mesh_faces(&mut ir, false);
+        assert!(!m.indices.is_empty());
+        let edges = open_mesh_edges(&m);
+        let h = center.z as f32;
+        assert!(
+            edges
+                .iter()
+                .all(|(a, b)| a[2] == b[2] && [0., h].contains(&f32::from_bits(a[2]))),
+            "接缝未封闭"
+        );
+        assert!(edges.iter().any(|(a, _)| f32::from_bits(a[2]) == h));
+        assert!(edges.iter().any(|(a, _)| f32::from_bits(a[2]) == 0.));
+    }
+
+    #[test]
+    fn torus_seam_avoids_the_step_in_a_trimmed_rim() {
+        let o = Point3::new(0., 0., 0.);
+        let axis = Vector3::new(0., 0., 1.);
+        let x = Vector3::new(1., 0., 0.);
+        let t = TorusSurface::try_new(o, axis, x, 36., 4.).unwrap();
+        let upper = 1.1864_f64;
+        let mut ir = circular_band_ir(
+            SolvedSurfaceGeometry::Torus(t),
+            36. + 4. * upper.cos(),
+            [0., 4. * upper.sin()],
+        );
+        let g = &mut ir.geometry;
+        g.coedges.remove(0);
+        g.edges.remove(0);
+        g.curves.remove(0);
+        g.vertices.remove(0);
+        g.points.remove(0);
+        let angle = std::f64::consts::PI - 0.01;
+        let step = 0.72_f64;
+        let width = 0.025_f64;
+        let radial = |u: f64| Vector3::new(u.cos(), u.sin(), 0.);
+        let a = radial(angle);
+        let b = radial(angle + width);
+        let section = |v: f64| 36. + 4. * v.cos();
+        let height = 4. * step.sin();
+        let corners = [
+            o.translated(a, 40.),
+            o.translated(a, section(step)).translated(axis, height),
+            o.translated(b, section(step)).translated(axis, height),
+            o.translated(b, 40.),
+        ];
+        let arcs = [
+            (o.translated(a, 36.), a.cross(axis), a, 4., step),
+            (o.translated(axis, height), axis, a, section(step), width),
+            (
+                o.translated(b, 36.),
+                axis.cross(b),
+                b.scale(step.cos()) + axis.scale(step.sin()),
+                4.,
+                step,
+            ),
+            (o, axis, b, 40., TAU - width),
+        ];
+        let vertex = |i| VertexId::mint(&format!("test:ipt:step#{i}")).unwrap();
+        let mut edges = Vec::new();
+        let ring = g.loops[0].id.clone();
+        for (i, (p, n, ref_dir, r, len)) in arcs.into_iter().enumerate() {
+            let name = format!("test:ipt:step#{i}");
+            let point = PointId::mint(&name).unwrap();
+            let curve = CurveId::mint(&name).unwrap();
+            let edge = EdgeId::mint(&name).unwrap();
+            let id = CoedgeId::mint(&name).unwrap();
+            g.points.push(Point::new(
+                point.clone(),
+                FinitePoint3::new(corners[i]).unwrap(),
+                None,
+            ));
+            g.vertices.push(Vertex {
+                id: vertex(i),
+                point,
+                tolerance: None,
+            });
+            g.curves.push(Curve {
+                id: curve.clone(),
+                source_object: None,
+                parameter_range: None,
+                geometry: CurveGeometry::Solved(SolvedCurveGeometry::Circle(
+                    CircleCurve::try_new(p, n, ref_dir, r).unwrap(),
+                )),
+            });
+            g.edges.push(Edge {
+                id: edge.clone(),
+                tolerance: None,
+                carrier: EdgeCarrier::new(Some(curve), Some([0., len])).unwrap(),
+                ends: Some(EdgeEnds::new(vertex(i), vertex((i + 1) % 4))),
+            });
+            g.coedges.push(Coedge {
+                id: id.clone(),
+                owner_loop: ring.clone(),
+                edge,
+                radial_next: id.clone(),
+                sense: Sense::Forward,
+                pcurves: vec![],
+                use_curve: None,
+            });
+            edges.push(id);
+        }
+        g.loops[0].boundary = LoopBoundary::Ring(LoopRing::new(edges, vec![]).unwrap());
+        let m = mesh_faces(&mut ir, false);
+        assert!(!m.indices.is_empty());
+        let mut peak = 0_f64;
+        for tri in m.indices.chunks_exact(3) {
+            let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| {
+                let k = i as usize * 3;
+                Vector3::new(
+                    m.positions[k].into(),
+                    m.positions[k + 1].into(),
+                    m.positions[k + 2].into(),
+                )
+            });
+            for p in [(a + b).scale(0.5), (b + c).scale(0.5), (c + a).scale(0.5)] {
+                peak = peak.max(((p.x.hypot(p.y) - 36.).hypot(p.z) - 4.).abs());
+            }
+        }
+        assert!(peak <= 0.01, "缺口处偏差 {peak}");
+        assert!(m.warning.is_empty(), "{}", m.warning);
+        let face = &ir.geometry.faces[0];
+        let limits = crate::tolerance::sampling(&ir, Options::default());
+        let mut builder = cadmpeg_tessellate::Tessellator::new(&ir, limits);
+        let boundary = builder.face(&face.id).unwrap().coedges;
+        let mut edges = open_mesh_edges(&m);
+        let key = |p: Point3| [p.x, p.y, p.z].map(|x| (x as f32).to_bits());
+        for edge in boundary {
+            for pair in edge.points.windows(2) {
+                assert!(edges.remove(&(key(pair[0]), key(pair[1]))));
+            }
+        }
+        assert!(edges.is_empty(), "多余的接缝边 {}", edges.len());
+    }
+
     #[test]
     fn narrow_torus_bands_keep_both_rims_and_the_minor_arc() {
         let origin = Point3::new(0., 0., 0.);
