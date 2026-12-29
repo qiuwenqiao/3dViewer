@@ -2200,11 +2200,11 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		const up = new THREE.Vector3 ().fromArray (label.frame, 6);
 		const normal = new THREE.Vector3 ().crossVectors (right, up).normalize ();
 
-		// eDrawings 正交图中，128 像素字框对应 144 像素宋体或长仿宋，后者数字间距约 50 像素。
+		// eDrawings 正交图中，宋体、长仿宋与 Times New Roman 的 128 像素字框均对应 144 像素字号。
 		// Century Gothic 粗体的字宽和字高已按字框记录，不能再套用常规字形的放大比例。
 		const longFangSong = label.font === '汉仪长仿宋体';
 		const gothic = /^Century Gothic$/i.test (label.font);
-		const em = longFangSong || /^(宋体|SimSun)$/i.test (label.font) ? 144 : (gothic && label.bold ? 128 : 134);
+		const em = longFangSong || /^(宋体|SimSun|Times New Roman)$/i.test (label.font) ? 144 : (gothic && label.bold ? 128 : 134);
 		const canvas = document.createElement ('canvas');
 		const ctx = canvas.getContext ('2d');
 		const font = (label.bold ? 'bold ' : '') + em + 'px ' + JSON.stringify (label.font) + ', sans-serif';

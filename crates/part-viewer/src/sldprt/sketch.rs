@@ -637,6 +637,7 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, picture: 
     let mut style = None;
     let mut axis_group = false;
     let mut chain_style = 0;
+    let mut plane_color = 0xc0c0c0;
     let mut curves = Vec::new();
     let mut color = u32::MAX;
     let mut hidden_dimension = false;
@@ -665,9 +666,9 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, picture: 
             // 组切换后不沿用上一张草图的线色。一条线型命令可供多段折线共用。
             9 => {
                 // 未另发线型时，组头的两个样式编号共同决定初始色。基准面框与名称
-                // 同为浅灰，圆弧组和基准轴用黑色。后续 12 号命令仍可显式覆盖。
+                // 默认浅灰，圆弧组和基准轴用黑色。后续 12 号命令仍可显式覆盖。
                 color = match (length(&record[8..]), length(&record[12..])) {
-                    (Some(15), Some(15)) => 0xc0c0c0,
+                    (Some(15), Some(15)) => plane_color,
                     (Some(48), Some(48)) => 0,
                     _ if record[8..16] == [255; 8] && length(&record[20..]) == Some(2)
                         && matches!(length(&record[30..]), Some(29 | 33 | 34)) => 0,
@@ -712,8 +713,13 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, picture: 
             12 => {
                 color = length(&record[8..]).map_or(u32::MAX, |n| n as u32);
                 let offset = if legacy { 16 } else if record.get(24..27) == Some(&[255, 254, 255]) { 24 } else { 26 };
-                chain_style = u8::from(record.get(offset..).and_then(read_utf16)
-                    .is_some_and(|(name, _)| name == "CHAIN"));
+                // CENTER 和基准轴共用 15.24 mm 长划，CHAIN 的长划只有 6.35 mm。
+                let pattern = record.get(offset..).and_then(read_utf16);
+                chain_style = match pattern.as_ref().map(|(name, _)| name.as_str()) {
+                    Some("CHAIN") => 1,
+                    Some("CENTER") => 8,
+                    _ => 0,
+                };
             }
             // 只限制该尺寸内部的命令，不能丢弃同组的基准面和后续草图。
             29 => {
@@ -770,6 +776,13 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, picture: 
                 }
             }
             30 => {
+                // 装配后续基准面沿用已绘尺寸的末段线色。辅助点自己的线型不改变此默认色。
+                if assembly && !hidden_dimension && !note
+                    && let Some((start, _)) = dimension_start
+                    && let Some((_, _, last_color, _, _)) = curves[start..].last()
+                {
+                    plane_color = *last_color;
+                }
                 // 旧版短头尺寸在各个标注平面的结束记录里都写固定 Z 方向，侧视时仍绘制投影。
                 // 有关联视图时线和箭头与文字同步显隐，否则沿用结束记录的平面法线。
                 if let Some((start, false)) = dimension_start.take()
@@ -839,7 +852,7 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, picture: 
             let Some(position) = point(payload) else { continue };
             points.push(position);
         } else if kind == 2 {
-            if arc(payload, line_style == 1, &mut points).is_none() {
+            if arc(payload, matches!(line_style, 1 | 8), &mut points).is_none() {
                 continue;
             }
         } else if kind == 3 {
