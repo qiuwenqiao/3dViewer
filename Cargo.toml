@@ -1,5 +1,6 @@
 [workspace]
-members = ["crates/*"]
+members = ["crates/part-viewer"]
+exclude = ["crates/model3d-core", "crates/model3d-ffi"]
 resolver = "3"
 
 [profile.release]

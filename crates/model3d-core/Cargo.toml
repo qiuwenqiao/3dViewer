@@ -1,0 +1,33 @@
+[package]
+name = "model3d-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["solidworks", "fbx"]
+solidworks = [
+    "dep:cadmpeg-codec-sldprt",
+    "dep:cadmpeg-container",
+    "dep:cadmpeg-core",
+    "dep:cadmpeg-ir",
+    "dep:cadmpeg-tessellate",
+]
+fbx = ["dep:ufbx"]
+
+[dependencies]
+base64 = "0.22"
+flate2 = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp"] }
+miniz_oxide = "0.8"
+roxmltree = "0.21"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+cadmpeg-codec-sldprt = { version = "=0.7.10", optional = true }
+cadmpeg-container = { version = "=0.7.10", optional = true }
+cadmpeg-core = { version = "=0.7.10", optional = true }
+cadmpeg-ir = { version = "=0.7.10", optional = true }
+cadmpeg-tessellate = { version = "=0.7.10", optional = true }
+ufbx = { version = "0.11", optional = true }
