@@ -1,5 +1,5 @@
 //////////////////////////////////////////////////////////////////////////
-//Desc:  将凤凰卫士受控输入交给零件容器，提取几何、外观和装配关系。
+//Desc:  将范围读取器交给零件容器，提取几何、外观和装配关系。
 use super::*;
 use cadmpeg_container::compound::RangeInput;
 use cadmpeg_core::CodecError;
@@ -8,12 +8,12 @@ use std::sync::Mutex;
 
 struct File {
     size: usize,
-    drawing: Mutex<cad_input::Drawing>,
+    drawing: Mutex<file_io::FileSource>,
 }
 
 impl std::fmt::Debug for File {
     //////////////////////////////////////////////////////////////////////////
-    //Desc:  仅输出长度，避免解析器诊断包含授权上下文。
+    //Desc:  仅输出长度，避免诊断暴露底层数据。
     //Params: [IN/OUT] f 诊断信息的接收端
     //Result: 写入结果。
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -30,7 +30,7 @@ impl RangeInput for File {
     }
 
     //////////////////////////////////////////////////////////////////////////
-    //Desc:  串行使用同一密钥上下文，直接写入容器请求的目标区。
+    //Desc:  串行访问同一文件源，直接写入容器请求的目标区。
     //Params: [IN] offset 正文偏移，[OUT] output 本次所需的字节
     //Result: 范围非法、上下文失效时拒绝继续读取。
     fn read_at(&self, offset: usize, output: &mut [u8]) -> std::io::Result<()> {
@@ -114,7 +114,7 @@ impl Attributes {
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  用文件长度设置资源预算，按实际目录读取几何，跳过通用解码入口的整文件装载。
-//Params: [IN] extension 格式，[IN] file 可随机读取的正文，[IN] identity 已校验的密文摘要
+//Params: [IN] extension 格式，[IN] file 可随机读取的正文，[IN] identity 文件来源标识
 //Result: 返回模型和外观，读取、格式或资源校验失败时返回解析错误。
 fn parse(
     extension: &str,
@@ -172,7 +172,7 @@ fn parse(
 //Result: 成功返回模型和外观，任何读取错误均中止预览。
 fn open(
     extension: &str,
-    drawing: cad_input::Drawing,
+    drawing: file_io::FileSource,
 ) -> Result<(DecodeResult, Attributes), String> {
     let identity = *drawing.fingerprint();
     let file = File {
@@ -195,7 +195,7 @@ fn open(
 //Desc:  从受控零件生成网格和颜色。
 //Params: [IN] extension 零件扩展名，[IN] drawing 已授权的密文输入
 //Result: 成功返回零件，读取失败或缺少几何时返回错误。
-pub(super) fn part(extension: &str, drawing: cad_input::Drawing) -> Result<PartMesh, String> {
+pub(super) fn part(extension: &str, drawing: file_io::FileSource) -> Result<PartMesh, String> {
     match extension {
         #[cfg(feature = "inventor")]
         "ipt" => {
@@ -216,7 +216,7 @@ pub(super) fn part(extension: &str, drawing: cad_input::Drawing) -> Result<PartM
 //Params: [IN] drawing 已授权的装配输入
 //Result: 成功返回场景，文件或装配关系损坏时返回错误。
 #[cfg(feature = "solidworks")]
-pub(super) fn assembly(drawing: cad_input::Drawing) -> Result<sldasm::Assembly, String> {
+pub(super) fn assembly(drawing: file_io::FileSource) -> Result<sldasm::Assembly, String> {
     let (part, attrs) = open("sldasm", drawing)?;
     sldasm::assemble(
         part,

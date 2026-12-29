@@ -29,7 +29,11 @@ Module['withModelFile'] = function (source, format, parse, patches = []) {
                     // 大块直读也分段交付，小文件的首次读取限定在文件头。
                     const n = Math.min(count - done, position + done === 0 ? 32 : 16384);
                     const start = position + done;
-                    if (source.readAt) {
+                    if (source.readInto) {
+                        // 文件系统给出的地址属于本实例，直接在最终目标区完成读取与解密。
+                        if (heap.buffer !== HEAPU8.buffer) throw new Error('模型目标区不属于当前内核');
+                        source.readInto(start, n, heap.byteOffset + offset + done, HEAPU8);
+                    } else if (source.readAt) {
                         const bytes = new Uint8Array(source.readAt(start, n));
                         try {
                             if (bytes.length !== n) throw new Error('模型读取不完整');

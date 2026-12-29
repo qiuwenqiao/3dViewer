@@ -1,6 +1,19 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  为模型导入器统一读取本地字节和受控文件，文件层不保留读出的明文。
 
+const exchangeDecoder = new TextDecoder ('latin1');
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  以单字节字符保留 STEP、IGES 记录的原始编码，避免按字节展开大批函数参数。
+//Params: [IN] bytes 本次读取的记录片段
+//Result: 每个字符的数值等于对应原始字节。
+export function ExchangeText (bytes)
+{
+    const text = exchangeDecoder.decode (bytes);
+    // 浏览器按 Windows-1252 解释 latin1，仅对被映射到高位的字符回退。
+    return /[^\x00-\xff]/.test (text) ? String.fromCharCode (...bytes) : text;
+}
+
 //////////////////////////////////////////////////////////////////////////
 //Desc:  读取一个已知长度的字段或记录，拒绝超出文件的声明。
 //Params: [IN] source 文件或范围句柄，[IN] offset 字节偏移，[IN] length 字节数

@@ -17,7 +17,7 @@ async function compare(page, name, bytes, forbidden = null) {
         const extension = name.split('.').pop();
         let reads = 0, closes = 0;
         const source = {
-            ciphertext: content,
+            sourceBuffer: content,
             byteLength: content.byteLength,
             readAt(offset, length) {
                 if (offset < 0 || length < 0 || offset + length > content.byteLength ||
@@ -62,30 +62,32 @@ async function compare(page, name, bytes, forbidden = null) {
     }, {name, encoded: Buffer.from(bytes).toString('base64'), forbidden});
     expect(result.ranged).toEqual(result.local);
     expect(result.ranged.triangles).toBeGreaterThan(0);
-    expect(result.reads).toBeGreaterThan(1);
+    // STEP、IGES 全部读取在工作线程进行，页面只转交源文件。
+    if (/\.(step|igs)$/.test(name)) expect(result.reads).toBe(0);
+    else expect(result.reads).toBeGreaterThan(1);
     expect(result.closes).toBe(1);
 }
 
-test('IGES 目录和 OCCT 工作线程都只读取当前区间，窄带几何与本地一致', async ({page}) => {
-    // 线程里无法克隆函数，测试文件用相同的偏移校验替代服务端授权。
-    await page.route('**/website/phoenix.js*', route => route.fulfill({
-        contentType: 'text/javascript',
-        body: `export function openInput() {
-            return {
-                read(buffer) {
-                    return {byteLength: buffer.byteLength, readAt(at, length) {
-                        if (length >= buffer.byteLength || length > 16384 || at + length > buffer.byteLength) {
-                            throw Error('OCCT 读取超出请求范围');
-                        }
-                        return buffer.slice(at, at + length);
-                    }};
-                },
-                close() {}
-            };
-        }`
-    }));
-    await compare(page, 'part.iges', readFileSync('tests/fixtures/iges-thin.igs'));
-});
+for (const name of ['iges-thin.igs', 'cone-seam.step', 'thread.step']) {
+    test(name + ' 通过 OCCT 范围读取保留几何修正、面数与材质', async ({page}) => {
+        // 线程里无法克隆函数，测试文件用相同的偏移校验替代服务端授权。
+        await page.route('**/website/phoenix.js*', route => route.fulfill({
+            contentType: 'text/javascript',
+            body: `export function openKernelSource(buffer) {
+                let next = 0;
+                return {byteLength: buffer.byteLength, readAt(at, length) {
+                    if (length >= buffer.byteLength || length > 16384 || at + length > buffer.byteLength) {
+                        throw Error('OCCT 读取超出请求范围');
+                    }
+                    if (at !== next) throw Error('OCCT 重复扫描或跳读 ' + at + ' / ' + next);
+                    next = at + length;
+                    return buffer.slice(at, at + length);
+                }, close() { if (next !== buffer.byteLength) throw Error('未读取完整的交换文件'); }};
+            }`
+        }));
+        await compare(page, name, readFileSync('tests/fixtures/' + name));
+    });
+}
 
 test('导出的 Rhino 三角形通过 openNURBS 按需读取，坐标、颜色和面数与明文一致', async ({page}) => {
     await page.goto('/3d/website/index.html');

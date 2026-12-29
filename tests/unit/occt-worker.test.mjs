@@ -13,6 +13,13 @@ test('OCCT 解析异常通过工作线程返回一次失败通知', async () => 
     postMessage: message => messages.push(message),
   };
   runInNewContext(readFileSync(new URL('../../libs/occt/occt-import-js-worker.js', import.meta.url), 'utf8'), context);
+  context.loadReader = async () => ({
+    openKernelSource: () => ({close() {}}),
+    iges: {
+      PrepareIges: () => ({file: {}, strips: {buffer: new Map(), indices: [1]}}),
+      ApplyIgesDirectory() {}, VisitIgesCurves() {}
+    }
+  });
   await context.onmessage({data: {format: 'iges'}});
   assert.equal(messages.length, 1);
   assert.equal(messages[0].success, false);
@@ -31,7 +38,14 @@ test('边界空节点不占面序号，细分批和普通批的每张面均有�
     postMessage: message => messages.push(message),
   };
   runInNewContext(readFileSync(new URL('../../libs/occt/occt-import-js-worker.js', import.meta.url), 'utf8'), context);
-  await context.onmessage({data: {format: 'iges', strips: {buffer: new Uint8Array(), indices: [1]}}});
+  context.loadReader = async () => ({
+    openKernelSource: () => ({close() {}}),
+    iges: {
+      PrepareIges: () => ({file: {}, strips: {buffer: new Map(), indices: [1]}}),
+      ApplyIgesDirectory() {}, VisitIgesCurves() {}
+    }
+  });
+  await context.onmessage({data: {format: 'iges'}});
   const [model] = messages;
   assert.deepEqual(model.root.children.flatMap(node => node.meshes.map(i => model.meshes[i])), ['前', '窄带', '后']);
 });

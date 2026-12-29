@@ -37,3 +37,20 @@ if (readFileSync(jsPath).length < 100_000 || readFileSync(cssPath).length < 1_00
   throw new Error('Web bundle build produced unexpectedly small output');
 }
 console.log('Built web bundle:', dirname(jsPath));
+
+// 范围输入的格式预处理与 OCCT 在同一工作线程进行，只加载当前格式的代码。
+for (const [name, contents] of [
+  ['iges', "export {PrepareIges, ApplyIgesDirectory} from './iges.js'; export {VisitIgesCurves} from './igescurves.js';"],
+  ['step', "export {PrepareStepGeometry} from './stepgeometry.js'; export {RestoreStepStyles} from './stepstyles.js';"],
+]) {
+  await build({
+    stdin: {
+      contents,
+      resolveDir: join(root, 'source', 'engine', 'import'),
+    },
+    bundle: true,
+    format: 'esm',
+    minify: true,
+    outfile: join(outDir, name + '-worker.js'),
+  });
+}

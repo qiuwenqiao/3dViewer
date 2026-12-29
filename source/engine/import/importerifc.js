@@ -1,6 +1,6 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  将 IFC 构件网格、表面材质和属性集转换为查看器的米制模型。
-import { ReadBytes } from '../io/rangeinput.js';
+import { openKernelSource } from '../../../libs/phoenix/preview-key.js';
 import { Vector3 } from 'three';
 import { Coord3D } from '../geometry/coord3d.js';
 import { Direction } from '../geometry/geometry.js';
@@ -68,7 +68,7 @@ export class ImporterIfc extends ImporterBase
 
     //////////////////////////////////////////////////////////////////////////
     //Desc:  初始化浏览器内核并将初始化或解析错误传回导入队列。
-    //Params: [IN] fileContent IFC 文件字节
+    //Params: [IN] fileContent IFC 字节或内核输入句柄
     //        [IN] onFinish 本次导入的完成通知
     async ImportContent (fileContent, onFinish)
     {
@@ -77,10 +77,15 @@ export class ImporterIfc extends ImporterBase
                 await LoadExternalLibrary ('webifc');
                 const api = new WebIFC.IfcAPI ();
                 // 网站随包发布单线程 WASM，跨域隔离页面也使用同一份内核。
-                await api.Init (undefined, true);
+                await api.Init (path => new URL ('../libs/' + path + '?v=0.0.81-3', document.baseURI).href, true);
                 this.ifc = api;
             }
-            this.ImportIfcContent (fileContent);
+            const source = await openKernelSource (fileContent, this.ifc.wasmModule);
+            try {
+                this.ImportIfcContent (source);
+            } finally {
+                source.close ();
+            }
         } catch (error) {
             this.SetError (error?.message || Loc ('Failed to load web-ifc.'));
         }
@@ -89,23 +94,10 @@ export class ImporterIfc extends ImporterBase
 
     //////////////////////////////////////////////////////////////////////////
     //Desc:  按构件读取已经扣除洞口的实体，导入完成后释放原始模型。
-    //Params: [IN] fileContent IFC 文件字节
+    //Params: [IN] fileContent IFC 字节或内核输入句柄
     ImportIfcContent (fileContent)
     {
-        //////////////////////////////////////////////////////////////////////////
-        //Desc:  每次重开模型都从同一受控句柄按内核请求取数，文件尾返回空数组。
-        //Params: [IN] settings 当前几何精度和坐标设置
-        //Result: 成功时为内核模型编号，负值表示格式错误。
-        const open = settings => {
-            if (!fileContent.readAt) return this.ifc.OpenModel (new Uint8Array (fileContent), settings);
-            return this.ifc.OpenModelFromCallback ((offset, size) => {
-                if (offset >= fileContent.byteLength) return new Uint8Array ();
-                // 首次先交付 ISO-10303-21; 交换文件标识，随后按内核游标继续交付正文。
-                const limit = offset === 0 ? 13 : 16384;
-                return ReadBytes (fileContent, offset, Math.min (size, limit, fileContent.byteLength - offset));
-            }, settings);
-        };
-        let modelID = open ({
+        const modelID = this.ifc.OpenModelFromCallback (fileContent, {
             COORDINATE_TO_ORIGIN : true,
             // 内核按含首尾重合点的采样数生成圆周，保留 64 个等分区间。
             CIRCLE_SEGMENTS : 65
@@ -120,7 +112,7 @@ export class ImporterIfc extends ImporterBase
             const count = IfcIds (this.ifc, modelID, WebIFC.IFCSWEPTDISKSOLID).length;
             const budget = Math.sqrt (2000000 / (2 * Math.max (1, count)));
             const segments = Math.max (16, 4 * Math.floor (budget / 4));
-            let millimeter = IfcMillimeterUnit (this.ifc, modelID);
+            const millimeter = IfcMillimeterUnit (this.ifc, modelID);
             // 仅对毫米模型的两个拉伸体相减放宽平面公差，避免改变多面体和连续布尔运算的三角化。
             const hasCut = millimeter && IfcIds (this.ifc, modelID, WebIFC.IFCBOOLEANRESULT).some (id => {
                 const cut = this.ifc.GetLine (modelID, id);
@@ -130,20 +122,10 @@ export class ImporterIfc extends ImporterBase
             });
             const tolerance = hasCut ? 0.01 : OpeningPlaneTolerance (this.ifc, modelID);
             if (segments < 64 || tolerance !== 0.0001) {
-                this.ifc.CloseModel (modelID);
-                modelID = -1;
-                modelID = open ({
-                    COORDINATE_TO_ORIGIN : true,
-                    CIRCLE_SEGMENTS : Math.min (64, segments) + 1,
-                    // 平面偏差按源文件单位计量。毫米模型中近共面的等厚切体会留下微米级薄片。
-                    TOLERANCE_PLANE_DEVIATION : tolerance
-                });
-                if (modelID < 0) {
-                    this.SetError (Loc ('Failed to open IFC model.'));
-                    return;
+                // 此时仅解析了实体表。首次网格化前调整精度，无需关闭并重新读取文件。
+                if (!this.ifc.wasmModule.SetGeometrySettings (modelID, Math.min (64, segments) + 1, tolerance)) {
+                    throw new Error ('IFC 几何处理已开始，无法调整网格精度');
                 }
-                // 重新打开后单位记录也恢复为源文件内容，需要在新模型中重新解析。
-                millimeter = IfcMillimeterUnit (this.ifc, modelID);
             }
             PrepareIfcGeometry (this.ifc, modelID);
             let scale = 1;

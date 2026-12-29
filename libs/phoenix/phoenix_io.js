@@ -1,3 +1,35 @@
+export class FileSource {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        FileSourceFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_filesource_free(ptr, 0);
+    }
+    /**
+     * @param {Uint8Array} data
+     * @param {PreviewKey} key
+     * @param {Uint8Array} grant
+     */
+    constructor(data, key, grant) {
+        _assertClass(key, PreviewKey);
+        var ptr0 = key.__destroy_into_raw();
+        const ptr1 = passArray8ToWasm0(grant, wasm.__wbindgen_malloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.filesource_open(data, ptr0, ptr1, len1);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        this.__wbg_ptr = ret[0];
+        FileSourceFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+}
+if (Symbol.dispose) FileSource.prototype[Symbol.dispose] = FileSource.prototype.free;
+
 export class PhoenixFile {
     __destroy_into_raw() {
         const ptr = this.__wbg_ptr;
@@ -184,10 +216,13 @@ function __wbg_get_imports() {
     };
     return {
         __proto__: null,
-        "./cad_input_bg.js": import0,
+        "./phoenix_io_bg.js": import0,
     };
 }
 
+const FileSourceFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_filesource_free(ptr, 1));
 const PhoenixFileFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_phoenixfile_free(ptr, 1));
@@ -344,7 +379,7 @@ async function __wbg_init(module_or_path) {
     }
 
     if (module_or_path === undefined) {
-        module_or_path = new URL('cad_input_bg.wasm', import.meta.url);
+        module_or_path = new URL('phoenix_io_bg.wasm', import.meta.url);
     }
     const imports = __wbg_get_imports();
 

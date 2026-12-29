@@ -1,3 +1,35 @@
+export class FileSource {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        FileSourceFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_filesource_free(ptr, 0);
+    }
+    /**
+     * @param {Uint8Array} data
+     * @param {PreviewKey} key
+     * @param {Uint8Array} grant
+     */
+    constructor(data, key, grant) {
+        _assertClass(key, PreviewKey);
+        var ptr0 = key.__destroy_into_raw();
+        const ptr1 = passArray8ToWasm0(grant, wasm.__wbindgen_malloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.filesource_open(data, ptr0, ptr1, len1);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        this.__wbg_ptr = ret[0];
+        FileSourceFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+}
+if (Symbol.dispose) FileSource.prototype[Symbol.dispose] = FileSource.prototype.free;
+
 export class PartMesh {
     static __wrap(ptr) {
         const obj = Object.create(PartMesh.prototype);
@@ -250,19 +282,15 @@ export function decode(extension, bytes) {
 
 /**
  * @param {string} extension
- * @param {Uint8Array} data
- * @param {PreviewKey} key
- * @param {Uint8Array} grant
+ * @param {FileSource} source
  * @returns {PartMesh}
  */
-export function decode_encrypted(extension, data, key, grant) {
+export function decode_source(extension, source) {
     const ptr0 = passStringToWasm0(extension, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
     const len0 = WASM_VECTOR_LEN;
-    _assertClass(key, PreviewKey);
-    var ptr1 = key.__destroy_into_raw();
-    const ptr2 = passArray8ToWasm0(grant, wasm.__wbindgen_malloc);
-    const len2 = WASM_VECTOR_LEN;
-    const ret = wasm.decode_encrypted(ptr0, len0, data, ptr1, ptr2, len2);
+    _assertClass(source, FileSource);
+    var ptr1 = source.__destroy_into_raw();
+    const ret = wasm.decode_source(ptr0, len0, ptr1);
     if (ret[2]) {
         throw takeFromExternrefTable0(ret[1]);
     }
@@ -382,6 +410,9 @@ function __wbg_get_imports() {
     };
 }
 
+const FileSourceFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_filesource_free(ptr, 1));
 const PartMeshFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_partmesh_free(ptr, 1));

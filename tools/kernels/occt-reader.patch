@@ -1,7 +1,6 @@
 --- a/oi/occt-import-js/src/importer-brep.cpp
 +++ b/oi/occt-import-js/src/importer-brep.cpp
-@@ -137,10 +137,10 @@
- 
+@@ -138,8 +138,8 @@
  }
  
 -Importer::Result ImporterBrep::LoadFile (const std::vector<std::uint8_t>& fileContent, const ImportParams& params)
@@ -13,22 +12,18 @@
 +    if (!inputStream) return Importer::Result::FileNotFound;
  
      BRep_Builder builder;
-     BRepTools::Read (shape, inputStream, builder);
 --- a/oi/occt-import-js/src/importer-brep.hpp
 +++ b/oi/occt-import-js/src/importer-brep.hpp
-@@ -9,7 +9,7 @@
- public:
+@@ -10,5 +10,5 @@
      ImporterBrep ();
  
 -    virtual Result LoadFile (const std::vector<std::uint8_t>& fileContent, const ImportParams& params) override;
 +    virtual Result LoadFile (const std::string& filePath, const ImportParams& params) override;
      virtual NodePtr GetRootNode () const override;
  
- private:
 --- a/oi/occt-import-js/src/importer-iges.cpp
 +++ b/oi/occt-import-js/src/importer-iges.cpp
-@@ -10,31 +10,20 @@
- 
+@@ -11,30 +11,19 @@
  }
  
 -bool ImporterIges::TransferToDocument (const std::vector<std::uint8_t>& fileContent)
@@ -63,8 +58,7 @@
  }
 --- a/oi/occt-import-js/src/importer-iges.hpp
 +++ b/oi/occt-import-js/src/importer-iges.hpp
-@@ -8,5 +8,5 @@
-     ImporterIges ();
+@@ -9,4 +9,4 @@
  
  private:
 -    virtual bool TransferToDocument (const std::vector<std::uint8_t>& fileContent) override;
@@ -72,17 +66,14 @@
  };
 --- a/oi/occt-import-js/src/importer-step.cpp
 +++ b/oi/occt-import-js/src/importer-step.cpp
-@@ -10,7 +10,7 @@
- 
+@@ -11,5 +11,5 @@
  }
  
 -bool ImporterStep::TransferToDocument (const std::vector<std::uint8_t>& fileContent)
 +bool ImporterStep::TransferToDocument (const std::string& filePath)
  {
      STEPCAFControl_Reader stepCafReader;
-     stepCafReader.SetColorMode (true);
-@@ -18,8 +18,8 @@
- 
+@@ -19,6 +19,6 @@
      STEPControl_Reader& stepReader = stepCafReader.ChangeReader ();
      std::string dummyFileName = "stp";
 -    VectorBuffer inputBuffer (fileContent);
@@ -91,11 +82,9 @@
 +    if (!inputStream) return false;
      IFSelect_ReturnStatus readStatus = stepReader.ReadStream (dummyFileName.c_str (), inputStream);
      if (readStatus != IFSelect_RetDone) {
-         return false;
 --- a/oi/occt-import-js/src/importer-step.hpp
 +++ b/oi/occt-import-js/src/importer-step.hpp
-@@ -8,5 +8,5 @@
-     ImporterStep ();
+@@ -9,4 +9,4 @@
  
  private:
 -    virtual bool TransferToDocument (const std::vector<std::uint8_t>& fileContent) override;
@@ -103,8 +92,7 @@
  };
 --- a/oi/occt-import-js/src/importer-utils.cpp
 +++ b/oi/occt-import-js/src/importer-utils.cpp
-@@ -10,11 +10,6 @@
- #include <BRepBndLib.hxx>
+@@ -11,9 +11,4 @@
  #include <BRepMesh_IncrementalMesh.hxx>
  #include <UnitsMethods.hxx>
 -
@@ -114,11 +102,9 @@
 -}
  
  OcctFace::OcctFace (const TopoDS_Face& face) :
-     Face (),
 --- a/oi/occt-import-js/src/importer-utils.hpp
 +++ b/oi/occt-import-js/src/importer-utils.hpp
-@@ -10,12 +10,6 @@
- 
+@@ -11,10 +11,4 @@
  #include <vector>
  #include <fstream>
 -
@@ -129,39 +115,215 @@
 -};
  
  class OcctFace : public Face
- {
 --- a/oi/occt-import-js/src/importer-xcaf.cpp
 +++ b/oi/occt-import-js/src/importer-xcaf.cpp
-@@ -367,14 +367,14 @@
+@@ -3,4 +3,6 @@
  
+ #include <TopExp_Explorer.hxx>
++#include <NCollection_DataMap.hxx>
++#include <TopTools_ShapeMapHasher.hxx>
+ #include <TopoDS.hxx>
+ #include <TopoDS_Face.hxx>
+@@ -95,23 +97,34 @@
+ }
+ 
++using FaceColors = NCollection_DataMap<TopoDS_Shape, Color, TopTools_ShapeMapHasher>;
++
+ class XcafFace : public OcctFace
+ {
+ public:
+-    XcafFace (const TopoDS_Face& face, const Handle (XCAFDoc_ShapeTool)& shapeTool, const Handle (XCAFDoc_ColorTool)& colorTool) :
+-        OcctFace (face),
+-        shapeTool (shapeTool),
+-        colorTool (colorTool)
+-    {
+-
+-    }
+-
++    //////////////////////////////////////////////////////////////////////////
++    //Desc:  输出装配中的当前面，保留原拓扑用于匹配定义上的面色。
++    //Params: [IN] face 带实例位置的面，[IN] colors 本次文档的颜色索引
++    XcafFace (const TopoDS_Face& face, const FaceColors& colors) :
++        OcctFace (face), colors (colors)
++    {
++    }
++
++    //////////////////////////////////////////////////////////////////////////
++    //Desc:  优先使用实例位置的面色，未指定时使用同一拓扑的零件定义颜色。
++    //Params: [OUT] color 传给查看器的线性颜色
++    //Result: 未设置面色时为 false，继续沿用实体底色。
+     virtual bool GetColor (Color& color) const override
+     {
+-        return GetShapeColor ((const TopoDS_Shape&) face, shapeTool, colorTool, color);
++        const Color* found = colors.Seek (face);
++        if (!found && !face.Location ().IsIdentity ()) {
++            found = colors.Seek (face.Located (TopLoc_Location ()));
++        }
++        if (!found) return false;
++        color = *found;
++        return true;
+     }
+ 
+ private:
+-    const Handle (XCAFDoc_ShapeTool)& shapeTool;
+-    const Handle (XCAFDoc_ColorTool)& colorTool;
++    const FaceColors& colors;
+ };
+ 
+@@ -119,9 +132,9 @@
+ {
+ public:
+-    XcafShapeMesh (const TopoDS_Shape& shape, const Handle (XCAFDoc_ShapeTool)& shapeTool, const Handle (XCAFDoc_ColorTool)& colorTool) :
++    XcafShapeMesh (const TopoDS_Shape& shape, const Handle (XCAFDoc_ShapeTool)& shapeTool, const Handle (XCAFDoc_ColorTool)& colorTool, const FaceColors& colors) :
+         Mesh (),
+         shape (shape),
+         shapeTool (shapeTool),
+-        colorTool (colorTool)
++        colorTool (colorTool), colors (colors)
+     {
+ 
+@@ -142,5 +155,5 @@
+         for (TopExp_Explorer ex (shape, TopAbs_FACE); ex.More (); ex.Next ()) {
+             const TopoDS_Face& face = TopoDS::Face (ex.Current ());
+-            XcafFace outputFace (face, shapeTool, colorTool);
++            XcafFace outputFace (face, colors);
+             onFace (outputFace);
+         }
+@@ -151,4 +164,5 @@
+     const Handle (XCAFDoc_ShapeTool)& shapeTool;
+     const Handle (XCAFDoc_ColorTool)& colorTool;
++    const FaceColors& colors;
+ };
+ 
+@@ -156,9 +170,9 @@
+ {
+ public:
+-    XcafStandaloneFacesMesh (const TopoDS_Shape& shape, const Handle (XCAFDoc_ShapeTool)& shapeTool, const Handle (XCAFDoc_ColorTool)& colorTool) :
++    XcafStandaloneFacesMesh (const TopoDS_Shape& shape, const Handle (XCAFDoc_ShapeTool)& shapeTool, const Handle (XCAFDoc_ColorTool)& colorTool, const FaceColors& colors) :
+         Mesh (),
+         shape (shape),
+         shapeTool (shapeTool),
+-        colorTool (colorTool)
++        colorTool (colorTool), colors (colors)
+     {
+ 
+@@ -185,5 +199,5 @@
+         for (TopExp_Explorer ex (shape, TopAbs_FACE, TopAbs_SHELL); ex.More (); ex.Next ()) {
+             const TopoDS_Face& face = TopoDS::Face (ex.Current ());
+-            XcafFace outputFace (face, shapeTool, colorTool);
++            XcafFace outputFace (face, colors);
+             onFace (outputFace);
+         }
+@@ -194,4 +208,5 @@
+     const Handle (XCAFDoc_ShapeTool)& shapeTool;
+     const Handle (XCAFDoc_ColorTool)& colorTool;
++    const FaceColors& colors;
+ };
+ 
+@@ -199,8 +214,8 @@
+ {
+ public:
+-    XcafNode (const TDF_Label& label, const Handle (XCAFDoc_ShapeTool)& shapeTool, const Handle (XCAFDoc_ColorTool)& colorTool) :
++    XcafNode (const TDF_Label& label, const Handle (XCAFDoc_ShapeTool)& shapeTool, const Handle (XCAFDoc_ColorTool)& colorTool, const FaceColors& colors) :
+         label (label),
+         shapeTool (shapeTool),
+-        colorTool (colorTool)
++        colorTool (colorTool), colors (colors)
+     {
+ 
+@@ -223,5 +238,5 @@
+             if (IsFreeShape (childLabel, shapeTool)) {
+                 children.push_back (std::make_shared<const XcafNode> (
+-                    childLabel, shapeTool, colorTool
++                    childLabel, shapeTool, colorTool, colors
+                     ));
+             }
+@@ -282,5 +297,5 @@
+         for (TopExp_Explorer ex (shape, TopAbs_SOLID); ex.More (); ex.Next ()) {
+             const TopoDS_Shape& currentShape = ex.Current ();
+-            XcafShapeMesh outputShapeMesh (currentShape, shapeTool, colorTool);
++            XcafShapeMesh outputShapeMesh (currentShape, shapeTool, colorTool, colors);
+             onMesh (outputShapeMesh);
+         }
+@@ -289,10 +304,10 @@
+         for (TopExp_Explorer ex (shape, TopAbs_SHELL, TopAbs_SOLID); ex.More (); ex.Next ()) {
+             const TopoDS_Shape& currentShape = ex.Current ();
+-            XcafShapeMesh outputShapeMesh (currentShape, shapeTool, colorTool);
++            XcafShapeMesh outputShapeMesh (currentShape, shapeTool, colorTool, colors);
+             onMesh (outputShapeMesh);
+         }
+ 
+         // Create a mesh from faces that are not part of a shell
+-        XcafStandaloneFacesMesh standaloneFacesMesh (shape, shapeTool, colorTool);
++        XcafStandaloneFacesMesh standaloneFacesMesh (shape, shapeTool, colorTool, colors);
+         if (standaloneFacesMesh.HasFaces ()) {
+             onMesh (standaloneFacesMesh);
+@@ -303,4 +318,5 @@
+     const Handle (XCAFDoc_ShapeTool)& shapeTool;
+     const Handle (XCAFDoc_ColorTool)& colorTool;
++    const FaceColors& colors;
+ };
+ 
+@@ -308,4 +324,7 @@
+ {
+ public:
++    //////////////////////////////////////////////////////////////////////////
++    //Desc:  从已加载的 XCAF 文档提取面色，避免为装配件重读 STEP 并重复网格化。
++    //Params: [IN] shapeTool 形状树，[IN] colorTool 颜色表，[IN] params 离散参数
+     XcafRootNode (const Handle (XCAFDoc_ShapeTool)& shapeTool, const Handle (XCAFDoc_ColorTool)& colorTool, const ImportParams& params) :
+         shapeTool (shapeTool),
+@@ -313,5 +332,13 @@
+         params (params)
+     {
+-
++        for (TDF_ChildIterator it (shapeTool->Label (), true); it.More (); it.Next ()) {
++            const TDF_Label& current = it.Value ();
++            Color color;
++            if (!GetLabelColorNoRef (current, colorTool, color)) continue;
++            const TopoDS_Shape shape = shapeTool->GetShape (current);
++            if (!shape.IsNull () && shape.ShapeType () == TopAbs_FACE) {
++                colors.Bind (shape, color);
++            }
++        }
+     }
+ 
+@@ -334,5 +361,5 @@
+                 }
+                 children.push_back (std::make_shared<const XcafNode> (
+-                    childLabel, shapeTool, colorTool
++                    childLabel, shapeTool, colorTool, colors
+                     ));
+             }
+@@ -356,4 +383,5 @@
+     const Handle (XCAFDoc_ColorTool)& colorTool;
+     const ImportParams& params;
++    FaceColors colors;
+ };
+ 
+@@ -368,5 +396,5 @@
  }
  
 -Importer::Result ImporterXcaf::LoadFile (const std::vector<std::uint8_t>& fileContent, const ImportParams& params)
 +Importer::Result ImporterXcaf::LoadFile (const std::string& filePath, const ImportParams& params)
  {
      document = new TDocStd_Document ("XmlXCAF");
- 
-     UnitsMethods_LengthUnit lengthUnit = LinearUnitToLengthUnit (params.linearUnit);
+@@ -375,5 +403,5 @@
      XCAFDoc_DocumentTool::SetLengthUnit (document, 1.0, lengthUnit);
  
 -    if (!TransferToDocument (fileContent)) {
 +    if (!TransferToDocument (filePath)) {
          return Importer::Result::ImportFailed;
      }
- 
-@@ -382,7 +382,7 @@
-     shapeTool = XCAFDoc_DocumentTool::ShapeTool (mainLabel);
+@@ -383,5 +411,5 @@
      colorTool = XCAFDoc_DocumentTool::ColorTool (mainLabel);
  
 -    TDF_LabelSequence labels;
 +    NCollection_Sequence<TDF_Label> labels;
      shapeTool->GetFreeShapes (labels);
      if (labels.IsEmpty ()) {
-         return Importer::Result::ImportFailed;
 --- a/oi/occt-import-js/src/importer-xcaf.hpp
 +++ b/oi/occt-import-js/src/importer-xcaf.hpp
-@@ -11,11 +11,11 @@
- public:
+@@ -12,9 +12,9 @@
      ImporterXcaf ();
  
 -    virtual Result LoadFile (const std::vector<std::uint8_t>& fileContent, const ImportParams& params) override;
@@ -173,11 +335,9 @@
 +    virtual bool TransferToDocument (const std::string& filePath) = 0;
  
      Handle (TDocStd_Document) document;
-     Handle (XCAFDoc_ShapeTool) shapeTool;
 --- a/oi/occt-import-js/src/importer.cpp
 +++ b/oi/occt-import-js/src/importer.cpp
-@@ -66,16 +66,3 @@
- {
+@@ -67,15 +67,2 @@
  
  }
 -
@@ -195,8 +355,7 @@
 -}
 --- a/oi/occt-import-js/src/importer.hpp
 +++ b/oi/occt-import-js/src/importer.hpp
-@@ -98,8 +98,6 @@
-     Importer ();
+@@ -99,7 +99,5 @@
      virtual ~Importer ();
  
 -    Result LoadFile (const std::string& filePath, const ImportParams& params);
@@ -207,8 +366,7 @@
  };
 --- a/oi/occt-import-js/src/js-interface.cpp
 +++ b/oi/occt-import-js/src/js-interface.cpp
-@@ -149,8 +149,7 @@
- {
+@@ -150,6 +150,5 @@
      emscripten::val resultObj (emscripten::val::object ());
  
 -    const std::vector<uint8_t>& bufferArr = emscripten::vecFromJSArray<std::uint8_t> (buffer);
@@ -216,4 +374,3 @@
 +    Importer::Result importResult = importer->LoadFile (buffer.as<std::string> (), params);
      resultObj.set ("success", importResult == Importer::Result::Success);
      if (importResult != Importer::Result::Success) {
-         return resultObj;

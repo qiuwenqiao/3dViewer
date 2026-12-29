@@ -1,5 +1,6 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  读取 Rhino 模型、装配变换和外部材质。
+import { openKernelSource } from '../../../libs/phoenix/preview-key.js';
 
 import { Direction } from '../geometry/geometry.js';
 import { Matrix } from '../geometry/matrix.js';
@@ -56,10 +57,15 @@ export class Importer3dm extends ImporterBase
             if (this.rhino === null) {
                 await LoadExternalLibrary ('rhino3dm');
                 this.rhino = await rhino3dm ({
-                    locateFile : (path, prefix) => prefix + path + '?v=9.2.0-1'
+                    locateFile : (path, prefix) => prefix + path + '?v=9.3.0-beta.0-2'
                 });
             }
-            this.ImportRhinoContent (fileContent);
+            const source = await openKernelSource (fileContent, this.rhino);
+            try {
+                this.ImportRhinoContent (source);
+            } finally {
+                source.close ();
+            }
         } catch (error) {
             this.SetError (error.message || Loc ('Failed to load rhino3dm.'));
         } finally {
@@ -72,9 +78,7 @@ export class Importer3dm extends ImporterBase
     //Params: [IN] fileContent 模型字节或受控句柄
     ImportRhinoContent (fileContent)
     {
-        const rhinoDoc = fileContent.readAt
-            ? this.rhino.withModelFile (fileContent, '3dm', path => this.rhino.File3dm.read (path))
-            : this.rhino.File3dm.fromByteArray (fileContent);
+        const rhinoDoc = this.rhino.withModelFile (fileContent, '3dm', path => this.rhino.File3dm.read (path));
         if (rhinoDoc === null) {
             this.SetError (Loc ('Failed to read Rhino file.'));
             return;

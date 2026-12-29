@@ -38,12 +38,12 @@ for (const format of ['solidworks', 'inventor']) {
 }
 
 // GLB 等导入器独立使用同一读取层，不加载零件解析器。
-const input = resolve(root, '../RustSwz/cad-input/Cargo.toml');
+const input = resolve(root, '../phoenix-io/Cargo.toml');
 const model = resolve(output, '../phoenix');
-// 两个工作区的编译选项不同，复用同一输出目录会覆盖零件解析器链接的 libcad_input.rlib。
+// 两个工作区的编译选项不同，复用同一输出目录会覆盖零件解析器链接的 libphoenix_io.rlib。
 const modelTarget = join(target, 'model-input');
 execFileSync('cargo', ['build', '--locked', '--release', '--target', 'wasm32-unknown-unknown',
     '--features', 'model', '--manifest-path', input, '--target-dir', modelTarget], {stdio: 'inherit', env});
 execFileSync('wasm-bindgen', ['--target', 'web', '--no-typescript', '--remove-name-section',
-    '--out-dir', model, join(modelTarget, 'wasm32-unknown-unknown/release/cad_input.wasm')], {stdio: 'inherit', env});
-copyFileSync(resolve(root, '../RustSwz/cad-input/preview-key.js'), join(model, 'preview-key.js'));
+    '--out-dir', model, join(modelTarget, 'wasm32-unknown-unknown/release/phoenix_io.wasm')], {stdio: 'inherit', env});
+copyFileSync(resolve(root, '../phoenix-io/preview-key.js'), join(model, 'preview-key.js'));

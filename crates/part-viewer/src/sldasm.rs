@@ -484,16 +484,14 @@ fn separate(
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  在工作线程内按目录和成员边界读取受控装配。
-//Params: [IN] data 装配密文，[IN] key 本次授权的临时密钥，[IN] grant 文件授权信封
-//Result: 成功返回装配场景，授权或解析失败时返回错误。
+//Desc:  按容器请求的目录和成员范围读取装配。
+//Params: [IN] source 由当前解析实例接管的装配读取器
+//Result: 返回装配场景，超限、读取或解析失败时拒绝打开。
 #[wasm_bindgen]
-pub fn decode_assembly_encrypted(
-    data: cad_input::Uint8Array,
-    key: cad_input::PreviewKey,
-    grant: &[u8],
+pub fn decode_assembly_source(
+    source: file_io::FileSource,
 ) -> Result<Assembly, JsValue> {
-    let file = key.unlock(data, grant, 256 << 20)?;
+    let file = source.bounded(256 << 20)?;
     preview::assembly(file).map_err(Into::into)
 }
 

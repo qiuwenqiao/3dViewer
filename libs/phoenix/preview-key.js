@@ -5,7 +5,7 @@
 //Desc:  判断是否为受控模型或图纸，保留原有本地文件入口。
 //Params: [IN] bytes 模型或图纸输入
 //Result: 有版本化的 SWZ 封装标记时为真。
-export function protectedDrawing(bytes) {
+export function requiresSource(bytes) {
   return bytes.length >= 8 && String.fromCharCode(...bytes.subarray(0, 8)) === 'SWZPHX01';
 }
 
@@ -13,8 +13,8 @@ export function protectedDrawing(bytes) {
 //Desc:  按原始长度计入模型或图纸与外部参照预算，不将文件头算作模型或图纸。
 //Params: [IN] bytes 本地原图、受控密文或前缀，[IN] total 完整文件字节数
 //Result: 原图字节数，封装不完整时拒绝。
-export function drawingSize(bytes, total = bytes.length) {
-  if (!protectedDrawing(bytes)) return total;
+export function logicalSize(bytes, total = bytes.length) {
+  if (!requiresSource(bytes)) return total;
   if (bytes.length < 64 || total < 576) throw new Error('预览模型或图纸头部不完整');
   const n = new DataView(bytes.buffer, bytes.byteOffset).getUint32(8, true);
   if (!n || n > total - 576 || (total - 64 - n) % 512 !== 0 || total - 64 - n > 16 * 1024 * 1024)
@@ -28,7 +28,7 @@ export function drawingSize(bytes, total = bytes.length) {
 //Result: 返回逻辑大小，实际授权和长度由 WASM 再次校验。
 export async function logicalFileSize(file) {
   if (!file.slice) return file.size;
-  return drawingSize(new Uint8Array(await file.slice(0, 64).arrayBuffer()), file.size);
+  return logicalSize(new Uint8Array(await file.slice(0, 64).arrayBuffer()), file.size);
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -44,7 +44,7 @@ function hex(bytes) {
 //Params: [IN] bytes 包含会话和文件编号的密文，[IN] Key 目标解析器的密钥构造函数
 //Result: 返回交由解析器消费的临时句柄和授权响应，拒绝或取消时释放临时密钥。
 export async function requestGrant(bytes, Key) {
-  drawingSize(bytes);
+  logicalSize(bytes);
   const sid = hex(bytes.subarray(12, 28));
   const id = new DataView(bytes.buffer, bytes.byteOffset).getUint32(28, true);
   const key = new Key();
@@ -61,4 +61,94 @@ export async function requestGrant(bytes, Key) {
     key.free();
     throw error;
   }
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  在目标解析实例内打开文件，每次重新向 RustSwz 申请授权，普通数据保留直接读取路径。
+//Params: [IN] bytes 文件输入，[IN] module 当前解析器的 WASM 绑定
+//Result: 普通输入返回 null，范围读取器交给调用者消费或释放，授权错误原样传播。
+export async function openSource(bytes, module) {
+  if (!requiresSource(bytes)) return null;
+  const {key, grant} = await requestGrant(bytes, module.PreviewKey);
+  return new module.FileSource(bytes, key, grant);
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  为已有两种 ABI 的解析器选择输入方式。回调接管文件句柄，异常时也要释放。
+//Params: [IN] bytes 缓存，[IN] module 当前实例，[IN] local 字节入口，[IN] ranged 文件入口
+//Result: 当前导入的结果。打开失败与解析失败分开报告。
+export async function readFile(bytes, module, local, ranged) {
+    let source;
+    try {
+        source = await openSource(bytes, module);
+    } catch (cause) {
+        throw new FileOpenError(cause instanceof Error ? cause.message : String(cause), {cause});
+    }
+    return source ? ranged(source) : local(bytes);
+}
+
+export class FileOpenError extends Error {}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  关联文件出错时只允许普通可选引用降级为缺件，受控文件必须整组失败。
+//Params: [IN] bytes 引用原始输入，[IN] error 引用读取或解析错误
+export function checkOptionalFile(bytes, error) {
+    if (error instanceof FileOpenError || requiresSource(bytes)) throw error;
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  打开同一模型的受控文件，全部授权后才允许解析，普通文件直接透传。
+//Params: [IN] files 主文件和伴随文件，[IN] loadModule 按需加载范围读取绑定
+//        [IN] kernelBuffer 由内核接管的原始主文件，其他格式省略
+//Result: 返回本次导入的读取和清理接口，纯明文时返回 null。
+export async function openModelFiles(files, loadModule, kernelBuffer = null) {
+    const buffers = new Set(files.map(file => file.content).filter(buffer =>
+        buffer && requiresSource(new Uint8Array(buffer, 0, Math.min(buffer.byteLength, 8)))));
+    // 主文件在真正消费它的内核中统一打开，页面只管理其余文件。
+    buffers.delete(kernelBuffer);
+    if (!buffers.size) return null;
+    const opened = new Map();
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  导入成功、解析错误或授权失败时，清理临时输入和密钥上下文。
+    function close() {
+        for (const source of opened.values()) source.handle.free();
+        opened.clear();
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  文件列表保留密文，受控解析器只拿到范围接口，普通文件直接透传。
+    //Params: [IN] buffer 文件列表中的原始输入
+    //Result: 已授权的读取句柄或普通文件。
+    function read(buffer) {
+        return opened.get(buffer) ?? buffer;
+    }
+
+    try {
+        if (buffers.size) {
+            const {default: init, PreviewKey, PhoenixFile} = await loadModule();
+            await init();
+            for (const buffer of buffers) {
+                const data = new Uint8Array(buffer);
+                const byteLength = logicalSize(data);
+                const {key, grant} = await requestGrant(data, PreviewKey);
+                const handle = new PhoenixFile(data, key, grant);
+                opened.set(buffer, {byteLength, handle, sourceBuffer: buffer, readAt: (offset, length) => handle.read_at(offset, length).buffer});
+            }
+        }
+        return {read, close};
+    } catch (error) {
+        close();
+        throw error;
+    }
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  让普通和受控模型共用当前解析实例的只读文件接口。
+//Params: [IN] input 输入字节或已有的范围读取器，[IN] module 本次解析使用的内核
+//Result: 调用者负责关闭返回句柄，借用的外部读取器保留原有所有权。
+export async function openKernelSource(input, module) {
+    if (input.readAt) return {byteLength: input.byteLength, readAt: input.readAt.bind(input), close() {}};
+    const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+    return module.openKernelFile(bytes, requiresSource(bytes) ? requestGrant : null);
 }

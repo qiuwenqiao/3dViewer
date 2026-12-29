@@ -5,11 +5,7 @@ import { Node } from '../model/node.js';
 import { LinearToSRGB, RGBColorFromFloatComponents } from '../model/color.js';
 import { ConvertThreeGeometryToMesh } from '../threejs/threeutils.js';
 import { ImporterBase } from './importerbase.js';
-import { ApplyIgesLevels, ReadIges, RestoreIgesInstances, SplitIgesStrips } from './iges.js';
 import { ImportIgesCurves } from './igescurves.js';
-import { PrepareStepGeometry } from './stepgeometry.js';
-import { RefineStepSurfaces } from './stepmesh.js';
-import { RestoreStepStyles } from './stepstyles.js';
 import { ColorToMaterialConverter, CreateOcctWorker } from './importerutils.js';
 import { Unit } from '../model/unit.js';
 import { Loc } from '../core/localization.js';
@@ -53,19 +49,15 @@ export class ImporterOcct extends ImporterBase
     {
         CreateOcctWorker ().then ((worker) => {
             this.worker = worker;
-            this.worker.addEventListener ('message', async (ev) => {
-                if (format === 'step' && !protectedInput && ev.data.success) {
-                    await RestoreStepStyles (fileBuffer, ev.data, buffer => new Promise (resolve => {
-                        worker.addEventListener ('message', event => resolve (event.data), { once: true });
-                        worker.postMessage ({ format, buffer, params });
-                    }));
+            this.worker.addEventListener ('message', (ev) => {
+                if (format === 'step' && ev.data.success) {
                     // 装配件端面可能与安装面等深。按实例次序覆盖，避免材质创建顺序决定遮挡。
                     // 透明面仍需由渲染器按相机距离排序。
                     for (const [index, mesh] of ev.data.meshes.entries ()) {
                         if (mesh.alpha == null && !mesh.brep_faces.some (face => face.alpha != null)) mesh.renderOrder = index;
                     }
                 }
-                this.ImportResultJson (ev.data, onFinish, iges);
+                this.ImportResultJson (ev.data, onFinish);
             }, { once: true });
             this.worker.addEventListener ('error', (ev) => {
                 this.SetError (Loc ('Failed to load occt-import-js.'));
@@ -95,27 +87,8 @@ export class ImporterOcct extends ImporterBase
                 // 螺旋 B 样条可能满足弦高限制却在中段塌缩，需同时限制法向转角。
                 angularDeflection: format === 'step' ? 0.2 : 0.5
             };
-            const protectedInput = Boolean (fileContent.readAt);
-            let fileBuffer = protectedInput ? fileContent : new Uint8Array (fileContent);
-            let iges = null, strips = null;
-            if (format === 'step' && !protectedInput) {
-                fileBuffer = PrepareStepGeometry (RefineStepSurfaces (fileBuffer), params);
-            } else if (format === 'iges') {
-                iges = ReadIges (fileBuffer);
-                strips = SplitIgesStrips (iges);
-                if (strips && !strips.buffer) Object.assign (params, strips.params);
-                fileBuffer = iges.input;
-                // 反复绕行的裁剪面在过密边界采样下会触发 OCCT 网格器长时间细分。
-                if (iges.wound) params.linearDeflection = 0.004;
-            }
-            // 工作线程只接收密文和目录修正。授权句柄绑定当前 WASM，不能跨线程克隆。
-            this.worker.postMessage ({
-                format : format,
-                ciphertext : protectedInput ? fileContent.ciphertext : null,
-                buffer : protectedInput && !iges ? null : fileBuffer,
-                params : params,
-                strips
-            });
+            // 文件句柄不能跨线程。主线程只交付输入，所有格式处理都在持有句柄的工作线程完成。
+            this.worker.postMessage ({format, buffer: fileContent.sourceBuffer ?? fileContent, params});
         }).catch ((error) => {
             this.SetError (error.message || Loc ('Failed to load occt-import-js.'));
             onFinish ();
@@ -126,8 +99,7 @@ export class ImporterOcct extends ImporterBase
     //Desc:  合并工作线程的面网格和独立线点，将解析异常传回加载队列。
     //Params: [IN] resultContent OCCT 工作线程结果
     //        [IN] onFinish 完成回调
-    //        [IN] iges IGES 目录，其他格式及零件导入器可省略
-    ImportResultJson (resultContent, onFinish, iges = null)
+    ImportResultJson (resultContent, onFinish)
     {
         try {
             if (resultContent.error) {
@@ -135,13 +107,9 @@ export class ImporterOcct extends ImporterBase
             } else {
                 const materials = new ColorToMaterialConverter (this.model);
                 if (resultContent.success) {
-                    if (iges) {
-                        if (iges.instances.length) RestoreIgesInstances (iges, resultContent);
-                        ApplyIgesLevels (iges, resultContent.meshes);
-                    }
                     this.ImportNode (resultContent, resultContent.root, this.model.GetRootNode (), materials);
                 }
-                if (iges) ImportIgesCurves (iges, this.model, materials);
+                if (resultContent.curves) ImportIgesCurves (this.model, materials, resultContent.curves);
             }
         } catch (error) {
             this.SetError (error.message);

@@ -299,15 +299,15 @@ export class ColorToMaterialConverter
 
 export async function CreateOcctWorker ()
 {
-    return new Worker ('../libs/occt/occt-import-js-worker.js?v=8.0.2-1');
+    return new Worker ('../libs/occt/occt-import-js-worker.js?v=8.0.2-4');
 }
 
 export function LoadExternalLibrary (libraryName)
 {
 	if (libraryName === 'rhino3dm') {
-		return LoadExternalLibraryFromUrl ('../libs/rhino3dm.min.js?v=9.2.0-1');
+		return LoadExternalLibraryFromUrl ('../libs/rhino3dm.min.js?v=9.3.0-beta.0-2');
 	} else if (libraryName === 'webifc') {
-		return LoadExternalLibraryFromUrl ('../libs/web-ifc-api-browser.js');
+		return LoadExternalLibraryFromUrl ('../libs/web-ifc-api-browser.js?v=0.0.81-3');
 	} else if (libraryName === 'draco3d') {
 		return LoadExternalLibraryFromUrl ('../libs/draco_decoder_nodejs.js');
 	} else {

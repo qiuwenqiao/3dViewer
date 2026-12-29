@@ -195,12 +195,11 @@ function Coordinates (a, form)
 //////////////////////////////////////////////////////////////////////////
 //Desc:  按目录层级展开独立曲线、复合曲线和子图，避免重复绘制裁剪边和 UV 曲线。
 //Params: [IN] file 解析后的 IGES 目录
-//        [IN/OUT] model 接收线点网格的模型
-//        [IN/OUT] materials 与曲面共用的材质索引缓存
-export function ImportIgesCurves (file, model, materials)
+//        [IN] emit 逐条接收变换后的坐标、颜色和点集标记
+export function VisitIgesCurves (file, emit)
 {
     const {entries, values, scale} = file;
-    const mesh = new Mesh (), path = new Set ();
+    const path = new Set ();
     const types = new Set ([100, 102, 104, 106, 110, 112, 116, 126, 130, 142, 308, 408, 412, 414]);
 
     //////////////////////////////////////////////////////////////////////////
@@ -247,14 +246,8 @@ export function ImportIgesCurves (file, model, materials)
             const points = entry.type === 130 ? OffsetCurve (file, a) : Coordinates (a, entry.form);
             const isPoint = entry.type === 116 || (entry.type === 106 && entry.form <= 3);
             if (points.length >= (isPoint ? 1 : 2) && points.every (p => p.length === 3 && p.every (Number.isFinite))) {
-                const vertices = points.map (xyz => {
-                    const p = new Vector3 (...xyz).applyMatrix4 (matrix);
-                    return mesh.AddVertex (new Coord3D (p.x, p.y, p.z));
-                });
-                const rgb = IgesColor (file, color);
-                const mat = rgb ? materials.GetMaterialIndex (...rgb) : null;
-                if (isPoint) mesh.AddPointSet ({vertices, colors: null, mat});
-                else mesh.AddLine (new Line (vertices).SetMaterial (mat));
+                const worldPoints = points.map (xyz => new Vector3 (...xyz).applyMatrix4 (matrix));
+                emit (worldPoints, IgesColor (file, color), isPoint);
             }
         }
         path.delete (id);
@@ -281,5 +274,25 @@ export function ImportIgesCurves (file, model, materials)
         // 逻辑分组的成员仍是独立几何。物理从属项只由其复合曲线或实例展开。
         if (!(entry.dependency & 1) && entry.type !== 308 && !boundaries.has (id)) Visit (id, world, 0);
     }
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  把模型空间线点加入主线程模型，工作线程只传递坐标和颜色。
+//Params: [IN/OUT] model 接收线点的模型，[IN/OUT] materials 与曲面共用的材质索引缓存
+//        [IN] curves 工作线程展开的线点
+export function ImportIgesCurves (model, materials, curves)
+{
+    const mesh = new Mesh ();
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  保留独立几何的类型和原有颜色。
+    //Params: [IN] points 变换后的空间坐标，[IN] rgb 可选颜色，[IN] isPoint 是否为点集
+    function Add (points, rgb, isPoint)
+    {
+        const vertices = points.map (p => mesh.AddVertex (new Coord3D (p.x, p.y, p.z)));
+        const mat = rgb ? materials.GetMaterialIndex (...rgb) : null;
+        if (isPoint) mesh.AddPointSet ({vertices, colors: null, mat});
+        else mesh.AddLine (new Line (vertices).SetMaterial (mat));
+    }
+    for (const curve of curves) Add (curve.points, curve.rgb, curve.isPoint);
     if (mesh.VertexCount ()) model.AddMeshToRootNode (mesh);
 }

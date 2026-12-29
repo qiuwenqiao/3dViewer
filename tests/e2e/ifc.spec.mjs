@@ -346,7 +346,21 @@ test('旧版钢筋折线的零到一参数保留弯钩后的直段', async ({pag
 });
 
 test('毫米墙体扣除等宽窗洞后不残留共面薄片', async ({page}) => {
+  // 先读实体表再确定网格公差，调整公差不能重开文件。
+  await page.route('**/web-ifc-api-browser.js*', async route => {
+    const response = await route.fetch();
+    await route.fulfill({response, body: await response.text() + `
+      window.ifcOpens = 0;
+      for (const method of ['OpenModel', 'OpenModelFromCallback']) {
+        const original = WebIFC.IfcAPI.prototype[method];
+        WebIFC.IfcAPI.prototype[method] = function (...args) {
+          window.ifcOpens++;
+          return original.apply(this, args);
+        };
+      }`});
+  });
   const part = await inspect(page, readFileSync(new URL('../fixtures/ifc-window.ifc', import.meta.url), 'utf8'));
+  expect(await page.evaluate(() => window.ifcOpens)).toBe(1);
   const area = 2 * (4.99 * 3.64 - 2.8 ** 2) + 0.2 * (2 * (4.99 + 3.64) + 4 * 2.8);
   expect(part.area).toBeCloseTo(area, 2);
 });

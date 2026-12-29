@@ -1,0 +1,108 @@
+--- a/ifc81/src/cpp/wasm/web-ifc-wasm.cpp
++++ b/ifc81/src/cpp/wasm/web-ifc-wasm.cpp
+@@ -54,4 +54,33 @@
+ }
+ 
++extern "C" int phoenix_pread(const void *file, size_t offset, char *dest, size_t length);
++
++//////////////////////////////////////////////////////////////////////////
++//Desc:  从同一内核的文件句柄装入 IFC，省去回调返回明文及为预留行数而做的整文件预扫。
++//Params: [IN] settings 原有模型参数，[IN] handle 当前实例的只读句柄，[IN] size 正文长度
++//Result: 返回模型编号，读取或解析失败时关闭未完成模型并返回 -1。
++//Note:  分词器可能延迟重读，文件句柄由调用者持有至 CloseModel。
++int OpenFileSource(webifc::manager::LoaderSettings settings, uintptr_t handle, uint32_t size)
++{
++    auto modelID = manager.CreateModel(settings);
++    auto failed = std::make_shared<bool>(false);
++    auto read = [handle, size, failed](char *dest, size_t offset, size_t count) -> uint32_t
++    {
++        if (offset >= size || *failed) return 0;
++        // 与原有流式接口相同，首次只读取文件标识，其余请求按区间分段。
++        auto n = std::min({count, size - offset, size_t(offset ? 16384 : 13)});
++        if (n && !phoenix_pread(reinterpret_cast<const void *>(handle), offset, dest, n)) {
++            *failed = true;
++            return 0;
++        }
++        return n;
++    };
++    if (!manager.GetIfcLoader(modelID)->LoadFile(read, true) || *failed) {
++        manager.CloseModel(modelID);
++        return -1;
++    }
++    return modelID;
++}
++
+ int OpenModel(webifc::manager::LoaderSettings settings, emscripten::val callback)
+ {
+@@ -1522,4 +1551,9 @@
+     emscripten::function("GetAllAlignments", &GetAllAlignments);
+     emscripten::function("OpenModel", &OpenModel);
++    emscripten::function("OpenFileSource", &OpenFileSource);
++    emscripten::function("SetGeometrySettings", emscripten::optional_override(
++        [](uint32_t model, uint16_t segments, double tolerance) {
++            return manager.SetGeometrySettings(model, segments, tolerance);
++        }));
+     emscripten::function("CreateModel", &CreateModel);
+     emscripten::function("GetMaxExpressID", &GetMaxExpressID);
+--- a/ifc81/src/cpp/web-ifc/modelmanager/ModelManager.h
++++ b/ifc81/src/cpp/web-ifc/modelmanager/ModelManager.h
+@@ -48,4 +48,15 @@
+         ~ModelManager();
+         webifc::geometry::IfcGeometryProcessor *GetGeometryProcessor(uint32_t modelID);
++        //////////////////////////////////////////////////////////////////////////
++        //Desc:  读取实体统计后、首次生成几何前调整精度，保留已解析的分词表。
++        //Params: [IN] modelID 当前模型，[IN] segments 含闭合点的圆周采样数，[IN] tolerance 平面公差
++        //Result: 模型未打开或已创建几何处理器时返回 false。
++        bool SetGeometrySettings(uint32_t modelID, uint16_t segments, double tolerance)
++        {
++            if (!IsModelOpen(modelID) || _geometryProcessors.contains(modelID)) return false;
++            _settings[modelID].CIRCLE_SEGMENTS = segments;
++            _settings[modelID].TOLERANCE_PLANE_DEVIATION = tolerance;
++            return true;
++        }
+         const LoaderSettings &GetSettings(uint32_t modelID) const;
+         webifc::parsing::IfcLoader *GetIfcLoader(uint32_t modelID) const;
+--- a/ifc81/src/cpp/web-ifc/parsing/IfcLoader.cpp
++++ b/ifc81/src/cpp/web-ifc/parsing/IfcLoader.cpp
+@@ -47,7 +47,7 @@
+    }
+    
+-   bool IfcLoader::LoadFile(const std::function<uint32_t(char *, size_t, size_t)> &requestData)
+-   { 
+-     if (!_tokenStream->SetTokenSource(requestData)) return false;
++   bool IfcLoader::LoadFile(const std::function<uint32_t(char *, size_t, size_t)> &requestData, bool fromStream)
++   { 
++     if (!_tokenStream->SetTokenSource(requestData, fromStream)) return false;
+      ParseLines();
+      return true;
+--- a/ifc81/src/cpp/web-ifc/parsing/IfcLoader.h
++++ b/ifc81/src/cpp/web-ifc/parsing/IfcLoader.h
+@@ -25,5 +25,5 @@
+       ~IfcLoader();
+       const std::vector<uint32_t> GetHeaderLinesWithType(const uint32_t type) const;
+-      bool LoadFile(const std::function<uint32_t(char *, size_t, size_t)> &requestData);
++      bool LoadFile(const std::function<uint32_t(char *, size_t, size_t)> &requestData, bool fromStream = false);
+       bool LoadFile(std::istream &requestData);
+       void SaveFile(const std::function<void(char *, size_t)> &outputData, bool orderLinesByExpressID) const;
+--- a/ifc81/src/ts/web-ifc-api.ts
++++ b/ifc81/src/ts/web-ifc-api.ts
+@@ -675,12 +675,16 @@
+    */
+   OpenModelFromCallback(
+-    callback: ModelLoadCallback,
++    callback: ModelLoadCallback | { fileHandle?: number; byteLength: number; readAt(offset: number, size: number): ArrayBuffer },
+     settings?: LoaderSettings
+   ): number {
+     let s = this.CreateSettings(settings);
+-    let result = this.wasmModule.OpenModel(
++    let result = typeof callback !== "function" && callback.fileHandle !== undefined
++      ? this.wasmModule.OpenFileSource(s, callback.fileHandle, callback.byteLength)
++      : this.wasmModule.OpenModel(
+       s,
+       (destPtr: number, offsetInSrc: number, destSize: number) => {
+-        let data = callback(offsetInSrc, destSize);
++        const data = typeof callback === "function" ? callback(offsetInSrc, destSize) :
++          offsetInSrc >= callback.byteLength ? new Uint8Array() :
++          new Uint8Array(callback.readAt(offsetInSrc, Math.min(offsetInSrc ? 16384 : 13, destSize, callback.byteLength - offsetInSrc)));
+         let srcSize = Math.min(data.byteLength, destSize);
+         let dest = this.wasmModule.HEAPU8.subarray(destPtr, destPtr + srcSize);

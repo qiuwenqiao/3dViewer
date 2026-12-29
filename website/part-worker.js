@@ -1,24 +1,17 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  按需加载零件解码模块，将可渲染的网格交给查看器主线程。
 
-import {protectedDrawing, requestGrant} from '../libs/phoenix/preview-key.js';
-
-class AuthorizationError extends Error {}
+import {readFile, checkOptionalFile, FileOpenError} from '../libs/phoenix/preview-key.js?v=11';
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  在解析零件的同一 WASM 实例内消费文件授权，明文沿用原入口。
+//Desc:  由解析零件的实例接管范围读取器，普通文件直接借用字节。
 //Params: [IN] parser 当前格式的 WASM 绑定，[IN] extension 文件扩展名，[IN] content 当前文件字节
 //Result: 返回装配场景或单件网格，授权失败时终止导入。
 async function decodeFile(parser, extension, content) {
     const assembly = extension === 'sldasm';
-    if (!protectedDrawing(content)) {
-        return assembly ? parser.decode_assembly(content) : parser.decode(extension, content);
-    }
-    const {key, grant} = await requestGrant(content, parser.PreviewKey).catch(cause => {
-        throw new AuthorizationError('零件或装配预览授权失败，请检查权限后重新打开。', {cause});
-    });
-    return assembly ? parser.decode_assembly_encrypted(content, key, grant)
-        : parser.decode_encrypted(extension, content, key, grant);
+    return readFile(content, parser,
+        bytes => assembly ? parser.decode_assembly(bytes) : parser.decode(extension, bytes),
+        file => assembly ? parser.decode_assembly_source(file) : parser.decode_source(extension, file));
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -84,7 +77,7 @@ async function readAssembly(parser, content, buffers) {
                             part = await decodeFile(parser, 'sldprt', new Uint8Array(bytes));
                         } catch (error) {
                             // 受控引用失败不能按普通缺件继续显示其余装配。
-                            if (protectedDrawing(new Uint8Array(bytes))) throw error;
+                            checkOptionalFile(new Uint8Array(bytes), error);
                             console.warn('装配引用的零件解析失败', request, error);
                         }
                     }
@@ -117,8 +110,8 @@ self.onmessage = async ({data}) => {
     try {
         // Worker 只加载当前主文件需要的解码器，授权密钥也由同一实例创建和消费。
         const name = data.extension === 'ipt' ? 'swz_inventor' : 'swz_solidworks';
-        const parser = await import('../libs/part/' + name + '.js?v=8');
-        const response = await fetch(new URL('../libs/part/' + name + '_bg.wasm.gz?v=8', import.meta.url));
+        const parser = await import('../libs/part/' + name + '.js?v=9');
+        const response = await fetch(new URL('../libs/part/' + name + '_bg.wasm.gz?v=9', import.meta.url));
         if (!response.ok) {
             throw new Error('零件解析器加载失败，HTTP ' + response.status);
         }
@@ -139,7 +132,7 @@ self.onmessage = async ({data}) => {
             self.postMessage({error});
             return;
         }
-        self.postMessage({error: error instanceof AuthorizationError ? error.message
+        self.postMessage({error: error instanceof FileOpenError ? '零件或装配预览授权失败，请检查权限后重新打开。'
             : '无法解析该零件，请检查文件版本和内容。'});
     }
 };

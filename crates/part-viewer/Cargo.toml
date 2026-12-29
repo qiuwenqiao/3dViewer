@@ -14,7 +14,7 @@ solidworks = ["dep:cadmpeg-codec-sldprt", "dep:miniz_oxide"]
 inventor = ["dep:cadmpeg-codec-inventor"]
 
 [dependencies]
-cad-input = { path = "../../../RustSwz/cad-input" }
+file-io = { package = "phoenix-io", path = "../../../phoenix-io", features = ["web"] }
 cadmpeg-container = "=0.7.10"
 cadmpeg-core = "=0.7.10"
 cadmpeg-ir = "=0.7.10"

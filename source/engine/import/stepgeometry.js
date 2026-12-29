@@ -1,5 +1,8 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  将 OCCT 网页接口无法直接传递的 STEP 几何表示整理为等价的内存输入。
+import { StepFile, StepRecords } from './stepinput.js';
+import { RefineStepSurfaces } from './stepmesh.js';
+import { IndexStepStyle } from './stepstyles.js';
 import { Box3, Vector3 } from 'three';
 
 const SolidRepresentations = new Set (['ADVANCED_BREP_SHAPE_REPRESENTATION', 'FACETED_BREP_SHAPE_REPRESENTATION']);
@@ -443,35 +446,37 @@ function CheckSplineTrim (face, get, limits)
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  为独立形状补充产品入口，并在交给 OCCT 前规范化几何引用。
-//Params: [IN] buffer 原始 STEP 文件字节
-//        [IN/OUT] params OCCT 网格参数，按裁剪后的几何尺寸和边界调整离散精度
-//Result: 仅替换有问题的记录，未改动时直接返回原字节
-export function PrepareStepGeometry (buffer, params = null)
+//Params: [IN] source STEP 文件句柄，[IN/OUT] params 按裁剪范围调整的网格参数
+//Result: 共用一次原件读取生成的内核输入与装配样式索引。
+export function PrepareStepGeometry (source, params = null)
 {
-    // 按单字节定位记录，只改写 ASCII 几何字段，保留产品名称等原始字节。
-    const text = new TextDecoder ('latin1').decode (buffer);
-    const checkStrips = params && /\bB_SPLINE_SURFACE_WITH_KNOTS\s*\(/i.test (text);
-    if (!checkStrips && /\bSHAPE_DEFINITION_REPRESENTATION\s*\(/i.test (text) &&
-        !/\b(?:MECHANICAL_DESIGN_AND_DRAUGHTING_RELATIONSHIP|COMPLEX_TRIANGULATED_FACE|TRIANGULATED_FACE|MAPPED_ITEM|POLY_LOOP|CONICAL_SURFACE|OPEN_SHELL|GEOMETRIC_(?:CURVE_)?SET|CARTESIAN_TRANSFORMATION_OPERATOR_[23]D|EDGE_CURVE)\s*\(/i.test (text)) return buffer;
-    const records = /'(?:''|[^'])*'|\/\*[\s\S]*?\*\/|#(\d+)\s*=\s*((?:'(?:''|[^'])*'|[^';])*)\s*;/gi;
+    const records = [], surfaces = [];
+    let checkStrips = false, end = -1;
     const entities = new Map ();
     const placements = [];
     let lastId = 0;
     let hasProduct = false;
-    for (const match of text.matchAll (records)) {
-        if (!match[1]) continue;
-        lastId = Math.max (lastId, Number (match[1]));
-        const value = match[2].trim ();
+    for (const entry of StepRecords (source)) {
+        const {id, value} = entry;
+        records.push (entry);
+        if (!id) {
+            if (/\bENDSEC$/i.test (value)) end = records.length - 1;
+            continue;
+        }
+        lastId = Math.max (lastId, Number (id.slice (1)));
         const type = /^\w+/.exec (value)?.[0].toUpperCase ();
+        if (!type && /\bRATIONAL_B_SPLINE_SURFACE\s*\(/i.test (value)) surfaces.push (entry);
+        if (params && !checkStrips && (type === 'B_SPLINE_SURFACE_WITH_KNOTS' ||
+            (!type && /\bB_SPLINE_SURFACE_WITH_KNOTS\s*\(/i.test (value)))) checkStrips = true;
         if (!type && /\bREPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION\s*\(/i.test (value) &&
             /\bSHAPE_REPRESENTATION_RELATIONSHIP\s*\(/i.test (value)) {
             const refs = value.replace (/'(?:''|[^'])*'/g, '').match (/#\d+/g);
-            if (refs?.length === 3) placements.push ({ relation: '#' + match[1], child: refs[0], parent: refs[1] });
+            if (refs?.length === 3) placements.push ({ relation: id, child: refs[0], parent: refs[1] });
         }
         if (type === 'SHAPE_DEFINITION_REPRESENTATION') hasProduct = true;
         if (!GeometryTypes.has (type)) continue;
         const refs = value.includes ('#') ? value.replace (/'(?:''|[^'])*'/g, '').match (/#\d+/g) || [] : [];
-        entities.set ('#' + match[1], { type, value, refs, start: match.index, end: match.index + match[0].length });
+        entities.set (id, { type, value, refs, record: entry });
     }
 
     const get = ref => entities.get (ref);
@@ -535,12 +540,10 @@ export function PrepareStepGeometry (buffer, params = null)
     const definitions = new Map ();
     const add = value => {
         const id = '#' + (++lastId);
-        added.push (id + '=' + value + ';');
+        added.push ({id, value});
         return id;
     };
-    const chunks = [];
-    const encoder = new TextEncoder ();
-    let offset = 0;
+    RefineStepSurfaces (surfaces, get, add);
     for (const [id, entry] of entities) {
         const { type, refs, value } = entry;
         let replacement = value;
@@ -576,10 +579,7 @@ export function PrepareStepGeometry (buffer, params = null)
         } else if (type.startsWith ('CARTESIAN_TRANSFORMATION_OPERATOR_') &&
             value.replace (/'(?:''|[^'])*'/g, '').split (',').length === (type.endsWith ('3D') ? 6 : 5)) {
             // 紧凑写法省略两个继承字段。只插入空字段，保留名称字节、方向、原点与缩放。
-            const start = text.indexOf ('(', entry.start) + 1;
-            chunks.push (buffer.subarray (offset, start), encoder.encode ("'','',"));
-            offset = start;
-            continue;
+            replacement = value.replace ('(', "('','',");
         } else if (type === 'UNCERTAINTY_MEASURE_WITH_UNIT') {
             // 短边端点和窄带双边都可能被连接公差吸附。仅窄带需要同时约束网格弦高。
             const measure = /\bLENGTH_MEASURE\s*\(\s*([+\d.E-]+)/i.exec (value);
@@ -606,20 +606,7 @@ export function PrepareStepGeometry (buffer, params = null)
             replacement = refs.length === 2 && !get (refs[0]) && get (refs[1])?.type === 'PLANE'
                 ? RestoreBound (entry, entities, add) : AlignCone (entry, get, add);
         }
-        if (replacement === value) continue;
-        chunks.push (buffer.subarray (offset, entry.start));
-        // 浏览器将 latin1 解码为 Windows-1252。名称若含多字节字符，必须原样复制字符串区间。
-        const record = id + '=' + replacement + ';';
-        const name = record.indexOf ("'");
-        const last = record.lastIndexOf ("'");
-        if (name >= 0 && last > name) {
-            const start = text.indexOf ("'", entry.start);
-            chunks.push (encoder.encode (record.slice (0, name)), buffer.subarray (start, start + last - name + 1),
-                encoder.encode (record.slice (last + 1)));
-        } else {
-            chunks.push (encoder.encode (record));
-        }
-        offset = entry.end;
+        if (replacement !== value) entry.record.value = replacement;
     }
     // 只有形状表示的文件也可能包含装配。补齐实例关系后，OCCT 才会按各自的单位
     // 读取两端坐标系并应用原有变换，不能把子件和父件都作为原点处的独立根。
@@ -679,18 +666,15 @@ export function PrepareStepGeometry (buffer, params = null)
         }
     }
     if (added.length) {
-        const end = text.lastIndexOf ('ENDSEC;');
-        if (end < offset) return buffer;
-        chunks.push (buffer.subarray (offset, end), encoder.encode (added.join ('\n') + '\n'));
-        offset = end;
+        if (end < 0) throw Error ('STEP 数据段缺少结束标记');
+        // 细分螺纹可能生成大量控制点，避免把它们展开为函数实参。
+        const trailer = records.splice (end);
+        for (const entry of added) records.push (entry);
+        for (const entry of trailer) records.push (entry);
     }
-    if (!chunks.length) return buffer;
-    chunks.push (buffer.subarray (offset));
-    const result = new Uint8Array (chunks.reduce ((sum, chunk) => sum + chunk.length, 0));
-    let pos = 0;
-    for (const chunk of chunks) {
-        result.set (chunk, pos);
-        pos += chunk.length;
-    }
-    return result;
+    // 几何修正结束，OCCT 只需要记录，释放临时拓扑关系。
+    entities.clear ();
+    const styles = new Map ();
+    const file = StepFile (records, entry => IndexStepStyle (styles, entry));
+    return { file, styles };
 }

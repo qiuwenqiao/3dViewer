@@ -229,7 +229,9 @@ export class Importer
         let input = null;
         let content = mainFile.file.content;
         try {
-            input = await this.openInput?.(importer, this.fileList.GetFiles ());
+            // 这些内核自己管理文件输入，主线程只负责分派，避免重复打开主文件。
+            const inKernel = importer instanceof ImporterOcct || importer instanceof Importer3dm || importer instanceof ImporterIfc;
+            input = await this.openInput?.(importer, this.fileList.GetFiles (), inKernel ? content : null);
             if (input) {
                 content = input.read (content, true);
             }
@@ -238,7 +240,7 @@ export class Importer
             // 文件已在本地，授权失败应向宿主传递原因，不能误报远程文件或跨域错误。
             let error = new ImportError (ImportErrorCode.ImportFailed);
             error.mainFile = mainFile.file.name;
-            error.message = cause.message || '模型预览授权无效或密文损坏';
+            error.message = cause.message || '模型文件读取失败';
             callbacks.onImportError (error);
             return;
         }

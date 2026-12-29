@@ -26,22 +26,23 @@ const PredefinedColors = new Map ([
 ]);
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  只索引材质及其归属关系，几何求值和装配变换仍由 OCCT 完成。
-//Params: [IN] text STEP 交换文件文本
-//Result: 按 STEP 实体编号索引的类型、参数与引用列表
-function ReadStyleEntities (text)
+//Desc:  索引本次修正后的材质及归属关系，几何和样式共用同一实体编号。
+//Params: [IN/OUT] entities 样式与产品索引，[IN] entry STEP 实体或控制语句
+export function IndexStepStyle (entities, entry)
 {
-    const entities = new Map ();
-    // STEP 字符串中可以包含分号、实体编号以及用双单引号转义的单引号。
-    const records = /'(?:''|[^'])*'|\/\*[\s\S]*?\*\/|(#\d+)\s*=\s*([A-Z_0-9]+)\s*\(((?:'(?:''|[^'])*'|[^';])*)\)\s*;/gi;
-    for (const [, id, name, args] of text.matchAll (records)) {
-        if (!id) continue;
-        const type = name.toUpperCase ();
-        if (!StyleEntityTypes.has (type)) continue;
-        const refs = args.replace (/'(?:''|[^'])*'/g, '').match (/#\d+/g) || [];
-        entities.set (id, { type, args, refs });
+    const {id, value} = entry;
+    if (!id) return;
+    const type = /^\w+/.exec (value)?.[0].toUpperCase ();
+    if (!StyleEntityTypes.has (type)) return;
+    const fields = /^\w+\s*\(([\s\S]*)\)\s*$/.exec (value);
+    if (!fields) return;
+    // 读取时按单字节保存原始名称。仅在与 OCCT 节点匹配时按 UTF-8 还原。
+    let args = fields[1];
+    if (/[^\x00-\x7f]/.test (args)) {
+        args = new TextDecoder ().decode (Uint8Array.from (args, ch => ch.charCodeAt (0)));
     }
-    return entities;
+    const refs = args.replace (/'(?:''|[^'])*'/g, '').match (/#\d+/g) || [];
+    entities.set (id, { type, args, refs });
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -65,37 +66,6 @@ function ReadSurfaceStyle (entities, item)
     const transparency = Number (child (rendering, 'SURFACE_STYLE_TRANSPARENT')?.args);
     const alpha = transparency > 0 && transparency <= 1 ? Math.round ((1 - transparency) * 255) : null;
     return { color: color.map (SRGBToLinear), alpha };
-}
-
-//////////////////////////////////////////////////////////////////////////
-//Desc:  由 OCCT 在零件自身坐标系解析面色，保留它修复拓扑后的面序。
-//Params: [IN] text STEP 原文
-//        [IN] readParts 使用相同网格参数解析零件定义的异步回调
-//Result: 按产品名索引的各组零件网格，供装配实例按网格及面数核对
-async function ReadPartMeshes (text, readParts)
-{
-    // 实例发生位移后，OCCT 的颜色查询无法命中未定位的原始面。仅在材质副本中
-    // 将装配使用关系降为普通产品关系，保留前五个属性和引用编号，不改变实际装配。
-    const records = /'(?:''|[^'])*'|\/\*[\s\S]*?\*\/|(#\d+\s*=\s*)NEXT_ASSEMBLY_USAGE_OCCURRENCE\s*\(((?:'(?:''|[^'])*'|[^';])*)\)\s*;/gi;
-    const parts = text.replace (records, (record, prefix, args) => {
-        if (!prefix) return record;
-        const attributes = args.replace (/,\s*(?:\$|'(?:''|[^'])*')\s*$/, '');
-        return prefix + 'PRODUCT_DEFINITION_RELATIONSHIP(' + attributes + ');';
-    });
-    const definitions = await readParts (new TextEncoder ().encode (parts));
-    const groups = new Map ();
-    if (!definitions.success) return groups;
-    const nodes = [definitions.root];
-    while (nodes.length > 0) {
-        const node = nodes.pop ();
-        nodes.push (...node.children);
-        // 同一产品有多个表示时，独立读取会保留分组，装配读取则会把这些网格合并到产品节点。
-        const indices = node.meshes.length ? node.meshes : node.children.flatMap (child => child.meshes);
-        if (!indices.length) continue;
-        if (!groups.has (node.name)) groups.set (node.name, []);
-        groups.get (node.name).push (indices.map (index => definitions.meshes[index]));
-    }
-    return groups;
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -133,15 +103,10 @@ function CollectShells (id, children, productShells, limit)
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  根据产品定义和零件网格补全装配实例丢失的面样式及 STEP 透明度。
-//Params: [IN] buffer 原始 STEP 文件字节
-//        [IN/OUT] result OCCT 已完成定位的装配与实体网格，保留已有的实例颜色
-//        [IN] readParts 需要解析装配面色时调用的 OCCT 零件读取函数
-//Note:  网页接口没有暴露 STEP 编号。结合装配使用关系和拓扑数量关联产品，不能凭颜色推断透明度。
-export async function RestoreStepStyles (buffer, result, readParts)
+//Params: [IN] entities 已索引的样式与产品关系，[IN/OUT] result 带原始拓扑面色的网格
+//Note:  面的位置变化由 OCCT 按拓扑处理，实例覆盖色和透明度按产品关系补齐。
+export function RestoreStepStyles (entities, result)
 {
-    const text = new TextDecoder ().decode (buffer);
-    if (!/STYLED_ITEM|NEXT_ASSEMBLY_USAGE_OCCURRENCE|TESSELLATED_SOLID/i.test (text)) return;
-    const entities = ReadStyleEntities (text);
     const styles = new Map ();
     const representations = new Map ();
     const products = new Map ();
@@ -237,10 +202,6 @@ export async function RestoreStepStyles (buffer, result, readParts)
         if (shells.length > 0) productShells.set (id, shells);
     }
 
-    // 只有带独立面色的装配需要再读取零件。单一实体底色无需重建面对应关系。
-    const hasFaceStyles = [...styles.keys ()].some (id => !entities.has (id));
-    const definitions = children.size && hasFaceStyles ? await ReadPartMeshes (text, readParts) : new Map ();
-
     // OCCT 可能把子件合并到父节点的网格列表中。同名件通过父级使用关系区分，
     // 多实体产品按形状表示中的引用顺序展开，逐个核实面数后再使用对应样式。
     const nodes = [{ node: result.root }];
@@ -269,8 +230,6 @@ export async function RestoreStepStyles (buffer, result, readParts)
         }
         if (!node.meshes.length) continue;
         const group = tessellated ? [tessellated] : CollectShells (id, children, productShells, node.meshes.length);
-        const local = definitions.get (node.name)?.filter (list => list.length === node.meshes.length &&
-            list.every ((mesh, i) => mesh.brep_faces.length === result.meshes[node.meshes[i]].brep_faces.length));
         for (const [i, index] of node.meshes.entries ()) {
             const mesh = result.meshes[index];
             // OCCT 拆面后壳序仍可对应，实例色和实体底色不依赖面序。仅逐面覆盖色需要核对面数。
@@ -287,13 +246,7 @@ export async function RestoreStepStyles (buffer, result, readParts)
             }
             // OCCT 会按连通性拆分壳并调整面序。零件中未单独着色的面也必须沿用
             // 实体底色，不能再把文件中相同序号的其他面色套到这里。
-            const original = local?.length === 1 ? local[0][i] : null;
-            const hasLocalColors = original?.brep_faces.some (face => face.color);
-            if (hasLocalColors) {
-                for (const [j, face] of mesh.brep_faces.entries ()) {
-                    face.color ??= original.brep_faces[j].color;
-                }
-            }
+            const hasLocalColors = children.size && mesh.brep_faces.some (face => face.color);
             const candidates = (byName.get (mesh.name) || []).map (key => productShells.get (key)).filter (
                 list => list?.length === 1 && list[0].faces.length === mesh.brep_faces.length
             );

@@ -12,20 +12,20 @@
 +#include <mutex>
  #include <NCollection_IncAllocator.hxx>
  
---- a/r9/src/lib/opennurbs/opennurbs_beam.cpp
-+++ b/r9/src/lib/opennurbs/opennurbs_beam.cpp
+--- a/r93/src/lib/opennurbs/opennurbs_beam.cpp
++++ b/r93/src/lib/opennurbs/opennurbs_beam.cpp
 @@ -1,2 +1,3 @@
 +#include <cmath>
  #include "opennurbs.h"
  
---- a/r9/src/lib/draco/src/draco/compression/point_cloud/algorithms/float_points_tree_encoder.h
-+++ b/r9/src/lib/draco/src/draco/compression/point_cloud/algorithms/float_points_tree_encoder.h
+--- a/r93/src/lib/draco/src/draco/compression/point_cloud/algorithms/float_points_tree_encoder.h
++++ b/r93/src/lib/draco/src/draco/compression/point_cloud/algorithms/float_points_tree_encoder.h
 @@ -1,2 +1,3 @@
 +#include <iterator>
  // Copyright 2016 The Draco Authors.
  //
---- a/r9/src/bindings/bnd_post_gen.js
-+++ b/r9/src/bindings/bnd_post_gen.js
+--- a/r93/src/bindings/bnd_post_gen.js
++++ b/r93/src/bindings/bnd_post_gen.js
 @@ -204,5 +204,5 @@
    // emscripten's modularized output calls run() BEFORE the post-js code: the runtime is usually
    // up already, and the module promise's consumers have not seen Module yet (they resume later)

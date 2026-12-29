@@ -1092,18 +1092,15 @@ pub fn decode(extension: &str, bytes: &[u8]) -> Result<PartMesh, String> {
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  按容器请求的文件区间读取受控零件。
-//Params: [IN] extension 零件扩展名，[IN] data 密文，[IN] key 本次授权的临时密钥
-//        [IN] grant 文件授权信封
-//Result: 返回可渲染的网格，授权或解析失败时拒绝打开。
+//Desc:  按容器请求的目录和成员范围读取三维零件。
+//Params: [IN] extension 零件扩展名，[IN] source 由当前解析实例接管的文件读取器
+//Result: 返回可渲染的网格，超限、读取或解析失败时拒绝打开。
 #[wasm_bindgen]
-pub fn decode_encrypted(
+pub fn decode_source(
     extension: &str,
-    data: cad_input::Uint8Array,
-    key: cad_input::PreviewKey,
-    grant: &[u8],
+    source: file_io::FileSource,
 ) -> Result<PartMesh, JsValue> {
-    let file = key.unlock(data, grant, 256 << 20)?;
+    let file = source.bounded(256 << 20)?;
     preview::part(extension, file).map_err(Into::into)
 }
 
