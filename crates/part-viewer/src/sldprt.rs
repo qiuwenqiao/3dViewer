@@ -2096,6 +2096,10 @@ pub(super) fn face_colors<'a>(
         Vec::new()
     };
     let mut inherited = Vec::new();
+    // 当前状态的零件色在最后一个实体后面。先收集既无面色也无实体色的面，
+    // 等整张实体表读完再填色，不能覆盖已经指定外观的面。
+    let mut part_faces = Vec::new();
+    let mut part_state = None;
     let mut component_end = 0;
     for (i, &(start, end, mesh)) in spans.iter().enumerate() {
         if !display.component_states.is_empty() && start >= component_end {
@@ -2170,7 +2174,12 @@ pub(super) fn face_colors<'a>(
             next += 1;
             match appearance(&meta[p..], &mut next, &mut objects) {
                 Appearance::Explicit(c) => Some(c.color),
-                Appearance::Inherit => part,
+                Appearance::Inherit => {
+                    if use_part {
+                        part_faces.append(&mut inherited);
+                    }
+                    None
+                }
                 Appearance::Unknown => None,
             }
         } else {
@@ -2189,6 +2198,18 @@ pub(super) fn face_colors<'a>(
         }
         inherited.clear();
         if i + 1 == spans.len() {
+            // 单状态实体的外观引用后依次为五个属性字段、实体名称和一个保留字段。
+            // 从确定的边界读取零件状态表，避免把末面或实体自己的材质当成零件色。
+            if use_part && !part_faces.is_empty() && let Some((_, p)) = property
+                && let Some((_, size)) = appearance_reference(&meta[p..])
+                && let Some(attrs) = meta.get(p + size..)
+                && length(attrs.get(4..).unwrap_or_default()) == Some(6)
+                && let Some((_, used)) = attrs.get(20..).and_then(read_utf16)
+                && let Some(fields) = attrs.get(24 + used..)
+                && let Appearance::Explicit(v) = state_appearance(fields, state, &mut next, &mut objects)
+            {
+                part_state = Some(v.color);
+            }
             // 独立零件在最后一个实体之后保存当前显示状态。与文档外观一致的
             // 透明度同样作用于单独着色的面。仅有默认材质时不能覆盖面外观。
             if let Some(default) = part.filter(|c| c.a.get() < 1.)
@@ -2278,6 +2299,9 @@ pub(super) fn face_colors<'a>(
         body_end += usize::from(tag(&tail[2..]).unwrap());
         next += 1;
     }
+    if let Some(color) = part_state.or(part) {
+        colors.extend(part_faces.into_iter().map(|id| (id, color)));
+    }
     colors
 }
 
@@ -2330,16 +2354,26 @@ pub(super) fn stub_face_visuals(display: &Display) -> HashMap<usize, Vec<StubFac
     let Some(body_class) = face_class.checked_sub(2) else {
         return result;
     };
-    let Some(part_class) = face_class.checked_sub(4) else {
+    // 只有首件立即声明实体时，零件、实体、面三个类号才连续。
+    // 前面有空件时，首个实体类声明前依次是实际零件类引用和实体数。
+    let Some(first_count) = b0.checked_sub(8) else {
+        return result;
+    };
+    let part_tag = if first_count == p0 + PART.len() {
+        ((face_class - 4) | 0x8000).to_le_bytes()
+    } else if let Some(class @ 0x8001..=0xfffe) = bytes[..first_count]
+        .last_chunk::<2>().copied().map(u16::from_le_bytes)
+    {
+        class.to_le_bytes()
+    } else {
         return result;
     };
     let face_tag = (face_class | 0x8000).to_le_bytes();
     let body_tag = (body_class | 0x8000).to_le_bytes();
-    let part_tag = (part_class | 0x8000).to_le_bytes();
 
     let rec_offsets = tagged_record_offsets(bytes);
     let first_part_rec = rec_offsets
-        .partition_point(|&off| off < p0)
+        .partition_point(|&off| off < first_count)
         .checked_sub(1);
     let Some(first_part_rec) = first_part_rec else {
         return result;
@@ -2359,10 +2393,7 @@ pub(super) fn stub_face_visuals(display: &Display) -> HashMap<usize, Vec<StubFac
             register_component(bytes, start, &mut next, &mut objects);
         }
         let mut cur = if r == first_part_rec {
-            let Some(pp) = sl.windows(PART.len()).position(|w| w == PART) else {
-                continue;
-            };
-            pp + PART.len()
+            first_count - start
         } else if let Some(pp) = sl.windows(2).position(|w| w == part_tag) {
             register_connectors(&sl[..pp], &mut manager, &mut next);
             next += 1;
@@ -3497,6 +3528,41 @@ pub(crate) mod tests {
         }
         let mesh = decode("sldprt", &super::display_block(&dl)).unwrap();
         assert_eq!(mesh.color_values, [1., 128. / 255., 0., 1., 0., 1., 0., 1.]);
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  验证零件状态色替换文档底色，并保留显式面色。
+    #[test]
+    fn part_state_color_preserves_face_override() {
+        let mut dl = b"\xff\xff\x01\x00\x14\x00moVisualProperties_c".to_vec();
+        dl.extend(make_visual([255, 128, 0], "texture", "ABS", 0., None));
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempBodyTessData_c\x02\0");
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempFaceTessData_c");
+        for z in [0., 0.01] {
+            if z > 0. {
+                dl.extend([5, 128]);
+            }
+            dl.extend(make_face_table(&[[0., 0., z], [0.01, 0., z], [0., 0.01, z]]));
+            dl.extend([0; 192]);
+            dl.extend([1u32, u32::MAX].into_iter().flat_map(u32::to_le_bytes));
+            if z == 0. {
+                dl.extend([0; 2]);
+            } else {
+                dl.extend(0x8018u16.to_le_bytes());
+                dl.extend(make_visual([0, 255, 0], "", "", 0., None));
+            }
+        }
+
+        // 文档底色为橙色，实体没有独立材质。当前显示状态的蓝色只替换继承色，保留绿色面。
+        dl.extend([1u32, u32::MAX].into_iter().flat_map(u32::to_le_bytes));
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x10\x00uoBodyPropInfo_c\0\0");
+        dl.extend([1u32, 6, 0, 1, 0].into_iter().flat_map(u32::to_le_bytes));
+        dl.extend_from_slice(b"\xff\xfe\xff\x01A\0");
+        dl.extend([0u32, 1, u32::MAX].into_iter().flat_map(u32::to_le_bytes));
+        dl.extend(0x8018u16.to_le_bytes());
+        dl.extend(make_visual([4, 216, 255], "", "ABS", 0., None));
+        let mesh = decode("sldprt", &super::display_block(&dl)).unwrap();
+        assert_eq!(mesh.color_values, [4. / 255., 216. / 255., 1., 1., 0., 1., 0., 1.]);
     }
 
     fn make_face_table(verts: &[[f32; 3]]) -> Vec<u8> {

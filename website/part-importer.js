@@ -225,6 +225,11 @@
                 const offset = base + ranges[i + 3] - ranges[i + 2];
                 for (let j = ranges[i]; j < ranges[i + 1]; j++) {
                     const triangle = mesh.GetTriangle(j);
+                    // 透明面使用基础色。组件也可能在面纹理解析后才指定透明度，
+                    // 此时改绑不透明的螺纹或图片材质会遮住后方构件。
+                    if (triangle.mat !== null && this.model.GetMaterial(triangle.mat).opacity < 1) {
+                        continue;
+                    }
                     triangle.SetMaterial(index);
                     triangle.SetTextureUVs(triangle.v0 + offset, triangle.v1 + offset, triangle.v2 + offset);
                 }

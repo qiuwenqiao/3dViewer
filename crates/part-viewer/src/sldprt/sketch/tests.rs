@@ -79,40 +79,44 @@ fn legacy_origin_arrows() {
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  旧版样式 6 的中心线保留短点划线，前后的原点轴仍为实线。
+//Desc:  两版样式头中的线型 6 都绘制短点划线，切回普通组时恢复实线。
 #[test]
 fn legacy_centerline_style() {
-    let mut style = record(36, 9, 36);
-    style[8] = 15;
-    style[12] = 15;
-    style[28] = 99;
-    let mut center = style.clone();
-    center[20] = 6;
-    let mut line = record(64, 4, 57);
-    line[48..56].copy_from_slice(&0.0225f64.to_le_bytes());
-    let mesh = read(&[style.clone(), line.clone(), center, line.clone(), style, line]);
-    assert_eq!(mesh.line_styles, [0, 1, 0]);
-    assert_eq!(mesh.line_ends, [2, 4, 6]);
+    for (size, bytes, tag, line_size) in [(36, 36, 28, 64), (60, 42, 30, 80)] {
+        let mut style = record(size, 9, bytes);
+        style[8] = 15;
+        style[12] = 15;
+        style[tag] = 99;
+        let mut center = style.clone();
+        center[20] = 6;
+        let mut line = record(line_size, 4, 57);
+        line[48..56].copy_from_slice(&0.0225f64.to_le_bytes());
+        let mesh = read(&[style.clone(), line.clone(), center, line.clone(), style, line]);
+        assert_eq!(mesh.line_styles, [0, 1, 0]);
+        assert_eq!(mesh.line_ends, [2, 4, 6]);
+    }
 }
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  正视图的整圆中心线从负 Y 轴顺时针起划，存档中的接缝不决定长短划的位置。
 #[test]
 fn xy_chain_starts_at_bottom() {
-    let mut style = record(68, 12, 26);
-    style.extend_from_slice(b"\xff\xfe\xff\x05");
-    style.extend("CHAIN".encode_utf16().flat_map(u16::to_le_bytes));
     let mut circle = record(128, 2, 8);
     let seam = [0.0012_f64, 0.0009, 0.];
     for p in [seam, seam, [0.; 3], [0., 0., 1.]] {
         circle.extend(p.into_iter().flat_map(f64::to_le_bytes));
     }
     circle.extend([0; 4]);
-    let mesh = read(&[style, circle]);
-    assert_eq!(mesh.line_styles, [1]);
-    assert_eq!(&mesh.positions[..3], &[0., -1.5, 0.]);
-    assert!(mesh.positions[3] < 0.);
-    assert_eq!(mesh.positions.last_chunk::<3>(), mesh.positions.first_chunk::<3>());
+    for (name, expected) in [("CHAIN", 1), ("CENTER", 8)] {
+        let mut style = record(58 + name.len() as u32 * 2, 12, 26);
+        style.extend_from_slice(&[0xff, 0xfe, 0xff, name.len() as u8]);
+        style.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
+        let mesh = read(&[style, circle.clone()]);
+        assert_eq!(mesh.line_styles, [expected], "{name}");
+        assert_eq!(&mesh.positions[..3], &[0., -1.5, 0.]);
+        assert!(mesh.positions[3] < 0.);
+        assert_eq!(mesh.positions.last_chunk::<3>(), mesh.positions.first_chunk::<3>());
+    }
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -359,7 +363,42 @@ fn ellipse_respects_axes_and_start() {
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  含双编号引用和直径符号的标注应同时读出符号圆、斜线和后续引线。
+//Desc:  验证装配尺寸结束后基准面继承的线色与下一条显式线色相互独立。
+#[test]
+fn assembly_plane_color_after_dimension() {
+    let mut refs = record(48, 29, 56);
+    refs[8] = 202;
+    refs[12] = 1;
+    refs[16] = 1;
+    refs[24] = 2;
+    refs[44] = 3;
+    refs[52..].copy_from_slice(b"\xff\xfe\xff\0");
+    let mut frame = record(60, 9, 42);
+    frame[8] = 15;
+    frame[12] = 15;
+    let mut line = record(80, 4, 57);
+    line[32..40].copy_from_slice(&0.01f64.to_le_bytes());
+    let mut style = record(78, 12, 26);
+    style[8..12].copy_from_slice(&0x008080u32.to_le_bytes());
+    style.extend_from_slice(b"\xff\xfe\xff\x0a");
+    style.extend("CONTINUOUS".encode_utf16().flat_map(u16::to_le_bytes));
+    let mut point_style = style.clone();
+    point_style[10] = 128;
+    let mut points = frame.clone();
+    points[8] = 5;
+    points[12] = 5;
+    let mut end = record(56, 30, 36);
+    end[24..32].copy_from_slice(&1f64.to_le_bytes());
+    // 组间的辅助点有自己的颜色，不能改变后续基准面沿用的尺寸线颜色。
+    let mesh = read_document(&[
+        frame.clone(), line.clone(), refs, style, line.clone(), end, frame.clone(), line.clone(),
+        points, point_style.clone(), record(56, 1, 40), frame, line.clone(), point_style, line,
+    ], true);
+    assert_eq!(mesh.line_colors, [0xc0c0c0, 0x008080, 0x008080, 0x008080, 0x808080]);
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  确认带直径符号的尺寸子曲线使用尺寸的平面法线。
 #[test]
 fn diameter_child_curves_keep_dimension_normal() {
     let mut refs = record(48, 29, 56);
@@ -431,7 +470,7 @@ fn fillet_weld_symbol() {
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  直径符号仅随显式平面旋转，Symbol 字体中的求和符号按希腊字母显示。
+//Desc:  直径符号优先使用显式平面，否则沿用紧邻文字的字体方向，Symbol 字体中的求和符号按希腊字母显示。
 #[test]
 fn dimension_symbols_keep_orientation() {
     let mut diameter = record(146, 19, 86);
@@ -443,6 +482,24 @@ fn dimension_symbols_keep_orientation() {
     assert_eq!(flat.line_ends, [121, 123]);
     assert_eq!(&flat.positions[..3], &[4.64, 4., 0.]);
     assert_eq!(&flat.positions[121 * 3..], &[1.12, 0.8, 0., 3.68, 7.2, 0.]);
+
+    // 无平面矩阵时，前一段空格采用的字体方向决定圆心和斜线。符号自身的角度只控制留边。
+    let mut rotated = record(110, 10, 40);
+    rotated[8..16].copy_from_slice(&0.0035f64.to_le_bytes());
+    rotated[20..28].copy_from_slice(&std::f64::consts::FRAC_PI_2.to_le_bytes());
+    rotated.extend_from_slice(b"\xff\xfe\xff\x06S\0y\0m\0b\0o\0l\0");
+    rotated.extend([0; 16]);
+    let mut space = record(156, 18, 82);
+    space.extend_from_slice(b"\xff\xfe\xff\x01 \0\x01\0\x01\0\0\0");
+    space.extend(0.001f32.to_le_bytes());
+    space.extend([0; 12]);
+    let mut upright = diameter.clone();
+    upright[70..78].fill(0);
+    let tilted = read(&[rotated, space, upright]);
+    assert!(tilted.labels.is_empty());
+    assert_eq!(tilted.line_ends, [121, 123]);
+    assert_eq!(&tilted.positions[..3], &[-2.4, 6.24, 0.]);
+    assert_eq!(&tilted.positions[121 * 3..], &[0.8, 2.72, 0., -5.6, 5.28, 0.]);
 
     diameter[36] = 1;
     let plane = [1f64, 0., 0., 0., 1., 0., 0., 0., 1.];

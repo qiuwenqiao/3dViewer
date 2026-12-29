@@ -117,8 +117,13 @@ fn component_state(bounds: &[u8], fields: &[u8]) -> ComponentState {
         && let Some((_, tail)) = string(tail)
         && let Some((_, tail)) = string(tail)
         && let Some((_, tail)) = string(tail)
-        && tail.get(46..).is_some_and(|table| {
-            table.starts_with(b"\xff\xff\x01\x00\x14\x00uoTempPartTessData_c\0\0\x01\0\0\0\xff\xff\xff\xff")
+        && tail.get(46..).is_some_and(|tail| {
+            // 带命名显示状态的记录在公共字段后另有一个整数、名称和三个整数。
+            // 两种布局都必须在指定位置读到完整的零实体表，不能跨到下一组件查找。
+            const EMPTY: &[u8] = b"\xff\xff\x01\x00\x14\x00uoTempPartTessData_c\0\0\x01\0\0\0\xff\xff\xff\xff";
+            tail.starts_with(EMPTY) || tail.get(4..).and_then(string)
+                .and_then(|(_, fields)| string(fields.get(12..)?))
+                .is_some_and(|(_, table)| table.starts_with(EMPTY))
         })
     {
         return ComponentState::EmptyPart;
@@ -1395,6 +1400,48 @@ mod tests {
             }
         }
         assert_eq!(reused, [true, true], "内联面与缓存面都应引用红色外观 21");
+    }
+
+    //////////////////////////////////////////////////////////////////////////
+    //Desc:  首件只有草图时，后续两个独立缓存零件均应保留面色和复用的外观。
+    #[test]
+    fn separate_cache_after_empty_part() {
+        let mut display = sldprt::Display::default();
+        let dl = &mut display.data;
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00moVisualProperties_c");
+        dl.extend(make_visual([192, 192, 192], "", 0., None));
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x17\x00uoTempAssemblySHDData_c");
+        dl.extend(make_record_header("path-1@top", "path.SLDPRT", None));
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempPartTessData_c\0\0");
+        // 零件类为 5，空件和新组件各占一个对象号，首个实体类为 9，面类为 11。
+        dl.extend([3, 128]);
+        let first = dl.len();
+        dl.extend(make_record_header("arm-1@top", "arm.SLDPRT", None));
+        dl.extend([5, 128, 1, 0]);
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempBodyTessData_c\x02\0");
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x14\x00uoTempFaceTessData_c");
+        let single = [1, 0, 0, 0, 255, 255, 255, 255];
+        dl.extend(single);
+        dl.extend([1, 128]);
+        dl.extend(make_visual([26, 26, 26], "", 0., None));
+        dl.extend([11, 128]);
+        dl.extend(single);
+        dl.extend([13, 0]);
+        dl.extend_from_slice(b"\xff\xff\x01\x00\x10\x00uoBodyPropInfo_c\0\0");
+        dl.extend([3, 128]);
+        let second = dl.len();
+        dl.extend(make_record_header("bar-1@top", "bar.SLDPRT", None));
+        dl.extend([5, 128, 1, 0, 9, 128, 1, 0, 11, 128]);
+        dl.extend(single);
+        dl.extend([13, 0]);
+        let faces = sldprt::stub_face_visuals(&display);
+        for (offset, count) in [(first, 2), (second, 1)] {
+            let group = faces.get(&offset).expect("不能丢失空件之后的占位面");
+            assert_eq!(group.len(), count);
+            for face in group {
+                assert_eq!(face.visual.as_ref().unwrap().color, Color::from_rgba8(26, 26, 26, 255));
+            }
+        }
     }
 
     //////////////////////////////////////////////////////////////////////////

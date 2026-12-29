@@ -946,7 +946,7 @@ for (const storage of ['inline', 'separate', 'external', 'tree']) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  在实体范围外读取草图像素，检查组默认色、显式覆盖、切组恢复及基准面转角的点划线。
+//Desc:  在实体范围外读取草图像素，检查组默认色、显式覆盖、切组恢复、CENTER 线型及基准面转角的点划线。
 //Params: [IN] page 已启用查看器测试接口的浏览器页面
 test('SLDPRT 与 SLDASM 按显示组还原浅灰基准线和黑色圆弧组线色', async ({page}) => {
   await page.goto('/3d/website/index.html');
@@ -956,7 +956,7 @@ test('SLDPRT 与 SLDASM 按显示组还原浅灰基准线和黑色圆弧组线�
     const start = 8 + 26 + 'Contents/DisplayLists'.length;
     const end = start + file.readUInt32LE(8 + 14);
     const data = Buffer.concat([
-      Buffer.alloc(68), words(0xfffeff, 1, 3, 1, 11 << 16),
+      Buffer.alloc(68), words(0xfffeff, 1, 3, 1, 13 << 16),
       ...[[15, 0], [48, 1], [48, 3], [15, 6]].flatMap(([group, type], i) => {
         // 线段落在像素中心，排除边缘混色。第三条线由蓝色线型覆盖分组颜色。
         const y = (-30 + (i * 20 - 29.5) * .25) / 1000;
@@ -966,6 +966,9 @@ test('SLDPRT 与 SLDASM 按显示组还原浅灰基准线和黑色圆弧组线�
           words(80, 4), Buffer.from(new Float64Array([-.01, y, 0, .01, y, 0]).buffer), Buffer.alloc(1),
         ];
       }),
+      // 普通草图显式指定 CENTER，长划和基准轴一致，不能沿用 CHAIN 的短周期。
+      words(70, 12, 0, 0), Buffer.from([128, 191]), words(0xffffffff, 0), utf16('CENTER'),
+      words(80, 4), Buffer.from(new Float64Array([-.009875, -.024875, 0, .010125, -.024875, 0]).buffer), Buffer.alloc(1),
       // 随基准轴分组保存的平面框。第一条边长 12 mm，第二条边不能从头起划。
       words(60, 9, 0xffffffff, 0xffffffff, 0, 2, 0), Buffer.from([128, 191]), words(ext === 'sldprt' ? 33 : 34, 0, 0),
       words(168, 6, 0, 5), Buffer.from(new Float64Array([
@@ -976,7 +979,7 @@ test('SLDPRT 与 SLDASM 按显示组还原浅灰基准线和黑色圆弧组线�
       inflateRawSync(file.subarray(start, end)),
     ]);
     const raw = Buffer.concat([file.subarray(0, 8), block('Contents/DisplayLists', data), file.subarray(end)]);
-    const {colors, axis} = await page.evaluate(async ({bytes, ext}) => {
+    const {colors, axis, center, chain} = await page.evaluate(async ({bytes, ext}) => {
       const input = new File([new Uint8Array(bytes)], 'groups.' + ext);
       await window.modelViewer.openFile(input, input.name);
       window.modelViewerTest.setOrthographicView({
@@ -986,7 +989,8 @@ test('SLDPRT 与 SLDASM 按显示组还原浅灰基准线和黑色圆弧组线�
       const gl = document.getElementById('viewer').getContext('webgl2');
       const colors = [34, 54, 74, 94].map(y => {
         const pixel = new Uint8Array(4);
-        gl.readPixels(64, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+        // 第四条为短点划线，原取色点 x=64 位于间隙，改在第一段长划上核对组色。
+        gl.readPixels(y === 94 ? 40 : 64, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
         return [...pixel];
       });
       // 从起点累计 14.25、16、17.25、18.5、19.5 mm，依次落在长划、间隙、短划、间隙和下一长划。
@@ -995,8 +999,22 @@ test('SLDPRT 与 SLDASM 按显示组还原浅灰基准线和黑色圆弧组线�
         gl.readPixels(72, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
         return pixel[3];
       });
-      return {colors, axis};
+      const center = [81, 88, 93, 98, 102].map(x => {
+        const pixel = new Uint8Array(4);
+        gl.readPixels(x, 84, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+        return pixel[3];
+      });
+      // 从起点沿线投影 5.125、7.125、8.125、9.625、10.125 和 11.125 mm。
+      // 分别覆盖第一段长划、两侧间隙、短划和下一段长划，保留原取样点的透明度检查。
+      const chain = [44, 52, 56, 62, 64, 68].map(x => {
+        const pixel = new Uint8Array(4);
+        gl.readPixels(x, 94, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+        return pixel[3];
+      });
+      return {colors, axis, center, chain};
     }, {bytes: [...raw], ext});
+    expect.soft(chain, ext).toEqual([255, 0, 255, 0, 0, 255]);
+    expect.soft(center, ext).toEqual([255, 0, 255, 0, 255]);
     expect.soft(axis, ext).toEqual([255, 0, 255, 0, 255]);
     expect.soft(colors, ext).toEqual([[192, 192, 192, 255], [0, 0, 0, 255], [0, 0, 255, 255], [192, 192, 192, 255]]);
   }
@@ -1131,7 +1149,7 @@ test('SLDPRT 倾斜尺寸的文字箭头和引线跟随关联标注视图显隐'
       data.push(words(156, 18), Buffer.from(new Float64Array([-.041, -.03, -.03]).buffer), words(1), Buffer.from([1]),
         Buffer.from(new Float64Array([1, 0, 0, 0, c, c, 0, -c, c, 0, 0, 0, 1]).buffer), Buffer.alloc(13),
         utf16('5'), Buffer.from([1, 0]), words(1), Buffer.from(new Float32Array([.003]).buffer), Buffer.alloc(12),
-        words(104, 28), Buffer.from(new Float64Array([-.041, -.03, -.03, 0, -c, c, 1, 0, 0]).buffer), words(1),
+        words(104, 28), Buffer.from(new Float64Array([-.041, -.03, -.03, 0, -.5, Math.sqrt(.75), 1, 0, 0]).buffer), words(1),
         words(120, 6, 1, 3), Buffer.from(new Float64Array([-.035, -.027, -.027, -.036, -.03, -.03, -.034, -.03, -.03]).buffer));
     }
     data.push(words(80, 4), Buffer.from(new Float64Array([x, -.03, -.03, x, -.027, -.027]).buffer), Buffer.alloc(1),
@@ -1144,7 +1162,9 @@ test('SLDPRT 倾斜尺寸的文字箭头和引线跟随关联标注视图显隐'
     const input = new File([new Uint8Array(bytes)], 'dimension.sldprt');
     await window.modelViewer.openFile(input, input.name);
     const gl = document.getElementById('viewer').getContext('webgl2');
-    return [[0, 1, 0], [0, 0, -1], [0, 1, 0]].map(up => {
+    // 文字排版面倾斜 45°，尺寸锚点法向倾斜 30°。从锚点平面两侧跨过近侧视区。
+    const nearSide = [-57, -58, -62, -63].map(a => [0, Math.cos(a * Math.PI / 180), Math.sin(a * Math.PI / 180)]);
+    return [[0, 1, 0], [0, 0, -1], ...nearSide, [0, 1, 0]].map(up => {
       window.modelViewerTest.setOrthographicView({center: [-30, -30, -30], up, right: [1, 0, 0],
         size: [500, 200], unit: .05, background: [0, 0, 0, 0], unlit: false});
       const pixels = new Uint8Array(500 * 200 * 4);
@@ -1157,7 +1177,9 @@ test('SLDPRT 倾斜尺寸的文字箭头和引线跟随关联标注视图显隐'
     });
   }, [...raw]);
   const front = [true, true, true, false, false];
-  expect(views).toEqual([front, [false, false, false, false, true], front]);
+  const both = [true, true, true, false, true];
+  const withoutText = [false, true, true, false, true];
+  expect(views).toEqual([front, [false, false, false, false, true], both, withoutText, withoutText, both, front]);
 });
 
 test('SLDPRT 宋体基准面名称保留首字上沿及末尾数字的完整跨度', async ({page}) => {
@@ -1169,9 +1191,61 @@ test('SLDPRT 宋体基准面名称保留首字上沿及末尾数字的完整跨�
   expect(bounds.right).toBeLessThanOrEqual(537);
 });
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  核对 12 点西里尔字母的首字高度与末尾数字位置，防止整行等比缩小。
+//Params: [IN] page 启用模型查看器测试接口的页面
+test('SLDPRT 西里尔字母的 Times New Roman 基准面名称保留字高和跨度', async ({page}) => {
+  // 相邻的 к 和 о 在工程文字中各占独立字距，浏览器的自动字偶距会把两笔连在一起。
+  const pair = await labelBounds(page, 'Times New Roman', 'ко', [.0020579, .0021167]);
+  expect(pair.right).toBeGreaterThanOrEqual(166);
+  expect(pair.right).toBeLessThanOrEqual(170);
+  const bounds = await labelBounds(page, 'Times New Roman', 'Плоск1',
+    [.0030574, .0021108, .0021167, .0018815, .0020579, .0021167]);
+  expect.soft(bounds.top).toBeGreaterThanOrEqual(185);
+  expect.soft(bounds.top).toBeLessThanOrEqual(191);
+  expect.soft(bounds.right).toBeGreaterThanOrEqual(463);
+  expect(bounds.right).toBeLessThanOrEqual(472);
+});
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  校验相同字号在两种存档字宽下的实际墨迹，防止尺寸末位逐字偏移。
+//Params: [IN] page 启用模型查看器测试接口的页面
+test('SLDPRT 尺寸和基准面文字不随存档字宽拉伸或压缩', async ({page}) => {
+  // 128 像素高的字框从 x=32 开始，末位数字的右边界由字体决定。
+  for (const [font, dimension, width, edge] of [
+    ['Arial', true, .00267361, 473],
+    ['Century Gothic', true, .00258611, 471],
+    ['Times New Roman', false, .00211667, 461],
+  ]) {
+    for (const ratio of [1, .65]) {
+      const bounds = await labelBounds(page, font, '000000', Array(6).fill(width * ratio), dimension);
+      expect.soft(Math.abs(bounds.right - edge), `${font} × ${ratio}，末位右缘 ${bounds.right}`).toBeLessThanOrEqual(2);
+    }
+  }
+});
+
 test('SLDPRT 韩文基准面名称末尾数字保留混排字距', async ({page}) => {
   // Century Gothic 的数字与回退字体的韩文字形共用一条基线。
   const bounds = await labelBounds(page, 'Century Gothic', '평면2', [.0037747, .0037747, .002346]);
+  // 면 的左框与右侧两横应分开。按本机字库独立绘制参照，避免依赖外部图片。
+  const expectedInk = await page.evaluate(() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 400;
+    canvas.height = 160;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = 'white';
+    ctx.font = '134px "Arial Unicode MS", sans-serif';
+    ctx.fillText('평면', 0, 130);
+    ctx.font = '134px "Century Gothic", sans-serif';
+    ctx.fillText('2', 280, 130);
+    const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    let ink = 0;
+    for (let i = 3; i < pixels.length; i += 4) {
+      if (pixels[i] >= 128) ink++;
+    }
+    return ink;
+  });
+  expect(Math.abs(bounds.ink - expectedInk)).toBeLessThan(expectedInk * .01);
   expect(bounds.right).toBeGreaterThanOrEqual(365);
   expect(bounds.right).toBeLessThanOrEqual(373);
 });
@@ -1319,6 +1393,7 @@ function assemblyWithReference(state) {
   const display = inflateRawSync(base.subarray(start, start + base.readUInt32LE(8 + 14)));
   const suppressed = state === '压缩组件';
   const bounded = state.startsWith('有范围');
+  const namedState = state.startsWith('有范围带显示状态');
   const external = state.endsWith('外部件网格丢失');
   const virtualImport = state.startsWith('有范围虚拟导入');
   const imported = virtualImport || state.startsWith('导入');
@@ -1337,7 +1412,10 @@ function assemblyWithReference(state) {
     words(1, Number(suppressed), 1, suppressed ? 0xffffffff : 0, suppressed || external ? 1 : 33, 0, 0, 32, 0xffffffff, Number(virtual)),
     // 草图零件没有实体，仍有外部路径和配置名。声明了实体但网格缺失时应继续告警。
     ...(partTable ? [text(''), text(''), text(name), text('Default'), words(0, 0, 0, 1, 0, 0, 0, 0, 1, 4, 0),
-      Buffer.from([0, 0, 255, 255, 1, 0, 20, 0]), Buffer.from('uoTempPartTessData_c'),
+      Buffer.alloc(2),
+      // 带显示状态名的路径零件在零件类声明前另存一个空名称及三个整数字段。
+      ...(namedState ? [words(0), text(''), words(0, 0, 0), text('<Default>_Display State 1')] : []),
+      Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempPartTessData_c'),
       Buffer.from([Number(state.endsWith('网格丢失')), 0]), words(1, 0xffffffff, 0)] : []),
     // 导入记录比外部引用多出原型、来源和显示状态名。目录为空时仍须核对实体数。
     ...(imported ? [text(''), text(''), text(name), text('默认'), words(0, 1), text(name + '.Part'), words(1),
@@ -1382,6 +1460,7 @@ for (const state of ['压缩组件', '空虚拟件', '虚拟件缓存丢失', '�
   '扩展字段空虚拟件', '扩展字段虚拟件网格丢失', '带配置名空虚拟件', '带配置名虚拟件网格丢失',
   '有范围虚拟导入空零件', '有范围虚拟导入件实体网格丢失', '有范围虚拟导入件有块名网格丢失',
   '导入空零件', '导入件实体网格丢失', '导入件有块名网格丢失',
+  '有范围带显示状态草图零件', '有范围带显示状态零件网格丢失',
   '有范围草图零件', '有范围零件网格丢失', '独立缓存外部件网格丢失', '有块名外部件网格丢失']) {
   test('SLDASM 缺网格告警区分组件状态 ' + state, async ({page}) => {
     await page.goto('/3d/website/index.html');
@@ -1853,10 +1932,15 @@ test('SLDASM 还原独立面缓存的逐面外观、透明度与装饰螺纹', a
   const at = transparent.indexOf(visualRecord([202, 209, 238]));
   expect(at).toBeGreaterThan(0);
   visualRecord([202, 209, 238], '', 0.5).copy(transparent, at);
+  // 透明组件上的装饰螺纹不能用不透明贴图挡住内壁。
+  const bolt = transparent.indexOf(visualRecord([200, 200, 200]));
+  expect(bolt).toBeGreaterThan(0);
+  visualRecord([200, 200, 200], '', 0.75).copy(transparent, bolt);
   const translucent = await readAssemblyMeshes(page, Buffer.concat([
     words(1, 0x4000000), block('Contents/DisplayLists', transparent),
     block('FaceTessellations/Directory', dir), block('FaceTessellations/000-000-001', cache),
   ]));
+  expect(translucent.flat()).toContainEqual({rgba: [165, 158, 150, 64], threadV: null});
   expect(translucent.flat().map(t => t.rgba)).toEqual(expect.arrayContaining([
     [220, 40, 40, 128], [40, 180, 60, 128], [128, 128, 255, 64],
   ]));

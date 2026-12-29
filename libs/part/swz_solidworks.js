@@ -330,12 +330,22 @@ export class PartLabel {
         return v1;
     }
     /**
-     * 旧版基准面未保存逐字宽度，使用字体本身的字距。
+     * 使用字体自然字距，适用于无逐字宽度的基准面和仅用字宽定位的扩展标注。
      * @returns {boolean}
      */
     get natural_width() {
         const ret = wasm.__wbg_get_partlabel_natural_width(this.__wbg_ptr);
         return ret !== 0;
+    }
+    /**
+     * 尺寸锚点的法向决定近侧视时文字的显隐，独立于标注视图和排版轴。
+     * @returns {Float32Array}
+     */
+    get pivot_normal() {
+        const ret = wasm.__wbg_get_partlabel_pivot_normal(this.__wbg_ptr);
+        var v1 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
     }
     /**
      * 背向观察时文字围绕此尺寸锚点翻转。普通标签为空。
@@ -426,11 +436,20 @@ export class PartLabel {
         wasm.__wbg_set_partlabel_frame(this.__wbg_ptr, ptr0, len0);
     }
     /**
-     * 旧版基准面未保存逐字宽度，使用字体本身的字距。
+     * 使用字体自然字距，适用于无逐字宽度的基准面和仅用字宽定位的扩展标注。
      * @param {boolean} arg0
      */
     set natural_width(arg0) {
         wasm.__wbg_set_partlabel_natural_width(this.__wbg_ptr, arg0);
+    }
+    /**
+     * 尺寸锚点的法向决定近侧视时文字的显隐，独立于标注视图和排版轴。
+     * @param {Float32Array} arg0
+     */
+    set pivot_normal(arg0) {
+        const ptr0 = passArrayF32ToWasm0(arg0, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.__wbg_set_partlabel_pivot_normal(this.__wbg_ptr, ptr0, len0);
     }
     /**
      * 背向观察时文字围绕此尺寸锚点翻转。普通标签为空。
