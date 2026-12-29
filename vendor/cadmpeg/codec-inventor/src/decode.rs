@@ -1107,6 +1107,7 @@ pub(crate) fn decode_with_sketch<'a>(
     let body_preview = preview.is_some() && document_kind == DocumentKind::Part && geometry_transferred;
     if body_preview {
         if let Some(output) = preview {
+            output.library_finish = crate::presentation::library_finish(&presentation_inventory);
             output.facets = crate::facets::read(ctx, &container.rse, &presentation_inventory, &face_keys)?;
             crate::presentation::preview_bodies(ctx, &container.rse, &presentation_inventory, &mut ir)?;
         }

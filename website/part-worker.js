@@ -36,6 +36,8 @@ function readMesh(mesh, buffers) {
         buffers.push(bytes.buffer, ranges.buffer, uv.buffer);
         return {bytes, ranges, uv, screenRect};
     });
+    const specular = mesh.specular;
+    if (specular?.length) buffers.push(specular.buffer);
     mesh.free();
     buffers.push(positions.buffer, normals.buffer, indices.buffer, colorRanges.buffer, colorValues.buffer,
         threadRanges.buffer, threadV.buffer);
@@ -44,7 +46,7 @@ function readMesh(mesh, buffers) {
     if (lineNormals) buffers.push(lineNormals.buffer);
     if (lineStyles) buffers.push(lineStyles.buffer);
     if (weldRadii) buffers.push(weldRadii.buffer);
-    return {positions, normals, indices, colorRanges, colorValues, threadRanges, threadV, solid, displayOpacity, warning, lineStart, lineEnds, lineColors, lineNormals, lineStyles, weldRadii, labels, images};
+    return {positions, normals, indices, specular, colorRanges, colorValues, threadRanges, threadV, solid, displayOpacity, warning, lineStart, lineEnds, lineColors, lineNormals, lineStyles, weldRadii, labels, images};
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -111,8 +113,8 @@ self.onmessage = async ({data}) => {
     try {
         // Worker 只加载当前主文件需要的解码器，授权密钥也由同一实例创建和消费。
         const name = data.extension === 'ipt' ? 'swz_inventor' : 'swz_solidworks';
-        const parser = await import('../libs/part/' + name + '.js?v=9');
-        const response = await fetch(new URL('../libs/part/' + name + '_bg.wasm.gz?v=9', import.meta.url));
+        const parser = await import('../libs/part/' + name + '.js?v=10');
+        const response = await fetch(new URL('../libs/part/' + name + '_bg.wasm.gz?v=10', import.meta.url));
         if (!response.ok) {
             throw new Error('零件解析器加载失败，HTTP ' + response.status);
         }

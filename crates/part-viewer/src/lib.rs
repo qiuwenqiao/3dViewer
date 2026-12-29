@@ -115,6 +115,9 @@ pub struct PartMesh {
     pub color_ranges: Vec<u32>,
     /// 与 color_ranges 一一对应的 RGBA 浮点颜色 [r, g, b, a, ...]，分量范围 0.0..=1.0。
     pub color_values: Vec<f32>,
+    /// IPT 统一库样式的镜面 RGB 和光泽指数，没有可靠绑定时为空。
+    #[cfg(feature = "inventor")]
+    pub specular: Vec<f32>,
     /// 每个装饰螺纹面的三角形起止（右开）、首顶点及其在 thread_v 中的偏移。
     pub thread_ranges: Vec<u32>,
     /// 螺纹面逐顶点的轴向距离，以螺距为单位。
@@ -752,6 +755,8 @@ fn append_faces(
     if solidworks {
         sldprt::sample_sphere_edges(ir, &mut builder);
     }
+    #[cfg(feature = "inventor")]
+    let planar = std::cell::OnceCell::new();
     let index = std::cell::OnceCell::new();
     let mut missing = Vec::new();
     for i in faces {
@@ -765,7 +770,8 @@ fn append_faces(
         } else {
             let model = index.get_or_init(|| cadmpeg_ir::index::ModelIndex::new_model_only(ir));
             if let Some(strip) = strips::mesh(model, face, options) {
-                Ok(strip)
+                let edges = planar.get_or_init(|| strips::planar_edges(ir, model));
+                Ok(strips::shared_rim(model, face, edges, &strip, &mut builder).unwrap_or(strip))
             } else {
                 let original = builder.face(&face.id);
                 strips::repair(ir, model, face, original.as_ref().ok(), options)
@@ -1214,6 +1220,13 @@ fn finish_inventor(part: DecodeResult, sketch: cadmpeg_codec_inventor::SketchPre
     if result.indices.is_empty() {
         normalize_spheres(&mut ir);
         result = mesh_with_display(&mut ir, false, &sketch.facets);
+        // 只有完整三角形区间都使用库样式的 RGBA 才传递镜面参数，排除局部改色。
+        if let Some((diffuse, specular)) = sketch.library_finish
+            && result.color_values.as_slice() == diffuse
+            && result.color_ranges.as_slice() == [0, (result.indices.len() / 3).saturating_sub(1) as u32]
+        {
+            result.specular.extend(specular);
+        }
     }
     finish_mesh(result, report.losses.iter().any(|loss| loss.severity >= Severity::Error))
 }

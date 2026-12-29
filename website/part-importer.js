@@ -2,7 +2,7 @@
 //Desc:  为 Online3DViewer 注册 Inventor 和 SolidWorks 零件导入器。
 
 {
-    const workerUrl = new URL('part-worker.js?v=11', document.currentScript.src);
+    const workerUrl = new URL('part-worker.js?v=12', document.currentScript.src);
 
     class PartImporter extends OV.Engine.ImporterOcct {
         //////////////////////////////////////////////////////////////////////////
@@ -74,6 +74,7 @@
                     last: ranges[i + 1],
                     solid: data.solid,
                     hasTransparentFaces,
+                    specular: data.specular,
                     color: [colors[c], colors[c + 1], colors[c + 2], colors[c + 3]]
                 });
             }
@@ -254,6 +255,12 @@
                 colorToMaterial = colorToMaterial.singleSided;
             }
             const index = colorToMaterial.GetMaterialIndex(rgb.r, rgb.g, rgb.b, alpha === 255 ? undefined : alpha);
+            if (this.extension === 'ipt' && source.specular?.length === 4) {
+                const [sr, sg, sb, gloss] = source.specular;
+                const material = this.model.GetMaterial(index);
+                material.specular = OV.Engine.RGBColorFromFloatComponents(sr, sg, sb);
+                material.shininess = gloss / 100;
+            }
             if (singleSided) {
                 this.model.GetMaterial(index).doubleSided = false;
             }

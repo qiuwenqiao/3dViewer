@@ -9,7 +9,7 @@ initSync({module: gunzipSync(readFileSync(new URL('../../libs/part/swz_inventor_
 function part(name) {
   const mesh = decode('ipt', readFileSync(new URL('../fixtures/' + name + '.ipt', import.meta.url)));
   try {
-    return {colors: mesh.color_values, ranges: mesh.color_ranges, positions: mesh.positions, indices: mesh.indices, warning: mesh.warning};
+    return {specular: mesh.specular, colors: mesh.color_values, ranges: mesh.color_ranges, positions: mesh.positions, indices: mesh.indices, warning: mesh.warning};
   } finally {
     mesh.free();
   }
@@ -195,4 +195,19 @@ test('IPT 掌骨轴圆柱不跨过侧孔', () => {
   const shaft = part('trimmed-shaft');
   assert.equal(covers(shaft, 0, 1, 5.51, 3.3), false);
   assert.equal(covers(shaft, 0, 1, 5.31, 3.3), true);
+});
+
+test('IPT 挤出件两端平面与圆角共边不透背景', () => {
+  const shell = part('trim-extrusion');
+  // 沿 Z 穿过两个对称端面。平面与圆角若各自离散，共边处会同时漏光。
+  for (const [x, y] of [[35.473669, -26.510317], [28.930717, -22.885302]]) {
+    assert.ok(covers(shell, 0, 1, x, y), '端面裂缝 ' + [x, y]);
+  }
+});
+
+test('IPT 深色塑料保留白色镜面反射与文件中的光泽指数', () => {
+  const {colors, specular} = part('spout');
+  assert.deepEqual(Array.from(colors, c => Math.round(c * 255)), [5, 5, 5, 255]);
+  assert.deepEqual(Array.from(specular ?? []), [1, 1, 1, 51.5]);
+  assert.equal(part('trim-extrusion').specular.length, 0, '面级覆盖不能继承默认镜面色');
 });

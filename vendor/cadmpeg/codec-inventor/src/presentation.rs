@@ -233,7 +233,7 @@ pub(crate) fn preview_bodies(
             *counts.entry(name.clone()).or_insert(0_usize) += 1;
         }
     }
-    let fallback = library_diffuse(inventory);
+    let fallback = library_style(inventory).and_then(diffuse);
     for body in &mut ir.geometry.bodies {
         if body.name.as_ref().is_some_and(|name| {
             counts.get(name) == Some(&1) && entries.get(name) == Some(&Some(true))
@@ -248,7 +248,7 @@ pub(crate) fn preview_bodies(
 
 // 库样式可只有材料标识而无内嵌 Protein 资产。扩展之后依次为环境、
 // 漫反射、镜面和自发光四组 RGBA。只采纳完整、规范的色组。
-fn library_diffuse(inventory: &PresentationInventory<'_>) -> Option<Color> {
+fn library_style<'a>(inventory: &'a PresentationInventory<'_>) -> Option<&'a [u8]> {
     let [default] = inventory.default_styles.as_slice() else {
         return None;
     };
@@ -268,7 +268,21 @@ fn library_diffuse(inventory: &PresentationInventory<'_>) -> Option<Color> {
     {
         return None;
     }
-    diffuse(style.suffix.window())
+    Some(style.suffix.window())
+}
+
+// 镜面 RGB 独立于漫反射，不能通过提高深色零件的底色代替反射。
+pub(crate) fn library_finish(inventory: &PresentationInventory<'_>) -> Option<([f32; 4], [f32; 4])> {
+    let bytes = library_style(inventory)?;
+    let color = diffuse(bytes)?;
+    let read = |i: usize| Some(f32::from_le_bytes(bytes.get(i..i + 4)?.try_into().ok()?));
+    let specular = [read(32)?, read(36)?, read(40)?, read(64)?];
+    if !(0.0..=100.0).contains(&specular[3]) || specular[3] == 0.0
+        || specular[..3].iter().all(|x| *x == 0.0)
+    {
+        return None;
+    }
+    Some(([color.r, color.g, color.b, color.a].map(|v| v.get() as f32), specular))
 }
 
 fn diffuse(bytes: &[u8]) -> Option<Color> {

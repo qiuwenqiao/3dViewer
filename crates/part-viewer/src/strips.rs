@@ -703,3 +703,69 @@ fn touching_hole(
     }
     None
 }
+
+// 参数条带独立采样会在圆角与平面交界处留下透光缝。先找出平面真正使用的拓扑边。
+pub(super) fn planar_edges(
+    ir: &cadmpeg_ir::CadIr,
+    index: &ModelIndex,
+) -> std::collections::HashSet<cadmpeg_ir::ids::EdgeId> {
+    let mut edges = std::collections::HashSet::new();
+    for face in &ir.geometry.faces {
+        let Some(surface) = index.surfaces(face.surface.as_str(), StandardIndex) else { continue };
+        if !matches!(surface.geometry, SurfaceGeometry::Solved(SolvedSurfaceGeometry::Plane(_))) {
+            continue;
+        }
+        for id in face.loops.stated() {
+            let Some(boundary) = index.loops(id.as_str(), StandardIndex) else { continue };
+            if let LoopBoundary::Ring(ring) = &boundary.boundary {
+                for cid in ring.coedges() {
+                    if let Some(coedge) = index.coedges(cid.as_str(), StandardIndex) {
+                        edges.insert(coedge.edge.clone());
+                    }
+                }
+            }
+        }
+    }
+    edges
+}
+
+// 对开口的非周期圆角使用同一个三角化器的共边缓存。独立条带作为裁剪域校验，
+// 避免把跨周期缝、边界不闭合或未收敛的普通三角化结果引回模型。
+pub(super) fn shared_rim(
+    index: &ModelIndex,
+    face: &Face,
+    planar: &std::collections::HashSet<cadmpeg_ir::ids::EdgeId>,
+    strip: &FaceMesh,
+    builder: &mut cadmpeg_tessellate::Tessellator,
+) -> Option<FaceMesh> {
+    use cadmpeg_ir::geometry::procedural_surfaces::ProceduralSurfaceDefinition as Definition;
+    let SurfaceGeometry::Procedural { construction, cache: Some(SolvedSurfaceGeometry::Nurbs(s)), .. } =
+        &index.surfaces(face.surface.as_str(), StandardIndex)?.geometry else { return None };
+    let definition = index.procedural_surfaces(construction.as_str(), StandardIndex)?.definition();
+    // 精确曲面和扫掠面继续使用原有条带，避免在长曲面上沿整条路径加密。
+    if !matches!(definition, Definition::Blend(_) | Definition::Unknown { .. })
+        || s.u_periodic() || s.v_periodic() {
+        return None;
+    }
+    let id = face.loops.stated().next()?;
+    let LoopBoundary::Ring(ring) = &index.loops(id.as_str(), StandardIndex)?.boundary else { return None };
+    if !ring.coedges().iter().any(|cid| index.coedges(cid.as_str(), StandardIndex)
+        .is_some_and(|c| planar.contains(&c.edge))) {
+        return None;
+    }
+    // 对贴近平面的窄圆角加密弦高，防止单一粗弦代替整段边界。
+    let options = builder.options();
+    builder.set_options(Options { chord: options.chord * 0.25, angle: options.angle * 0.5, ..options });
+    let built = builder.face(&face.id);
+    builder.set_options(options);
+    let mesh = built.ok()?;
+    if mesh.refinement_exhausted || mesh.deviation > builder.options().chord
+        || mesh.coedges.len() != ring.coedges().len() {
+        return None;
+    }
+    let area = |m: &FaceMesh| m.triangles.iter().map(|t| {
+        let [a,b,c] = t.map(|k| m.positions[k]);
+        b.vector_from(a).cross(c.vector_from(a)).norm()
+    }).sum::<f64>();
+    ((area(&mesh) / area(strip) - 1.).abs() <= 0.01).then_some(mesh)
+}
