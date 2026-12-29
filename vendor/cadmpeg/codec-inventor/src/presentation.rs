@@ -225,18 +225,21 @@ pub(crate) fn preview_bodies(
                 Err(error @ CodecError::ResourceLimit(_)) => return Err(error),
                 Err(_) => continue,
             };
-            let Ok([flags, kind, 0, 0, 1]) = cursor.take(5, "browser body state") else {
+            let Ok([flags, kind, 0, 0, numbered]) = cursor.take(5, "browser body state") else {
                 continue;
             };
-            let records = match *kind {
-                2 => {
+            let records = match (*kind, *numbered) {
+                (2, 1) => {
                     unique_ids &= cursor
                         .u32("browser surface id")
                         .is_ok_and(|id| id != 0 && sheet_ids.insert(id));
                     all_hidden &= *flags == 4 && !name.is_empty();
                     &mut sheet_entries
                 }
-                4 => &mut entries,
+                // 未编号实体的编号槽为零，名称和隐藏位仍有效。
+                // 曲面整组配对依赖唯一编号，不套用实体的名称规则。
+                (4, 0) if matches!(cursor.u32("browser solid id"), Ok(0)) => &mut entries,
+                (4, 1) => &mut entries,
                 _ => continue,
             };
             if matches!(*flags, 0 | 4) && !name.is_empty() {
@@ -1532,16 +1535,18 @@ mod tests {
     fn browser_visibility_requires_complete_unambiguous_sheet_records() {
         use cadmpeg_ir::topology::{Body, BodyKind};
 
-        for (flags, kind, sheets, expected) in [
-            (4, 2, 1, Some(false)),
-            (0, 2, 1, None),
-            (4, 2, 2, None),
-            (4, 4, 1, None),
+        for (flags, kind, id, sheets, expected) in [
+            (4, 2, 1, 1, Some(false)),
+            (0, 2, 1, 1, None),
+            (4, 2, 1, 2, None),
+            (4, 4, 1, 1, None),
+            (4, 4, 0, 1, None),
+            (0, 4, 0, 1, None),
         ] {
             let bytes = primary_envelope_fixture();
             let mut payload = 4_u32.to_le_bytes().to_vec();
             payload.extend("Srf1".encode_utf16().flat_map(u16::to_le_bytes));
-            payload.extend([flags, kind, 0, 0, 1, 1, 0, 0, 0]);
+            payload.extend([flags, kind, 0, 0, id, id, 0, 0, 0]);
             let arena = DecodeArena::new();
             let (ctx, source) =
                 DecodeContext::from_root_bytes(&bytes, &arena, &DecodePolicy::service()).unwrap();
@@ -1575,6 +1580,15 @@ mod tests {
             assert_eq!(visible, kind == 2 && flags == 0);
             assert_eq!(ir.geometry.bodies[0].visible, None);
             assert!(ir.geometry.bodies[1..].iter().all(|body| body.visible == expected));
+            if kind == 4 {
+                // 实体可由唯一名称匹配，省略编号的记录仍有独立的隐藏位。
+                ir.geometry.bodies[0].name = Some("Srf1".into());
+                super::preview_bodies(
+                    &ctx, &container.rse, &styles, &mut ir, &[], &Default::default(),
+                ).unwrap();
+                assert_eq!(ir.geometry.bodies[0].visible, (flags == 4).then_some(false));
+                assert_eq!(ir.geometry.bodies[1].visible, None);
+            }
             if kind == 2 && sheets == 1 {
                 // 浏览器唯一命名的闭合曲面也是实体拓扑。另一实体不能随之隐藏。
                 ir.geometry.bodies[1].kind = BodyKind::Solid;
