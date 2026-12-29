@@ -484,6 +484,40 @@ mod tests {
     }
 
     #[test]
+    fn sphere_trim_includes_fitted_curve_offset_in_chord_budget() {
+        let center = Point3::new(0.,0.,0.);
+        let x = Vector3::new(1.,0.,0.);
+        let y = Vector3::new(0.,1.,0.);
+        let z = Vector3::new(0.,0.,1.);
+        // 拟合边位于半径 5 mm 的球面以内 0.008 mm。
+        // 直线段对曲线的弦高为 0.006 mm 时，两项叠加即超过 0.01 mm。
+        let mut ir = spherical_triangle(center, 4.992, [x,z,y]);
+        ir.geometry.surfaces[0].geometry = SurfaceGeometry::Solved(
+            SolvedSurfaceGeometry::Sphere(SphereSurface::try_new(center, z, x, 5.).unwrap()));
+        let mesh = mesh_faces(&mut ir, false);
+        assert!(!mesh.indices.is_empty());
+        let point = |i: u32| {
+            let p = &mesh.positions[3*i as usize..];
+            Vector3::new(p[0].into(),p[1].into(),p[2].into())
+        };
+        let mut rim = 0;
+        for tri in mesh.indices.chunks_exact(3) {
+            for j in 0..3 {
+                let a = point(tri[j]);
+                let b = point(tri[(j+1)%3]);
+                if a.z.abs() < 1e-6 && b.z.abs() < 1e-6 {
+                    rim += 1;
+                    assert!((a.norm()-4.992).abs()<1e-5);
+                    let sag = 5. - (a+b).norm()/2.;
+                    assert!(sag.abs()<=0.01, "球面共享边偏差 {sag}");
+                }
+            }
+        }
+        assert!(rim>0);
+        assert!(mesh.warning.is_empty(), "{}",mesh.warning);
+    }
+
+    #[test]
     fn sphere_interior_sag_can_exceed_both_edge_and_centroid_sag() {
         let origin = Point3::new(0., 0., 0.);
         let radius = 5.;
