@@ -244,13 +244,10 @@
         GetMaterialIndex (source, colorToMaterial) {
             const [r, g, b, opacity = 1] = source.color;
             const alpha = Math.max(0, Math.min(255, Math.round(opacity * 255)));
-            // SolidWorks 的 COLORREF 已经是 sRGB。Inventor 不透明面沿用原线性颜色转换。
-            if (this.extension === 'ipt' && alpha === 255) {
-                return super.GetMaterialIndex(source, colorToMaterial);
-            }
+            // Inventor 显示色和 SolidWorks COLORREF 均为 sRGB，不经 OCCT 的线性转色。
             const rgb = OV.Engine.RGBColorFromFloatComponents(r, g, b);
             // 纯不透明实体的背面会遮住孔口。透明面仅混合一次，保留其后可见的内壁。
-            const singleSided = source.solid && (alpha < 255 || !source.hasTransparentFaces);
+            const singleSided = source.solid && (alpha < 255 || (this.extension !== 'ipt' && !source.hasTransparentFaces));
             // 同一装配的内嵌显示面和外部实体可有相同的 RGBA，单面材质不能改写双面材质。
             if (singleSided) {
                 colorToMaterial.singleSided ??= new OV.Engine.ColorToMaterialConverter(this.model);

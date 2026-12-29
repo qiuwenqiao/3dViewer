@@ -34,6 +34,8 @@ mod loss;
 mod materials;
 mod native;
 mod pmdc;
+mod facets;
+pub use facets::Facets;
 mod presentation;
 mod preview;
 pub use preview::SketchPreview;

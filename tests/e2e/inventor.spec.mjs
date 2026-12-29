@@ -50,3 +50,8 @@ for (const [name, minimum] of [['springs.ipt', 20000], ['swept-wire.ipt', 10000]
         expect(model.triangleCount).toBeGreaterThan(minimum);
     });
 }
+
+test('IPT 不透明黄铜的本征色沿用文件中的 sRGB，不重复提亮', async ({page}) => {
+    const model = await openPart(page, 'brass-wheel.ipt');
+    expect(model.materials.map(m => m.color)).toContainEqual([203, 154, 59]);
+});

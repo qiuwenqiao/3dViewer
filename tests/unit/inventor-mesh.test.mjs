@@ -9,7 +9,7 @@ initSync({module: gunzipSync(readFileSync(new URL('../../libs/part/swz_inventor_
 function part(name) {
   const mesh = decode('ipt', readFileSync(new URL('../fixtures/' + name + '.ipt', import.meta.url)));
   try {
-    return {positions: mesh.positions, indices: mesh.indices, warning: mesh.warning};
+    return {colors: mesh.color_values, ranges: mesh.color_ranges, positions: mesh.positions, indices: mesh.indices, warning: mesh.warning};
   } finally {
     mesh.free();
   }
@@ -90,6 +90,7 @@ test('IPT 多环自交圆角不能把整片外叶画到头部', () => {
 
 test('IPT 龙头多环球面保留开口且不缺面', () => {
   const {positions, warning} = part('spout');
+  assert.ok(positions.every((v, i) => i % 3 !== 1 || v < 33.5), '球冠穿出手柄上端');
   assert.doesNotMatch(warning, /无法显示/);
   for (let i = 0; i < positions.length; i += 3) assert.ok(Math.abs(positions[i]) < 50);
 });
@@ -130,4 +131,68 @@ test('IPT 掌骨侧壁的两个横向螺孔都可见', () => {
   assert.equal(covers(housing, 1, 2, 14.02, 0.07), false);
   assert.equal(covers(housing, 1, 2, 23.02, 0.07), false);
   assert.equal(covers(housing, 1, 2, 19, 0.07), true);
+});
+
+test('IPT 装配盒不输出浏览器中关闭可见性的第二实体', () => {
+  const {positions, indices} = part('hidden-housing');
+  assert.ok(indices.length > 1000);
+  const xs = positions.filter((_, i) => i % 3 === 0);
+  assert.ok(xs.some(x => x < -23));
+  assert.ok(xs.every(x => x <= 26.51), '关闭可见性的外层包络仍在网格里');
+});
+
+test('IPT 无内嵌外观资产的黄铜蜗轮保留渲染样式中的漫反射色', () => {
+  const {colors, ranges, indices} = part('brass-wheel');
+  assert.equal(colors.length, 4);
+  assert.equal(ranges.at(-1), indices.length / 3 - 1);
+  assert.ok(colors.every((x, i) => Math.abs(x - [.796, .604, .231, 1][i]) < .002));
+});
+
+test('IPT 偏置外壳保留两处矩形贯通窗口', () => {
+  const shell = part('offset-shell');
+  assert.equal(covers(shell, 1, 2, -3, 78), false, '半圆缺口不应被偏置内壁挡住');
+  assert.equal(covers(shell, 1, 2, -3, 65), true);
+  assert.equal(covers(shell, 0, 2, -25.1, 62.1), false);
+  assert.equal(covers(shell, 0, 2, 25.1, 62.1), false);
+  assert.equal(covers(shell, 0, 2, 1.1, 62.1), true);
+});
+
+test('IPT 球面开口不能补成未裁剪的球冠', () => {
+  const {positions} = part('trimmed-cap');
+  assert.ok(positions.some((v, i) => i % 3 === 2 && v > 10.6));
+  assert.ok(positions.every((v, i) => i % 3 !== 2 || v <= 10.84));
+});
+
+test('IPT 无控制网的两处八边顶点过渡面恢复原件中的面片', () => {
+  const {positions, warning} = part('vertex-blend');
+  assert.doesNotMatch(warning, /无法显示/);
+  assert.ok(positions.some((x, i) => i % 3 === 0 && Math.abs(x + 9.42952) < .0001 &&
+    Math.abs(positions[i + 1] + 67.28583) < .0001 && Math.abs(positions[i + 2] - 36.32472) < .0001));
+});
+
+test('IPT 实体白色与按面指定的红色、黑色均保留，局部覆盖优先', () => {
+  const {colors} = part('vertex-blend');
+  const has = rgba => colors.some((_, i) => i % 4 === 0 &&
+    rgba.every((v, j) => Math.abs(colors[i + j] - v) < .002));
+  assert.ok(has([.96, .96, .96, 1]), '白色实体');
+  assert.ok(has([.7, 0, 0, 1]), '红色面');
+  assert.ok(has([.04, .04, .04, 1]), '黑色面');
+  assert.ok(has([.64, .72, .81, 1]), '浅钢蓝覆盖色');
+});
+
+test('IPT 半透明外壳保留原件 46% 的不透明度', () => {
+  const {colors} = part('offset-shell');
+  assert.ok(colors.length && colors.every((value, i) => i % 4 !== 3 || Math.abs(value - .46) < .001));
+});
+
+test('IPT 指节壳体圆角不跨过侧孔', () => {
+  const shell = part('side-cutout');
+  assert.equal(covers(shell, 0, 2, -18.8, -31.7), false);
+  assert.equal(covers(shell, 0, 2, -16, -31.7), true);
+});
+
+test('IPT 掌骨轴圆柱不跨过侧孔', () => {
+  const shaft = part('trimmed-shaft');
+  assert.equal(covers(shaft, 0, 1, 5.51, 3.3), false);
+  assert.equal(covers(shaft, 0, 1, 5.31, 3.3), true);
 });

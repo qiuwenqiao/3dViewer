@@ -105,7 +105,7 @@ export function writeComparisonStrip(nativePng, viewerPng, outPath) {
 //        [IN] replayDir 回放目录
 //        [IN] tierLabel 主基准或复核基准的目录名
 //Result: 比对结果和两张解码图像
-function compareSingleEngineFrame(item, rule, refFrame, replayFrame, replayDir, tierLabel) {
+function compareSingleEngineFrame(item, rule, refFrame, replayFrame, replayDir, tierLabel, shot) {
   const {view, bytes, unlitBytes} = refFrame;
   const vDir = join(replayDir, 'viewer', tierLabel, item.sha256);
   const viewerBytes = readFileSync(join(vDir, `${view.view}.png`));
@@ -132,6 +132,7 @@ function compareSingleEngineFrame(item, rule, refFrame, replayFrame, replayDir, 
   const cmp = compareModelImages(nativePng, viewerPng, {
     engine: tierLabel === 'primary' ? rule.primary : rule.alternate,
     planarEdgeOn: Boolean(view.planarEdgeOn),
+    isolatedExtra: shot?.zoom > 1 && shot.allowEmpty && shot.nativeInk === 0 && shot.viewerInk > 0,
     nativeUnlitImg,
     viewerUnlitImg,
   });
@@ -218,6 +219,7 @@ export function auditModels(manifestItems, options = {}) {
           pReplayFrame,
           replayDir,
           'primary',
+          options.plans?.get(item.sha256)?.find(s => s.view === viewName),
         );
 
         let matchedEngine = primaryCheck.cmp.passed && modelLevelErrors.length === 0 ? primaryRef.engine : null;

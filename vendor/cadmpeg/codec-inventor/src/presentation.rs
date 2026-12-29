@@ -183,6 +183,253 @@ pub(crate) fn graphics_face_id(identity: &RecordIdentity) -> String {
     )
 }
 
+// 零件浏览器中的实体条目包含独立的可见性位。历史节点和特征节点
+// 也可能同名，仅使用带有效实体标记且能唯一匹配的条目。
+const BROWSER_BODY_TYPE: [u8; 16] = [
+    0x96, 0xdf, 0x1a, 0xdd, 0x8f, 0x4b, 0x62, 0x82, 0x09, 0x30, 0x74, 0xb9, 0xbe, 0xd6, 0xc9, 0x49,
+];
+
+pub(crate) fn preview_bodies(
+    ctx: &DecodeContext<'_>,
+    document: &RseInventory<'_>,
+    inventory: &PresentationInventory<'_>,
+    ir: &mut cadmpeg_ir::CadIr,
+) -> Result<(), CodecError> {
+    let mut entries = BTreeMap::new();
+    for segment in &document.segments {
+        if segment.kind != SegmentKind::PmBrowser {
+            continue;
+        }
+        let SegmentBulkState::Framed(bulk) = &segment.bulk else {
+            continue;
+        };
+        let RecordFrameState::Framed(table) = &bulk.records else {
+            continue;
+        };
+        for record in &table.records {
+            if record.type_id != BROWSER_BODY_TYPE {
+                continue;
+            }
+            let mut cursor = Cursor::new(record.payload);
+            let name = match cursor.utf16(ctx, "browser body name") {
+                Ok(value) => value,
+                Err(error @ CodecError::ResourceLimit(_)) => return Err(error),
+                Err(_) => continue,
+            };
+            let Ok([flags @ (0 | 4), 4, 0, 0, 1]) = cursor.take(5, "browser solid state") else {
+                continue;
+            };
+            if !name.is_empty() {
+                entries
+                    .entry(name)
+                    .and_modify(|unique| *unique = None)
+                    .or_insert(Some(*flags == 4));
+            }
+        }
+    }
+    let mut counts = BTreeMap::new();
+    for body in &ir.geometry.bodies {
+        if let Some(name) = &body.name {
+            *counts.entry(name.clone()).or_insert(0_usize) += 1;
+        }
+    }
+    let fallback = library_diffuse(inventory);
+    for body in &mut ir.geometry.bodies {
+        if body.name.as_ref().is_some_and(|name| {
+            counts.get(name) == Some(&1) && entries.get(name) == Some(&Some(true))
+        }) {
+            body.visible = Some(false);
+        }
+        // 面覆盖及显式外观绑定在查看器中仍优先于实体色。
+        body.color = body.color.or(fallback);
+    }
+    Ok(())
+}
+
+// 库样式可只有材料标识而无内嵌 Protein 资产。扩展之后依次为环境、
+// 漫反射、镜面和自发光四组 RGBA。只采纳完整、规范的色组。
+fn library_diffuse(inventory: &PresentationInventory<'_>) -> Option<Color> {
+    let [default] = inventory.default_styles.as_slice() else {
+        return None;
+    };
+    let ordinal = inventory.reference_targets.resolve(
+        default.identity.segment_token.as_str(),
+        default.rendering_style_reference,
+    )?;
+    let mut styles = inventory.rendering_styles.iter().filter(|style| {
+        style.identity.segment_token == default.identity.segment_token
+            && style.identity.record_ordinal == ordinal
+    });
+    let style = styles.next()?;
+    let extension = style.extension.as_ref()?;
+    if styles.next().is_some()
+        || !extension.asset_guid.is_empty()
+        || extension.material_id.is_empty()
+    {
+        return None;
+    }
+    diffuse(style.suffix.window())
+}
+
+fn diffuse(bytes: &[u8]) -> Option<Color> {
+    let rgba = bytes.get(..64)?;
+    let mut values = [0.0; 16];
+    for (value, bytes) in values.iter_mut().zip(rgba.chunks_exact(4)) {
+        *value = f64::from(f32::from_le_bytes(bytes.try_into().ok()?));
+        if !(0.0..=1.0).contains(value) {
+            return None;
+        }
+    }
+    Color::new(values[4], values[5], values[6], values[7])
+}
+
+// 组节点引用颜色集合，命名覆盖表通过 ASM 面键指定渲染样式。
+// 显式覆盖优先于组色，同名样式与重复面键不猜测归属。
+pub(crate) fn preview_colors(
+    ctx: &DecodeContext<'_>,
+    document: &RseInventory<'_>,
+    inventory: &PresentationInventory<'_>,
+    ir: &mut cadmpeg_ir::CadIr,
+    keys: &std::collections::HashMap<FaceId, u64>,
+) -> Result<(), CodecError> {
+    const GROUP: [u8; 16] = [
+        0xcf, 0xac, 0x9e, 0xa7, 0xd1, 0x11, 0x81, 0xc2, 0x60, 0x00, 0xa3, 0x8a, 0xb4, 0x6b, 0xce,
+        0xb0,
+    ];
+    const COLOR: [u8; 16] = [
+        0x08, 0x86, 0xeb, 0x48, 0xd2, 0x11, 0x0c, 0x07, 0x60, 0x00, 0xf9, 0x9a, 0xc5, 0x36, 0x1a,
+        0xb0,
+    ];
+    const OVERRIDES: [u8; 16] = [
+        0x38, 0xe5, 0xcb, 0x46, 0x14, 0x4e, 0xcf, 0x3c, 0x14, 0x2c, 0xa1, 0x82, 0x35, 0x82, 0xbf,
+        0x31,
+    ];
+    let mut styles = BTreeMap::new();
+    for style in &inventory.rendering_styles {
+        if style.extension.is_some() {
+            styles
+                .entry(style.name.as_str())
+                .and_modify(|v| *v = None)
+                .or_insert(diffuse(style.suffix.window()));
+        }
+    }
+    let mut counts = BTreeMap::new();
+    for key in keys.values() {
+        *counts.entry(*key).or_insert(0_usize) += 1;
+    }
+    let mut mapped = BTreeMap::new();
+    for segment in &document.segments {
+        if segment.kind != SegmentKind::PmGraphics {
+            continue;
+        }
+        let SegmentBulkState::Framed(bulk) = &segment.bulk else {
+            continue;
+        };
+        let RecordFrameState::Framed(table) = &bulk.records else {
+            continue;
+        };
+        let token = segment.pair.token.as_str();
+        let resolve = |r| inventory.reference_targets.resolve(token, r);
+        let mut groups = BTreeMap::new();
+        let mut colors = BTreeMap::new();
+        let mut named = BTreeMap::new();
+        for record in &table.records {
+            let data = record.payload.window();
+            match record.type_id {
+                GROUP if data.len() >= 26 && data[8..10] == [0, 16] => {
+                    let style = u32::from_le_bytes([data[10], data[11], data[12], data[13]]);
+                    if let Some(id) = resolve(style) {
+                        groups.insert(record.ordinal, id);
+                    }
+                }
+                COLOR if data.len() == 89 => {
+                    if let Some(c) = diffuse(&data[20..]) {
+                        colors.insert(record.ordinal, c);
+                    }
+                }
+                OVERRIDES if data.starts_with(&[1, 0, 0, 0, 0]) => {
+                    match style_names(ctx, record.payload) {
+                        Ok(pairs) => {
+                            for (key, name) in pairs {
+                                if let Some(&Some(c)) = styles.get(name.as_str()) {
+                                    named
+                                        .entry(key)
+                                        .and_modify(|v| *v = None)
+                                        .or_insert(Some(c));
+                                }
+                            }
+                        }
+                        Err(error @ CodecError::ResourceLimit(_)) => return Err(error),
+                        Err(_) => continue,
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut inherited = BTreeMap::new();
+        for collection in &inventory.graphics_style_collections {
+            if collection.identity.segment_token.as_str() != token {
+                continue;
+            }
+            let mut channels = collection
+                .style_references
+                .references()
+                .iter()
+                .filter_map(|r| colors.get(&resolve(r.index())?));
+            if let (Some(&color), None) = (channels.next(), channels.next()) {
+                inherited.insert(collection.identity.record_ordinal, color);
+            }
+        }
+        for face in &inventory.graphics_faces {
+            if face.identity.segment_token.as_str() != token {
+                continue;
+            }
+            let group = resolve(face.parent.index())
+                .and_then(|ord| groups.get(&ord))
+                .and_then(|id| inherited.get(id))
+                .copied();
+            let local = named.get(&face.key).copied().flatten();
+            mapped
+                .entry(u64::from(face.key))
+                .and_modify(|v| *v = None)
+                .or_insert(Some((local, group)));
+        }
+    }
+    for face in &mut ir.geometry.faces {
+        let Some(key) = keys.get(&face.id) else {
+            continue;
+        };
+        if counts.get(key) == Some(&1) {
+            if let Some(&Some((local, group))) = mapped.get(key) {
+                face.color = local.or(face.color).or(group);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn style_names(
+    ctx: &DecodeContext<'_>,
+    payload: View<'_>,
+) -> Result<Vec<(u32, String)>, CodecError> {
+    let mut cursor = Cursor::new(payload);
+    cursor.skip(9, "override header")?;
+    if cursor.u32("override list")? != 0x30000002 || cursor.u32("override state")? != 0 {
+        return Err(CodecError::malformed("unsupported face override list"));
+    }
+    let mut pairs = Vec::new();
+    for _ in 0..cursor.u32("override count")? {
+        let key = cursor.u32("override face")?;
+        let name = cursor.utf16(ctx, "override style name")?;
+        pairs.push((key, name));
+    }
+    cursor.zeroes(4, "override footer")?;
+    if !cursor.remainder()?.window().is_empty() {
+        return Err(CodecError::malformed("trailing face override bytes"));
+    }
+    Ok(pairs)
+}
+
 fn project_default_bindings(
     ctx: &DecodeContext<'_>,
     inventory: &PresentationInventory<'_>,

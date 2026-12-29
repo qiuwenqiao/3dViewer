@@ -206,7 +206,8 @@ export function compareModelImages(nativeImg, viewerImg, options = {}) {
   const actual = classifyForeground(viewerImg, maskOptions);
   if (edrawings) excludeTableHandles(nativeImg, expected, actual);
 
-  if (options.planarEdgeOn && expected.ink < 256 && actual.ink < 256) {
+  const isolatedExtra = options.isolatedExtra && !expected.ink && actual.ink > 0;
+  if (!options.isolatedExtra && options.planarEdgeOn && expected.ink < 256 && actual.ink < 256) {
     return {
       passed: true,
       metrics: {
@@ -222,7 +223,7 @@ export function compareModelImages(nativeImg, viewerImg, options = {}) {
     };
   }
 
-  if (expected.ink < 24) {
+  if (expected.ink < 24 && !isolatedExtra) {
     throw new Error(`原生基准画面前景像素过少 (${expected.ink})，疑似空图或取景丢失`);
   }
 
@@ -412,7 +413,7 @@ export function compareModelImages(nativeImg, viewerImg, options = {}) {
   const precision = actual.ink ? (100 * matchedViewer) / actual.ink : 0;
   const iou = strictUnion ? (100 * strictIntersection) / strictUnion : 0;
 
-  if (actual.ink === 0 || coverage < 92) {
+  if (!isolatedExtra && (actual.ink === 0 || coverage < 92)) {
     findings.silhouetteCoverage = {coverage: Number(coverage.toFixed(2)), expectedMin: 92};
   }
   if (precision < 92) {

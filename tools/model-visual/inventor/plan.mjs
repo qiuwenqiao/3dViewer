@@ -50,6 +50,52 @@ function detailTile(image, other) {
     zoom: scores[tile] > 1200 ? 16 : 8, reason: mismatch ? '轮廓偏差抽查' : '轮廓密集区抽查'};
 }
 
+// 用高清掩码预测局部取景。积分图只用于选相机，比较时两端仍须原生重绘。
+function inkInWindow(image) {
+  const {width: w, height: h} = image;
+  const {mask} = classifyForeground(image);
+  const stride = w + 1;
+  const sums = new Uint32Array(stride * (h + 1));
+  for (let y = 0; y < h; y++) {
+    let row = 0;
+    for (let x = 0; x < w; x++) {
+      row += mask[y*w+x];
+      sums[(y+1)*stride+x+1] = sums[y*stride+x+1] + row;
+    }
+  }
+  return ({x, y, zoom}) => {
+    const r = .5/zoom;
+    const l = Math.max(0, Math.round((x-r)*w)), t = Math.max(0, Math.round((y-r)*h));
+    const b = Math.min(h, Math.round((y+r)*h)), a = Math.min(w, Math.round((x+r)*w));
+    return sums[b*stride+a] - sums[b*stride+l] - sums[t*stride+a] + sums[t*stride+l];
+  };
+}
+
+// 移心后仍需覆盖整组差异块。若最近原生前景太远，保留孤立多画并另拍轮廓。
+function fitWindow(shot, points, nativeInk, viewerInk) {
+  const left = Math.min(...points.map(p => p.x - TILE_SIZE/p.side/2));
+  const right = Math.max(...points.map(p => p.x + TILE_SIZE/p.side/2));
+  const top = Math.min(...points.map(p => p.y - TILE_SIZE/p.side/2));
+  const bottom = Math.max(...points.map(p => p.y + TILE_SIZE/p.side/2));
+  const positions = (lo, hi) => [lo, (lo+hi)/2, hi];
+  let best = {...shot, nativeInk: nativeInk(shot)};
+  for (let zoom = shot.zoom; zoom >= 4 && best.nativeInk < 24; zoom /= 2) {
+    const r = .5/zoom;
+    for (const x of positions(Math.max(0,right-r), Math.min(1,left+r))) {
+      for (const y of positions(Math.max(0,bottom-r), Math.min(1,top+r))) {
+        const ink = nativeInk({x,y,zoom});
+        if (ink > best.nativeInk) best = {...shot, x, y, zoom, nativeInk: ink};
+      }
+    }
+  }
+  best.viewerInk = viewerInk(best);
+  best.allowEmpty = !best.nativeInk && !!best.viewerInk;
+  if (best.allowEmpty) best.reason = '高清仅查看器有前景';
+  if (best.x !== shot.x || best.y !== shot.y || best.zoom !== shot.zoom)
+    best.adjustedFrom = {x: shot.x, y: shot.y, zoom: shot.zoom};
+  return best;
+}
+
 // 同一邻域的差异合并取景。坐标均相对于完整正交画面，不在旧 PNG 上插值。
 export function localPlan(frame, global, image, viewer) {
   const axis = views.find(v => v.view === frame.view);
@@ -61,15 +107,26 @@ export function localPlan(frame, global, image, viewer) {
     }
   }
   const shots = [];
+  const nativeInk = image && inkInWindow(image);
+  const viewerInk = viewer && inkInWindow(viewer);
   while (points.length) {
     const seed = points[0];
     const distance = p => Math.max(Math.abs(p.x-seed.x), Math.abs(p.y-seed.y)) + TILE_SIZE/p.side/2;
     const close = points.filter(p => distance(p) <= .125);
     const radius = Math.max(...close.map(distance));
     const zoom = radius <= 1/32 ? 16 : radius <= 1/16 ? 8 : 4;
-    shots.push({x: seed.x, y: seed.y, zoom, reason: '差异区', regions: close.length, allowEmpty: true});
+    const shot = {x: seed.x, y: seed.y, zoom, reason: '差异区', regions: close.length};
+    shots.push(nativeInk && viewerInk ? fitWindow(shot, close, nativeInk, viewerInk) : shot);
     for (let i = points.length-1; i >= 0; i--) if (distance(points[i]) <= .5/zoom) points.splice(i,1);
   }
-  if (!shots.length) shots.push(detailTile(image, viewer));
+  if (!shots.length) {
+    const shot = detailTile(image, viewer);
+    shots.push({...shot, nativeInk: nativeInk(shot), viewerInk: viewerInk(shot),
+      allowEmpty: !nativeInk(shot) && !!viewerInk(shot)});
+  }
+  if (shots.every(s => s.allowEmpty)) {
+    const anchor = detailTile(image, image);
+    shots.push({...anchor, nativeInk: nativeInk(anchor), viewerInk: viewerInk(anchor)});
+  }
   return shots.map((s,i) => ({...axis, ...s, axis: axis.view, view: axis.view+'-roi'+(i+1), size: [1024,1024]}));
 }

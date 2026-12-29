@@ -39,6 +39,125 @@ pub(super) fn preview<'a>(
     Ok((decoded, sketch))
 }
 
+// 偏置内壁的多个裁剪环可能只切掉很小的缺口。细分未收敛时，
+// 总面积接近不能证明孔口贯通，优先保留原件给出的裁剪网格。
+pub(super) fn is_offset(ir: &CadIr, surface: &SurfaceGeometry) -> bool {
+    let SurfaceGeometry::Procedural { construction, .. } = surface else { return false };
+    ir.geometry.procedural_surfaces.iter().any(|s| {
+        s.id == *construction && matches!(s.definition(), ProceduralSurfaceDefinition::Offset(_))
+    })
+}
+
+// 圆角或圆柱与孔相交时，跨孔的细长三角形也能满足弦高约束。
+// 对复杂裁剪的长边采样，与同一面原件网格的平面、三条边分别做半空间检查。
+// 允许原件显示网格的离散误差，限制作比较的点数，避免大网格两两遍历。
+fn crosses_trim(mesh: &cadmpeg_tessellate::FaceMesh, stored: &cadmpeg_tessellate::FaceMesh) -> bool {
+    use cadmpeg_ir::math::Point3;
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for p in &stored.positions {
+        for (i, x) in [p.x, p.y, p.z].into_iter().enumerate() {
+            lo[i] = lo[i].min(x);
+            hi[i] = hi[i].max(x);
+        }
+    }
+    // 狭长圆角的离散误差取决于截面宽度，沿轴向长度放大容差会漏掉侧孔。
+    let mut spans = [0, 1, 2].map(|i| hi[i] - lo[i]);
+    spans.sort_by(f64::total_cmp);
+    let span = spans[2];
+    let tol = (span * 0.02).min(spans[1] * 0.08).max(2. * Options::default().chord);
+    let contains = |p: Point3| stored.triangles.iter().any(|t| {
+        let [a, b, c] = t.map(|k| stored.positions[k]);
+        let n = b.vector_from(a).cross(c.vector_from(a));
+        let margin = tol * n.norm();
+        if n.dot(p.vector_from(a)).abs() > margin { return false; }
+        [(a,b), (b,c), (c,a)].into_iter().all(|(u,v)| {
+            let e = v.vector_from(u);
+            n.dot(e.cross(p.vector_from(u))) >= -margin * e.norm()
+        })
+    });
+    let mut remaining = (500_000 / stored.triangles.len()).min(2500);
+    for t in &mesh.triangles {
+        let [a,b,c] = t.map(|k| mesh.positions[k]);
+        for (u,v) in [(a,b), (b,c), (c,a)] {
+            let d = v.vector_from(u);
+            if d.norm() < span * 0.35 { continue; }
+            for k in 1..6 {
+                if remaining == 0 { return false; }
+                remaining -= 1;
+                let s = f64::from(k) / 6.;
+                if !contains(Point3::new(u.x + d.x*s, u.y + d.y*s, u.z + d.z*s)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// 只对无解、未收敛且覆盖异常、或明确越过裁剪域的面采用原件网格。保留精度提示。
+pub(super) fn display_mesh(
+    facets: &cadmpeg_codec_inventor::Facets,
+    old: Option<&cadmpeg_tessellate::FaceMesh>,
+    multi_ring_sphere: bool,
+    multi_ring_offset: bool,
+    complex_trim: bool,
+) -> Option<cadmpeg_tessellate::FaceMesh> {
+    use cadmpeg_ir::math::{Point3, Vector3};
+    use cadmpeg_tessellate::FaceMesh;
+    let positions: Vec<_> = facets.positions.iter().map(|p| {
+        let [x,y,z] = p.map(f64::from);
+        Point3::new(x,y,z)
+    }).collect();
+    let normals: Vec<_> = facets.normals.iter().map(|n| {
+        let [x,y,z] = n.map(f64::from);
+        Vector3::new(x,y,z)
+    }).collect();
+    let mut triangles = Vec::with_capacity(facets.triangles.len());
+    for tri in &facets.triangles {
+        let mut t = tri.map(|k| k as usize);
+        let [a,b,c] = t.map(|k| positions[k]);
+        let n = b.vector_from(a).cross(c.vector_from(a));
+        if n.norm() == 0. { continue; }
+        if t.iter().map(|&i| n.dot(normals[i])).sum::<f64>() < 0. {
+            t.swap(1,2);
+        }
+        triangles.push(t);
+    }
+    if triangles.is_empty() { return None; }
+    let stored = FaceMesh {
+        positions, normals, triangles, coedges: Vec::new(),
+        refinement_exhausted: true, deviation: 0.,
+    };
+    let area = |mesh: &FaceMesh| mesh.triangles.iter().map(|t| {
+        let [a,b,c] = t.map(|k| mesh.positions[k]);
+        b.vector_from(a).cross(c.vector_from(a)).norm()
+    }).sum::<f64>();
+    if let Some(mesh) = old {
+        let ratio = area(mesh) / area(&stored);
+        // 球面跨极点时，多个闭环围成的补域也可能满足弦高。
+        // 仅当球冠越过原件所有显示顶点，且偏差远大于弦高时替换。
+        if multi_ring_sphere {
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            for p in &stored.positions {
+                for (j,x) in [p.x,p.y,p.z].into_iter().enumerate() {
+                    lo[j] = lo[j].min(x);
+                    hi[j] = hi[j].max(x);
+                }
+            }
+            let margin = (0..3).map(|j| hi[j]-lo[j]).fold(0., f64::max) * 0.02 + Options::default().chord;
+            let outside = mesh.positions.iter().any(|p| [p.x,p.y,p.z].into_iter().enumerate()
+                .any(|(j,x)| x > hi[j]+margin || x < lo[j]-margin));
+            if !outside { return None; }
+        } else if !(complex_trim && crosses_trim(mesh, &stored)) {
+            if !mesh.refinement_exhausted && mesh.deviation <= Options::default().chord { return None; }
+            if !multi_ring_offset && (0.9..=1.1).contains(&ratio) { return None; }
+        }
+    }
+    Some(stored)
+}
+
 // 自交环面的内叶上，经线绕轴的有向半径为负，参数法线与 Inventor 的面方向相反。
 // 若沿用原方向，两个纬圈之间的窄带会被解释为跨过两极的补面。
 // 仅在共享此曲面的边界采样都确认位于内叶时翻转，不根据管半径的符号猜测。
@@ -193,7 +312,7 @@ mod tests {
         let (ir, _, _) = read(bytes).unwrap().0.into_parts();
         let i = ir.geometry.faces.iter().position(|face| face.loops.stated().count() == 22).unwrap();
         let mut mesh = PartMesh::default();
-        let missing = append_faces(&ir, false, [i], &mut mesh, &mut 0);
+        let missing = append_faces(&ir, false, [i], &mut mesh, &mut 0, &HashMap::new());
         assert!(missing.is_empty(), "有交错开孔的圆柱壁缺失");
         assert!(mesh.indices.len() > 600);
         for p in mesh.positions.chunks_exact(3) {

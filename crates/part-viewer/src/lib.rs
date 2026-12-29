@@ -698,14 +698,23 @@ fn normalize_spheres(ir: &mut CadIr) {
 //Params: [IN/OUT] ir 预览模型，IPT 失败面会重新构造参数边界
 //        [IN] solidworks 是否校正 SolidWorks 解析曲面的边界和细分
 //Result: 返回预览网格和缺面提示，所有面均失败时返回空网格。
+#[cfg(any(test, feature = "solidworks"))]
 fn mesh_faces(ir: &mut CadIr, solidworks: bool) -> PartMesh {
+    mesh_with_display(ir, solidworks, #[cfg(feature = "inventor")] &HashMap::new())
+}
+
+fn mesh_with_display(
+    ir: &mut CadIr, solidworks: bool,
+    #[cfg(feature = "inventor")] display: &HashMap<FaceId, cadmpeg_codec_inventor::Facets>,
+) -> PartMesh {
     let mut result = PartMesh::default();
     let mut uncertain = 0;
-    let missing = append_faces(ir, solidworks, 0..ir.geometry.faces.len(), &mut result, &mut uncertain);
+    let missing = append_faces(ir, solidworks, 0..ir.geometry.faces.len(), &mut result, &mut uncertain,
+        #[cfg(feature = "inventor")] display);
     #[cfg(feature = "inventor")]
     let missing = if !solidworks && !missing.is_empty() {
         inventor::restore_surfaces(ir, &missing);
-        append_faces(ir, false, missing, &mut result, &mut uncertain)
+        append_faces(ir, false, missing, &mut result, &mut uncertain, display)
     } else {
         missing
     };
@@ -729,9 +738,13 @@ fn mesh_faces(ir: &mut CadIr, solidworks: bool) -> PartMesh {
 fn append_faces(
     ir: &CadIr, solidworks: bool, faces: impl IntoIterator<Item = usize>,
     result: &mut PartMesh, uncertain: &mut usize,
+    #[cfg(feature = "inventor")] display: &HashMap<FaceId, cadmpeg_codec_inventor::Facets>,
 ) -> Vec<usize> {
     let palette = ColorPalette::from_ir(ir);
     let options = Options::default();
+    let hidden: HashSet<_> = ir.geometry.bodies.iter()
+        .filter(|body| !solidworks && body.visible == Some(false))
+        .map(|body| &body.id).collect();
     let mut builder = Tessellator::new(ir, options);
     #[cfg(not(feature = "solidworks"))]
     debug_assert!(!solidworks);
@@ -743,6 +756,9 @@ fn append_faces(
     let mut missing = Vec::new();
     for i in faces {
         let face = &ir.geometry.faces[i];
+        if !hidden.is_empty() && palette.face_to_body.get(&face.id).is_some_and(|id| hidden.contains(*id)) {
+            continue;
+        }
         #[cfg(feature = "inventor")]
         let built = if solidworks {
             builder.face(&face.id)
@@ -758,6 +774,31 @@ fn append_faces(
         };
         #[cfg(not(feature = "inventor"))]
         let built = builder.face(&face.id);
+        #[cfg(feature = "inventor")]
+        let built = if !solidworks && let Some(data) = display.get(&face.id) {
+            let surface = index.get().and_then(|m| {
+                m.surfaces(face.surface.as_str(), cadmpeg_ir::index::StandardIndex)
+            }).map(|s| &s.geometry);
+            let multiple = face.loops.stated().count() > 1;
+            let sphere = multiple && matches!(surface,
+                Some(SurfaceGeometry::Solved(SolvedSurfaceGeometry::Sphere(_))));
+            let complex = built.as_ref().is_ok_and(|m| m.coedges.len() >= 8) && match surface {
+                Some(SurfaceGeometry::Procedural { .. } | SurfaceGeometry::Solved(
+                    SolvedSurfaceGeometry::Nurbs(_) | SolvedSurfaceGeometry::Unknown { .. }
+                )) => true,
+                Some(SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(_))) => multiple,
+                _ => false,
+            };
+            let uncertain = built.as_ref().map_or(true, |m| m.refinement_exhausted || m.deviation > options.chord);
+            if complex || sphere || uncertain {
+                let offset = multiple && surface.is_some_and(|s| inventor::is_offset(ir, s));
+                inventor::display_mesh(data, built.as_ref().ok(), sphere, offset, complex).map_or(built, Ok)
+            } else {
+                built
+            }
+        } else {
+            built
+        };
         let Ok(mut mesh) = built else {
             missing.push(i);
             continue;
@@ -827,7 +868,8 @@ fn append_faces(
             result.indices.extend(triangle.map(|i| indices[i]));
         }
         let tri_end = (result.indices.len() / 3) as u32;
-        let color = palette.resolve_face(&face.id);
+        let color = if solidworks { None } else { face.color }
+            .or_else(|| palette.resolve_face(&face.id));
         push_color_range(result, tri_start, tri_end - 1, color);
     }
     missing
@@ -1171,7 +1213,7 @@ fn finish_inventor(part: DecodeResult, sketch: cadmpeg_codec_inventor::SketchPre
     }
     if result.indices.is_empty() {
         normalize_spheres(&mut ir);
-        result = mesh_faces(&mut ir, false);
+        result = mesh_with_display(&mut ir, false, &sketch.facets);
     }
     finish_mesh(result, report.losses.iter().any(|loss| loss.severity >= Severity::Error))
 }
