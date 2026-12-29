@@ -408,6 +408,94 @@ mod tests {
     }
 
     #[test]
+    fn concave_spherical_corner_near_pole_keeps_its_shared_arcs() {
+        let mut ir = CadIr::empty();
+        let g = &mut ir.geometry;
+        let origin = Point3::new(-31.75, -7.80529, 10.66946);
+        let radius = 1.27;
+        let surface = SurfaceId::mint("test:ipt:corner#sphere").unwrap();
+        let face = FaceId::mint("test:ipt:corner#face").unwrap();
+        let ring = LoopId::mint("test:ipt:corner#rim").unwrap();
+        g.surfaces.push(Surface {
+            id: surface.clone(), source_object: None,
+            geometry: SurfaceGeometry::Solved(SolvedSurfaceGeometry::Sphere(
+                SphereSurface::try_new(origin, Vector3::new(0.,0.,1.), Vector3::new(1.,0.,0.), radius).unwrap(),
+            )),
+        });
+        // 三段大圆弧围成凹球角，第一条弧接近北极，经度变化很快。
+        let corners = [
+            Vector3::new(2., -45_f64.sqrt(), 0.).unit().unwrap(),
+            Vector3::new(-0.048, 0.222, 0.974).unit().unwrap(),
+            Vector3::new(1., 0., 0.),
+        ];
+        let vertex = |i| VertexId::mint(&format!("test:ipt:corner#{i}")).unwrap();
+        for (i, &a) in corners.iter().enumerate() {
+            let next = (i+1)%3;
+            let b = corners[next];
+            let label = format!("test:ipt:corner#{i}");
+            let curve = CurveId::mint(&label).unwrap();
+            let edge = EdgeId::mint(&label).unwrap();
+            let id = CoedgeId::mint(&label).unwrap();
+            let point = PointId::mint(&label).unwrap();
+            g.points.push(Point::new(point.clone(),
+                FinitePoint3::new(origin.translated(a, radius)).unwrap(), None));
+            g.vertices.push(Vertex { id: vertex(i), point, tolerance: None });
+            g.curves.push(Curve {
+                id: curve.clone(), source_object: None, parameter_range: None,
+                geometry: CurveGeometry::Solved(SolvedCurveGeometry::Circle(
+                    CircleCurve::try_new(origin, a.cross(b).unit().unwrap(), a, radius).unwrap(),
+                )),
+            });
+            g.edges.push(Edge {
+                id: edge.clone(), tolerance: None,
+                carrier: EdgeCarrier::new(Some(curve), Some([0., a.dot(b).acos()])).unwrap(),
+                ends: Some(EdgeEnds::new(vertex(i), vertex(next))),
+            });
+            g.coedges.push(Coedge {
+                id: id.clone(), owner_loop: ring.clone(), edge, radial_next: id,
+                sense: Sense::Forward, pcurves: vec![], use_curve: None,
+            });
+        }
+        g.loops.push(Loop {
+            id: ring.clone(), face: face.clone(),
+            boundary: LoopBoundary::Ring(LoopRing::new(
+                g.coedges.iter().map(|c| c.id.clone()).collect(), vec![],
+            ).unwrap()),
+        });
+        g.faces.push(Face {
+            id: face, shell: ShellId::mint("test:ipt:corner#body").unwrap(), surface,
+            sense: Sense::Reversed, loops: FaceLoops::unspecified(vec![ring]),
+            name: None, color: None, tolerance: None,
+        });
+        let sampling = crate::tolerance::sampling(&ir, Options::default());
+        let raw = Tessellator::new(&ir, sampling).face(&ir.geometry.faces[0].id).unwrap();
+        let xyz = |p: Point3| [p.x, p.y, p.z].map(|x| (x as f32).to_bits());
+        let arcs: HashSet<_> = raw.coedges.iter().flat_map(|e| {
+            e.points.windows(2).map(|p| (xyz(p[0]), xyz(p[1])))
+        }).collect();
+        let mesh = mesh_faces(&mut ir, false);
+        assert!(!mesh.indices.is_empty());
+        assert!(mesh.warning.is_empty(), "{}", mesh.warning);
+        let mut boundary = HashSet::new();
+        for t in mesh.indices.chunks_exact(3) {
+            let vertices = [t[0],t[1],t[2]].map(|i| {
+                let p = &mesh.positions[3*i as usize..];
+                Point3::new(p[0].into(), p[1].into(), p[2].into())
+            });
+            for i in 0..3 {
+                let (u, v) = (xyz(vertices[i]), xyz(vertices[(i + 1) % 3]));
+                if !boundary.remove(&(v, u)) {
+                    assert!(boundary.insert((u, v)));
+                }
+            }
+            let [a,b,c] = vertices.map(|p| p.vector_from(origin));
+            assert!(a.cross(b).dot(c) < 0.);
+            assert!(radius - (a+b+c).norm()/3. <= 0.01);
+        }
+        assert_eq!(boundary, arcs);
+    }
+
+    #[test]
     fn sphere_with_retraced_contact_arcs_keeps_the_whole_ball() {
         let sphere = SphereSurface::try_new(
             Point3::new(0., 0., 0.), Vector3::new(1., 0., 0.), Vector3::new(0., 0., 1.), 1.,

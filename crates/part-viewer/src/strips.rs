@@ -398,8 +398,10 @@ pub(super) fn repair(
     }
     if let Some(old) = original.filter(|m| m.refinement_exhausted && m.deviation <= options.chord) {
         match surface {
-            SurfaceGeometry::Solved(SolvedSurfaceGeometry::Sphere(s)) => {
-                return hemisphere(s, face.sense, old, options);
+            SurfaceGeometry::Solved(SolvedSurfaceGeometry::Sphere(s))
+                if face.loops.boundary()?.len() == 1 =>
+            {
+                return spherical_cap(s, face.sense, old, crate::tolerance::sampling(ir, options));
             }
             SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(c))
                 if old.coedges.len() > 2 =>
@@ -830,40 +832,63 @@ pub(super) fn shared_rim(
     ((area(&mesh) / area(strip) - 1.).abs() <= 0.01).then_some(mesh)
 }
 
-// 单条大圆穿过两极时，经度展开不能区分两个半球。沿有向大圆向面内
-// 收拢纬圈，保留共享边的每个采样点。最外圈的对角线给出最大转角。
-fn hemisphere(
+// 球极附近经度急变，参数域细分可能在共享弧旁反复生成退化三角形。
+// 在球面上从原边界向面内一点收拢，要求各扇区同向、恰好环绕一周。
+fn spherical_cap(
     sphere: &cadmpeg_ir::geometry::analytic::SphereSurface,
     sense: Sense,
     old: &FaceMesh,
     options: Options,
 ) -> Option<FaceMesh> {
-    let [edge] = old.coedges.as_slice() else {
-        return None;
-    };
     let origin = sphere.center().get();
     let radius = sphere.radius().get();
-    let ring = &edge.points;
-    if radius <= EPS || ring.len() < 4 || ring.first()?.distance(*ring.last()?) > EPS {
+    let mut ring = Vec::new();
+    for (i, edge) in old.coedges.iter().enumerate() {
+        let next = &old.coedges[(i + 1) % old.coedges.len()];
+        if edge.points.len() < 2 || edge.points.last()?.distance(*next.points.first()?) > EPS {
+            return None;
+        }
+        ring.extend_from_slice(&edge.points[..edge.points.len() - 1]);
+    }
+    let count = ring.len();
+    if radius <= EPS || count < 3 {
         return None;
     }
     let sign = if sense == Sense::Forward { 1. } else { -1. };
-    let radial = |i: usize| ring[i].vector_from(origin).scale(1. / radius);
-    let pole = radial(0).cross(radial(1)).unit()?.scale(sign);
+    // 原始边界可能略偏离球面。保留这些点，先从弦高预算扣除其最大径向偏差。
+    let mut offset = 0f64;
+    let mut radial = Vec::with_capacity(count);
+    for p in &ring {
+        let v = p.vector_from(origin);
+        offset = offset.max((v.norm() - radius).abs());
+        radial.push(v.unit()?);
+    }
+    if offset >= options.chord {
+        return None;
+    }
+    // 有向面积向量在边界恰好是大圆时也能区分两个半球。
+    let pole = (0..count)
+        .map(|i| radial[i].cross(radial[(i + 1) % count]))
+        .reduce(|a, b| a + b)?
+        .unit()?
+        .scale(sign);
     let mut total = 0.;
-    let mut largest = 0f64;
-    let count = ring.len() - 1;
+    let mut edge_dot = 1f64;
+    let mut span = 0f64;
+    let mut rays = Vec::with_capacity(count);
     for i in 0..count {
-        let (a, b) = (radial(i), radial(i + 1));
-        if (a.norm() - 1.).abs() > EPS
-            || a.dot(pole).abs() > EPS
-            || a.cross(b).dot(pole) * sign <= 0.
-        {
+        let (a, b) = (radial[i], radial[(i + 1) % count]);
+        let z = a.dot(pole);
+        let turn = a.cross(b).dot(pole) * sign;
+        if z < -EPS || turn <= 0. {
             return None;
         }
-        let d = a.dot(b).clamp(-1., 1.).acos();
-        largest = largest.max(d);
-        total += d;
+        total += turn.atan2(a.dot(b) - z * b.dot(pole));
+        edge_dot = edge_dot.min(a.dot(b));
+        let tangent = a + pole.scale(-z);
+        let theta = tangent.norm().atan2(z);
+        span = span.max(theta);
+        rays.push((tangent.unit()?, theta));
     }
     if (total - std::f64::consts::TAU).abs() > EPS {
         return None;
@@ -872,12 +897,13 @@ fn hemisphere(
     let min_dot = options
         .angle
         .cos()
-        .max(1. - 1.5 * (1. - (1. - (options.chord / radius).min(1.)).powi(2)));
-    if largest.cos() <= min_dot {
+        .max(1. - 1.5 * (1. - (1. - ((options.chord - offset) / radius).min(1.)).powi(2)));
+    if edge_dot <= min_dot {
         return None;
     }
-    let quarter = std::f64::consts::FRAC_PI_2;
-    let rows = (quarter / (min_dot / largest.cos()).acos()).ceil() as usize;
+    // 向内收拢时同圈的弧距只会减小。对角线从较近的外点连向较远射线
+    // 的内点，其方向点积至少为 edge_dot * cos(最大径向步长)。
+    let rows = (span / (min_dot / edge_dot).acos()).ceil() as usize;
     if rows.checked_mul(count)? >= options.max_vertices {
         return None;
     }
@@ -885,9 +911,9 @@ fn hemisphere(
     let mut normals = Vec::new();
     let mut triangles = Vec::new();
     for j in 0..rows {
-        let (z, r) = (quarter * j as f64 / rows as f64).sin_cos();
-        for i in 0..count {
-            let n = radial(i).scale(r) + pole.scale(z);
+        for (i, &(tangent, theta)) in rays.iter().enumerate() {
+            let (r, z) = (theta * (rows - j) as f64 / rows as f64).sin_cos();
+            let n = tangent.scale(r) + pole.scale(z);
             positions.push(if j == 0 {
                 ring[i]
             } else {
@@ -898,6 +924,8 @@ fn hemisphere(
             let b = j * count + (i + 1) % count;
             if j + 1 == rows {
                 triangles.push([a, b, rows * count]);
+            } else if theta < rays[(i + 1) % count].1 {
+                triangles.extend([[a, b, b + count], [a, b + count, a + count]]);
             } else {
                 triangles.extend([[a, b, a + count], [b, b + count, a + count]]);
             }
