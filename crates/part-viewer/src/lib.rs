@@ -31,6 +31,8 @@ compile_error!("请指定零件解析器 solidworks 或 inventor");
 
 #[cfg(feature = "inventor")]
 mod inventor;
+#[cfg(feature = "inventor")]
+mod strips;
 mod preview;
 mod rims;
 #[cfg(feature = "solidworks")]
@@ -741,7 +743,22 @@ fn append_faces(
     let mut missing = Vec::new();
     for i in faces {
         let face = &ir.geometry.faces[i];
-        let Ok(mut mesh) = builder.face(&face.id) else {
+        #[cfg(feature = "inventor")]
+        let built = if solidworks {
+            builder.face(&face.id)
+        } else {
+            let model = index.get_or_init(|| cadmpeg_ir::index::ModelIndex::new_model_only(ir));
+            if let Some(strip) = strips::mesh(model, face, options) {
+                Ok(strip)
+            } else {
+                let original = builder.face(&face.id);
+                strips::repair(ir, model, face, original.as_ref().ok(), options)
+                    .map_or(original, Ok)
+            }
+        };
+        #[cfg(not(feature = "inventor"))]
+        let built = builder.face(&face.id);
+        let Ok(mut mesh) = built else {
             missing.push(i);
             continue;
         };

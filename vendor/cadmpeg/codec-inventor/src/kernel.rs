@@ -140,6 +140,113 @@ fn parse_kernel_header(family: KernelFamily, bytes: &[u8]) -> Result<BinaryHeade
     parsed.ok_or_else(|| absent.to_owned())
 }
 
+// 旧版 ASM 的变半径圆角有时只解出了支撑面，过渡面仍为 Unknown。
+// 按流中的定义次序解析 {ref N}。仅使用过渡面自己携带的双次数控制网，
+// 不能把子作用域内的导线、支撑面或外层的单次数参数曲线当成面。
+fn recover_blend_patches(
+    ctx: &DecodeContext<'_>,
+    records: &[sab::Record],
+    brep: &mut AsmBrep,
+) -> Result<(), CodecError> {
+    use cadmpeg_asm::nurbs::{core::untyped_surface_cache_resolving_refs, toks::SubtypeTable};
+    use cadmpeg_asm::sab::Token;
+    use cadmpeg_ir::geometry::{SolvedSurfaceGeometry, SurfaceGeometry};
+    use std::collections::HashMap;
+
+    let mut missing = HashMap::new();
+    for surface in &mut brep.surfaces {
+        let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Unknown { record: Some(id) }) =
+            &surface.geometry
+        else {
+            continue;
+        };
+        if let Some(index) = id
+            .as_str()
+            .strip_prefix("inventor:brep:spline#")
+            .and_then(|key| key.parse::<usize>().ok())
+        {
+            missing.insert(index, &mut surface.geometry);
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mut definitions = Vec::new();
+    let mut uses = Vec::new();
+    for rec in records {
+        let tokens = &rec.tokens[..];
+        let mut stack = Vec::new();
+        for (pos, token) in tokens.iter().enumerate() {
+            match token {
+                Token::SubtypeOpen => {
+                    let index = match tokens.get(pos + 1) {
+                        Some(Token::Ident(name) | Token::SubIdent(name)) if name != "ref" => {
+                            let index = definitions.len();
+                            definitions.push(None);
+                            if stack.is_empty() && missing.contains_key(&rec.index) {
+                                uses.push((rec.index, index));
+                            }
+                            (name == "srf_srf_v_bl_spl_sur").then_some(index)
+                        }
+                        _ => {
+                            if stack.is_empty() && missing.contains_key(&rec.index) {
+                                let alias = match &tokens[pos + 1..] {
+                                    [Token::Ident(name), Token::Long(n), Token::SubtypeClose, ..]
+                                        if name == "ref" =>
+                                    {
+                                        Some(*n)
+                                    }
+                                    [Token::Long(n), Token::SubtypeClose, ..] => Some(*n),
+                                    _ => None,
+                                };
+                                if let Some(index) = alias.and_then(|n| usize::try_from(n).ok()) {
+                                    uses.push((rec.index, index));
+                                }
+                            }
+                            None
+                        }
+                    };
+                    stack.push((index, None));
+                }
+                Token::Ident(name) | Token::SubIdent(name)
+                    if matches!(name.as_str(), "nurbs" | "nubs")
+                        && matches!(
+                            tokens.get(pos + 1..),
+                            Some([Token::Long(_), Token::Long(_), ..])
+                        ) =>
+                {
+                    if let Some((Some(_), start)) = stack.last_mut() {
+                        *start = Some(pos);
+                    }
+                }
+                Token::SubtypeClose => {
+                    if let Some((Some(index), Some(start))) = stack.pop() {
+                        definitions[index] = Some(&tokens[start..pos]);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let table = SubtypeTable::from_records(&[]);
+    for (key, index) in uses {
+        let Some(Some(patch)) = definitions.get(index) else {
+            continue;
+        };
+        if patch.iter().any(|t| matches!(t, Token::SubtypeOpen)) {
+            continue;
+        }
+        ctx.charge_entities(patch.len() as u64, "Inventor blend cache tokens")?;
+        let Some(geometry) = missing.remove(&key) else {
+            continue;
+        };
+        if let Some(surface) = untyped_surface_cache_resolving_refs(ctx, patch, &table) {
+            *geometry = SurfaceGeometry::Solved(SolvedSurfaceGeometry::Nurbs(surface?));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn decode_kernel_carrier(
     ctx: &DecodeContext<'_>,
     carrier: &ActiveCarrier<'_>,
@@ -164,6 +271,7 @@ pub(crate) fn decode_kernel_carrier(
         cause: Cause::Undecoded,
         error,
     })?;
+    recover_blend_patches(ctx, records, &mut brep).map_err(unreadable)?;
     if carrier.segment_version_major == 13
         && carrier.schema == 29
         && header.metadata.save_format_major() == Some(214)

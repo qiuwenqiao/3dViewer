@@ -77,6 +77,9 @@ pub(super) fn restore_surfaces(ir: &mut CadIr, missing: &[usize]) {
         if !surfaces.contains(&surface.id) {
             continue;
         }
+        if matches!(surface.geometry, SurfaceGeometry::Solved(SolvedSurfaceGeometry::Nurbs(_))) {
+            restored.insert(&surface.id);
+        }
         let SurfaceGeometry::Procedural { construction, cache } = &mut surface.geometry else {
             continue;
         };
@@ -183,6 +186,20 @@ mod tests {
         Coedge, Edge, EdgeCarrier, EdgeEnds, Face, FaceLoops, Loop, LoopBoundary, LoopRing, Point, Vertex,
     };
     use cadmpeg_ir::units::FinitePoint3;
+
+    #[test]
+    fn cylinder_wall_keeps_twenty_staggered_holes_across_the_seam() {
+        let bytes = include_bytes!("../../../tests/fixtures/perforated-hub.ipt");
+        let (ir, _, _) = read(bytes).unwrap().0.into_parts();
+        let i = ir.geometry.faces.iter().position(|face| face.loops.stated().count() == 22).unwrap();
+        let mut mesh = PartMesh::default();
+        let missing = append_faces(&ir, false, [i], &mut mesh, &mut 0);
+        assert!(missing.is_empty(), "有交错开孔的圆柱壁缺失");
+        assert!(mesh.indices.len() > 600);
+        for p in mesh.positions.chunks_exact(3) {
+            assert!((p[0].hypot(p[1]) - 27.).abs() < 0.01);
+        }
+    }
 
     // 与滚轮和摇杆轴套相同，两条反向整圆围成一圈侧壁，未提供二维裁剪线。
     fn circular_band(surface_geometry: SolvedSurfaceGeometry, radius: f64, heights: [f64; 2]) -> PartMesh {
