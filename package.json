@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "prepare": "node .githooks/install.mjs",
     "build:web": "node tools/build-web.mjs",
     "build:wasm": "node tools/build-wasm.mjs",
     "build": "npm run build:wasm && npm run build:web && node tools/pack-dist.mjs",
