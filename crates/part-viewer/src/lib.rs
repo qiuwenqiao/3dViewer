@@ -775,6 +775,13 @@ fn append_faces(
         .filter(|body| !solidworks && body.visible == Some(false))
         .map(|body| &body.id).collect();
     let mut builder = Tessellator::new(ir, tolerance::sampling(ir, options));
+    let index = std::cell::OnceCell::new();
+    if ir.geometry.loops.iter().any(|l| matches!(&l.boundary,
+        cadmpeg_ir::topology::LoopBoundary::Ring(r) if r.coedges().len() == 2))
+    {
+        let model = index.get_or_init(|| cadmpeg_ir::index::ModelIndex::new_model_only(ir));
+        tolerance::sample_narrow_walls(ir, model, &mut builder);
+    }
     #[cfg(not(feature = "solidworks"))]
     debug_assert!(!solidworks);
     #[cfg(feature = "solidworks")]
@@ -783,7 +790,6 @@ fn append_faces(
     }
     #[cfg(feature = "inventor")]
     let planar = std::cell::OnceCell::new();
-    let index = std::cell::OnceCell::new();
     let mut missing = Vec::new();
     for i in faces {
         let face = &ir.geometry.faces[i];

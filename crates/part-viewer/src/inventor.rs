@@ -425,6 +425,40 @@ mod tests {
     }
 
     #[test]
+    fn narrow_cylinder_keeps_both_lines_between_shared_vertices() {
+        use cadmpeg_ir::geometry::analytic::LineCurve;
+        let axis = Vector3::new(0., 0., 1.);
+        let wall = CylinderSurface::try_new(
+            Point3::new(0., 0., 0.), axis, Vector3::new(1., 0., 0.), 1.,
+        ).unwrap();
+        // 两条平行母线只相距 0.008 mm，拓扑将上下端点各合并为一个点。
+        let x = (1.0_f64 - 0.004_f64.powi(2)).sqrt();
+        let mut ir = circular_band_ir(SolvedSurfaceGeometry::Cylinder(wall), x, [0., 1.]);
+        let g = &mut ir.geometry;
+        g.loops.truncate(1);
+        let ring = g.loops[0].id.clone();
+        g.faces[0].loops = FaceLoops::unspecified(vec![ring.clone()]);
+        for (i, y) in [0.004, -0.004].into_iter().enumerate() {
+            g.curves[i].geometry = CurveGeometry::Solved(SolvedCurveGeometry::Line(
+                LineCurve::try_new(Point3::new(x, y, 0.), axis).unwrap(),
+            ));
+            g.edges[i].carrier = EdgeCarrier::new(Some(g.curves[i].id.clone()), Some([0., 1.])).unwrap();
+            g.edges[i].ends = Some(EdgeEnds::new(g.vertices[0].id.clone(), g.vertices[1].id.clone()));
+            g.coedges[i].owner_loop = ring.clone();
+        }
+        g.loops[0].boundary = LoopBoundary::Ring(LoopRing::new(
+            g.coedges.iter().map(|c| c.id.clone()).collect(), vec![],
+        ).unwrap());
+        let mesh = mesh_faces(&mut ir, false);
+        assert!(mesh.warning.is_empty(), "{}", mesh.warning);
+        assert!(mesh.indices.len() >= 6);
+        for y in [0.004, -0.004] {
+            assert!(mesh.positions.chunks_exact(3).any(|p| (p[1] - y).abs() < 1e-6));
+        }
+        assert!(mesh.normals.chunks_exact(3).all(|n| n[0] > 0.999));
+    }
+
+    #[test]
     fn cylinder_with_aligned_rims_has_a_complete_wall() {
         let c = CylinderSurface::try_new(
             Point3::new(0.0, 0.0, 0.0), Vector3::new(0.0, 0.0, 1.0),
