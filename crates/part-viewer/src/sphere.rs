@@ -322,27 +322,41 @@ pub(super) fn band(
     Some(out)
 }
 
-// 从球面有向边 ab 向左找空外接圆。单位球上的圆平面法向量可写为
-// a+b+t(a×b)，取最小的 t 就是该侧首个碰到的点，避免在极点展开经度。
+// 从有向边 ab 向左找空外接圆。比较第四点在圆平面哪一侧，
+// 四点的有向体积换边后只变符号，不受起始弦长和圆平面倾角影响。
 #[cfg(feature = "inventor")]
 fn neighbor(dirs: &[Vector3], i: usize, j: usize) -> Option<usize> {
     let (a, b) = (dirs[i], dirs[j]);
     let pole = a.cross(b);
     let edge = b - a;
-    let mut best = f64::INFINITY;
+    let mut normal = Vector3::new(0., 0., 0.);
     let mut secondary = f64::INFINITY;
-    let mut found = None;
+    let mut found: Option<usize> = None;
     for (k, &c) in dirs.iter().enumerate() {
         let d = pole.dot(c);
         if k == i || k == j || d <= 1e-14 {
             continue;
         }
-        let t = (a + b).dot(a - c) / d;
+        let volume = normal.dot(c - a);
+        let eps = if volume.abs() <= 256. * f64::EPSILON && let Some(l) = found {
+            // 方向舍入误差乘以三角形面积才是体积误差。以四个面的最大值
+            // 为尺度，避免密集小三角形被绝对容差误判成共圆。
+            let x = dirs[l];
+            let scale = normal.norm().max(edge.cross(c - a).norm())
+                .max((x - a).cross(c - a).norm())
+                .max((x - b).cross(c - b).norm());
+            64. * f64::EPSILON * scale
+        } else {
+            0.
+        };
+        if volume < -eps {
+            continue;
+        }
         // 共圆时按采样序号作符号扰动，同一四边形从各边得到一致的对角线。
         let u = (c - a).dot(edge) / edge.dot(edge);
         let tie = (k as f64 - i as f64 + (i as f64 - j as f64) * u) / d;
-        if t < best - 1e-8 || ((t - best).abs() <= 1e-8 && tie < secondary) {
-            best = t;
+        if volume > eps || tie < secondary {
+            normal = edge.cross(c - a);
             secondary = tie;
             found = Some(k);
         }
@@ -391,6 +405,46 @@ pub(super) fn triangulate(
         return None;
     }
     Some(todo)
+}
+
+#[cfg(all(test, feature = "inventor"))]
+#[test]
+fn near_circular_slot_keeps_the_same_diagonal_from_every_rim_edge() {
+    // 轴承槽口的四个单位方向，第四点距前三点的圆平面不足 1e-12。
+    let dirs = [
+        Vector3::new(0.4584641800189599, -0.6496357220903306, -0.6064519966359395),
+        Vector3::new(0.517104896980644, -0.730585515695994, -0.44592300879620034),
+        Vector3::new(0.5171048969807048, -0.7305855156959513, 0.4459230087961998),
+        Vector3::new(0.4584641800189509, -0.6496357220903383, 0.6064519966359382),
+    ];
+    // 大半径球面上的一小段弧，点距很近但不共圆。
+    let arc = [
+        Vector3::new(0.1407561936786499, 0.17912485902140599, 0.9737052833489503),
+        Vector3::new(0.13997234429700292, 0.1793050855564808, 0.9737851041814021),
+        Vector3::new(0.1391772379782936, 0.1794462276205279, 0.9738730655591082),
+        Vector3::new(0.1383742451713087, 0.1795466244489132, 0.9739689820124003),
+        Vector3::new(0.13756673718353815, 0.17960461754457976, 0.9740726739711676),
+        Vector3::new(0.1367581066035314, 0.17961933659686885, 0.9741838195118608),
+    ];
+    for points in [dirs.as_slice(), arc.as_slice()] {
+        let count = points.len();
+        let mut rim: VecDeque<_> = (0..count).map(|i| (i, (i + 1) % count)).collect();
+        let edges: HashSet<_> = rim.iter().copied().collect();
+        for _ in 0..count {
+            let triangles = triangulate(points, 1, rim.clone(), edges.clone())
+                .expect("从任一条边开始都应能覆盖裁剪区域");
+            assert_eq!(triangles.len(), count - 2);
+            let mut boundary = HashSet::new();
+            for [a, b, c] in triangles {
+                assert!(points[a].cross(points[b]).dot(points[c]) > 0.);
+                for (i, j) in [(a, b), (b, c), (c, a)] {
+                    assert!(boundary.remove(&(j, i)) || boundary.insert((i, j)));
+                }
+            }
+            assert_eq!(boundary, edges);
+            rim.rotate_left(1);
+        }
+    }
 }
 
 // 逐段抵消共享边。跨经度缝时同一个三维点可能对应不同索引，
