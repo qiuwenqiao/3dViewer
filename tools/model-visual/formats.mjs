@@ -4,7 +4,7 @@ import {extname} from 'node:path';
 
 export const BACKGROUND_RGB = [30, 41, 59];
 // 与 Inventor 原生 PNG 的边界及前景校验使用同一背景容差。
-export const INVENTOR_BACKGROUND_TOLERANCE = 8;
+export const INVENTOR_BACKGROUND_TOLERANCE = 1;
 export const BACKGROUND_HEX = '#1e293b';
 export const FRAME_SIZE = [512, 512];
 export const DEFAULT_VIEWS = ['iso', 'front', 'right', 'top'];

@@ -55,7 +55,8 @@ export function validateFrame(frame, bbox, bytes, shot = {view: frame.view}) {
     for (let x = 0; x < width; x++) {
       const k = (y * width + x) * 4;
       const diff = Math.max(Math.abs(data[k] - r), Math.abs(data[k+1] - g), Math.abs(data[k+2] - b));
-      if (data[k+3] !== 255 || (!local && diff > 1 && (!x || !y || x === width-1 || y === height-1)))
+      if (data[k+3] !== 255 || (!local && diff > INVENTOR_BACKGROUND_TOLERANCE &&
+          (!x || !y || x === width-1 || y === height-1)))
         throw new Error('背景不透明度异常、边界背景异常或模型被裁切');
       if (diff <= INVENTOR_BACKGROUND_TOLERANCE) continue;
       pixels++;

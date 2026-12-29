@@ -67,6 +67,10 @@ test('IPT 局部窗口按右向和负上向移心，允许模型越出边界，�
   png.data.fill(255);
   const bytes = PNG.sync.write(png);
   assert.equal(validateFrame(frame, bbox, bytes, shot), 1024*1024);
+  png.data.fill(Buffer.from([31, 41, 59, 255]));
+  assert.throws(() => validateFrame(frame, bbox, PNG.sync.write(png), shot), /没有前景/);
+  png.data.fill(Buffer.from([35, 45, 61, 255]));
+  assert.equal(validateFrame(frame, bbox, PNG.sync.write(png), shot), 1024*1024);
   for (const change of [{center: [0,0,0]}, {center: [2.8,-2.8,0]}, {unit: unit*8}, {size: [512,512]}])
     assert.throws(() => validateFrame({...frame,...change}, bbox, bytes, shot));
 });
@@ -128,8 +132,9 @@ test('Inventor 暗色半透明面在比较和局部取景中都保留前景，�
   assert.throws(() => compareModelImages(image, viewer, {engine}), /前景像素过少/);
   for (let y = 800; y < 864; y++) for (let x = 800; x < 864; x++) {
     const i = (y * 2048 + x) * 4;
-    image.data.set([46, 52, 62, 255], i);
-    viewer.data.set([46, 52, 62, 255], i);
+    const rgba = x < 832 ? [46, 52, 62, 255] : [35, 45, 61, 255];
+    image.data.set(rgba, i);
+    viewer.data.set(rgba, i);
   }
   const result = compareModelImages(image, viewer, {engine});
   assert.equal(result.metrics.nativeInk, 4096);
