@@ -496,6 +496,65 @@ mod tests {
     }
 
     #[test]
+    fn distant_ball_keeps_chord_tolerance_after_position_rounding() {
+        let origin = Point3::new(211486.21143810515, 35522.32359332868, 0.);
+        let radius = 250.;
+        let sphere = SphereSurface::try_new(
+            origin, Vector3::new(-1., 0., 0.), Vector3::new(0., 1., 0.), radius,
+        ).unwrap();
+        let mut ir = circular_band_ir(SolvedSurfaceGeometry::Sphere(sphere), radius, [0., 0.]);
+        ir.geometry.faces[0].loops = FaceLoops::unspecified(vec![]);
+        let mesh = mesh_faces(&mut ir, false);
+        assert!(mesh.warning.is_empty(), "{}", mesh.warning);
+        assert!(!mesh.indices.is_empty());
+        let mut worst = 0_f64;
+        for tri in mesh.indices.chunks_exact(3) {
+            let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| {
+                let p = &mesh.positions[i as usize * 3..];
+                Point3::new(p[0].into(), p[1].into(), p[2].into()).vector_from(origin)
+            });
+            assert!(a.cross(b).dot(c) > 0.);
+            worst = worst.max(((a + b + c).norm() / 3. - radius).abs());
+        }
+        assert!(worst <= 0.01, "远坐标球面形心偏差 {worst} mm");
+    }
+
+    #[test]
+    fn bearing_ball_meets_chord_tolerance_inside_every_triangle() {
+        let radius = 5.816891336894283;
+        let origin = Point3::new(0., 38.74975, 0.);
+        let sphere = SphereSurface::try_new(
+            origin, Vector3::new(-1., 0., 0.), Vector3::new(0., 1., 0.), radius,
+        ).unwrap();
+        let mut ir = circular_band_ir(SolvedSurfaceGeometry::Sphere(sphere), radius, [0., 0.]);
+        ir.geometry.faces[0].loops = FaceLoops::unspecified(vec![]);
+        let mesh = mesh_faces(&mut ir, false);
+        assert!(mesh.warning.is_empty(), "{}", mesh.warning);
+        assert!(!mesh.indices.is_empty());
+        let mut worst = 0_f64;
+        let mut edges = HashSet::new();
+        for tri in mesh.indices.chunks_exact(3) {
+            for i in 0..3 {
+                let (a, b) = (tri[i], tri[(i + 1) % 3]);
+                assert!(edges.insert((a, b)));
+            }
+            let [a,b,c] = [tri[0],tri[1],tri[2]].map(|i| {
+                let p = &mesh.positions[i as usize * 3..];
+                Point3::new(p[0].into(), p[1].into(), p[2].into()).vector_from(origin)
+            });
+            assert!(a.cross(b).dot(c) > 0.);
+            for u in 0..=12 {
+                for v in 0..=12-u {
+                    let p = a.scale((12-u-v) as f64) + b.scale(u as f64) + c.scale(v as f64);
+                    worst = worst.max((p.norm() / 12. - radius).abs());
+                }
+            }
+        }
+        assert!(worst <= 0.01, "滚珠面内弦高 {worst} mm");
+        assert!(edges.iter().all(|&(a,b)| edges.contains(&(b,a))));
+    }
+
+    #[test]
     fn sphere_with_retraced_contact_arcs_keeps_the_whole_ball() {
         let sphere = SphereSurface::try_new(
             Point3::new(0., 0., 0.), Vector3::new(1., 0., 0.), Vector3::new(0., 0., 1.), 1.,

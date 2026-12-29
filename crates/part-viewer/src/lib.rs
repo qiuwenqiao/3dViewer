@@ -39,6 +39,7 @@ mod trimmed;
 mod vertex_blend;
 mod preview;
 mod rims;
+mod sphere;
 mod tolerance;
 #[cfg(feature = "solidworks")]
 mod sldasm;
@@ -797,8 +798,16 @@ fn append_faces(
         if !hidden.is_empty() && palette.face_to_body.get(&face.id).is_some_and(|id| hidden.contains(*id)) {
             continue;
         }
+        let ball = if face.loops.boundary().is_some_and(|rings| rings.len() == 0) {
+            let model = index.get_or_init(|| cadmpeg_ir::index::ModelIndex::new_model_only(ir));
+            sphere::whole(model, face, options)
+        } else {
+            None
+        };
         #[cfg(feature = "inventor")]
-        let built = if solidworks {
+        let built = if let Some(mesh) = ball {
+            Ok(mesh)
+        } else if solidworks {
             builder.face(&face.id)
         } else {
             let model = index.get_or_init(|| cadmpeg_ir::index::ModelIndex::new_model_only(ir));
@@ -825,7 +834,7 @@ fn append_faces(
             }
         };
         #[cfg(not(feature = "inventor"))]
-        let built = builder.face(&face.id);
+        let built = ball.map_or_else(|| builder.face(&face.id), Ok);
         #[cfg(feature = "inventor")]
         let built = if !solidworks && let Some(data) = display.get(&face.id) {
             let surface = index.get().and_then(|m| {
