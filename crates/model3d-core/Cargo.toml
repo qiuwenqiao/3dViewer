@@ -31,3 +31,9 @@ cadmpeg-core = { version = "=0.7.10", optional = true }
 cadmpeg-ir = { version = "=0.7.10", optional = true }
 cadmpeg-tessellate = { version = "=0.7.10", optional = true }
 ufbx = { version = "0.11", optional = true }
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0

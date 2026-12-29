@@ -4,6 +4,12 @@ default-members = ["crates/part-viewer"]
 exclude = ["crates/model3d-core", "crates/model3d-ffi"]
 resolver = "3"
 
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0
+
 [profile.release]
 opt-level = 2
 strip = "debuginfo"
