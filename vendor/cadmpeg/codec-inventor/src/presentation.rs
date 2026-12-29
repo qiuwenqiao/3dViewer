@@ -189,12 +189,13 @@ const BROWSER_BODY_TYPE: [u8; 16] = [
     0x96, 0xdf, 0x1a, 0xdd, 0x8f, 0x4b, 0x62, 0x82, 0x09, 0x30, 0x74, 0xb9, 0xbe, 0xd6, 0xc9, 0x49,
 ];
 
+// 返回是否存在浏览器明确标为可见的曲面组。
 pub(crate) fn preview_bodies(
     ctx: &DecodeContext<'_>,
     document: &RseInventory<'_>,
     inventory: &PresentationInventory<'_>,
     ir: &mut cadmpeg_ir::CadIr,
-) -> Result<(), CodecError> {
+) -> Result<bool, CodecError> {
     use cadmpeg_ir::topology::BodyKind;
 
     let mut entries = BTreeMap::new();
@@ -273,7 +274,7 @@ pub(crate) fn preview_bodies(
         // 面覆盖及显式外观绑定在查看器中仍优先于实体色。
         body.color = body.color.or(fallback);
     }
-    Ok(())
+    Ok(unique_ids && sheet_entries.values().any(|value| *value == Some(false)))
 }
 
 // 库样式可只有材料标识而无内嵌 Protein 资产。扩展之后依次为环境、
@@ -335,6 +336,7 @@ pub(crate) fn preview_colors(
     inventory: &PresentationInventory<'_>,
     ir: &mut cadmpeg_ir::CadIr,
     keys: &std::collections::HashMap<FaceId, u64>,
+    visible_surfaces: bool,
 ) -> Result<(), CodecError> {
     const GROUP: [u8; 16] = [
         0xcf, 0xac, 0x9e, 0xa7, 0xd1, 0x11, 0x81, 0xc2, 0x60, 0x00, 0xa3, 0x8a, 0xb4, 0x6b, 0xce,
@@ -348,6 +350,12 @@ pub(crate) fn preview_colors(
         0x38, 0xe5, 0xcb, 0x46, 0x14, 0x4e, 0xcf, 0x3c, 0x14, 0x2c, 0xa1, 0x82, 0x35, 0x82, 0xbf,
         0x31,
     ];
+    let has_default = library_style(inventory).and_then(diffuse).or_else(|| {
+        let binding = ir.model.appearance_bindings.iter().find(|binding| {
+            matches!(binding.target.entity, AppearanceTarget::Body(_))
+        })?;
+        ir.model.appearances.iter().find(|a| a.id == binding.appearance)?.base_color
+    }).is_some();
     let mut styles = BTreeMap::new();
     for style in &inventory.rendering_styles {
         if style.extension.is_some() {
@@ -387,7 +395,7 @@ pub(crate) fn preview_colors(
                     }
                 }
                 COLOR if data.len() == 89 => {
-                    if let Some(c) = diffuse(&data[20..]) {
+                    if let Some(c) = group_color(data, has_default) {
                         colors.insert(record.ordinal, c);
                     }
                 }
@@ -445,11 +453,35 @@ pub(crate) fn preview_colors(
         };
         if counts.get(key) == Some(&1) {
             if let Some(&Some((local, group))) = mapped.get(key) {
-                face.color = local.or(face.color).or(group);
+                face.color = preview_color(local, face.color, group, visible_surfaces);
             }
         }
     }
     Ok(())
+}
+
+fn group_color(data: &[u8], has_default: bool) -> Option<Color> {
+    // 头值为 2 的组色可能保留切换材质前的缓存。让查看器解析
+    // 文档绑定，才能同时应用独立存放的透明度属性。
+    if has_default && data.starts_with(&2_u32.to_le_bytes()) {
+        return None;
+    }
+    diffuse(data.get(20..)?)
+}
+
+fn preview_color(
+    local: Option<Color>,
+    face: Option<Color>,
+    group: Option<Color>,
+    visible_surfaces: bool,
+) -> Option<Color> {
+    // 复合曲面的组样式提供透明度。普通面色只覆盖 RGB，面自身的
+    // 半透明外观则保留它的显式不透明度。
+    let mut color = local.or(face).or(group)?;
+    if let Some(group) = group.filter(|_| visible_surfaces && color.a.get() == 1.0) {
+        color.a = group.a;
+    }
+    Some(color)
 }
 
 fn style_names(
@@ -1437,7 +1469,8 @@ mod tests {
                 });
             }
             let styles = inventory(&ctx, &container.rse).unwrap();
-            super::preview_bodies(&ctx, &container.rse, &styles, &mut ir).unwrap();
+            let visible = super::preview_bodies(&ctx, &container.rse, &styles, &mut ir).unwrap();
+            assert_eq!(visible, kind == 2 && flags == 0);
             assert_eq!(ir.geometry.bodies[0].visible, None);
             assert!(ir.geometry.bodies[1..].iter().all(|body| body.visible == expected));
             if sheets == 2 {
@@ -1449,6 +1482,33 @@ mod tests {
                 assert_eq!(ir.geometry.bodies[2].visible, Some(false));
             }
         }
+    }
+
+    #[test]
+    fn cached_group_red_does_not_replace_clear_document_material() {
+        let mut bytes = vec![0; 89];
+        bytes[..4].copy_from_slice(&2_u32.to_le_bytes());
+        bytes[36..40].copy_from_slice(&0.8_f32.to_le_bytes());
+        bytes[48..52].copy_from_slice(&1.0_f32.to_le_bytes());
+        let clear = Color::from_rgba8(255, 255, 255, 106);
+        let red = Color::new(f64::from(0.8_f32), 0.0, 0.0, 1.0).unwrap();
+        assert_eq!(super::group_color(&bytes, true).or(Some(clear)), Some(clear));
+        assert_eq!(super::group_color(&bytes, false), Some(red));
+        bytes[0] = 1;
+        assert_eq!(super::group_color(&bytes, true), Some(red));
+    }
+
+    #[test]
+    fn opaque_face_rgb_preserves_translucent_group_opacity() {
+        let group = Color::from_rgba8(240, 120, 0, 61);
+        let face = Color::from_rgba8(109, 109, 163, 255);
+        let blue = Color::from_rgba8(109, 109, 163, 61);
+        let glass = Color::from_rgba8(42, 69, 84, 37);
+        assert_eq!(super::preview_color(None, Some(face), Some(group), true), Some(blue));
+        assert_eq!(super::preview_color(Some(face), None, Some(group), true), Some(blue));
+        assert_eq!(super::preview_color(Some(glass), Some(face), Some(group), true), Some(glass));
+        assert_eq!(super::preview_color(None, Some(face), None, true), Some(face));
+        assert_eq!(super::preview_color(None, Some(face), Some(group), false), Some(face));
     }
 
     #[test]

@@ -1106,11 +1106,14 @@ pub(crate) fn decode_with_sketch<'a>(
         && ir.geometry.points.is_empty()
         && ir.geometry.faces.is_empty());
     let body_preview = preview.is_some() && document_kind == DocumentKind::Part && geometry_transferred;
+    let mut visible_surfaces = false;
     if body_preview {
         if let Some(output) = preview {
             output.library_finish = crate::presentation::library_finish(&presentation_inventory);
             output.facets = crate::facets::read(ctx, &container.rse, &presentation_inventory, &face_keys)?;
-            crate::presentation::preview_bodies(ctx, &container.rse, &presentation_inventory, &mut ir)?;
+            visible_surfaces = crate::presentation::preview_bodies(
+                ctx, &container.rse, &presentation_inventory, &mut ir,
+            )?;
         }
     } else if active_geometry && !geometry_transferred && document_kind == DocumentKind::Part
         && ir.geometry.bodies.is_empty() && ir.model.tessellations.is_empty()
@@ -1174,7 +1177,9 @@ pub(crate) fn decode_with_sketch<'a>(
         .collect::<HashMap<_, _>>();
     colour_faces(&mut ir.geometry, &mut decoded_states, &face_colors);
     if body_preview {
-        crate::presentation::preview_colors(ctx, &container.rse, &presentation_inventory, &mut ir, &face_keys)?;
+        crate::presentation::preview_colors(
+            ctx, &container.rse, &presentation_inventory, &mut ir, &face_keys, visible_surfaces,
+        )?;
     }
     // Read before `geometry_failure` is consumed by the loss message below.
     let carrier_read_no_geometry = geometry_failure.is_some();
