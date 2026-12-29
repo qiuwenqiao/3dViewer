@@ -447,11 +447,20 @@ fn near_circular_slot_keeps_the_same_diagonal_from_every_rim_edge() {
     }
 }
 
-// 逐段抵消共享边。跨经度缝时同一个三维点可能对应不同索引，
-// 因此使用最终顶点坐标，剩余有向边必须与原始修剪环完全相同。
+// 先匹配原始修剪边，再抵消内部共享边，避免把往返接触弧提前抵消。
+// 跨经度缝时同一个三维点可能对应不同索引，因此使用最终顶点坐标。
 #[cfg(feature = "inventor")]
 pub(super) fn matches_trim(mesh: &FaceMesh) -> bool {
     let key = |p: Point3| [p.x, p.y, p.z].map(|v| (v as f32).to_bits());
+    let mut trim = HashSet::new();
+    for e in &mesh.coedges {
+        for pair in e.points.windows(2) {
+            let (a, b) = (key(pair[0]), key(pair[1]));
+            if a != b && !trim.insert((a, b)) {
+                return false;
+            }
+        }
+    }
     let mut edges = HashSet::new();
     for t in &mesh.triangles {
         let [a, b, c] = t.map(|i| key(mesh.positions[i]));
@@ -459,20 +468,12 @@ pub(super) fn matches_trim(mesh: &FaceMesh) -> bool {
             continue;
         }
         for (u, v) in [(a, b), (b, c), (c, a)] {
-            if !edges.remove(&(v, u)) && !edges.insert((u, v)) {
+            if !trim.remove(&(u, v)) && !edges.remove(&(v, u)) && !edges.insert((u, v)) {
                 return false;
             }
         }
     }
-    for e in &mesh.coedges {
-        for pair in e.points.windows(2) {
-            let (a, b) = (key(pair[0]), key(pair[1]));
-            if a != b && !edges.remove(&(a, b)) {
-                return false;
-            }
-        }
-    }
-    edges.is_empty()
+    trim.is_empty() && edges.is_empty()
 }
 
 // 只有原始弦段能构成球面三角网边时才重建。每条内部边必须

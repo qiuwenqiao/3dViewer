@@ -457,17 +457,37 @@ pub(super) fn repair(
     // 自交环面多环裁剪有时选中了跨两极的补域。另一侧必须细分收敛，
     // 且网格的所有点都在内叶，不能仅根据三角形数量或包围盒选面。
     let mut alternate = ir.clone();
-    let f = alternate
-        .geometry
-        .faces
-        .iter_mut()
-        .find(|f| f.id == face.id)?;
+    let slot = alternate.geometry.faces.iter().position(|f| f.id == face.id)?;
+    let f = &mut alternate.geometry.faces[slot];
     f.sense = if f.sense == Sense::Forward {
         Sense::Reversed
     } else {
         Sense::Forward
     };
-    let mesh = Tessellator::new(&alternate, crate::tolerance::sampling(ir, options)).face(&face.id).ok()?;
+    let sampling = crate::tolerance::sampling(ir, options);
+    let mesh = match Tessellator::new(&alternate, sampling).face(&face.id) {
+        Ok(mesh) => mesh,
+        Err(_) => {
+            let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Sphere(s)) = surface else {
+                return None;
+            };
+            // 往返接触弧与孔口在两种展开方向下都可能无法组成平面域。
+            // 分环提取原始三维边，所有环必须成功，再一起约束球面网格。
+            let probe = Options { max_vertices: 0, ..sampling };
+            alternate.geometry.faces[slot].sense = face.sense;
+            let mut rings = face.loops.stated().map(|id| {
+                alternate.geometry.faces[slot].loops =
+                    cadmpeg_ir::topology::FaceLoops::unspecified(vec![id.clone()]);
+                let m = Tessellator::new(&alternate, probe).face(&face.id).ok()?;
+                (m.deviation <= options.chord).then_some(m)
+            });
+            let mut boundary = rings.next()??;
+            for ring in rings {
+                boundary.coedges.extend(ring?.coedges);
+            }
+            return crate::sphere::perforated(s, face.sense, &boundary, options);
+        }
+    };
     if mesh.deviation > options.chord {
         return None;
     }

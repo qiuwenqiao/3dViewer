@@ -618,6 +618,64 @@ mod tests {
     }
 
     #[test]
+    fn sphere_keeps_contact_arc_and_cutout_when_joint_layout_fails() {
+        use cadmpeg_ir::index::ModelIndex;
+        let center = Point3::new(0., 0., 0.);
+        let sphere = SphereSurface::try_new(
+            center,
+            Vector3::new(0., 1., 0.),
+            Vector3::new(1., 0., 0.),
+            1.5,
+        )
+        .unwrap();
+        let r = (2.25_f64 - 0.36).sqrt();
+        let mut ir = circular_band_ir(SolvedSurfaceGeometry::Sphere(sphere), r, [-0.6, 0.6]);
+        // 第一环沿接触弧折返，第二环切去上球冠。一起展开时，
+        // 正反两向都会把接触弧误判为与孔口不相容的修剪环。
+        let len = 1.2_f64;
+        let g = &mut ir.geometry;
+        let name = "test:ipt:return#0";
+        let point = PointId::mint(name).unwrap();
+        let vertex = VertexId::mint(name).unwrap();
+        let (s, c) = len.sin_cos();
+        g.points.push(Point::new(
+            point.clone(),
+            FinitePoint3::new(Point3::new(r * c, r * s, -0.6)).unwrap(),
+            None,
+        ));
+        g.vertices.push(Vertex {
+            id: vertex.clone(),
+            point,
+            tolerance: None,
+        });
+        g.edges[0].ends = Some(EdgeEnds::new(g.vertices[0].id.clone(), vertex));
+        g.edges[0].carrier = EdgeCarrier::new(Some(g.curves[0].id.clone()), Some([0., len])).unwrap();
+        let mut back = g.coedges[0].clone();
+        back.id = CoedgeId::mint(name).unwrap();
+        back.sense = Sense::Reversed;
+        g.coedges[0].radial_next = back.id.clone();
+        g.loops[0].boundary = LoopBoundary::Ring(
+            LoopRing::new(vec![g.coedges[0].id.clone(), back.id.clone()], vec![]).unwrap(),
+        );
+        g.coedges.push(back);
+        let model = ModelIndex::new_model_only(&ir);
+        let mesh = crate::strips::repair(&ir, &model, &ir.geometry.faces[0], None, Options::default())
+            .expect("往返接触弧不能使开孔球面丢失");
+        assert_eq!(mesh.coedges.len(), 3);
+        assert!(crate::sphere::matches_trim(&mesh));
+        assert!(!mesh.refinement_exhausted);
+        let mut area = 0.;
+        for t in mesh.triangles {
+            let [a, b, c] = t.map(|k| mesh.positions[k].vector_from(center));
+            assert!(a.z <= 0.600001);
+            let n = (b - a).cross(c - a);
+            assert!(n.dot(a) > 0.);
+            area += n.norm() / 2.;
+        }
+        assert!((area / (TAU * 1.5 * 2.1) - 1.).abs() < 0.02);
+    }
+
+    #[test]
     fn inside_sphere_preserves_rings_when_alternate_mesh_exhausts() {
         use cadmpeg_ir::index::ModelIndex;
         let radius = 1.175;
