@@ -369,9 +369,19 @@ fn torus_band(
     options: Options,
 ) -> Option<FaceMesh> {
     use std::f64::consts::TAU;
-    let [a, b] = old.coedges.as_slice() else {
+    // 链环相切时，除两条整圆外还有一个退化到接触点的环。
+    // 它约束网格顶点，但不分割环面。
+    let mut rims = old.coedges.iter().filter(|e| {
+        !matches!(e.points.as_slice(), [p, q] if p == q)
+    });
+    let (a, b) = (rims.next()?, rims.next()?);
+    if rims.next().is_some() {
         return None;
-    };
+    }
+    let contacts = old.coedges.iter().filter_map(|e| match e.points.as_slice() {
+        [p, q] if p == q => Some(*p),
+        _ => None,
+    }).collect::<Vec<_>>();
     let n = a.points.len().checked_sub(1)?;
     let origin = t.center().get();
     let axis = *t.frame().axis().as_raw();
@@ -398,9 +408,14 @@ fn torus_band(
     let across = 1 - along;
     let step = TAU / n as f64 * wrap(next[along] - start[along]).signum();
     let shift = (wrap(end[along] - start[along]) / step).round() as isize;
-    let span = wrap(end[across] - start[across]);
+    let mut span = wrap(end[across] - start[across]);
     let sign = if sense == Sense::Forward { 1. } else { -1. };
-    if span * step * sign * (if along == 0 { 1. } else { -1. }) <= 0. {
+    let direction = step * sign * if along == 0 { 1. } else { -1. };
+    // 对径截面相差半圈，atan2 在 ±π 两侧的舍入不能决定保留哪一半。
+    if (span.abs() - TAU / 2.).abs() < 1e-12 {
+        span = span.copysign(direction);
+    }
+    if span * direction <= 0. {
         return None;
     }
     // 三角形内任一点在轴截面中的误差由两项组成。经线方向为管截面
@@ -413,7 +428,10 @@ fn torus_band(
     }
     let limit =
         (2. * (1. - (budget / radii[across]).min(1.)).acos()).min(options.angle - step.abs());
-    let rows = (span.abs() / limit).ceil() as usize;
+    let mut rows = (span.abs() / limit).ceil() as usize;
+    if !contacts.is_empty() && rows % 2 != 0 {
+        rows = rows.checked_add(1)?;
+    }
     if rows == 0 || rows.checked_add(1)?.checked_mul(n)? > options.max_vertices {
         return None;
     }
@@ -451,6 +469,13 @@ fn torus_band(
                 triangles.extend([[a, b, b + n], [a, b + n, a + n]]);
             }
         }
+    }
+    for contact in contacts {
+        let p = positions.iter_mut().find(|p| p.vector_from(contact).norm() <= 1e-10)?;
+        if (crate::sphere::rounded(contact, origin) - p.vector_from(origin)).norm() > margin {
+            return None;
+        }
+        *p = contact;
     }
     for tri in &triangles {
         let [a, b, c] = tri.map(|k| crate::sphere::rounded(positions[k], origin));
@@ -511,7 +536,11 @@ pub(super) fn repair(
     if let Some(old) = original.filter(|m| m.deviation <= options.chord) {
         match surface {
             SurfaceGeometry::Solved(SolvedSurfaceGeometry::Torus(t))
-                if old.refinement_exhausted && face.loops.boundary()?.len() == 2 =>
+                if old.coedges.len() >= 2 && face.loops.boundary()?.len() == old.coedges.len()
+                    && (old.refinement_exhausted || old.triangles.iter().any(|tri| {
+                        let [a, b, c] = tri.map(|i| crate::sphere::rounded(old.positions[i], t.center().get()));
+                        (b - a).cross(c - a).dot(old.normals[tri[0]]) < 0.
+                    })) =>
             {
                 if let Some(band) = torus_band(t, face.sense, old, options) {
                     return Some(band);

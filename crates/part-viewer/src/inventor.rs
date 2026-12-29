@@ -1431,6 +1431,91 @@ mod tests {
     }
 
     #[test]
+    fn half_torus_preserves_point_contact_without_folded_triangles() {
+        let origin = Point3::new(0., 0., 0.);
+        let x = Vector3::new(1., 0., 0.);
+        let z = Vector3::new(0., 0., 1.);
+        let t = TorusSurface::try_new(origin, z, x, 7.5, 2.5).unwrap();
+        let mut ir = circular_band_ir(SolvedSurfaceGeometry::Torus(t), 2.5, [0., 0.]);
+        let g = &mut ir.geometry;
+        for i in 0..2 {
+            let radial = x.scale(if i == 0 { -1. } else { 1. });
+            let center = origin.translated(radial, 7.5);
+            g.curves[i].geometry = CurveGeometry::Solved(SolvedCurveGeometry::Circle(
+                CircleCurve::try_new(center, radial.cross(z), z, 2.5).unwrap(),
+            ));
+            g.points[i] = Point::new(
+                g.points[i].id.clone(),
+                FinitePoint3::new(center.translated(z, 2.5)).unwrap(),
+                None,
+            );
+        }
+        // 内侧与另一链环点接触，第三条环退化为一个点。
+        let label = "test:ipt:contact#0";
+        let ring = LoopId::mint(label).unwrap();
+        let edge = EdgeId::mint(label).unwrap();
+        let coedge = CoedgeId::mint(label).unwrap();
+        let vertex = VertexId::mint(label).unwrap();
+        let point = PointId::mint(label).unwrap();
+        g.points.push(Point::new(
+            point.clone(),
+            FinitePoint3::new(Point3::new(0., 5., 0.)).unwrap(),
+            None,
+        ));
+        g.vertices.push(Vertex {
+            id: vertex.clone(),
+            point,
+            tolerance: None,
+        });
+        g.edges.push(Edge {
+            id: edge.clone(),
+            tolerance: None,
+            carrier: EdgeCarrier::Free,
+            ends: Some(EdgeEnds::new(vertex.clone(), vertex)),
+        });
+        g.coedges.push(Coedge {
+            id: coedge.clone(),
+            owner_loop: ring.clone(),
+            edge,
+            radial_next: coedge.clone(),
+            sense: Sense::Forward,
+            pcurves: vec![],
+            use_curve: None,
+        });
+        g.loops.push(Loop {
+            id: ring.clone(),
+            face: g.faces[0].id.clone(),
+            boundary: LoopBoundary::Ring(LoopRing::new(vec![coedge], vec![]).unwrap()),
+        });
+        g.faces[0].loops = FaceLoops::unspecified(g.loops.iter().map(|l| l.id.clone()).collect());
+        let m = mesh_faces(&mut ir, false);
+        assert!(!m.indices.is_empty(), "{}", m.warning);
+        let point = |i: u32| {
+            let k = i as usize * 3;
+            Vector3::new(
+                m.positions[k].into(),
+                m.positions[k + 1].into(),
+                m.positions[k + 2].into(),
+            )
+        };
+        let mut area = 0.;
+        let mut touches = false;
+        for t in m.indices.chunks_exact(3) {
+            let [a, b, c] = [t[0], t[1], t[2]].map(point);
+            let u = (b - a).cross(c - a);
+            area += u.norm() / 2.;
+            for p in [a, b, c] {
+                touches |= (p - Vector3::new(0., 5., 0.)).norm() < 1e-6;
+                assert!(p.y >= -1e-6);
+                let radial = Vector3::new(p.x, p.y, 0.).unit().unwrap();
+                assert!(u.dot(p - radial.scale(7.5)) > 0., "折返 {p:?}");
+            }
+        }
+        assert!(touches);
+        assert!((area / (TAU * TAU * 7.5 * 2.5 / 2.) - 1.).abs() < 0.005);
+    }
+
+    #[test]
     fn narrow_torus_bands_keep_both_rims_and_the_minor_arc() {
         let origin = Point3::new(0., 0., 0.);
         let axis = Vector3::new(0., 0., 1.);
