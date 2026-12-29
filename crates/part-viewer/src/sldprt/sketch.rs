@@ -261,7 +261,8 @@ fn label(record: &[u8], style: &LabelFont, view: &[u8], color: u32, note: bool, 
         && ["Arial", "Times New Roman", "Century Gothic"].iter().any(|font| style.name.eq_ignore_ascii_case(font));
     frame.iter().all(|v| v.is_finite()).then(|| PartLabel {
         text, font: style.name.clone(), bold: style.bold, color, frame, baseline: (0.22 / scale) as f32,
-        pivot: Vec::new(), pivot_normal: Vec::new(), natural_width, table: false, view_normal: Vec::new(),
+        pivot: Vec::new(), pivot_normal: Vec::new(), natural_width,
+        axis_name: reference && style.axis_group && !note && !table, table: false, view_normal: Vec::new(),
         view_axes: if note && offset == 48 {
             [x.x, x.y, x.z, y.x, y.y, y.z].map(|v| v as f32).to_vec()
         } else {
@@ -578,7 +579,8 @@ fn plane_name(record: &[u8], style: &LabelFont, view: &[u8], color: u32) -> Opti
         .flat_map(|v| [v.x, v.y, v.z]).map(|v| (v * 1000.) as f32).collect();
     frame.iter().all(|v| v.is_finite()).then(|| PartLabel {
         text, font: style.name.clone(), bold: style.bold, color, frame, baseline: 0.,
-        pivot: Vec::new(), pivot_normal: Vec::new(), natural_width: true, table: false, view_normal: Vec::new(), view_axes: Vec::new(),
+        pivot: Vec::new(), pivot_normal: Vec::new(), natural_width: true,
+        axis_name: false, table: false, view_normal: Vec::new(), view_axes: Vec::new(),
     })
 }
 

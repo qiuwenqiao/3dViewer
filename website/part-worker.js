@@ -25,9 +25,10 @@ function readMesh(mesh, buffers) {
         line_colors: lineColors, line_normals: lineNormals, line_styles: lineStyles, weld_radii: weldRadii} = mesh;
     // 标注含字符串和局部坐标，转成普通数据后再释放各自的 WASM 句柄。
     const labels = mesh.labels?.map(label => {
-        const {text, font, bold, color, frame, baseline, pivot, pivot_normal: pivotNormal, table, natural_width: naturalWidth, view_axes: viewAxes, view_normal: viewNormal} = label;
+        const {text, font, bold, color, frame, baseline, pivot, pivot_normal: pivotNormal, table, natural_width: naturalWidth,
+            axis_name: axisName, view_axes: viewAxes, view_normal: viewNormal} = label;
         label.free();
-        return {text, font, bold, color, frame, baseline, pivot, pivotNormal, table, naturalWidth, viewAxes, viewNormal};
+        return {text, font, bold, color, frame, baseline, pivot, pivotNormal, table, naturalWidth, axisName, viewAxes, viewNormal};
     });
     const images = mesh.images?.map(image => {
         const {bytes, ranges, uv, screen_rect: screenRect} = image;

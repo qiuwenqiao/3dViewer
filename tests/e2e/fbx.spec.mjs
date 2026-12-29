@@ -112,3 +112,35 @@ test('独立编码的内嵌 PNG 分片完整解码，共用的漫反射图不再
   }, source);
   expect(result).toEqual([2, 0, 255, 0, 0, 255, true, 1, false]);
 });
+
+test('FBX 无光照回放保留独立透明贴图的镂空区域', async ({page}) => {
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => Boolean(window.modelViewerTest));
+  const rows = await page.evaluate(async text => {
+    const mask = document.createElement('canvas');
+    mask.width = mask.height = 16;
+    const ctx = mask.getContext('2d');
+    ctx.fillStyle = 'white';
+    ctx.fillRect(8, 0, 8, 16);
+    const content = mask.toDataURL().split(',')[1];
+    const data = text.replace('3dsMax|Parameters|base_color_map', 'TransparentColor')
+      .replace('C: "OP",4,3,"EmissiveColor"', '')
+      .replace('3,3,1', '1,1,1').replace('0.15,0,0', '0,0,0')
+      .replace('RelativeFilename: "mask.png"', 'RelativeFilename: "mask.png"\n\t\tContent: ,\n "' + content + '"');
+    const file = new File([data], 'mask.fbx');
+    await window.modelViewer.openFile(file, file.name);
+    return [false, true, false].map(unlit => {
+      window.modelViewerTest.setOrthographicView({
+        center: [.5, .5, 0], up: [0, 1, 0], right: [1, 0, 0],
+        size: [128, 128], unit: 1 / 128, background: [0, 0, 0, 0], unlit,
+      });
+      const gl = document.getElementById('viewer').getContext('webgl2');
+      const pixel = new Uint8Array(4);
+      return [32, 88].map(x => {
+        gl.readPixels(x, 16, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+        return pixel[3];
+      });
+    });
+  }, source);
+  expect(rows).toEqual([[0, 255], [0, 255], [0, 255]]);
+});

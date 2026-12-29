@@ -2216,6 +2216,9 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		const ctx = canvas.getContext ('2d');
 		// Century Gothic 缺少汉字和韩文。只回退缺字，保留字母和数字的原有字距。
 		const mixedScript = gothic && /[\p{Script=Han}\p{Script=Hangul}]/u.test (label.text);
+		// 常规基准轴名称按自然字距排版。尺寸、随视图旋转的注释和缺字回退另有自己的字度。
+		const axisName = label.axisName && natural && gothic && !label.bold && !mixedScript;
+		if (axisName) em = 133.8;
 		const fallback = mixedScript ? ', "Arial Unicode MS", sans-serif' : ', sans-serif';
 		const font = (label.bold ? 'bold ' : '') + em + 'px ' + JSON.stringify (label.font) + fallback;
 		// Times New Roman 的西里尔字母按单字步进。浏览器自动收紧 к、о 时笔画会相连。
@@ -2250,7 +2253,10 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		}
 		drawText (1);
 		const geometry = new THREE.PlaneGeometry (extent / width, baseHeight / 128);
-		geometry.translate (0.5 * extent / width, 1 + above / 128 - baseHeight / 256, 0);
+		// 正对字面的 512 像素字框中，常规字的基线在约 401 像素处。
+		// 按文档的纸面缩放还原偏移，平移几何以保留亚像素精度。
+		const baselineOffset = axisName ? 0.375 * label.baseline / 0.22 : 0;
+		geometry.translate (0.5 * extent / width, 1 + (above - baselineOffset) / 128 - baseHeight / 256, 0);
 		const map = new THREE.CanvasTexture (canvas);
 		const mesh = CreateThreeAnnotation (meshInstance, geometry, label.color, map);
 		if (label.pivot?.length) {
@@ -2262,7 +2268,13 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 			geometry.translate (offset.x, offset.y, offset.z);
 			mesh.userData.dimension = true;
 		} else {
-			geometry.applyMatrix4 (new THREE.Matrix4 ().makeBasis (right, up, normal).setPosition (origin));
+			const frame = new THREE.Matrix4 ().makeBasis (right, up, normal);
+			if (axisName) {
+				mesh.position.copy (origin);
+			} else {
+				frame.setPosition (origin);
+			}
+			geometry.applyMatrix4 (frame);
 			if (label.viewAxes?.length) {
 				// 注释本身可能有旋转角。只抵消保存视图的旋转，不把文字的斜向排版一起抵消。
 				const x = new THREE.Vector3 ().fromArray (label.viewAxes);
@@ -2282,8 +2294,18 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 				UpdateAnnotationProjection.call (this, renderer, scene, camera, geometry, material);
 				if (geometry.drawRange.count === 0) return;
 			}
-			// 文字平面前三个顶点分别为左上、右上和左下。两条边独立投影，兼顾斜视和旋转。
 			const viewport = renderer.getCurrentViewport (new THREE.Vector4 ());
+			if (axisName) {
+				// 正交投影下，基准轴名称的排版宽高按短边扣除两端各一个像素换算。
+				// 只围绕文字起点缩放，不移动标注锚点。
+				const span = Math.min (viewport.z, viewport.w);
+				const factor = camera.isOrthographicCamera && span > 2 ? span / (span - 2) : 1;
+				if (this.scale.x !== factor) {
+					this.scale.setScalar (factor);
+					this.updateMatrixWorld ();
+				}
+			}
+			// 文字平面前三个顶点分别为左上、右上和左下。两条边独立投影，兼顾斜视和旋转。
 			const corner = i => new THREE.Vector3 ().fromBufferAttribute (geometry.attributes.position, i)
 				.applyMatrix4 (this.matrixWorld).project (camera);
 			const origin = corner (0);

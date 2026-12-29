@@ -285,6 +285,7 @@ fn reference_axis_cap_height() {
         assert!((axis.frame[7] * 0.75 - 6.35 * scale).abs() < 1e-5, "轴字框高度 {}", axis.frame[7]);
         assert!((axis.frame[3] - 4.065764 * scale).abs() < 1e-5);
         assert_eq!(axis.baseline, 0.22 / scale);
+        assert!(axis.axis_name);
     }
 }
 

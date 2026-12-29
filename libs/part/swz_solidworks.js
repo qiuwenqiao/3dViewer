@@ -283,6 +283,14 @@ export class PartLabel {
         wasm.__wbg_partlabel_free(ptr, 0);
     }
     /**
+     * 扩展基准轴组中的名称，区别于平面名称和带独立坐标的尺寸。
+     * @returns {boolean}
+     */
+    get axis_name() {
+        const ret = wasm.__wbg_get_partlabel_axis_name(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
      * 保存视图缩小时，字形放大而文字原点相对基线的距离保持不变。
      * @returns {number}
      */
@@ -398,6 +406,13 @@ export class PartLabel {
         var v1 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
         wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
         return v1;
+    }
+    /**
+     * 扩展基准轴组中的名称，区别于平面名称和带独立坐标的尺寸。
+     * @param {boolean} arg0
+     */
+    set axis_name(arg0) {
+        wasm.__wbg_set_partlabel_axis_name(this.__wbg_ptr, arg0);
     }
     /**
      * 保存视图缩小时，字形放大而文字原点相对基线的距离保持不变。

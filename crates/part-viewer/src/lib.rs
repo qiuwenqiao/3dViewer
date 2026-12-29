@@ -58,6 +58,8 @@ pub struct PartLabel {
     pub view_normal: Vec<f32>,
     /// 使用字体自然字距，适用于无逐字宽度的基准面和仅用字宽定位的扩展标注。
     pub natural_width: bool,
+    /// 扩展基准轴组中的名称，区别于平面名称和带独立坐标的尺寸。
+    pub axis_name: bool,
     pub table: bool,
     pub color: u32,
     /// 左下角、整行宽度向量、字高向量，均为文档坐标中的三个分量。

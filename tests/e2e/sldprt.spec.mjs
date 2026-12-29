@@ -1115,8 +1115,9 @@ test('SLDPRT 与 SLDASM 的质心标记按文档坐标显示且保留同组线�
 //        [IN] widths 文档逐字宽度，单位为米
 //        [IN] dimension 为真时使用物理字高的尺寸，否则使用 12 点基准面名称
 //        [IN] flags 字体命令中的样式位，默认常规字形
+//        [IN] axis 为真时使用基准轴样式组
 //Result: 字框实际高度，单位为毫米
-async function openLabel(page, font, text, widths, dimension, flags) {
+async function openLabel(page, font, text, widths, dimension, flags, axis = false) {
   const file = displayPart(Buffer.alloc(0));
   const start = 8 + 26 + 'Contents/DisplayLists'.length;
   const em = dimension ? .0035 * 4 / 3 : 12 * .0254 / 72;
@@ -1125,7 +1126,8 @@ async function openLabel(page, font, text, widths, dimension, flags) {
     Buffer.from(new Float64Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]).buffer),
     Buffer.alloc(26), Buffer.from(new Float64Array([1]).buffer), Buffer.alloc(1),
     words(0xfffeff, 1, 3, 1, 3 << 16),
-    words(60, 9, 15, 15), Buffer.alloc(26),
+    ...(axis ? [words(60, 9, 0xffffffff, 0xffffffff, 0, 2, 0), Buffer.from([128, 191]), words(34, 0, 0)]
+      : [words(60, 9, 15, 15), Buffer.alloc(26)]),
     words(98 + font.length * 2, 10), Buffer.from(new Float64Array([style]).buffer), words(dimension ? 0 : 12), Buffer.alloc(16), words(flags),
     utf16(font), Buffer.from(new Float64Array([1, 0]).buffer),
     // 尺寸带有自己的坐标系，基准面名称沿保存视图排版。
@@ -1169,6 +1171,53 @@ async function labelBounds(page, font, text, widths, dimension = false, flags = 
     return {top, right, ink};
   }, size);
 }
+
+test('SLDPRT 无光照回放保留基准面名称的笔画和透明留白', async ({page}) => {
+  const height = await openLabel(page, 'Century Gothic', 'O', [.004], false, 0);
+  const rows = await page.evaluate(height => [false, true, true, false].map(unlit => {
+    window.modelViewerTest.setOrthographicView({
+      center: [height / 2, -30 + height / 2, 0], up: [0, 1, 0], right: [1, 0, 0],
+      size: [256, 256], unit: height / 256, background: [0, 0, 0, 0], unlit,
+    });
+    const gl = document.getElementById('viewer').getContext('webgl2');
+    const rgba = new Uint8Array(256 * 4);
+    gl.readPixels(0, 128, 256, 1, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+    return [...rgba].filter((_, i) => i % 4 === 3 && rgba[i] >= 128).length;
+  }), height);
+  // 横穿字母 O 的一行像素只能覆盖左右两笔。
+  expect(rows[0]).toBeGreaterThan(10);
+  expect(rows[0]).toBeLessThan(70);
+  expect(rows.slice(1)).toEqual([rows[0], rows[0], rows[0]]);
+});
+
+test('SLDPRT 基准轴名称放大后按正交视口短边保持字距和基线', async ({page}) => {
+  const height = await openLabel(page, 'Century Gothic', 'AxisSC',
+    [533, 346, 144, 279, 359, 585].map(width => width / 720 * 12 * .0254 / 72), false, 0, true);
+  const bounds = await page.evaluate(height => {
+    // 保持字框高 512 像素，平移相机让最后一个 C 完整落入画面。
+    return [[512, 1536], [1536, 512], [1536, 1536], [512, 1536]].map(([w, h]) => {
+      window.modelViewerTest.setOrthographicView({
+        center: [(1220 + w / 2) * height / 512, -30 + height / 2, 0], up: [0, 1, 0], right: [1, 0, 0],
+        size: [w, h], unit: height / 512, background: [0, 0, 0, 0],
+      });
+      const gl = document.getElementById('viewer').getContext('webgl2');
+      const pixels = new Uint8Array(512 * 512 * 4);
+      gl.readPixels(0, h / 2 - 256, 512, 512, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      let right = 0, bottom = 512;
+      for (let i = 0; i < 512 * 512; i++) {
+        if (pixels[i * 4 + 3] < 128) continue;
+        right = Math.max(right, 1220 + i % 512 + 1);
+        bottom = Math.min(bottom, Math.floor(i / 512));
+      }
+      return {right, bottom};
+    });
+  }, height);
+  expect(bounds[1]).toEqual(bounds[0]);
+  expect(bounds[3]).toEqual(bounds[0]);
+  expect(Math.abs(bounds[0].right - 1646)).toBeLessThanOrEqual(1);
+  expect(Math.abs(bounds[2].right - 1642)).toBeLessThanOrEqual(1);
+  for (const {bottom} of bounds) expect(Math.abs(bottom - 101)).toBeLessThanOrEqual(1);
+});
 
 test('SLDPRT 放大基准面名称时直笔画边缘保持清晰', async ({page}) => {
   const em = 12 * 0.0254 / 72;
@@ -1830,9 +1879,9 @@ test('SLDPRT 内嵌 OLE 图片在切换视角后仍固定在屏幕原位', async
       const input = new File([new Uint8Array(bytes)], 'picture.sldprt');
       await window.modelViewer.openFile(input, input.name);
       const gl = document.getElementById('viewer').getContext('webgl2');
-      return [[1, 0, 0], [0, 0, -1]].map(right => {
+      return [[1, 0, 0], [0, 0, -1]].flatMap(right => [false, true, false].map(unlit => {
         window.modelViewerTest.setOrthographicView({
-          center: [5, 5, 0], up: [0, 1, 0], right, size: [128, 128], unit: 0.2, background: [0, 0, 0, 0],
+          center: [5, 5, 0], up: [0, 1, 0], right, size: [128, 128], unit: 0.2, unlit, background: [0, 0, 0, 0],
         });
         const rgba = new Uint8Array(4);
         // 图片中心为红色，透明留白应显示在不透明的白色底板上，边缘有黑框。
@@ -1840,7 +1889,7 @@ test('SLDPRT 内嵌 OLE 图片在切换视角后仍固定在屏幕原位', async
           gl.readPixels(x, 101, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
           return [...rgba];
         });
-      });
+      }));
     }, [...file]);
     for (const view of pixels) {
       expect(view.slice(0, 3)).toEqual([[255, 0, 0, 255], [255, 255, 255, 255], [0, 0, 0, 255]]);

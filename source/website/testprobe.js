@@ -20,16 +20,15 @@ export function createViewerTestProbe(website) {
     mainModel.EnumerateMeshes(mesh => {
       const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
       if (unlit) {
-        if (!mesh.userData.__swzShadedMaterials) {
-          mesh.userData.__swzShadedMaterials = mesh.material;
-        }
-        const srcList = Array.isArray(mesh.userData.__swzShadedMaterials)
-          ? mesh.userData.__swzShadedMaterials
-          : [mesh.userData.__swzShadedMaterials];
-        const basicList = srcList.map(mat => {
+        // 文字和内嵌图片本来就不受光照影响。保留字形遮罩、屏幕投影和底板合成。
+        // 连续回放无光照视角时也直接复用已转换的材质。
+        if (mats.every(mat => mat.isMeshBasicMaterial)) return;
+        mesh.userData.__swzShadedMaterials = mesh.material;
+        const basicList = mats.map(mat => {
           const basic = new THREE.MeshBasicMaterial({
             color: mat.color ? mat.color.clone() : new THREE.Color(1, 1, 1),
             map: mat.map || null,
+            alphaMap: mat.alphaMap || null,
             vertexColors: Boolean(mat.vertexColors),
             opacity: typeof mat.opacity === 'number' ? mat.opacity : 1.0,
             transparent: Boolean(mat.transparent),
@@ -49,10 +48,9 @@ export function createViewerTestProbe(website) {
         });
         mesh.material = Array.isArray(mesh.userData.__swzShadedMaterials) ? basicList : basicList[0];
       } else if (mesh.userData.__swzShadedMaterials) {
-        const prev = Array.isArray(mats) ? mats : [mats];
         mesh.material = mesh.userData.__swzShadedMaterials;
         mesh.userData.__swzShadedMaterials = null;
-        for (const m of prev) {
+        for (const m of mats) {
           if (m?.type === 'MeshBasicMaterial') m.dispose();
         }
       }
