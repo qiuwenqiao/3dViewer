@@ -678,6 +678,70 @@ mod tests {
     }
 
     #[test]
+    fn perforated_sphere_keeps_the_open_wedge_when_all_rims_are_below_it() {
+        use cadmpeg_tessellate::{CoedgeTrace, FaceMesh};
+        let center = Point3::new(0., 0., 0.);
+        let sphere = SphereSurface::try_new(
+            center,
+            Vector3::new(0., 0., 1.),
+            Vector3::new(1., 0., 0.),
+            1.,
+        )
+        .unwrap();
+        // 沿 X 轴切去一个象限，再在 -Y、-Z 之间开孔。两环都没有 z > 0 的点。
+        let mut wedge = vec![];
+        for i in 0..32 {
+            let (s, c) = (TAU * i as f64 / 64.).sin_cos();
+            wedge.push(Point3::new(c, s, 0.));
+        }
+        for i in 0..32 {
+            let (s, c) = (TAU * i as f64 / 64.).sin_cos();
+            wedge.push(Point3::new(-c, 0., -s));
+        }
+        let mut hole = vec![];
+        let h = 0.96_f64.sqrt();
+        let k = std::f64::consts::FRAC_1_SQRT_2;
+        for i in 0..12 {
+            let (s, c) = (TAU * i as f64 / 12.).sin_cos();
+            hole.push(Point3::new(0.2 * c, k * (-h + 0.2 * s), k * (-h - 0.2 * s)));
+        }
+        let old = FaceMesh {
+            positions: vec![],
+            normals: vec![],
+            triangles: vec![],
+            coedges: [wedge, hole]
+                .into_iter()
+                .enumerate()
+                .map(|(i, mut points)| {
+                    points.push(points[0]);
+                    CoedgeTrace {
+                        coedge: CoedgeId::mint(&format!("test:ipt:rim#{i}")).unwrap(),
+                        uv: vec![],
+                        points,
+                        from_pcurve: false,
+                        derived: None,
+                    }
+                })
+                .collect(),
+            deviation: 0.,
+            refinement_exhausted: false,
+        };
+        let mesh = crate::sphere::perforated(&sphere, Sense::Forward, &old, Options::default())
+            .expect("没有正半轴边界点时仍需覆盖上半球");
+        assert!(crate::sphere::matches_trim(&mesh));
+        let mut area = 0.;
+        for t in mesh.triangles {
+            let [a, b, c] = t.map(|i| mesh.positions[i].vector_from(center));
+            let d = a + b + c;
+            assert!(d.y <= 1e-9 || d.z >= -1e-9, "切除的象限被填平");
+            let n = (b - a).cross(c - a);
+            assert!(n.dot(a) > 0.);
+            area += n.norm() * 0.5;
+        }
+        assert!((area / (TAU * (0.5 + h)) - 1.).abs() < 0.02);
+    }
+
+    #[test]
     fn concave_spherical_patch_does_not_fill_the_notch() {
         use cadmpeg_tessellate::{CoedgeTrace, FaceMesh};
         let center = Point3::new(0., 0., 0.);

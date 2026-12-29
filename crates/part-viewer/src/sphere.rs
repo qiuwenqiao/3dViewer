@@ -562,6 +562,20 @@ pub(super) fn perforated(
             dirs.push(pole);
         }
     }
+    if rings > 1 {
+        // 多环都可能落在同一半球，而另一半球仍是保留区。若一条有向
+        // 边的左半球完全没有边界点，直接在该半球中心补一个内部点。
+        // 与 neighbor 使用同一朝向判据，原始裁剪边仍须全部参与三角化。
+        for &(i, j) in &queue {
+            let pole = dirs[i].cross(dirs[j]);
+            if dirs.iter().all(|&v| pole.dot(v) <= 1e-14) {
+                let d = pole.unit()?;
+                positions.push(origin.translated(d, radius));
+                dirs.push(d);
+                break;
+            }
+        }
+    }
     if rings == 0 || positions.len() > options.max_vertices {
         return None;
     }
