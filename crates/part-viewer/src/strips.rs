@@ -241,9 +241,56 @@ pub(super) fn mesh(index: &ModelIndex, face: &Face, options: Options) -> Option<
         let (a, b) = (at(&bottom, u), at(&top, u));
         Some(sample(u, a + (b - a) * t)?.point)
     })?;
-    let vs = refine(vk.to_vec(), options.chord * 1.6, |v, t| {
+    let mut vs = refine(vk.to_vec(), options.chord * 1.6, |v, t| {
         Some(sample(origin + (end - origin) * t, v)?.point)
     })?;
+    // 直纹面的母线没有弦高，但相邻母线可能扭转。只有一排面片时，
+    // 用实际连接的对角线检查曲面中点，沿母线加密且各列共享分割位置。
+    let mut deviation = 0.0_f64;
+    if vs.len() == 2 {
+        let section = |u, v| {
+            let (a, b) = (at(&bottom, u), at(&top, u));
+            sample(u, a + (b - a) * (v - v0) / (v1 - v0))
+        };
+        let cosine = options.angle.cos();
+        let normal = |u, v| {
+            let q = section(u, v)?;
+            q.du.cross(q.dv).unit()
+        };
+        loop {
+            if us.len() * vs.len() > options.max_vertices || vs.len() > 257 {
+                return None;
+            }
+            let mut next = vec![v0];
+            deviation = 0.;
+            for v in vs.windows(2) {
+                for u in us.windows(2) {
+                    let m = section((u[0] + u[1]) * 0.5, (v[0] + v[1]) * 0.5)?.point;
+                    let a = section(u[0], v[0])?;
+                    let b = section(u[1], v[1])?;
+                    let d = (a.point.vector_from(m) + b.point.vector_from(m)).norm() * 0.5;
+                    // 同一截面上的转角无法通过插入截面来减小，避免在极点反复二分。
+                    let twist = match (a.du.cross(a.dv).unit(), b.du.cross(b.dv).unit()) {
+                        (Some(x), Some(y)) if x.dot(y) < cosine => {
+                            normal(u[1], v[0]).is_some_and(|n| x.dot(n) >= cosine)
+                                && normal(u[0], v[1]).is_some_and(|n| y.dot(n) >= cosine)
+                        }
+                        _ => false,
+                    };
+                    if d > options.chord || twist {
+                        next.push((v[0] + v[1]) * 0.5);
+                        break;
+                    }
+                    deviation = deviation.max(d);
+                }
+                next.push(v[1]);
+            }
+            if next.len() == vs.len() {
+                break;
+            }
+            vs = next;
+        }
+    }
     if us.len() * vs.len() > options.max_vertices {
         return None;
     }
@@ -284,7 +331,7 @@ pub(super) fn mesh(index: &ModelIndex, face: &Face, options: Options) -> Option<
         normals,
         triangles,
         coedges: Vec::new(),
-        deviation: 0.,
+        deviation,
         refinement_exhausted: false,
     })
 }

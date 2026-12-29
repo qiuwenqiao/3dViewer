@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {gunzipSync} from 'node:zlib';
+import {Triangle, Vector3} from 'three';
 import {decode, initSync} from '../../libs/part/swz_inventor.js';
 
 initSync({module: gunzipSync(readFileSync(new URL('../../libs/part/swz_inventor_bg.wasm.gz', import.meta.url)))});
@@ -255,6 +256,38 @@ test('IPT 控制器的裁剪放样和拉伸面达到预览精度', () => {
   const {warning, positions} = part('controller-trims');
   assert.equal(warning, '');
   assert.ok(positions.some((x, i) => i % 3 === 0 && x > 76 && positions[i+1] < -65));
+});
+
+test('IPT 飞行器扭转直纹面沿两条母线之间的对角线满足弦高和转角要求', () => {
+  const {positions, indices, normals} = part('vertex-blend');
+  // 面 474 的原始三次控制网，分别在末节点区间的 5/16 和 15/16 处取 v=0.5。
+  const targets = [new Vector3(-22.455005, 53.5, -27.148383), new Vector3(-23.239035, 53.5, -26.560524)];
+  const tri = new Triangle(), near = new Vector3();
+  for (const p of targets) {
+    let distance = Infinity;
+    for (let i = 0; i < indices.length; i += 3) {
+      tri.a.fromArray(positions, 3 * indices[i]);
+      tri.b.fromArray(positions, 3 * indices[i+1]);
+      tri.c.fromArray(positions, 3 * indices[i+2]);
+      distance = Math.min(distance, tri.closestPointToPoint(p, near).distanceTo(p));
+    }
+    assert.ok(distance <= .01, '直纹面内部采样距网格 ' + distance + ' mm');
+  }
+  // 475 和 683 号面的对称端点，单独检查弦高仍会留下 0.275 rad 的对角线。
+  const sides = new Set();
+  for (let j = 0; j < indices.length; j++) {
+    const k = indices[j] * 3;
+    if (Math.abs(Math.abs(positions[k]) - 14.690983) > 1e-5 ||
+        positions[k+1] !== 51 || positions[k+2] !== 30 || normals[k+1] < .66) continue;
+    for (let l = j - j % 3; l < j - j % 3 + 3; l++) {
+      const v = indices[l] * 3;
+      if (positions[v+1] <= 51) continue;
+      sides.add(Math.sign(positions[k]));
+      const dot = normals[k] * normals[v] + normals[k+1] * normals[v+1] + normals[k+2] * normals[v+2];
+      assert.ok(dot >= Math.cos(.25) - 1e-6, '直纹面对角线法线转角超限');
+    }
+  }
+  assert.equal(sides.size, 2);
 });
 
 test('IPT 飞行器的镜像八边过渡面保留内部采样，长放样和分段圆柱均收敛', () => {
