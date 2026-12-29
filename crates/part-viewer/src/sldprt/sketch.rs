@@ -42,9 +42,9 @@ fn arc(data: &[u8], chain: bool, points: &mut Vec<Vector3>) -> Option<()> {
     if (end - start).norm() < u.norm() * 1e-9 {
         sweep = std::f64::consts::TAU;
         if chain {
-            // 整圆接缝只确定半径。正视 XY 或俯视 XZ 时，长划均从画面下方顺时针开始。
-            // 其余侧向圆仍按原局部横轴排划，有端点的圆弧不重定位。
-            let axis = if normal.x.hypot(normal.y) < 1e-9 || normal.x.hypot(normal.z) < 1e-9 {
+            // 包含 X 轴方向的圆平面以 X 为局部横轴，包括绕 X 倾斜的草图。
+            // 长划从局部下方起步，沿负 X 前进，存档接缝只决定半径。
+            let axis = if normal.x.abs() < 1e-9 {
                 Vector3::new(1., 0., 0.).cross(normal)
             } else {
                 Vector3::new(0., 1., 0.).cross(normal)

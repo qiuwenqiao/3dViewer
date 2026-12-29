@@ -32,6 +32,7 @@
     "sldprt::sketch::tests::legacy_centerline_style",
     "sldprt::sketch::tests::xy_chain_starts_at_bottom",
     "sldprt::sketch::tests::xz_chain_starts_at_bottom",
+    "sldprt::sketch::tests::tilted_chain_keeps_local_origin",
     "sldprt::sketch::tests::dimension_preserves_physical_cap_height",
     "sldprt::tests::compact_empty_body_table",
     "sldprt::tests::part_state_color_preserves_face_override",

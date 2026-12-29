@@ -137,6 +137,27 @@ fn xz_chain_starts_at_bottom() {
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  绕 X 轴倾斜的整圆仍从局部下方起划，两个法向的首段都沿负 X 方向。
+#[test]
+fn tilted_chain_keeps_local_origin() {
+    let d = std::f64::consts::FRAC_1_SQRT_2;
+    let seam = [0.01_f64, 0., 0.];
+    for (y, z) in [(-d, -d), (d, d), (d, -d), (-d, d)] {
+        let data: Vec<u8> = [seam, seam, [0.; 3], [0., y, z]]
+            .into_iter()
+            .flatten()
+            .flat_map(f64::to_le_bytes)
+            .collect();
+        let mut points = Vec::new();
+        arc(&data, true, &mut points).unwrap();
+        assert!(points[0].x.abs() < 1e-10);
+        assert!((points[0].y + 0.01 * z).abs() < 1e-10);
+        assert!((points[0].z - 0.01 * y).abs() < 1e-10);
+        assert!(points[1].x < 0.);
+    }
+}
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  紧凑视图省略旋转，名称应沿正 X 排列，并保留按保存比例换算的字宽。
 #[test]
 fn compact_view_keeps_plane_name() {
