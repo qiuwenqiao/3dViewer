@@ -321,7 +321,7 @@ mod tests {
     }
 
     // 与滚轮和摇杆轴套相同，两条反向整圆围成一圈侧壁，未提供二维裁剪线。
-    fn circular_band(surface_geometry: SolvedSurfaceGeometry, radius: f64, heights: [f64; 2]) -> PartMesh {
+    fn circular_band_ir(surface_geometry: SolvedSurfaceGeometry, radius: f64, heights: [f64; 2]) -> CadIr {
         let mut ir = CadIr::empty();
         let g = &mut ir.geometry;
         let face = FaceId::mint("test:ipt:face#band").unwrap();
@@ -371,10 +371,57 @@ mod tests {
             sense: Sense::Forward, loops: FaceLoops::unspecified(loops),
             name: None, color: None, tolerance: None,
         });
+        ir
+    }
+
+    fn circular_band(surface_geometry: SolvedSurfaceGeometry, radius: f64, heights: [f64; 2]) -> PartMesh {
+        let mut ir = circular_band_ir(surface_geometry, radius, heights);
         let arena = DecodeArena::new();
         let ctx = DecodeContext::new(&arena, &DecodePolicy::default(), DecodeDemand::at(DecodeDepth::Geometry));
         orient_spindles(&mut ir, &ctx).unwrap();
         mesh_faces(&mut ir, false)
+    }
+
+    #[test]
+    fn sphere_with_retraced_contact_arcs_keeps_the_whole_ball() {
+        let sphere = SphereSurface::try_new(
+            Point3::new(0., 0., 0.), Vector3::new(1., 0., 0.), Vector3::new(0., 0., 1.), 1.,
+        ).unwrap();
+        let mut ir = circular_band_ir(SolvedSurfaceGeometry::Sphere(sphere), 0.8, [-0.6, 0.6]);
+        let g = &mut ir.geometry;
+        // 滚珠与滚道的接触弧在同一个环中原路返回，两个环都没有裁掉球面。
+        for (i, z) in [-0.6, 0.6].into_iter().enumerate() {
+            let name = format!("test:ipt:return#{i}");
+            let point = PointId::mint(&name).unwrap();
+            let vertex = VertexId::mint(&name).unwrap();
+            g.points.push(Point::new(point.clone(),
+                FinitePoint3::new(Point3::new(0., 0.8, z)).unwrap(), None));
+            g.vertices.push(Vertex { id: vertex.clone(), point, tolerance: None });
+            g.edges[i].ends = Some(EdgeEnds::new(g.vertices[i].id.clone(), vertex));
+            g.edges[i].carrier = EdgeCarrier::new(Some(g.curves[i].id.clone()), Some([0., TAU / 4.])).unwrap();
+            let mut back = g.coedges[i].clone();
+            back.id = CoedgeId::mint(&name).unwrap();
+            back.sense = if i == 0 { Sense::Reversed } else { Sense::Forward };
+            g.coedges[i].radial_next = back.id.clone();
+            g.loops[i].boundary = LoopBoundary::Ring(LoopRing::new(
+                vec![g.coedges[i].id.clone(), back.id.clone()], vec![],
+            ).unwrap());
+            g.coedges.push(back);
+        }
+        normalize_spheres(&mut ir);
+        let m = mesh_faces(&mut ir, false);
+        assert!(m.warning.is_empty(), "{}", m.warning);
+        let point = |i: u32| {
+            let k = 3 * i as usize;
+            Point3::new(m.positions[k].into(), m.positions[k+1].into(), m.positions[k+2].into())
+        };
+        let area: f64 = m.indices.chunks_exact(3).map(|t| {
+            let [a,b,c] = [t[0],t[1],t[2]].map(point);
+            let n = b.vector_from(a).cross(c.vector_from(a));
+            assert!(n.dot(a.vector_from(Point3::new(0.,0.,0.))) > 0.);
+            n.norm() * 0.5
+        }).sum();
+        assert!((area / (2. * TAU) - 1.).abs() < 0.01, "单位球表面积 {area}");
     }
 
     #[test]

@@ -664,11 +664,15 @@ fn normalize_spheres(ir: &mut CadIr) {
         .map(|face| face.surface.clone())
         .collect();
     let mut reversed = HashSet::new();
+    let mut spheres = HashSet::new();
     for surface in &mut geometry.surfaces {
         if let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Sphere(sphere)) =
             &mut surface.geometry
-            && !preserved.contains(&surface.id)
         {
+            spheres.insert(&surface.id);
+            if preserved.contains(&surface.id) {
+                continue;
+            }
             // 交换极轴与零经线方向，让跨极圆弧内部的经度保持连续。
             if rotate.contains(&surface.id)
                 && let Ok(rotated) = SphereSurface::try_with_radius(
@@ -691,7 +695,24 @@ fn normalize_spheres(ir: &mut CadIr) {
             reversed.insert(&surface.id);
         }
     }
+    // 滚珠接触弧在同一环内沿同一条边往返，不围出裁剪区域。只有球面
+    // 的全部环都如此时才按整球采样。接触边仍由相邻的滚道面使用。
+    let contacts = std::cell::OnceCell::new();
     for face in &mut geometry.faces {
+        if spheres.contains(&face.surface) && face.loops.boundary().is_some_and(|b| b.len() > 0) {
+            let rings = contacts.get_or_init(|| {
+                let edges: HashMap<_, _> = geometry.coedges.iter().map(|e| (&e.id, e)).collect();
+                geometry.loops.iter().filter_map(|ring| {
+                    let cadmpeg_ir::topology::LoopBoundary::Ring(path) = &ring.boundary else { return None };
+                    let [a, b] = path.coedges() else { return None };
+                    let (a, b) = (edges.get(a)?, edges.get(b)?);
+                    (a.edge == b.edge && a.sense != b.sense).then_some(&ring.id)
+                }).collect::<HashSet<_>>()
+            });
+            if face.loops.stated().all(|id| rings.contains(id)) {
+                face.loops = cadmpeg_ir::topology::FaceLoops::unspecified(Vec::new());
+            }
+        }
         if reversed.contains(&face.surface) {
             face.sense = match face.sense {
                 Sense::Forward => Sense::Reversed,
