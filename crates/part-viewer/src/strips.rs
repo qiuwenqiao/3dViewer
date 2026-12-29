@@ -426,8 +426,16 @@ fn torus_band(
     if budget <= 0. || step.abs() >= options.angle {
         return None;
     }
+    // 远离原点的弯管，分段后的剩余弦高可能小于坐标转 f32 的误差。
+    // 先按包围盒各分量的半个间距预留，再沿用下方逐点实际误差检查。
+    let rounding = [origin.x, origin.y, origin.z].map(|v| {
+        let extent = (v.abs() + major + minor) as f32;
+        f64::from(extent.next_up() - extent) * 0.5
+    });
+    let reserve = rounding[0].hypot(rounding[1]).hypot(rounding[2]);
+    let available = if reserve < budget { budget - reserve } else { budget };
     let limit =
-        (2. * (1. - (budget / radii[across]).min(1.)).acos()).min(options.angle - step.abs());
+        (2. * (1. - (available / radii[across]).min(1.)).acos()).min(options.angle - step.abs());
     let mut rows = (span.abs() / limit).ceil() as usize;
     if !contacts.is_empty() && rows % 2 != 0 {
         rows = rows.checked_add(1)?;
@@ -532,6 +540,126 @@ fn verified_cylinder(
             })
         })
         && crate::sphere::matches_trim(mesh)
+}
+
+// 圆环面到母圆的距离为 hypot(ρ-R,h)，其中 ρ 为到轴线的距离。
+// 任意重心组合的 ρ 介于各顶点在同一径向上的投影组合和半径组合之间。
+// 先界定截面向量 (ρ-R,h) 线性组合的长度，再加上最大径向收缩。
+// 只对界不够紧的三角形递归四分，无法证明时保留原告警。
+fn torus_within(
+    v: [cadmpeg_ir::math::Vector3; 3],
+    axis: cadmpeg_ir::math::Vector3,
+    major: f64,
+    minor: f64,
+    chord: f64,
+    depth: usize,
+) -> bool {
+    use cadmpeg_ir::math::Vector3;
+    let plane = v.map(|p| p.cross(axis));
+    let m = std::array::from_fn::<_, 3, _>(|i| {
+        Vector3::new(plane[i].norm() - major, v[i].dot(axis), 0.)
+    });
+    if m.iter().any(|p| (p.norm() - minor).abs() > chord) {
+        return false;
+    }
+    let Some(radial) = (plane[0] + plane[1] + plane[2]).unit() else {
+        return false;
+    };
+    let Some(normal) = (m[0] + m[1] + m[2]).unit() else {
+        return false;
+    };
+    let loss = plane
+        .iter()
+        .map(|p| p.norm() - p.dot(radial))
+        .fold(0., f64::max);
+    if m.iter()
+        .all(|p| p.norm() + loss <= minor + chord && p.dot(normal) - loss >= minor - chord)
+    {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    let [a, b, c] = v;
+    let (x, y, z) = ((a + b).scale(0.5), (b + c).scale(0.5), (c + a).scale(0.5));
+    [[a, x, z], [b, y, x], [c, z, y], [x, y, z]]
+        .into_iter()
+        .all(|t| torus_within(t, axis, major, minor, chord, depth - 1))
+}
+
+fn verified_torus(
+    t: &cadmpeg_ir::geometry::analytic::TorusSurface,
+    sense: Sense,
+    mesh: &FaceMesh,
+    options: Options,
+) -> bool {
+    let axis = *t.frame().axis().as_raw();
+    let major = t.major_radius().get();
+    let minor = t.minor_radius().get().abs();
+    let cos = options.angle.cos();
+    let origin = t.center().get();
+    let sign = if sense == Sense::Forward { 1. } else { -1. };
+    major > minor
+        && !mesh.coedges.is_empty()
+        && !mesh.triangles.is_empty()
+        && mesh.deviation <= options.chord
+        && mesh.triangles.iter().all(|tri| {
+            let p = tri.map(|i| crate::sphere::rounded(mesh.positions[i], origin));
+            let n = (p[1] - p[0]).cross(p[2] - p[0]);
+            (0..3).all(|i| {
+                let a = p[i];
+                let Some(u) = axis.cross(a.cross(axis)).unit() else {
+                    return false;
+                };
+                let v = mesh.normals[tri[i]];
+                n.dot(a - u.scale(major)) * sign > 0.
+                    && n.dot(v) > 0.
+                    && v.dot(mesh.normals[tri[(i + 1) % 3]]) >= cos
+            }) && torus_within(p, axis, major, minor, options.chord, 5)
+        })
+        && crate::sphere::matches_trim(mesh)
+}
+
+// 裁剪边已固定时，跨窄缺口的长边可能无法继续二分。沿用共享边，
+// 以三角形重心弦高相对边弦高的 4/3 比例收紧面内采样，并对最终
+// 网格独立检查。
+pub(super) fn refine_torus(
+    index: &ModelIndex,
+    face: &Face,
+    mesh: &mut FaceMesh,
+    builder: &mut cadmpeg_tessellate::Tessellator<'_>,
+    options: Options,
+) {
+    if mesh.deviation > options.chord || mesh.coedges.is_empty() {
+        return;
+    }
+    let Some(SurfaceGeometry::Solved(SolvedSurfaceGeometry::Torus(t))) = index
+        .surfaces(face.surface.as_str(), StandardIndex)
+        .map(|s| &s.geometry)
+    else {
+        return;
+    };
+    if t.major_radius().get() <= t.minor_radius().get().abs() {
+        return;
+    }
+    if verified_torus(t, face.sense, mesh, options) {
+        mesh.refinement_exhausted = false;
+        return;
+    }
+    let saved = builder.options();
+    builder.set_options(Options {
+        chord: saved.chord * 0.75,
+        ..saved
+    });
+    let retry = builder.face(&face.id);
+    builder.set_options(saved);
+    if let Ok(mut refined) = retry
+        && refined.coedges == mesh.coedges
+        && verified_torus(t, face.sense, &refined, options)
+    {
+        refined.refinement_exhausted = false;
+        *mesh = refined;
+    }
 }
 
 pub(super) fn repair(

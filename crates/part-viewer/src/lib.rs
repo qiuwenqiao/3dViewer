@@ -827,7 +827,7 @@ fn append_faces(
             None
         };
         #[cfg(feature = "inventor")]
-        let built = if let Some(mesh) = ball {
+        let mut built = if let Some(mesh) = ball {
             Ok(mesh)
         } else if solidworks {
             builder.face(&face.id)
@@ -857,6 +857,12 @@ fn append_faces(
         };
         #[cfg(not(feature = "inventor"))]
         let built = ball.map_or_else(|| builder.face(&face.id), Ok);
+        #[cfg(feature = "inventor")]
+        if !solidworks && let Ok(mesh) = &mut built && mesh.refinement_exhausted
+            && let Some(model) = index.get()
+        {
+            strips::refine_torus(model, face, mesh, &mut builder, options);
+        }
         #[cfg(feature = "inventor")]
         let built = if !solidworks && let Some(data) = display.get(&face.id) {
             let surface = index.get().and_then(|m| {

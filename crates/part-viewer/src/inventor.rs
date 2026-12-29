@@ -1577,6 +1577,92 @@ mod tests {
     }
 
     #[test]
+    fn thin_torus_with_staggered_rims_has_no_long_bridge() {
+        let origin = Point3::new(0., 0., 0.);
+        let x = Vector3::new(1., 0., 0.);
+        let z = Vector3::new(0., 0., 1.);
+        let t = TorusSurface::try_new(origin, z, x, 7.5, 2.5).unwrap();
+        let mut ir = circular_band_ir(SolvedSurfaceGeometry::Torus(t), 10., [0., 0.]);
+        // 两个整圆的起点相差 0.123 弧度，并不按同一条经线对齐。
+        let radius = 7.5 + 2.5 * 0.035_f64.cos();
+        let center = origin.translated(z, 2.5 * 0.035_f64.sin());
+        let radial = Vector3::new(0.123_f64.cos(), 0.123_f64.sin(), 0.);
+        let g = &mut ir.geometry;
+        g.curves[1].geometry = CurveGeometry::Solved(SolvedCurveGeometry::Circle(
+            CircleCurve::try_new(center, z, radial, radius).unwrap(),
+        ));
+        g.points[1] = Point::new(
+            g.points[1].id.clone(),
+            FinitePoint3::new(center.translated(radial, radius)).unwrap(),
+            None,
+        );
+        let m = mesh_faces(&mut ir, false);
+        assert!(!m.indices.is_empty());
+        let point = |i: u32| {
+            let k = i as usize * 3;
+            Vector3::new(
+                m.positions[k].into(),
+                m.positions[k + 1].into(),
+                m.positions[k + 2].into(),
+            )
+        };
+        let mut peak = 0_f64;
+        for tri in m.indices.chunks_exact(3) {
+            for k in 0..3 {
+                let p = (point(tri[k]) + point(tri[(k + 1) % 3])).scale(0.5);
+                peak = peak.max(((p.x.hypot(p.y) - 7.5).hypot(p.z) - 2.5).abs());
+            }
+        }
+        assert!(peak <= 0.01, "环面跨接偏差 {peak} mm");
+        assert!(m.warning.is_empty(), "{}", m.warning);
+    }
+
+    #[test]
+    fn distant_quarter_bend_keeps_its_rims_after_vertex_rounding() {
+        let o = Point3::new(-304.8, 381., 431.8);
+        let axis = Vector3::new(-1., 0., 0.);
+        let reference = Vector3::new(0., 0., 1.);
+        let torus = TorusSurface::try_new(o, axis, reference, 76.2, 15.875).unwrap();
+        let mut ir = circular_band_ir(SolvedSurfaceGeometry::Torus(torus), 15.875, [0., 0.]);
+        let g = &mut ir.geometry;
+        let start = axis.scale(-1.);
+        for (i, radial) in [axis.cross(reference), reference].into_iter().enumerate() {
+            let center = o.translated(radial, 76.2);
+            g.curves[i].geometry = CurveGeometry::Solved(SolvedCurveGeometry::Circle(
+                CircleCurve::try_new(center, radial.cross(axis), start, 15.875).unwrap(),
+            ));
+            g.points[i] = Point::new(
+                g.points[i].id.clone(),
+                FinitePoint3::new(center.translated(start, 15.875)).unwrap(),
+                None,
+            );
+        }
+        let m = mesh_faces(&mut ir, false);
+        assert!(!m.indices.is_empty());
+        assert!(m.warning.is_empty(), "{}", m.warning);
+        let point = |i: u32| {
+            let k = i as usize * 3;
+            Point3::new(
+                m.positions[k].into(),
+                m.positions[k + 1].into(),
+                m.positions[k + 2].into(),
+            )
+            .vector_from(o)
+        };
+        for t in m.indices.chunks_exact(3) {
+            let [a, b, c] = [t[0], t[1], t[2]].map(point);
+            let n = (b - a).cross(c - a);
+            for p in [a, b, c] {
+                let radial = Vector3::new(0., p.y, p.z).unit().unwrap();
+                assert!(n.dot(p - radial.scale(76.2)) > 0., "弯管折返 {p:?}");
+            }
+            for p in [(a + b).scale(0.5), (b + c).scale(0.5), (a + c).scale(0.5)] {
+                assert!(((p.y.hypot(p.z) - 76.2).hypot(p.x) - 15.875).abs() <= 0.01);
+            }
+        }
+    }
+
+    #[test]
     fn narrow_torus_bands_keep_both_rims_and_the_minor_arc() {
         let origin = Point3::new(0., 0., 0.);
         let axis = Vector3::new(0., 0., 1.);
