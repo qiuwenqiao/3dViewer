@@ -411,3 +411,20 @@ mod tests {
         }
     }
 }
+
+// 原件显示网格较粗，仅用总面积排除参数环误选补域或遗漏大片裁剪。
+// 是否达到预览精度由重建时的曲面采样单独判定。
+pub(super) fn similar_area(mesh: &cadmpeg_tessellate::FaceMesh, data: &cadmpeg_codec_inventor::Facets) -> bool {
+    let area: f64 = mesh.triangles.iter().map(|tri| {
+        let [a, b, c] = tri.map(|i| mesh.positions[i]);
+        b.vector_from(a).cross(c.vector_from(a)).norm()
+    }).sum();
+    let reference: f64 = data.triangles.iter().map(|tri| {
+        let [a, b, c] = tri.map(|i| {
+            let [x, y, z] = data.positions[i as usize].map(f64::from);
+            cadmpeg_ir::math::Point3::new(x, y, z)
+        });
+        b.vector_from(a).cross(c.vector_from(a)).norm()
+    }).sum();
+    (0.8..=1.25).contains(&(area / reference))
+}

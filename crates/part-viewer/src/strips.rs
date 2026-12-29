@@ -349,6 +349,19 @@ pub(super) fn repair(
         }
         return None;
     }
+    if let Some(old) = original.filter(|m| m.refinement_exhausted && m.deviation <= options.chord) {
+        match surface {
+            SurfaceGeometry::Solved(SolvedSurfaceGeometry::Sphere(s)) => {
+                return hemisphere(s, face.sense, old, options);
+            }
+            SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(c))
+                if old.coedges.len() > 2 =>
+            {
+                return perforated_cylinder(index, face, c, options, Some(old));
+            }
+            _ => {}
+        }
+    }
     if face.loops.boundary()?.len() < 2 {
         return None;
     }
@@ -407,7 +420,7 @@ pub(super) fn repair(
 
 // 圆柱的每一条母线都可能穿孔。沿圆周分段，在相邻角度之间按奇偶规则
 // 连接有材料的高度区间。两条整圆之外只接受各自独立、闭合的单边孔。
-fn perforated_cylinder(
+pub(super) fn perforated_cylinder(
     index: &ModelIndex,
     face: &Face,
     c: &cadmpeg_ir::geometry::analytic::CylinderSurface,
@@ -768,4 +781,89 @@ pub(super) fn shared_rim(
         b.vector_from(a).cross(c.vector_from(a)).norm()
     }).sum::<f64>();
     ((area(&mesh) / area(strip) - 1.).abs() <= 0.01).then_some(mesh)
+}
+
+// 单条大圆穿过两极时，经度展开不能区分两个半球。沿有向大圆向面内
+// 收拢纬圈，保留共享边的每个采样点。最外圈的对角线给出最大转角。
+fn hemisphere(
+    sphere: &cadmpeg_ir::geometry::analytic::SphereSurface,
+    sense: Sense,
+    old: &FaceMesh,
+    options: Options,
+) -> Option<FaceMesh> {
+    let [edge] = old.coedges.as_slice() else {
+        return None;
+    };
+    let origin = sphere.center().get();
+    let radius = sphere.radius().get();
+    let ring = &edge.points;
+    if radius <= EPS || ring.len() < 4 || ring.first()?.distance(*ring.last()?) > EPS {
+        return None;
+    }
+    let sign = if sense == Sense::Forward { 1. } else { -1. };
+    let radial = |i: usize| ring[i].vector_from(origin).scale(1. / radius);
+    let pole = radial(0).cross(radial(1)).unit()?.scale(sign);
+    let mut total = 0.;
+    let mut largest = 0f64;
+    let count = ring.len() - 1;
+    for i in 0..count {
+        let (a, b) = (radial(i), radial(i + 1));
+        if (a.norm() - 1.).abs() > EPS
+            || a.dot(pole).abs() > EPS
+            || a.cross(b).dot(pole) * sign <= 0.
+        {
+            return None;
+        }
+        let d = a.dot(b).clamp(-1., 1.).acos();
+        largest = largest.max(d);
+        total += d;
+    }
+    if (total - std::f64::consts::TAU).abs() > EPS {
+        return None;
+    }
+    // 球面三角形内的重心组合满足 1-|p|² ≤ max(|a-b|²)/3。
+    let min_dot = options
+        .angle
+        .cos()
+        .max(1. - 1.5 * (1. - (1. - (options.chord / radius).min(1.)).powi(2)));
+    if largest.cos() <= min_dot {
+        return None;
+    }
+    let quarter = std::f64::consts::FRAC_PI_2;
+    let rows = (quarter / (min_dot / largest.cos()).acos()).ceil() as usize;
+    if rows.checked_mul(count)? >= options.max_vertices {
+        return None;
+    }
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut triangles = Vec::new();
+    for j in 0..rows {
+        let (z, r) = (quarter * j as f64 / rows as f64).sin_cos();
+        for i in 0..count {
+            let n = radial(i).scale(r) + pole.scale(z);
+            positions.push(if j == 0 {
+                ring[i]
+            } else {
+                origin.translated(n, radius)
+            });
+            normals.push(n.scale(sign));
+            let a = j * count + i;
+            let b = j * count + (i + 1) % count;
+            if j + 1 == rows {
+                triangles.push([a, b, rows * count]);
+            } else {
+                triangles.extend([[a, b, a + count], [b, b + count, a + count]]);
+            }
+        }
+    }
+    positions.push(origin.translated(pole, radius));
+    normals.push(pole.scale(sign));
+    Some(FaceMesh {
+        positions,
+        normals,
+        triangles,
+        coedges: Vec::new(),
+        deviation: old.deviation,
+        refinement_exhausted: false,
+    })
 }

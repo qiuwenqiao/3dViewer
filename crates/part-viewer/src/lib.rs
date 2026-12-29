@@ -33,6 +33,8 @@ compile_error!("请指定零件解析器 solidworks 或 inventor");
 mod inventor;
 #[cfg(feature = "inventor")]
 mod strips;
+#[cfg(feature = "inventor")]
+mod trimmed;
 mod preview;
 mod rims;
 #[cfg(feature = "solidworks")]
@@ -772,6 +774,8 @@ fn append_faces(
             if let Some(strip) = strips::mesh(model, face, options) {
                 let edges = planar.get_or_init(|| strips::planar_edges(ir, model));
                 Ok(strips::shared_rim(model, face, edges, &strip, &mut builder).unwrap_or(strip))
+            } else if let Some(m) = trimmed::mesh(model, face, options, true, ir) {
+                Ok(m)
             } else {
                 let original = builder.face(&face.id);
                 strips::repair(ir, model, face, original.as_ref().ok(), options)
@@ -798,7 +802,23 @@ fn append_faces(
             let uncertain = built.as_ref().map_or(true, |m| m.refinement_exhausted || m.deviation > options.chord);
             if complex || sphere || uncertain {
                 let offset = multiple && surface.is_some_and(|s| inventor::is_offset(ir, s));
-                inventor::display_mesh(data, built.as_ref().ok(), sphere, offset, complex).map_or(built, Ok)
+                let stored = inventor::display_mesh(data, built.as_ref().ok(), sphere, offset, complex);
+                let model = index.get().unwrap();
+                if stored.is_some() && complex
+                    && let Some(SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(c))) = surface
+                    && let Ok(old) = &built
+                    && old.deviation <= options.chord
+                    && let Some(m) = strips::perforated_cylinder(model, face, c, options, Some(old))
+                {
+                    Ok(m)
+                } else if (stored.is_some() || uncertain)
+                    && let Some(m) = trimmed::mesh(model, face, options, false, ir)
+                    && inventor::similar_area(&m, data)
+                {
+                    Ok(m)
+                } else {
+                    stored.map_or(built, Ok)
+                }
             } else {
                 built
             }

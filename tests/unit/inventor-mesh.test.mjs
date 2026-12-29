@@ -9,7 +9,7 @@ initSync({module: gunzipSync(readFileSync(new URL('../../libs/part/swz_inventor_
 function part(name) {
   const mesh = decode('ipt', readFileSync(new URL('../fixtures/' + name + '.ipt', import.meta.url)));
   try {
-    return {specular: mesh.specular, colors: mesh.color_values, ranges: mesh.color_ranges, positions: mesh.positions, indices: mesh.indices, warning: mesh.warning};
+    return {specular: mesh.specular, colors: mesh.color_values, ranges: mesh.color_ranges, positions: mesh.positions, normals: mesh.normals, indices: mesh.indices, warning: mesh.warning};
   } finally {
     mesh.free();
   }
@@ -210,4 +210,54 @@ test('IPT 深色塑料保留白色镜面反射与文件中的光泽指数', () =
   assert.deepEqual(Array.from(colors, c => Math.round(c * 255)), [5, 5, 5, 255]);
   assert.deepEqual(Array.from(specular ?? []), [1, 1, 1, 51.5]);
   assert.equal(part('trim-extrusion').specular.length, 0, '面级覆盖不能继承默认镜面色');
+});
+
+test('IPT 装配盒的斜切小圆柱和过极点的半球均达到预览精度', () => {
+  const {positions, warning} = part('hidden-housing');
+  assert.equal(warning, '');
+  const cap = [];
+  for (let i = 0; i < positions.length; i += 3) {
+    const x = positions[i] - 3.5, y = positions[i + 1] - 13, z = positions[i + 2] + 5.375;
+    if (Math.abs(Math.hypot(x, y, z) - .25) < .00001 && Math.abs(y) > .001) cap.push(y);
+  }
+  assert.ok(cap.length > 40 && Math.max(...cap) - Math.min(...cap) < .251);
+});
+
+test('IPT 涡轮的二十片周期放样均收敛，保留叶尖且不耗尽细分预算', () => {
+  const {positions, normals, indices, warning} = part('perforated-hub');
+  assert.equal(warning, '');
+  assert.ok(indices.length / 3 < 1500000);
+  const tips = new Set();
+  for (let i = 0; i < positions.length; i += 3) {
+    const [x, y, z] = positions.subarray(i, i + 3);
+    if (Math.hypot(x, y) > 54 && z < -10) tips.add(Math.floor((Math.atan2(y, x) + Math.PI) * 10 / Math.PI));
+  }
+  assert.ok(tips.size >= 20);
+  let blades = 0;
+  for (let i = 0; i < indices.length; i += 3) {
+    const [a, b, c] = indices.subarray(i, i + 3).map(k => k * 3);
+    if (![a, b, c].some(k => Math.hypot(positions[k], positions[k + 1]) > 54) ||
+        ![a, b, c].some(k => Math.hypot(positions[k], positions[k + 1]) < 40)) continue;
+    const [x, y, z] = [0, 1, 2].map(j => positions[b + j] - positions[a + j]);
+    const [u, v, w] = [0, 1, 2].map(j => positions[c + j] - positions[a + j]);
+    const n = [y*w - z*v, z*u - x*w, x*v - y*u];
+    const dot = (k, vec) => vec.reduce((sum, value, j) => sum + normals[k + j] * value, 0);
+    assert.ok(dot(a, n) + dot(b, n) + dot(c, n) > 0, '叶片绕序与表面法线一致');
+    for (const [k, l] of [[a, b], [b, c], [c, a]]) {
+      assert.ok(dot(k, normals.subarray(l, l + 3)) >= Math.cos(.25) - 1e-6);
+    }
+    blades++;
+  }
+  assert.ok(blades > 1000);
+});
+
+test('IPT 控制器的裁剪放样和拉伸面达到预览精度', () => {
+  const {warning, positions} = part('controller-trims');
+  assert.equal(warning, '');
+  assert.ok(positions.some((x, i) => i % 3 === 0 && x > 76 && positions[i+1] < -65));
+});
+
+test('IPT 飞行器的长放样和分段圆柱收敛，无控制网的过渡面仍提示精度', () => {
+  const {warning} = part('vertex-blend');
+  assert.equal(warning, '有 2 个面的预览精度未确认。');
 });
