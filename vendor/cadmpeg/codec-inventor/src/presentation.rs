@@ -998,11 +998,10 @@ fn parse_graphics_face(source: View<'_>, version: u8) -> Result<PmGraphicsFace, 
         "graphics-face legacy bounds padding",
     )?;
     let key = cursor.u32("graphics-face key")?;
-    // Segment major versions 10 and below store one trailing value; the
-    // second retained value is then zero.
+    // 图形面到版本 12 仍只有一个尾值，默认样式的版本分界不同。
     let values = [
         cursor.u32("graphics-face value 0")?,
-        if version <= COMPACT_FORM_MAX_MAJOR {
+        if version <= 12 {
             0
         } else {
             cursor.u32("graphics-face value 1")?
@@ -1176,12 +1175,11 @@ fn parse_rendering_style<'a>(
     })
 }
 
-/// The highest segment major version of the compact presentation form: its
-/// graphics faces store one trailing value, and its default styles store no
-/// record reference after the state.
+/// The highest segment major version whose default styles store no record
+/// reference after the state.
 const COMPACT_FORM_MAX_MAJOR: u8 = 10;
 
-const fn legacy_block_len(version: u8) -> usize {
+pub(crate) const fn legacy_block_len(version: u8) -> usize {
     if version <= 14 {
         4
     } else {
@@ -2332,6 +2330,9 @@ mod tests {
         assert_eq!(face.edge_references.references().len(), 1);
         assert_eq!(face.key, 15);
         assert_eq!(face.values, [16, 0]);
+        let face = parse_graphics_face(root, 12).expect("version 12 graphics face parses");
+        assert_eq!(face.key, 15);
+        assert_eq!(face.values, [16, 0]);
         assert!(parse_graphics_face(root, 13).is_err());
 
         let legacy = legacy_graphics_face_fixture(&[16, 17]);
@@ -2341,6 +2342,7 @@ mod tests {
         assert_eq!(face.key, 15);
         assert_eq!(face.values, [16, 17]);
         assert!(parse_graphics_face(root, 10).is_err());
+        assert!(parse_graphics_face(root, 12).is_err());
     }
 
     /// A default-style record of a segment major version at or below 14, with

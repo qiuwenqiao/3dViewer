@@ -1,5 +1,5 @@
 //! 原件的 PmGraphics 面网格。只保留与当前实体面双向关联的显示记录。
-use crate::presentation::PresentationInventory;
+use crate::presentation::{legacy_block_len, PresentationInventory};
 use crate::rse::{RecordFrameState, RseInventory, SegmentBulkState, SegmentKind};
 use cadmpeg_core::{decode::DecodeContext, CodecError};
 use cadmpeg_ir::ids::FaceId;
@@ -48,18 +48,26 @@ fn triple(bytes: &[u8]) -> Option<[u32; 3]> {
     Some([word(bytes, 0)?, word(bytes, 4)?, word(bytes, 8)?])
 }
 
-fn parse(mut bytes: &[u8], bounds: [f64; 6], budget: &mut usize) -> Option<Facets> {
-    let vertices = array(&mut bytes, 12)?;
+fn parse(mut bytes: &[u8], bounds: [f64; 6], budget: &mut usize, version: u8) -> Option<Facets> {
+    // 旧版 PmGraphics 在每个三维向量之后写入其字节数，索引仍是连续的 u32。
+    let stride = 12 + legacy_block_len(version);
+    let vector = |b: &[u8]| {
+        if stride > 12 && word(b, 12) != Some(12) {
+            return None;
+        }
+        Some(triple(b)?.map(f32::from_bits))
+    };
+    let vertices = array(&mut bytes, stride)?;
     let indices = array(&mut bytes, 4)?;
-    let normals = array(&mut bytes, 12)?;
+    let normals = array(&mut bytes, stride)?;
     if vertices.len() != normals.len() || indices.len() % 12 != 0 {
         return None;
     }
     *budget = budget.checked_sub(vertices.len() + indices.len() + normals.len())?;
     let positions = vertices
-        .chunks_exact(12)
+        .chunks_exact(stride)
         .map(|b| {
-            let p = triple(b)?.map(|v| f32::from_bits(v));
+            let p = vector(b)?;
             for i in 0..3 {
                 let x = f64::from(p[i]);
                 let tol = 1e-5 * (1. + x.abs());
@@ -71,9 +79,9 @@ fn parse(mut bytes: &[u8], bounds: [f64; 6], budget: &mut usize) -> Option<Facet
         })
         .collect::<Option<Vec<_>>>()?;
     let normals = normals
-        .chunks_exact(12)
+        .chunks_exact(stride)
         .map(|b| {
-            let n = triple(b)?.map(f32::from_bits);
+            let n = vector(b)?;
             let length = n.iter().map(|x| x * x).sum::<f32>();
             (0.98..=1.02).contains(&length).then_some(n)
         })
@@ -147,12 +155,14 @@ pub(crate) fn read(
                 else {
                     continue;
                 };
-                if word(data, 18).and_then(resolve) != Some(face.identity.record_ordinal) {
+                let version = face.segment_version_major;
+                let block = legacy_block_len(version);
+                if word(data, 18 + block).and_then(resolve) != Some(face.identity.record_ordinal) {
                     continue;
                 }
                 if let Some(mesh) = data
-                    .get(26..)
-                    .and_then(|bytes| parse(bytes, face.bounds.map(|x| x.get()), &mut budget))
+                    .get(26 + 2 * block..)
+                    .and_then(|bytes| parse(bytes, face.bounds.map(|x| x.get()), &mut budget, version))
                 {
                     if best
                         .as_ref()
@@ -169,4 +179,36 @@ pub(crate) fn read(
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse;
+
+    #[test]
+    fn legacy_face_mesh_has_sized_vectors_and_packed_indices() {
+        let mut bytes = Vec::new();
+        for (class, values) in [
+            (282_u32, [[0.0_f32, 0., 0.], [2., 0., 0.], [0., 1., 0.]]),
+            (283, [[0., 0., 1.]; 3]),
+        ] {
+            bytes.extend([0x30000002, 3, 3, class].into_iter().flat_map(u32::to_le_bytes));
+            for xyz in values {
+                bytes.extend(xyz.into_iter().flat_map(f32::to_le_bytes));
+                bytes.extend(12_u32.to_le_bytes());
+            }
+            if class == 282 {
+                bytes.extend([0x30000002, 3, 3, 0, 0, 1, 2].into_iter().flat_map(u32::to_le_bytes));
+            }
+        }
+        let bounds = [0., 0., 0., 2., 1., 0.];
+        let mut budget = 4096;
+        assert!(parse(&bytes, bounds, &mut budget, 15).is_none());
+        let mesh = parse(&bytes, bounds, &mut budget, 14).expect("legacy face");
+        assert_eq!(mesh.positions, [[0., 0., 0.], [20., 0., 0.], [0., 10., 0.]]);
+        assert_eq!(mesh.normals, [[0., 0., 1.]; 3]);
+        assert_eq!(mesh.triangles, [[0, 1, 2]]);
+        bytes[28] = 8;
+        assert!(parse(&bytes, bounds, &mut budget, 14).is_none());
+    }
 }

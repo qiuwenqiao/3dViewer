@@ -840,10 +840,12 @@ fn append_faces(
                 Some(SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(_))) => multiple,
                 _ => false,
             };
-            let uncertain = built.as_ref().map_or(true, |m| m.refinement_exhausted || m.deviation > options.chord);
+            // 参数环退化时网格器也可能返回 Ok，空网格没有可保留的解析三角形。
+            let existing = built.as_ref().ok().filter(|m| !m.triangles.is_empty());
+            let uncertain = existing.is_none_or(|m| m.refinement_exhausted || m.deviation > options.chord);
             if complex || sphere || uncertain {
                 let offset = multiple && surface.is_some_and(|s| inventor::is_offset(ir, s));
-                let stored = inventor::display_mesh(data, built.as_ref().ok(), sphere, offset, complex);
+                let stored = inventor::display_mesh(data, existing, sphere, offset, complex);
                 let model = index.get().unwrap();
                 if stored.is_some()
                     && let Some(m) = vertex_blend::mesh(ir, model, face, display, options)
@@ -851,7 +853,7 @@ fn append_faces(
                     Ok(m)
                 } else if stored.is_some() && complex
                     && let Some(SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(c))) = surface
-                    && let Ok(old) = &built
+                    && let Some(old) = existing
                     && old.deviation <= options.chord
                     && let Some(m) = strips::perforated_cylinder(model, face, c, options, Some(old))
                 {

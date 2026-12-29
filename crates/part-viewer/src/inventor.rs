@@ -481,6 +481,21 @@ mod tests {
             assert!(mesh.positions.chunks_exact(3).any(|p| (p[1] - y).abs() < 1e-6));
         }
         assert!(mesh.normals.chunks_exact(3).all(|n| n[0] > 0.999));
+
+        // 一条母线只保留参数端点时，解析网格可能成功返回空三角形集。
+        // 这时必须保留与面双向关联的显示三角形，并提示精度未确认。
+        ir.geometry.edges[1].carrier = EdgeCarrier::new(None, Some([0., 1.])).unwrap();
+        let x = x as f32;
+        let facets = cadmpeg_codec_inventor::Facets {
+            positions: vec![[x, -0.004, 0.], [x, 0.004, 0.], [x, 0.004, 1.], [x, -0.004, 1.]],
+            normals: vec![[1., 0., 0.]; 4],
+            triangles: vec![[0, 1, 2], [0, 2, 3]],
+        };
+        let display = std::collections::HashMap::from([(ir.geometry.faces[0].id.clone(), facets)]);
+        let mesh = crate::mesh_with_display(&mut ir, false, &display);
+        assert_eq!(mesh.indices.len(), 6, "{}", mesh.warning);
+        assert!(mesh.warning.contains("精度未确认"), "{}", mesh.warning);
+        assert!(!mesh.warning.contains("无法显示"), "{}", mesh.warning);
     }
 
     #[test]
