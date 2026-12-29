@@ -102,7 +102,7 @@ pub(super) fn whole(index: &ModelIndex, face: &Face, options: Options) -> Option
     })
 }
 
-fn rounded(p: Point3, center: Point3) -> Vector3 {
+pub(super) fn rounded(p: Point3, center: Point3) -> Vector3 {
     Point3::new(p.x as f32 as f64, p.y as f32 as f64, p.z as f32 as f64).vector_from(center)
 }
 

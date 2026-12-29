@@ -920,19 +920,67 @@ fn spherical_cap(
                 origin.translated(n, radius)
             });
             normals.push(n.scale(sign));
-            let a = j * count + i;
-            let b = j * count + (i + 1) % count;
-            if j + 1 == rows {
-                triangles.push([a, b, rows * count]);
-            } else if theta < rays[(i + 1) % count].1 {
-                triangles.extend([[a, b, b + count], [a, b + count, a + count]]);
-            } else {
-                triangles.extend([[a, b, a + count], [b, b + count, a + count]]);
-            }
         }
     }
     positions.push(origin.translated(pole, radius));
     normals.push(pole.scale(sign));
+    let cell = |j: usize, u: usize, v: usize| {
+        let a = j * count + u;
+        let b = j * count + v;
+        let (first, second) = if j + 1 == rows {
+            ([a, b, rows * count], None)
+        } else if rays[u].1 < rays[v].1 {
+            ([a, b, b + count], Some([a, b + count, a + count]))
+        } else {
+            ([a, b, a + count], Some([b, b + count, a + count]))
+        };
+        std::iter::once(first).chain(second)
+    };
+    // 极短边向球冠中心收拢后，单精度坐标可能重合甚至反向。
+    // 在外圈切下凸耳，保留原边界，只取消这条向内传播的射线。
+    let point = |i: usize| crate::sphere::rounded(positions[i], origin);
+    let forward = |[a, b, c]: [usize; 3]| {
+        let (a, b, c) = (point(a), point(b), point(c));
+        (b + a.scale(-1.)).cross(c + a.scale(-1.)).dot(a) * sign > 0.
+    };
+    let ear = |a: usize, b, c| {
+        radial[a].dot(radial[c]) >= edge_dot
+            && radial[a].cross(radial[c]).dot(pole) * sign > 0.
+            && forward([a, b, c])
+    };
+    let mut active: Vec<_> = (0..count)
+        .filter(|&i| point(i) != point((i + count - 1) % count)).collect();
+    let mut i = 0;
+    while i < active.len() {
+        let n = active.len();
+        let [a, b, c, d] = [n - 1, 0, 1, 2].map(|k| active[(i + k) % n]);
+        if (0..rows).all(|j| cell(j, b, c).all(forward)) {
+            i += 1;
+        } else if n > 3 && ear(a, b, c) {
+            triangles.push([a, b, c]);
+            active.remove(i);
+            i = i.saturating_sub(1);
+        } else if n > 3 && ear(b, c, d) {
+            triangles.push([b, c, d]);
+            active.remove((i + 1) % n);
+            i = i.min(active.len() - 1);
+        } else if (0..rows).all(|j| cell(j, b, c).all(|t| {
+            let [u, v, w] = t.map(point);
+            u == v || v == w || w == u || forward(t)
+        })) {
+            // 原边界在单精度下共线，不能切耳。两射线仅在内圈合为一点时，
+            // 公共输出会剔除重复顶点构成的零面积片，其余三角形仍须同向。
+            i += 1;
+        } else {
+            return None;
+        }
+    }
+    if active.len() < 3 { return None; }
+    for j in 0..rows {
+        for (i, &a) in active.iter().enumerate() {
+            triangles.extend(cell(j, a, active[(i + 1) % active.len()]));
+        }
+    }
     Some(FaceMesh {
         positions,
         normals,
@@ -941,4 +989,48 @@ fn spherical_cap(
         deviation: old.deviation,
         refinement_exhausted: false,
     })
+}
+
+#[test]
+fn short_spherical_rim_segment_does_not_fold_towards_the_pole() {
+    use cadmpeg_ir::geometry::analytic::SphereSurface;
+    use cadmpeg_ir::ids::CoedgeId;
+    use cadmpeg_ir::math::Vector3;
+    use cadmpeg_tessellate::CoedgeTrace;
+    use std::collections::HashSet;
+    let center = Point3::new(14., 35., 16.);
+    let sphere = SphereSurface::try_new(
+        center, Vector3::new(0., 0., 1.), Vector3::new(1., 0., 0.), 0.1,
+    ).unwrap();
+    let point = |angle: f64| center.translated(
+        Vector3::new(angle.cos(), angle.sin(), 1.), 0.1 / 2_f64.sqrt(),
+    );
+    let mut rim: Vec<_> = (0..24).map(|i| point(i as f64 * std::f64::consts::TAU / 24.)).collect();
+    rim.insert(1, point(0.00006));
+    rim.push(rim[0]);
+    let xyz = |p: Point3| [p.x, p.y, p.z].map(|v| (v as f32).to_bits());
+    let edges: HashSet<_> = rim.windows(2).map(|p| (xyz(p[0]), xyz(p[1]))).collect();
+    let old = FaceMesh {
+        positions: vec![], normals: vec![], triangles: vec![], deviation: 0.,
+        refinement_exhausted: true,
+        coedges: vec![CoedgeTrace {
+            coedge: CoedgeId::mint("test:ipt:cap#rim").unwrap(), points: rim,
+            uv: vec![], from_pcurve: false, derived: None,
+        }],
+    };
+    let cap = spherical_cap(&sphere, Sense::Forward, &old, Options::default()).unwrap();
+    let mut boundary = HashSet::new();
+    for t in cap.triangles {
+        let vertices = t.map(|i| xyz(cap.positions[i]));
+        let [a, b, c] = vertices.map(|bits| {
+            let [x, y, z] = bits.map(|v| f64::from(f32::from_bits(v)));
+            Point3::new(x, y, z).vector_from(center)
+        });
+        assert!(a.cross(b).dot(c) > 0., "球冠出现退化或反向三角形 {t:?}");
+        for j in 0..3 {
+            let (u, v) = (vertices[j], vertices[(j + 1) % 3]);
+            if !boundary.remove(&(v, u)) { assert!(boundary.insert((u, v))); }
+        }
+    }
+    assert_eq!(boundary, edges);
 }
