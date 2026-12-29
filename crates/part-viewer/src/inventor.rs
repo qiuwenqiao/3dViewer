@@ -355,6 +355,22 @@ mod tests {
     use cadmpeg_ir::units::FinitePoint3;
 
     #[test]
+    fn solid_face_overrides_keep_the_switch_green_and_opaque() {
+        let bytes = include_bytes!("../../../tests/fixtures/green-switch.ipt");
+        let (part, preview) = read(bytes).unwrap();
+        let mesh = finish_inventor(part, preview).unwrap();
+        let mut green = false;
+        for color in mesh.color_values.chunks_exact(4) {
+            let rgba = [0, 1, 2, 3].map(|i| (color[i] * 255.).round() as u8);
+            if rgba[..3] == [11, 125, 54] {
+                green = true;
+                assert_eq!(rgba[3], 255, "绿色盖面不应透出内部金属层");
+            }
+        }
+        assert!(green, "开关正面的局部绿色丢失");
+    }
+
+    #[test]
     fn rolling_ball_fillets_share_the_trimmed_bore_without_open_edges() {
         let bytes = include_bytes!("../../../tests/fixtures/rolling-bore.ipt");
         let (part, preview) = read(bytes).unwrap();

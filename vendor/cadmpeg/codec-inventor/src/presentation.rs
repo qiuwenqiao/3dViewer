@@ -578,9 +578,12 @@ fn preview_color(
     group: Option<Color>,
     visible_surfaces: bool,
 ) -> Option<Color> {
-    // 复合曲面的组样式提供透明度。普通面色只覆盖 RGB，面自身的
-    // 半透明外观则保留它的显式不透明度。
+    // Inventor 实体上的局部面/特征外观只提供颜色，不能单独把实体
+    // 变透明。曲面组仍保留面自身的半透明外观。
     let mut color = local.or(face).or(group)?;
+    if !visible_surfaces && color.a.get() < 1.0 {
+        return Color::new(color.r.get(), color.g.get(), color.b.get(), group.map_or(1.0, |g| g.a.get()));
+    }
     if let Some(group) = group.filter(|_| visible_surfaces && color.a.get() == 1.0) {
         color.a = group.a;
     }
@@ -1709,6 +1712,12 @@ mod tests {
         assert_eq!(super::preview_color(Some(glass), Some(face), Some(group), true), Some(glass));
         assert_eq!(super::preview_color(None, Some(face), None, true), Some(face));
         assert_eq!(super::preview_color(None, Some(face), Some(group), false), Some(face));
+        let opaque = Color::from_rgba8(42, 69, 84, 255);
+        let tinted = Color::from_rgba8(42, 69, 84, 61);
+        assert_eq!(super::preview_color(None, Some(glass), None, false), Some(opaque));
+        assert_eq!(super::preview_color(Some(glass), None, Some(face), false), Some(opaque));
+        assert_eq!(super::preview_color(None, Some(glass), Some(group), false), Some(tinted));
+        assert_eq!(super::preview_color(None, None, Some(group), false), Some(group));
     }
 
     #[test]
