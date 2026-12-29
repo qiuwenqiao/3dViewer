@@ -798,6 +798,20 @@ fn append_faces(
         if !hidden.is_empty() && palette.face_to_body.get(&face.id).is_some_and(|id| hidden.contains(*id)) {
             continue;
         }
+        if face.loops.boundary().is_some_and(|rings| rings.len() == 2) {
+            let model = index.get_or_init(|| cadmpeg_ir::index::ModelIndex::new_model_only(ir));
+            if let Some(band) = sphere::band(model, face, &mut builder, options) {
+                let start = (result.indices.len() / 3) as u32;
+                let base = (result.positions.len() / 3) as u32;
+                result.positions.extend(band.positions);
+                result.normals.extend(band.normals);
+                result.indices.extend(band.indices.into_iter().map(|i| i + base));
+                let color = if solidworks { None } else { face.color }
+                    .or_else(|| palette.resolve_face(&face.id));
+                push_color_range(result, start, (result.indices.len() / 3) as u32 - 1, color);
+                continue;
+            }
+        }
         let ball = if face.loops.boundary().is_some_and(|rings| rings.len() == 0) {
             let model = index.get_or_init(|| cadmpeg_ir::index::ModelIndex::new_model_only(ir));
             sphere::whole(model, face, options)

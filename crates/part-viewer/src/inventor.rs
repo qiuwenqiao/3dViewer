@@ -496,6 +496,58 @@ mod tests {
     }
 
     #[test]
+    fn large_spherical_band_does_not_bridge_the_opening() {
+        let radius = 1981.2_f64;
+        let bore = 127_f64;
+        let z = -(radius * radius - bore * bore).sqrt();
+        let center = Point3::new(0., 0., 0.);
+        let axis = Vector3::new(0., 0., 1.);
+        let reference = Vector3::new(1., 0., 0.);
+        let s = SphereSurface::try_new(center, axis, reference, radius).unwrap();
+        let mut ir = circular_band_ir(SolvedSurfaceGeometry::Sphere(s), radius, [z, 0.]);
+        ir.geometry.curves[0].geometry = CurveGeometry::Solved(SolvedCurveGeometry::Circle(
+            CircleCurve::try_new(Point3::new(0., 0., z), axis, reference, bore).unwrap(),
+        ));
+        ir.geometry.points[0] = Point::new(PointId::mint("test:ipt:rim#0").unwrap(),
+            FinitePoint3::new(Point3::new(bore, 0., z)).unwrap(), None);
+        let limits = crate::tolerance::sampling(&ir, Options::default());
+        let trace = Tessellator::new(&ir, Options { max_vertices: 1, ..limits })
+            .face(&ir.geometry.faces[0].id).unwrap();
+        let xyz = |p: Point3| [p.x, p.y, p.z].map(|v| (v as f32).to_bits());
+        let mut rims: HashSet<_> = trace.coedges.iter().flat_map(|e| {
+            e.points.windows(2).map(|p| (xyz(p[0]), xyz(p[1])))
+        }).collect();
+        assert!(!rims.is_empty());
+        let mesh = mesh_faces(&mut ir, false);
+        assert!(!mesh.indices.is_empty());
+        let mut worst = 0_f64;
+        let mut area = 0.;
+        for tri in mesh.indices.chunks_exact(3) {
+            let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| {
+                let p = &mesh.positions[i as usize * 3..];
+                let v = Vector3::new(p[0].into(), p[1].into(), p[2].into());
+                assert!(v.z >= z - 0.01 && v.z <= 0.01);
+                v
+            });
+            let normal = (b - a).cross(c - a);
+            assert!(normal.dot(a) > 0.);
+            area += normal.norm() / 2.;
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                if u.z == v.z && (u.z == 0. || (u.z - z).abs() < 0.01) {
+                    assert!(rims.remove(&(xyz(center.translated(u, 1.)), xyz(center.translated(v, 1.)))));
+                }
+            }
+            for p in [(a+b+c).scale(1./3.), (a+b).scale(0.5), (a+c).scale(0.5), (b+c).scale(0.5)] {
+                worst = worst.max((radius - p.norm()).abs());
+            }
+        }
+        assert!(worst <= 0.01, "球带偏差 {worst} mm");
+        assert!(rims.is_empty(), "原始圆边缺少 {} 段", rims.len());
+        assert!((area / (-TAU * radius * z) - 1.).abs() < 0.0001);
+        assert!(mesh.warning.is_empty(), "{}", mesh.warning);
+    }
+
+    #[test]
     fn distant_ball_keeps_chord_tolerance_after_position_rounding() {
         let origin = Point3::new(211486.21143810515, 35522.32359332868, 0.);
         let radius = 250.;

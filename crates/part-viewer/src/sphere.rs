@@ -106,6 +106,159 @@ pub(super) fn rounded(p: Point3, center: Point3) -> Vector3 {
     Point3::new(p.x as f32 as f64, p.y as f32 as f64, p.z as f32 as f64).vector_from(center)
 }
 
+// 大球带在缝附近反复二分会先耗尽单面预算，另一侧仍横跨几百毫米。
+// 只处理两条同轴整圆，保留原来的共享边，沿经线分成四个独立网格。
+pub(super) fn band(
+    index: &ModelIndex,
+    face: &Face,
+    builder: &mut cadmpeg_tessellate::Tessellator<'_>,
+    options: Options,
+) -> Option<super::PartMesh> {
+    use cadmpeg_ir::geometry::{CurveGeometry, SolvedCurveGeometry};
+    let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Sphere(s)) = &index
+        .surfaces(face.surface.as_str(), StandardIndex)?
+        .geometry
+    else {
+        return None;
+    };
+    let center = s.center().get();
+    let radius = s.radius().get();
+    if radius <= 0. {
+        return None;
+    }
+    let saved = builder.options();
+    builder.set_options(Options {
+        max_vertices: 1,
+        ..saved
+    });
+    let trace = builder.face(&face.id);
+    builder.set_options(saved);
+    let trace = trace.ok()?;
+    if trace.deviation > options.chord {
+        return None;
+    }
+    let [lo, hi] = trace.coedges.as_slice() else {
+        return None;
+    };
+    let circle = |t: &cadmpeg_tessellate::CoedgeTrace| {
+        let coedge = index.coedges(t.coedge.as_str(), StandardIndex)?;
+        let edge = index.edges(coedge.edge.as_str(), StandardIndex)?;
+        let ends = edge.ends.as_ref()?;
+        if ends.start != ends.end || t.points.len() < 5 || (t.points.len() - 1) % 4 != 0 {
+            return None;
+        }
+        let curve = index.curves(edge.curve()?.as_str(), StandardIndex)?;
+        let CurveGeometry::Solved(SolvedCurveGeometry::Circle(c)) = &curve.geometry else {
+            return None;
+        };
+        Some(c.center().get())
+    };
+    let (a, b) = (circle(lo)?, circle(hi)?);
+    let axis = b.vector_from(a).unit()?;
+    let x = lo.points[0].vector_from(a).unit()?;
+    let y = axis.cross(x).unit()?;
+    let angle = |p: Point3| (p.vector_from(center).dot(axis) / radius).asin();
+    let (start, end) = (angle(a), angle(b));
+    let sign = if face.sense == Sense::Reversed {
+        -1.
+    } else {
+        1.
+    };
+    let radial = |i: usize, n: usize| {
+        let (sin, cos) = (TAU * (i % n) as f64 / n as f64).sin_cos();
+        x.scale(cos) + y.scale(sin)
+    };
+    // 两条边必须等角采样、反向绕轴，且四条分区经线在两边均有原始采样点。
+    let rim = |points: &[Point3], theta: f64, direction: f64| {
+        let n = points.len() - 1;
+        let (z, r) = theta.sin_cos();
+        let first = points[0].vector_from(center);
+        let shift =
+            (first.dot(y).atan2(first.dot(x)).rem_euclid(TAU) * n as f64 / TAU).round() as usize;
+        let mut ring = vec![center; n];
+        for (k, &p) in points.iter().enumerate() {
+            let i = (shift + if direction > 0. { k } else { n - k }) % n;
+            let expected = center.translated(radial(i, n).scale(r) + axis.scale(z), radius);
+            if p.distance(expected) > 1e-7 {
+                return None;
+            }
+            ring[i] = p;
+        }
+        Some(ring)
+    };
+    let lower = rim(&lo.points, start, sign)?;
+    let upper = rim(&hi.points, end, -sign)?;
+    // 内圈经纬步长相近。靠边第一层取半步，给较粗的原始圆弦留出余量。
+    let step = (3.5 * saved.chord / radius)
+        .sqrt()
+        .min(saved.angle / 2_f64.sqrt());
+    let rows = ((end - start) / step).ceil() as usize;
+    if rows == 0 || rows > options.max_vertices {
+        return None;
+    }
+    let min_cos = options.angle.cos();
+    let mut out = super::PartMesh::default();
+    for quarter in 0..4 {
+        let base = out.positions.len() / 3;
+        let mut prev = 0;
+        for j in 0..=rows + 1 {
+            let t = ((j as f64 - 0.5) / rows as f64).clamp(0., 1.);
+            let (z, r) = (start + t * (end - start)).sin_cos();
+            let edge = if j == 0 {
+                Some(&lower)
+            } else if j > rows {
+                Some(&upper)
+            } else {
+                None
+            };
+            let n = edge.map_or_else(|| (PI * 0.5 * r / step).ceil() as usize, |v| v.len() / 4);
+            let now = out.positions.len() / 3;
+            if n == 0 || n >= options.max_vertices - (now - base) {
+                return None;
+            }
+            for k in 0..=n {
+                let i = (quarter * n + k) % (4 * n);
+                let normal = radial(i, 4 * n).scale(r) + axis.scale(z);
+                let p = edge.map_or_else(|| center.translated(normal, radius), |v| v[i]);
+                out.positions.extend([p.x as f32, p.y as f32, p.z as f32]);
+                out.normals
+                    .extend([normal.x, normal.y, normal.z].map(|c| (c * sign) as f32));
+            }
+            if j > 0 {
+                // 按两圈各段中点的经度归并，相邻圈的段数不必相等。
+                let last = now - prev - 1;
+                let (mut u, mut v) = (0, 0);
+                while u < prev || v < n {
+                    let (a, b) = (last + u, now + v);
+                    let mut tri =
+                        if (2 * u + 1) as u64 * (n as u64) < (2 * v + 1) as u64 * (prev as u64) {
+                            u += 1;
+                            [a, a + 1, b]
+                        } else {
+                            v += 1;
+                            [a, b + 1, b]
+                        };
+                    let q = tri.map(|i| {
+                        let p = &out.positions[3 * i..];
+                        Point3::new(p[0].into(), p[1].into(), p[2].into()).vector_from(center)
+                    });
+                    if q[0].cross(q[1]).dot(q[2]) <= 0.
+                        || !within(q, radius, options.chord, min_cos)
+                    {
+                        return None;
+                    }
+                    if sign < 0. {
+                        tri.swap(1, 2);
+                    }
+                    out.indices.extend(tri.map(|i| i as u32));
+                }
+            }
+            prev = n;
+        }
+    }
+    Some(out)
+}
+
 // 凸三角形最远点必在顶点，最近点可能在边上或球心向面内的垂足。
 fn within([a, b, c]: [Vector3; 3], radius: f64, chord: f64, min_cos: f64) -> bool {
     let inner = (radius - chord).max(0.);
