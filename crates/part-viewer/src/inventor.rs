@@ -214,14 +214,66 @@ pub(super) fn straighten(
     Some(fixed)
 }
 
+// 容差端点偏离平面时，细分点可能投影到同一单精度坐标，连线就成了
+// 垂直于面的短边。只合并面内点，保留原始裁剪点以及整圈有向边。
+fn merge_projected(mesh: &mut cadmpeg_tessellate::FaceMesh) {
+    use cadmpeg_ir::math::Point3;
+    let Some(&normal) = mesh.normals.first() else { return };
+    let rounded = |i: usize| {
+        let p = mesh.positions[i];
+        Point3::new(p.x as f32 as f64, p.y as f32 as f64, p.z as f32 as f64)
+    };
+    let boundary = |i| mesh.coedges.iter().any(|e| e.points.contains(&mesh.positions[i]));
+    let key = |i| {
+        let p = rounded(i);
+        [p.x, p.y, p.z].map(f64::to_bits)
+    };
+    // 连续二分的多个面内点可能已经舍入为同一坐标，必须整组处理。
+    let mut merge = HashMap::new();
+    for &t in &mesh.triangles {
+        let [a, b, c] = t.map(rounded);
+        let n = b.vector_from(a).cross(c.vector_from(a));
+        if n.dot(normal) != 0. || n.norm() == 0. { continue; }
+        for j in 0..3 {
+            let (u, v) = (t[j], t[(j+1)%3]);
+            let edge = rounded(u).vector_from(rounded(v));
+            if edge.cross(normal).norm() > f64::EPSILON * edge.norm() { continue; }
+            let (from, to) = if boundary(u) { (v, u) } else { (u, v) };
+            if !boundary(from) && boundary(to) {
+                merge.insert(key(from), to);
+            }
+        }
+    }
+    if merge.is_empty() { return; }
+    let Some(before) = crate::sphere::boundary_diff(mesh) else { return };
+    let mut triangles = Vec::with_capacity(mesh.triangles.len());
+    for &old in &mesh.triangles {
+        let t = old.map(|i| merge.get(&key(i)).copied().unwrap_or(i));
+        if t != old {
+            let [a,b,c] = t;
+            if a == b || b == c || c == a { continue; }
+            let [p,q,r] = t.map(rounded);
+            if q.vector_from(p).cross(r.vector_from(p)).dot(normal) <= 0. { return; }
+        }
+        triangles.push(t);
+    }
+    std::mem::swap(&mut mesh.triangles, &mut triangles);
+    if crate::sphere::boundary_diff(mesh) != Some(before) {
+        mesh.triangles = triangles;
+    }
+}
+
 fn finish_plane(mesh: &mut cadmpeg_tessellate::FaceMesh) {
+    merge_projected(mesh);
     // 端点与原始直线的偏差仍然存在，不能将新网格计为已达标。
     mesh.refinement_exhausted = true;
-    // 闭合曲线与直边环只在一个点相接时，展开环可能多连一片。
+    let Some(ring) = mesh.coedges.iter()
+        .find(|e| e.points.len() > 2 && e.points.first() == e.points.last())
+    else { return };
+    let Some(edges) = crate::sphere::unpaired(mesh) else { return };
+    // 闭合曲线和直边环只在一个顶点相接时，展开环可能多连一片。
     // 必须已覆盖全部有向裁剪段，且余下三条边正好构成这个三角形。
-    if mesh.coedges.iter().any(|e| e.points.len() > 2 && e.points.first() == e.points.last())
-        && let Some(edges) = crate::sphere::unpaired(mesh)
-        && edges.len() == 3
+    if edges.len() == 3
         && let Some(i) = mesh.triangles.iter().position(|t| {
             let p = t.map(|j| {
                 let v = mesh.positions[j];
@@ -231,6 +283,27 @@ fn finish_plane(mesh: &mut cadmpeg_tessellate::FaceMesh) {
         })
     {
         mesh.triangles.swap_remove(i);
+    } else if edges.len() == 4 && mesh.coedges.len() == 4 {
+        // 连线中间还可能插入面内点。保留闭合曲线内的原片，把另三条
+        // 直边恢复成单片，验证所有裁剪段和内部边后才接受。
+        let mut ids = mesh.coedges.iter().filter(|e| e.points.len() == 2)
+            .filter_map(|e| mesh.positions.iter().position(|p| p == &e.points[0]));
+        let (Some(i), Some(j), Some(k)) = (ids.next(), ids.next(), ids.next()) else { return };
+        let tri = [i, j, k];
+        let [a, b, c] = tri.map(|q| mesh.positions[q]);
+        if !tri.iter().any(|&q| mesh.positions[q] == ring.points[0])
+            || b.vector_from(a).cross(c.vector_from(a)).dot(mesh.normals[i]) <= 0.
+        {
+            return;
+        }
+        let key = |p: &cadmpeg_ir::math::Point3| [p.x, p.y, p.z].map(f64::to_bits);
+        let points: HashSet<_> = ring.points.iter().map(key).collect();
+        let old = mesh.triangles.clone();
+        mesh.triangles.retain(|t| t.iter().all(|&q| points.contains(&key(&mesh.positions[q]))));
+        mesh.triangles.push(tri);
+        if !crate::sphere::matches_trim(mesh) {
+            mesh.triangles = old;
+        }
     }
 }
 
@@ -1120,6 +1193,34 @@ mod tests {
         assert_eq!(mesh.triangles, [[0,1,2], [3,4,5]]);
         assert!(crate::sphere::matches_trim(&mesh));
         assert!(mesh.refinement_exhausted);
+
+        // 网格器也可能在错误的连线上插入偏离直边的点，外露的边会从三条变为四条。
+        mesh.positions.push(Point3::new(-0.4, -0.5, 0.));
+        mesh.normals.push(Vector3::new(0.,0.,1.));
+        mesh.triangles = vec![[0,1,2], [5,6,4], [6,3,4], [5,0,2]];
+        finish_plane(&mut mesh);
+        assert_eq!(mesh.triangles.len(), 2);
+        assert!(crate::sphere::matches_trim(&mesh));
+        assert!(mesh.triangles.iter().all(|t| !t.contains(&6)));
+    }
+
+    #[test]
+    fn trimmer_plane_has_no_perpendicular_triangles_after_rounding() {
+        let (part, preview) = read(include_bytes!("../../../tests/fixtures/trimmer-plane.ipt")).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let mut mesh = PartMesh::default();
+        let mut uncertain = 0;
+        assert!(append_faces(&ir, false, [221], &mut mesh, &mut uncertain, &preview.facets, false).is_empty());
+        assert_eq!(uncertain, 1);
+        assert!(!mesh.indices.is_empty());
+        for t in mesh.indices.chunks_exact(3) {
+            let point = |j: u32| {
+                let p = &mesh.positions[j as usize * 3..];
+                Point3::new(p[0].into(), p[1].into(), p[2].into())
+            };
+            let [a, b, c] = [t[0], t[1], t[2]].map(point);
+            assert!(b.vector_from(a).cross(c.vector_from(a)).y > 0., "平面上出现立片或翻面 {a:?} {b:?} {c:?}");
+        }
     }
 
     fn check_orientation<const N: usize>(bytes: &[u8], flanks: [usize; N], restore: bool) {
