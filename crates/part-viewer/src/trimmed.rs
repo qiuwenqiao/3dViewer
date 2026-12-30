@@ -960,8 +960,10 @@ pub(super) fn folded_strip(
     Some(mesh)
 }
 
-#[test]
-fn folded_ruled_tip_keeps_both_segments_of_the_short_edge() {
+#[cfg(test)]
+fn check_folded_ruled_trim<const N: usize>(
+    uv: [Uv; N], spans: &[(usize, usize)], triangles: Vec<[usize; 3]>,
+) {
     use cadmpeg_ir::geometry::nurbs::{NurbsPoleGrid, NurbsSurfaceAxis};
     use cadmpeg_ir::ids::CoedgeId;
     let rows = [0., 1.].map(|x| [0., 0.5, 1.].map(|y| Point3::new(x, y, 0.)).to_vec());
@@ -970,20 +972,17 @@ fn folded_ruled_tip_keeps_both_segments_of_the_short_edge() {
         NurbsSurfaceAxis::new(2, vec![0., 0., 0., 1., 1., 1.], false),
         NurbsPoleGrid::Polynomial { rows: rows.to_vec() }, false,
     ).unwrap();
-    // 凹口被扇形跨过，原三角网格仍保留完整外环且弦高为零。
-    // 末端的短边有两段，过早接到终点会把这两段单独连成退化片。
-    let uv = [[0., 0.99], [0.01, 0.995], [0.02, 1.], [0.25, 0.5], [0.9, 0.], [0., 0.], [0., 0.5]];
     let positions = uv.map(|[x, y]| Point3::new(x, y, 0.));
-    let coedges = [(0, 2), (2, 3), (3, 4), (4, 5), (5, 7)].map(|(a, b)| CoedgeTrace {
+    let coedges = spans.iter().map(|&(a, b)| CoedgeTrace {
         coedge: CoedgeId::mint(&format!("test:ruled:edge#{a}")).unwrap(),
-        points: (a..=b).map(|i| positions[i % 7]).collect(),
-        uv: (a..=b).map(|i| uv[i % 7]).collect(),
+        points: (a..=b).map(|i| positions[i % N]).collect(),
+        uv: (a..=b).map(|i| uv[i % N]).collect(),
         from_pcurve: false, derived: None,
-    });
+    }).collect();
     let mut old = FaceMesh {
-        coedges: coedges.to_vec(), positions: positions.to_vec(),
-        normals: vec![Vector3::new(0., 0., -1.); 7],
-        triangles: vec![[4, 5, 6], [4, 6, 0], [4, 0, 1], [4, 1, 2], [4, 2, 3]],
+        coedges, positions: positions.to_vec(),
+        normals: vec![Vector3::new(0., 0., -1.); N],
+        triangles,
         deviation: 0., refinement_exhausted: false,
     };
     let folded = folded_strip(&s, Sense::Reversed, &old, Options::default());
@@ -991,13 +990,37 @@ fn folded_ruled_tip_keeps_both_segments_of_the_short_edge() {
     let paired = paired_grid(&s, Sense::Reversed, &old, Options::default());
     assert!(paired.is_some());
     for mesh in [folded.unwrap(), paired.unwrap()] {
-        assert_eq!(mesh.triangles.len(), 5);
+        assert_eq!(mesh.triangles.len(), N - 2);
         assert!(crate::sphere::matches_trim(&mesh));
         for tri in &mesh.triangles {
-            let [a, b, c] = tri.map(|i| crate::sphere::rounded(mesh.positions[i], positions[5]));
+            let [a, b, c] = tri.map(|i| crate::sphere::rounded(mesh.positions[i], positions[0]));
             assert!((b - a).cross(c - a).z < 0.);
         }
     }
+}
+
+#[test]
+fn folded_ruled_tip_keeps_both_segments_of_the_short_edge() {
+    // 凹口被扇形跨过，原三角网格仍保留完整外环且弦高为零。
+    // 末端的短边有两段，过早接到终点会把这两段单独连成退化片。
+    check_folded_ruled_trim(
+        [[0., 0.99], [0.01, 0.995], [0.02, 1.], [0.25, 0.5], [0.9, 0.], [0., 0.], [0., 0.5]],
+        &[(0, 2), (2, 3), (3, 4), (4, 5), (5, 7)],
+        vec![[4, 5, 6], [4, 6, 0], [4, 0, 1], [4, 1, 2], [4, 2, 3]],
+    );
+}
+
+#[test]
+fn folded_ruled_side_keeps_the_recess_below_the_return() {
+    // 左边界先上升到 0.55，沿斜边折返到 0.4，再向上延伸。
+    check_folded_ruled_trim(
+        [
+            [0., 0.], [0., 0.35], [0., 0.45], [0., 0.55], [0.15, 0.475], [0.3, 0.4],
+            [0.3, 0.72], [0.3, 1.], [1., 0.96], [1., 0.7], [1., 0.4], [1., 0.],
+        ],
+        &[(0, 3), (3, 5), (5, 7), (7, 8), (8, 11), (11, 12)],
+        (9..19).map(|i| [8, i % 12, (i + 1) % 12]).collect(),
+    );
 }
 
 // 按轮廓参数单调的两条裁剪路径拼接，保留每一段原始共边。
@@ -1040,49 +1063,70 @@ fn monotone_strip(
     }
     let lo = (0..len).min_by(|&i, &j| uv[i][along].total_cmp(&uv[j][along]))?;
     let hi = (0..len).max_by(|&i, &j| uv[i][along].total_cmp(&uv[j][along]))?;
-    let side = |step: usize| {
+    // 直纹面按参数中点推进，避免跨越相邻螺距。双向弯曲时短端
+    // 可能连续多段近似恒参，选较短的横向连线，避免沿同一侧连成扇形。
+    let ruled = profile_axis(patch.s).is_some();
+    let mut pending = Vec::new();
+    let mut connect = |a: &[usize], b: &[usize]| {
+        let (mut i, mut j) = (0, 0);
+        while i + 1 < a.len() || j + 1 < b.len() {
+            let (x, y) = (a[i], b[j]);
+            let z = if j + 1 == b.len()
+                || (i + 1 < a.len() && if folded_tip && (i + 2 == a.len() || j + 2 == b.len()) {
+                    i + 2 < a.len()
+                } else if ruled {
+                    uv[x][along] + uv[a[i + 1]][along] < uv[y][along] + uv[b[j + 1]][along]
+                } else {
+                    mesh.positions[y].distance(mesh.positions[a[i + 1]])
+                        < mesh.positions[x].distance(mesh.positions[b[j + 1]])
+                })
+            {
+                i += 1;
+                a[i]
+            } else {
+                j += 1;
+                b[j]
+            };
+            if x != y && z != x && z != y {
+                pending.push([x, y, z]);
+            }
+        }
+    };
+    let mut side = |step: usize| {
         let mut path = vec![lo];
         let mut i = lo;
         while i != hi {
-            let j = (i + step) % len;
-            // 起止端均允许一段轮廓参数恒定的母线。
-            if i != lo && j != hi && uv[j][along] <= uv[i][along] {
+            i = (i + step) % len;
+            path.push(i);
+        }
+        // 起止端均允许一段轮廓参数恒定的母线。
+        let n = path.len();
+        let v = |k: usize| uv[path[k]][along];
+        if let Some(peak) = (1..n - 2).find(|&k| v(k + 1) <= v(k)) {
+            if !folded_tip || v(peak + 1) == v(peak) {
                 return None;
             }
-            path.push(j);
-            i = j;
+            // 斜切边向后折返时，先沿母线方向把凸出的部分分出来，
+            // 再用同一条内部弦连接主带。两部分一起检查方向、弦高和外环。
+            let valley = (peak + 1..n - 1).find(|&k| v(k + 1) > v(k))?;
+            let low = (0..peak).rev().find(|&k| v(k) <= v(valley))?;
+            if (valley..n - 2).any(|k| v(k + 1) <= v(k)) {
+                return None;
+            }
+            let left = &path[low..=peak];
+            let right: Vec<_> = path[peak..=valley].iter().rev().copied().collect();
+            if step == 1 {
+                connect(left, &right);
+            } else {
+                connect(&right, left);
+            }
+            path.drain(low + 1..valley);
         }
         Some(path)
     };
     let a = side(1)?;
     let b = side(len - 1)?;
-    // 直纹面按参数中点推进，避免跨越相邻螺距。双向弯曲时短端
-    // 可能连续多段近似恒参，选较短的横向连线，避免沿同一侧连成扇形。
-    let ruled = profile_axis(patch.s).is_some();
-    let (mut i, mut j) = (0, 0);
-    let mut pending = Vec::new();
-    while i + 1 < a.len() || j + 1 < b.len() {
-        let (x, y) = (a[i], b[j]);
-        let z = if j + 1 == b.len()
-            || (i + 1 < a.len() && if folded_tip && (i + 2 == a.len() || j + 2 == b.len()) {
-                i + 2 < a.len()
-            } else if ruled {
-                uv[x][along] + uv[a[i + 1]][along] < uv[y][along] + uv[b[j + 1]][along]
-            } else {
-                mesh.positions[y].distance(mesh.positions[a[i + 1]])
-                    < mesh.positions[x].distance(mesh.positions[b[j + 1]])
-            })
-        {
-            i += 1;
-            a[i]
-        } else {
-            j += 1;
-            b[j]
-        };
-        if x != y && z != x && z != y {
-            pending.push([x, y, z]);
-        }
-    }
+    connect(&a, &b);
     // 斜切牙面横向连线也可能超弦高。优先对分误差最大的边，两侧
     // 必须复用同一个中点。原共边只能在三角化前统一采样。
     let mut mids = std::collections::HashMap::new();
