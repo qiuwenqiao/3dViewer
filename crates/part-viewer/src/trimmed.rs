@@ -1,4 +1,4 @@
-//! 在参数域按 U 切开单环裁剪面。先恢复裁剪线，再检查每片的弦高与法线。
+//! 在参数域按 U 切开裁剪面。先恢复裁剪线，再检查每片的弦高与法线。
 use cadmpeg_ir::eval::{
     admission::EvaluationAdmission::Standard, nurbs_surface_partials, pcurve_point_and_tangent,
 };
@@ -47,11 +47,15 @@ impl Patch<'_> {
     // 平移整周期再从实际侧边处分段，避免把末段接回穿过叶片的弦。
     fn boundary(&self, index: &ModelIndex, face: &Face, early: bool) -> Option<Vec<Vec<Uv>>> {
         let loops = face.loops.boundary()?;
-        if loops.len() != 1 {
-            return None;
+        let mut curves = Vec::new();
+        for id in loops {
+            curves.extend(self.ring(index, id.as_str(), early)?);
         }
-        let id = loops.into_iter().next()?;
-        let LoopBoundary::Ring(ring) = &index.loops(id.as_str(), StandardIndex)?.boundary else {
+        Some(curves)
+    }
+
+    fn ring(&self, index: &ModelIndex, id: &str, early: bool) -> Option<Vec<Vec<Uv>>> {
+        let LoopBoundary::Ring(ring) = &index.loops(id, StandardIndex)?.boundary else {
             return None;
         };
         if early && ring.coedges().len() != 4 {
@@ -214,7 +218,7 @@ impl Patch<'_> {
 }
 
 impl Patch<'_> {
-    fn build(&self, curves: &[Vec<Uv>]) -> Option<FaceMesh> {
+    fn build(&self, curves: &[Vec<Uv>], pierced: bool) -> Option<FaceMesh> {
         let mut cuts: Vec<_> = curves.iter().flatten().map(|p| p[0]).collect();
         cuts.sort_by(f64::total_cmp);
         let (a, b) = (*cuts.first()?, *cuts.last()?);
@@ -287,6 +291,9 @@ impl Patch<'_> {
             deviation: 0.,
             refinement_exhausted: false,
         };
+        if pierced {
+            return self.pierced(&cuts, &strips, mesh);
+        }
         let mut rows = 1;
         let mut budget = self.options.max_vertices.saturating_mul(4);
         'refine: while rows <= 256 {
@@ -386,6 +393,125 @@ impl Patch<'_> {
                         stack.extend([([m, right], depth + 1), ([left, m], depth + 1)]);
                         continue 'strip;
                     }
+                }
+            }
+            return (!mesh.triangles.is_empty()).then_some(mesh);
+        }
+        None
+    }
+
+    // 孔口开始或结束时，一条截线会分成多段。两侧用相同的 V 网格，
+    // 再插入共边上所有裁剪端点，避免一侧的长弦与另一侧的折线间留下缝隙。
+    fn pierced(
+        &self,
+        cuts: &[f64],
+        strips: &[[[f64; 3]; 2]],
+        mut mesh: FaceMesh,
+    ) -> Option<FaceMesh> {
+        let mut corners = vec![Vec::new(); cuts.len()];
+        let column = |u: f64| cuts.binary_search_by(|v| v.total_cmp(&u)).ok();
+        for pair in strips {
+            for &[u, lo, hi] in pair {
+                corners[column(u)?].extend([lo, hi]);
+            }
+        }
+        let mut budget = self.options.max_vertices.saturating_mul(4);
+        'refine: for power in 0..=8 {
+            let rows = 1 << power;
+            mesh.positions.clear();
+            mesh.normals.clear();
+            mesh.triangles.clear();
+            let mut stack: Vec<_> = strips.iter().map(|&s| (s, 0)).collect();
+            let mut uv = Vec::new();
+            let mut vertices = std::collections::HashMap::new();
+            'strip: while let Some(([left, right], depth)) = stack.pop() {
+                let base = mesh.positions.len();
+                let start = mesh.triangles.len();
+                let mut ids = Vec::new();
+                let mut mid = 0;
+                for [u, lo, hi] in [left, right] {
+                    mid = ids.len();
+                    let mut ticks = vec![lo, hi];
+                    for k in 1..rows {
+                        let v = self.v[0] + (self.v[1] - self.v[0]) * k as f64 / rows as f64;
+                        if lo < v && v < hi {
+                            ticks.push(v);
+                        }
+                    }
+                    if let Some(i) = column(u) {
+                        ticks.extend(corners[i].iter().copied().filter(|&v| lo < v && v < hi));
+                    }
+                    ticks.sort_by(f64::total_cmp);
+                    ticks.dedup_by(|a, b| (*a - *b).abs() < EPS);
+                    budget = budget.checked_sub(ticks.len())?;
+                    for v in ticks {
+                        // 同一截线的两个相邻条带共用顶点，避免重复消耗单面预算。
+                        let key = [u, v].map(f64::to_bits);
+                        if let Some(&i) = vertices.get(&key) {
+                            ids.push(i);
+                            continue;
+                        }
+                        if uv.len() >= self.options.max_vertices {
+                            return None;
+                        }
+                        vertices.insert(key, uv.len());
+                        ids.push(uv.len());
+                        let (p, n) = self.sample([u, v])?;
+                        uv.push([u, v]);
+                        mesh.positions.push(p);
+                        mesh.normals.push(n.unit()?.scale(self.sign));
+                    }
+                }
+                // 每次接到 V 跨度较小的下一点，左右两列的点数可以不同。
+                let (mut i, mut j) = (0, mid);
+                let end = ids.len();
+                let param = |i: usize| uv[ids[i]];
+                while i + 1 < mid || j + 1 < end {
+                    let advance_left = j + 1 == end || (i + 1 < mid
+                        && (param(i + 1)[1] - param(j)[1]).abs()
+                            < (param(j + 1)[1] - param(i)[1]).abs());
+                    let mut tri = [ids[i], ids[j], ids[if advance_left { i + 1 } else { j + 1 }]];
+                    if advance_left { i += 1 } else { j += 1 }
+                    let [a, b, c] = tri.map(|k| uv[k]);
+                    let m = self.sample(mix(mix(a, b, 0.5), c, 1. / 3.))?.0;
+                    let [x, y, z] = tri.map(|k| crate::sphere::rounded(mesh.positions[k], m));
+                    let mut ok = (x + y + z).norm() <= 3. * self.options.chord;
+                    for k in 0..3 {
+                        let (a, b) = (tri[k], tri[(k + 1) % 3]);
+                        if mesh.normals[a].dot(mesh.normals[b]) < self.options.angle.cos()
+                            || grid_gap(self, &mesh.positions, &uv, a, b)?
+                                > self.options.chord
+                        {
+                            if uv[a][0] == uv[b][0] {
+                                continue 'refine;
+                            }
+                            ok = false;
+                        }
+                    }
+                    if !ok {
+                        if depth >= 16 {
+                            continue 'refine;
+                        }
+                        mesh.positions.truncate(base);
+                        mesh.normals.truncate(base);
+                        mesh.triangles.truncate(start);
+                        for p in uv.drain(base..) {
+                            vertices.remove(&p.map(f64::to_bits));
+                        }
+                        let center = [0, 1, 2].map(|k| (left[k] + right[k]) * 0.5);
+                        stack.extend([([center, right], depth + 1), ([left, center], depth + 1)]);
+                        continue 'strip;
+                    }
+                    // 极近的两条裁剪线可能在浏览器坐标精度下合并。
+                    let n = (y - x).cross(z - x);
+                    if n.norm() == 0. {
+                        continue;
+                    }
+                    let [u, v, w] = tri.map(|k| mesh.normals[k]);
+                    if n.dot(u + v + w) < 0. {
+                        tri.swap(1, 2);
+                    }
+                    mesh.triangles.push(tri);
                 }
             }
             return (!mesh.triangles.is_empty()).then_some(mesh);
@@ -832,16 +958,21 @@ pub(super) fn mesh(
     else {
         return None;
     };
-    if (early && !s.u_periodic()) || s.v_periodic() || face.loops.boundary()?.len() != 1 {
+    let pierced = match face.loops.boundary()?.len() {
+        0 => return None,
+        1 => false,
+        _ => true,
+    };
+    if (early && !s.u_periodic()) || s.v_periodic() || (pierced && s.u_periodic()) {
         return None;
     }
     let patch = Patch::new(s, face.sense, options);
     if let Some(curves) = patch.boundary(index, face, early)
-        && let Some(m) = patch.build(&curves)
+        && let Some(m) = patch.build(&curves, pierced)
     {
         return Some(m);
     }
-    if early {
+    if early || pierced {
         return None;
     }
     // 仅使用细采样的共享边，内部三角形由下方重新生成。
@@ -903,5 +1034,5 @@ pub(super) fn mesh(
         }
         line.push(end);
     }
-    patch.build(&lines)
+    patch.build(&lines, false)
 }

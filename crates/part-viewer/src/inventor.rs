@@ -766,6 +766,39 @@ mod tests {
     }
 
     #[test]
+    fn pierced_rim_keeps_the_opening_and_both_bands() {
+        let (part, preview) = read(include_bytes!("../../../tests/fixtures/pierced-rim.ipt")).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let mut mesh = PartMesh::default();
+        let mut uncertain = 0;
+        let missing = append_faces(&ir, false, [24], &mut mesh, &mut uncertain, &preview.facets, false);
+        assert!(missing.is_empty() && !mesh.indices.is_empty());
+        assert_eq!(uncertain, 0, "带内孔的轮辐曲面未收敛");
+        assert!(mesh.positions.len() / 3 <= Options::default().max_vertices);
+        let vector = |data: &[f32], k: u32| {
+            let k = 3 * k as usize;
+            Vector3::new(data[k].into(), data[k + 1].into(), data[k + 2].into())
+        };
+        // z=30 处沿 Y 投影，内孔两端约为 x=-420.62 和 -215.41 mm。
+        let mut hits = [0; 3];
+        for tri in mesh.indices.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|k| vector(&mesh.positions, tri[k]));
+            let [u, v, w] = [0, 1, 2].map(|k| vector(&mesh.normals, tri[k]));
+            assert!((b - a).cross(c - a).dot(u + v + w) > 0.);
+            assert!(u.dot(v).min(v.dot(w)).min(w.dot(u)) >= Options::default().angle.cos() - 1e-6);
+            for (j, x) in [-440., -320., -208.].into_iter().enumerate() {
+                let side = [(a, b), (b, c), (c, a)].map(|(p, q)| {
+                    (q.x - p.x) * (30. - p.z) - (q.z - p.z) * (x - p.x)
+                });
+                if side.iter().all(|&d| d > 0.) || side.iter().all(|&d| d < 0.) {
+                    hits[j] += 1;
+                }
+            }
+        }
+        assert_eq!(hits, [1, 0, 1]);
+    }
+
+    #[test]
     fn wrist_support_collapses_both_poles_without_reversed_slivers() {
         check_orientation(include_bytes!("../../../tests/fixtures/wrist-support.ipt"), [0], false);
     }
