@@ -899,6 +899,10 @@ fn move_seam(
     use cadmpeg_tessellate::Tessellator;
     use std::collections::HashMap;
     let traces: HashMap<_, _> = mesh.coedges.iter().map(|e| (&e.coedge, e)).collect();
+    let cylinder = matches!(
+        &index.surfaces(face.surface.as_str(), StandardIndex)?.geometry,
+        SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(_))
+    );
     for id in face.loops.stated() {
         let lp = index.loops(id.as_str(), StandardIndex)?;
         let LoopBoundary::Ring(ring) = &lp.boundary else {
@@ -913,10 +917,25 @@ fn move_seam(
             spans.push(uv.last()?[0] - uv.first()?[0]);
         }
         let angle = spans.iter().sum::<f64>();
-        if angle.abs() < std::f64::consts::PI || spans[0] * angle > 0. {
-            continue;
-        }
-        let start = spans.iter().position(|d| *d * angle > 0.)?;
+        let start = if cylinder {
+            // 长孔的接缝从折返点出发时可能覆盖两次同一段壁面。
+            // 只处理绕轴一周的环，排除往复多周的螺旋槽。
+            let tau = std::f64::consts::TAU;
+            if (angle.abs() - tau).abs() > 1e-8 || spans.iter().map(|s| s.abs()).sum::<f64>() > 2. * tau {
+                continue;
+            }
+            // 优先选择两侧同向前进的接点，轴向折返槽选取槽底。
+            let start = (1..spans.len())
+                .find(|&i| spans[i - 1] * angle > 1e-10 && spans[i] * angle > 1e-10)
+                .or_else(|| (1..spans.len()).find(|&i| spans[i - 1].abs() < 1e-10 && spans[i].abs() < 1e-10));
+            let Some(start) = start else { continue };
+            start
+        } else {
+            if angle.abs() < std::f64::consts::PI || spans[0] * angle > 0. {
+                continue;
+            }
+            spans.iter().position(|d| *d * angle > 0.)?
+        };
         let mut edges = ring.coedges().to_vec();
         edges.rotate_left(start);
         let mut part = ir.clone();
@@ -1116,6 +1135,12 @@ pub(super) fn repair(
                 if rings == 2 {
                     if let Some(mesh) = close_slot(c, face.sense, old, options) {
                         return Some(mesh);
+                    }
+                    if let Some(mut alt) = move_seam(ir, index, face, old, crate::tolerance::sampling(ir, options))
+                        && verified_cylinder(c, face.sense, &alt, options)
+                    {
+                        alt.refinement_exhausted = false;
+                        return Some(alt);
                     }
                 }
                 return old.refinement_exhausted

@@ -498,6 +498,40 @@ mod tests {
     }
 
     #[test]
+    fn t_slot_bore_has_only_one_wall_across_the_unfolding_seam() {
+        let bytes = include_bytes!("../../../tests/fixtures/t-slot-bore.ipt");
+        let (part, preview) = read(bytes).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let mut mesh = PartMesh::default();
+        let mut uncertain = 0;
+        let missing = append_faces(&ir, false, [8], &mut mesh, &mut uncertain, &preview.facets, false);
+        assert!(missing.is_empty());
+        // 在 z=0 截取孔壁。正 x 半平面上的每条径向射线只应穿过一层。
+        for slope in [0.25, 0.28, 0.31, 0.33] {
+            let mut hits = 0;
+            for tri in mesh.indices.chunks_exact(3) {
+                let mut sides = Vec::new();
+                for j in 0..3 {
+                    let a = &mesh.positions[3 * tri[j] as usize..];
+                    let b = &mesh.positions[3 * tri[(j + 1) % 3] as usize..];
+                    if (a[2] > 0.) != (b[2] > 0.) {
+                        let u = a[2] / (a[2] - b[2]);
+                        let [x, y] = [0, 1].map(|k| a[k] + u * (b[k] - a[k]));
+                        if x > 0. {
+                            sides.push(y + slope * x);
+                        }
+                    }
+                }
+                if sides.len() == 2 && sides[0] * sides[1] < 0. {
+                    hits += 1;
+                }
+            }
+            assert_eq!(hits, 1, "孔壁重叠或缺失，斜率 {slope}");
+        }
+        assert_eq!(uncertain, 0);
+    }
+
+    #[test]
     fn rotor_cylinder_keeps_the_short_axial_edge_at_the_seam() {
         let bytes = include_bytes!("../../../tests/fixtures/slotted-rotor.ipt");
         let (part, _) = read(bytes).unwrap();
