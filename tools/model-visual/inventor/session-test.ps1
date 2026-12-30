@@ -6,11 +6,13 @@ $session=(New-Item -ItemType Directory -Path "$base/session-test-$([guid]::NewGu
 $previous=$env:SWZ_INVENTOR_SESSION
 $env:SWZ_INVENTOR_SESSION=$session
 $sample=(Resolve-Path "$PSScriptRoot/../../../tests/fixtures/springs.ipt").Path
+# 设计笔记图标会伸出盒体轮廓，令正、右、顶三个方向的投影越界。
+$noted=(Resolve-Path "$PSScriptRoot/../../../tests/fixtures/noted-enclosure.ipt").Path
 $ownerId=$null
 try {
     foreach ($i in 1,2) {
         $batch="$session/inventor-$i"
-        node "$PSScriptRoot/capture.mjs" prepare $batch $sample
+        node "$PSScriptRoot/capture.mjs" prepare $batch $sample $noted
         if ($LASTEXITCODE) { throw '生成任务失败' }
         $watch=[Diagnostics.Stopwatch]::StartNew()
         # 复现正式队列的子进程管道。宿主常驻时，启动器也必须及时交还控制权。
@@ -28,7 +30,7 @@ try {
         }
         $ownerId=$receipt.processId
         node "$PSScriptRoot/capture.mjs" check $batch | Out-Null
-        if ($LASTEXITCODE -or (Get-Content -Raw "$batch/results.json" | ConvertFrom-Json).Count -ne 4) { throw "四视角验证失败 $batch" }
+        if ($LASTEXITCODE -or (Get-Content -Raw "$batch/results.json" | ConvertFrom-Json).Count -ne 8) { throw "四视角验证失败 $batch" }
     }
 } finally {
     try { & "$PSScriptRoot/run.ps1" -EndSession }

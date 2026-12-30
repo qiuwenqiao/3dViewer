@@ -103,13 +103,24 @@ public sealed class SwzCapture : ApplicationAddInServer
 
         using var job = JsonDocument.Parse(File.ReadAllText(Path.Combine(root, "job.json")));
         var options = app.DisplayOptions;
+        var notebook = app.NotebookOptions;
+        bool icons = notebook.DisplayNoteIcons;
+        bool text = notebook.DisplayNoteText;
         bool indicator = options.Show3DIndicator;
         bool silent = app.SilentOperation;
         try {
             app.SilentOperation = true;
             options.Show3DIndicator = false;
-            foreach (var item in job.RootElement.GetProperty("items").EnumerateArray())
-                CaptureModel(item, job.RootElement, build);
+            // 设计笔记与三维标注是独立开关，图标也会被 SaveAsBitmap 导出。
+            try {
+                notebook.DisplayNoteIcons = false;
+                notebook.DisplayNoteText = false;
+                foreach (var item in job.RootElement.GetProperty("items").EnumerateArray())
+                    CaptureModel(item, job.RootElement, build);
+            } finally {
+                try { notebook.DisplayNoteText = text; }
+                finally { notebook.DisplayNoteIcons = icons; }
+            }
         } finally {
             try { options.Show3DIndicator = indicator; }
             finally { app.SilentOperation = silent; }
@@ -310,7 +321,8 @@ public sealed class SwzCapture : ApplicationAddInServer
                 view.ShowGroundReflections = false;
                 view.ShowGroundShadows = false;
                 view.ShowObjectShadows = false;
-                if (app.DisplayOptions.Show3DIndicator || view.DisplayMode != DisplayModeEnum.kShadedRendering ||
+                if (app.NotebookOptions.DisplayNoteIcons || app.NotebookOptions.DisplayNoteText ||
+                    app.DisplayOptions.Show3DIndicator || view.DisplayMode != DisplayModeEnum.kShadedRendering ||
                     view.ShowAmbientShadows || view.ShowGroundPlane || view.ShowGroundReflections ||
                     view.ShowGroundShadows || view.ShowObjectShadows)
                     throw new InvalidOperationException("显示设置回读与采集要求不符。");
