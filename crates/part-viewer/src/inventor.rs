@@ -118,6 +118,122 @@ fn crosses_trim(mesh: &cadmpeg_tessellate::FaceMesh, stored: &cadmpeg_tessellate
     false
 }
 
+// 容差顶点可偏离支撑直线。反复向支撑直线细分会在端点折返。
+// 仅当原件两侧都沿两个拓扑端点直连时，按该线段重新三角化平面。
+pub(super) fn straighten(
+    ir: &CadIr,
+    face: &cadmpeg_ir::topology::Face,
+    model: &cadmpeg_ir::index::ModelIndex,
+    mesh: &cadmpeg_tessellate::FaceMesh,
+    data: &cadmpeg_codec_inventor::Facets,
+    display: &HashMap<FaceId, cadmpeg_codec_inventor::Facets>,
+    options: Options,
+) -> Option<cadmpeg_tessellate::FaceMesh> {
+    use cadmpeg_ir::geometry::{Curve, CurveGeometry, SolvedCurveGeometry, analytic::LineCurve};
+    use cadmpeg_ir::ids::CurveId;
+    use cadmpeg_ir::topology::EdgeCarrier;
+    use cadmpeg_ir::index::StandardIndex;
+    use cadmpeg_ir::math::Point3;
+    if !mesh.refinement_exhausted {
+        return None;
+    }
+    let chord = options.chord;
+    let mut lines = HashMap::new();
+    for trace in &mesh.coedges {
+        if trace.points.len() < 3 {
+            continue;
+        }
+        let Some(co) = model.coedges(trace.coedge.as_str(), StandardIndex) else { continue };
+        let Some(edge) = model.edges(co.edge.as_str(), StandardIndex) else { continue };
+        let Some(CurveGeometry::Solved(SolvedCurveGeometry::Line(line))) = edge.curve()
+            .and_then(|id| model.curves(id.as_str(), StandardIndex)).map(|c| &c.geometry)
+        else { continue };
+        let Some([a, b]) = crate::rolling::ends(model, edge) else { continue };
+        let Some(ends) = &edge.ends else { continue };
+        let tolerant = [(a, &ends.start), (b, &ends.end)].into_iter().any(|(p, id)| {
+            let off = p.vector_from(line.origin().get()).cross(*line.direction().as_raw()).norm();
+            off > chord && model.vertices(id.as_str(), StandardIndex)
+                .and_then(|v| v.tolerance).is_some_and(|t| off <= t.get() + 1e-7)
+        });
+        let Some(dir) = b.vector_from(a).unit() else { continue };
+        if !tolerant || !trace.points.iter().any(|p| p.vector_from(a).cross(dir).norm() > chord) {
+            continue;
+        }
+        let Some(other) = model.coedges(co.radial_next.as_str(), StandardIndex)
+            .filter(|c| c.radial_next == co.id && c.owner_loop != co.owner_loop)
+            .and_then(|c| model.loops(c.owner_loop.as_str(), StandardIndex))
+            .and_then(|ring| display.get(&ring.face))
+        else { continue };
+        let boundary = |facets: &cadmpeg_codec_inventor::Facets| {
+            let point = |i: usize| {
+                let [x, y, z] = facets.positions[i].map(f64::from);
+                Point3::new(x, y, z)
+            };
+            facets.triangles.iter().filter(|t| {
+                let tri = t.map(|i| point(i as usize));
+                let [x, y, z] = tri;
+                y.vector_from(x).cross(z.vector_from(x)).norm() > 0. && (0..3).any(|i| {
+                    let (p, q) = (tri[i], tri[(i + 1) % 3]);
+                    p.distance(a).max(q.distance(b)).min(p.distance(b).max(q.distance(a))) < chord * 0.01
+                })
+            }).take(2).count() == 1
+        };
+        if !std::ptr::eq(data, other) && boundary(data) && boundary(other) {
+            lines.insert(edge.id.clone(), (a, dir));
+        }
+    }
+    if lines.is_empty() { return None; }
+    let mut part = ir.clone();
+    for (i, edge) in part.geometry.edges.iter_mut().enumerate() {
+        let Some(&(a, dir)) = lines.get(&edge.id) else { continue };
+        let id = CurveId::mint(format!("inventor:preview:line#{i}")).ok()?;
+        edge.carrier = EdgeCarrier::Curve(id.clone());
+        part.geometry.curves.push(Curve {
+            id, source_object: None, parameter_range: None,
+            geometry: CurveGeometry::Solved(SolvedCurveGeometry::Line(LineCurve::try_new(a, dir).ok()?)),
+        });
+    }
+    // 面积不符的平面此前可能已经加密。除了要修正的直线，保留每段原采样。
+    let mut fixed = std::iter::once(options).chain(crate::strips::finer_planes(options))
+        .find_map(|limits| {
+            let sampling = crate::tolerance::sampling(ir, limits);
+            let m = Tessellator::new(&part, sampling).face(&face.id).ok()?;
+            let preserved = m.coedges.len() == mesh.coedges.len()
+                && m.coedges.iter().zip(&mesh.coedges).all(|(new, old)| {
+                    new.coedge == old.coedge && (new.points == old.points ||
+                        new.points.len() == 2 && model.coedges(new.coedge.as_str(), StandardIndex)
+                            .is_some_and(|c| lines.contains_key(&c.edge)))
+                });
+            (preserved && !m.triangles.is_empty()).then_some(m)
+        })?;
+    finish_plane(&mut fixed);
+    // 原始曲边也可能绕过容差顶点。不得因拉直相邻边而撕开已有的闭环。
+    if fixed.triangles.is_empty() || crate::sphere::matches_trim(mesh) && !crate::sphere::matches_trim(&fixed) {
+        return None;
+    }
+    Some(fixed)
+}
+
+fn finish_plane(mesh: &mut cadmpeg_tessellate::FaceMesh) {
+    // 端点与原始直线的偏差仍然存在，不能将新网格计为已达标。
+    mesh.refinement_exhausted = true;
+    // 闭合曲线与直边环只在一个点相接时，展开环可能多连一片。
+    // 必须已覆盖全部有向裁剪段，且余下三条边正好构成这个三角形。
+    if mesh.coedges.iter().any(|e| e.points.len() > 2 && e.points.first() == e.points.last())
+        && let Some(edges) = crate::sphere::unpaired(mesh)
+        && edges.len() == 3
+        && let Some(i) = mesh.triangles.iter().position(|t| {
+            let p = t.map(|j| {
+                let v = mesh.positions[j];
+                [v.x, v.y, v.z].map(|x| (x as f32).to_bits())
+            });
+            (0..3).all(|j| edges.contains(&(p[j], p[(j+1)%3])))
+        })
+    {
+        mesh.triangles.swap_remove(i);
+    }
+}
+
 // 只对无解、未收敛且覆盖异常、或明确越过裁剪域的面采用原件网格。保留精度提示。
 pub(super) fn display_mesh(
     facets: &cadmpeg_codec_inventor::Facets,
@@ -930,6 +1046,80 @@ mod tests {
     #[test]
     fn cable_shoe_three_edge_poles_keep_the_curved_corners() {
         check_orientation(include_bytes!("../../../tests/fixtures/cable-shoe.ipt"), [31, 42], false);
+    }
+
+    #[test]
+    fn led_adjacent_planes_share_the_same_straight_trim_despite_vertex_tolerance() {
+        let (part, mut preview) = read(include_bytes!("../../../tests/fixtures/led-tolerant-edge.ipt")).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let model = cadmpeg_ir::index::ModelIndex::new_model_only(&ir);
+        let edge = model.edges("inventor:brep:entity#662", cadmpeg_ir::index::StandardIndex).unwrap();
+        let [a, b] = crate::rolling::ends(&model, edge).unwrap();
+        for face in [25, 30] {
+            let mut mesh = PartMesh::default();
+            let mut uncertain = 0;
+            let missing = append_faces(&ir, false, [face], &mut mesh, &mut uncertain, &preview.facets, false);
+            assert!(missing.is_empty());
+            let point = |j: u32| {
+                let k = 3 * j as usize;
+                let p = &mesh.positions[k..];
+                cadmpeg_ir::math::Point3::new(p[0].into(), p[1].into(), p[2].into())
+            };
+            let mut count = 0;
+            for t in mesh.indices.chunks_exact(3) {
+                for j in 0..3 {
+                    let (p, q) = (point(t[j]), point(t[(j + 1) % 3]));
+                    if p.distance(a).max(q.distance(b)).min(p.distance(b).max(q.distance(a))) < 1e-5 {
+                        count += 1;
+                    }
+                }
+            }
+            assert_eq!(count, 1, "面 {face} 没有沿共用端点闭合");
+            if face == 25 {
+                let mut builder = Tessellator::new(&ir, crate::tolerance::sampling(&ir, Options::default()));
+                let original = builder.face(&ir.geometry.faces[face].id).unwrap();
+                let curve = original.coedges.iter().find(|c|
+                    c.coedge.as_str() == "inventor:brep:entity#385").unwrap();
+                for p in &curve.points {
+                    assert!(mesh.indices.iter().any(|&j| point(j).distance(*p) < 1e-5),
+                        "修正直线不应降低相邻曲边采样精度 {p:?}");
+                }
+            }
+            assert_eq!(uncertain, 1, "原始直线与顶点偏差超过 0.01 mm，必须保留告警");
+            if face == 25 {
+                // 原件可能在直边一侧保留端点重复的零面积片。它没有覆盖这条边。
+                let facets = preview.facets.get_mut(&ir.geometry.faces[face].id).unwrap();
+                let index = |p: Point3| facets.positions.iter().position(|v| {
+                    let [x, y, z] = v.map(f64::from);
+                    p.distance(Point3::new(x, y, z)) < 1e-5
+                }).unwrap() as u32;
+                let (i, j) = (index(a), index(b));
+                facets.triangles.push([i, j, i]);
+            }
+        }
+    }
+
+    #[test]
+    fn touching_plane_keeps_both_lobes_without_a_triangle_across_the_contact() {
+        use cadmpeg_tessellate::{CoedgeTrace, FaceMesh};
+        // 端点 0 和 3 重合，闭合曲线 0-1-2-0 与直边环 3-4-5-3 只接触于一点。
+        let positions: Vec<_> = [(0.,0.), (1.,0.), (0.,1.), (0.,0.), (-1.,0.), (-1.,-1.)]
+            .into_iter().map(|(x,y)| Point3::new(x,y,0.)).collect();
+        let coedges = [vec![0,1,2,0], vec![3,4], vec![4,5], vec![5,3]].into_iter()
+            .enumerate().map(|(i, ids)| CoedgeTrace {
+                coedge: CoedgeId::mint(format!("test:ipt:contact#{i}")).unwrap(),
+                uv: vec![], points: ids.into_iter().map(|j| positions[j]).collect(),
+                from_pcurve: false, derived: None,
+            }).collect();
+        let mut mesh = FaceMesh {
+            normals: vec![Vector3::new(0.,0.,1.); 6], positions, coedges,
+            triangles: vec![[0,1,2], [3,4,5], [5,0,2]],
+            deviation: 0.16, refinement_exhausted: true,
+        };
+        finish_plane(&mut mesh);
+        assert_eq!(mesh.triangles, [[0,1,2], [3,4,5]]);
+        assert!(crate::sphere::matches_trim(&mesh));
+        assert!(mesh.refinement_exhausted);
     }
 
     fn check_orientation<const N: usize>(bytes: &[u8], flanks: [usize; N], restore: bool) {

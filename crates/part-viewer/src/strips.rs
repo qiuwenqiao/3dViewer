@@ -447,6 +447,10 @@ pub(super) fn mesh(index: &ModelIndex, face: &Face, options: Options) -> Option<
 
 // 极窄的平面带两侧可能相距不足一个弦高，独立离散后发生自交。
 // 用有向边界面积与三角形总面积守恒检查，失败时在独立的边缓存内加密。
+pub(super) fn finer_planes(options: Options) -> impl Iterator<Item = Options> {
+    [0.1, 0.01].into_iter().map(move |scale| Options { chord: options.chord * scale, ..options })
+}
+
 fn area_matches(mesh: &FaceMesh) -> bool {
     let Some(&origin) = mesh.positions.first() else {
         return false;
@@ -1161,11 +1165,7 @@ pub(super) fn repair(
         if original.is_some_and(area_matches) {
             return None;
         }
-        for scale in [0.1, 0.01] {
-            let fine = Options {
-                chord: options.chord * scale,
-                ..options
-            };
+        for fine in finer_planes(options) {
             if let Ok(mesh) = Tessellator::new(ir, crate::tolerance::sampling(ir, fine)).face(&face.id)
                 && area_matches(&mesh)
             {

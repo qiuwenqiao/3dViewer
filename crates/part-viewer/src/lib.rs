@@ -938,7 +938,13 @@ fn append_faces(
                 let offset = multiple && surface.is_some_and(|s| inventor::is_offset(ir, s));
                 let stored = inventor::display_mesh(data, existing, sphere, offset, complex);
                 let model = index.get().unwrap();
-                if stored.is_some()
+                if stored.is_none()
+                    && matches!(surface, Some(SurfaceGeometry::Solved(SolvedSurfaceGeometry::Plane(_))))
+                    && let Some(old) = existing
+                    && let Some(m) = inventor::straighten(ir, face, model, old, data, display, options)
+                {
+                    Ok(m)
+                } else if stored.is_some()
                     && let Some(m) = vertex_blend::mesh(ir, model, face, display, options)
                 {
                     Ok(m)
