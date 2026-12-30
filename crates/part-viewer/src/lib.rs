@@ -879,7 +879,9 @@ fn append_faces(
                         (b - a).cross(d - a).dot(x + y + z) <= 0.
                     }))
             {
-                rims::mesh_rims(model, &surface.geometry, face.sense, mesh, options);
+                if rims::mesh_rims(model, &surface.geometry, face.sense, mesh, options).is_none() {
+                    rims::trimmed_cone(c, face.sense, mesh, options);
+                }
             }
         }
         #[cfg(feature = "inventor")]

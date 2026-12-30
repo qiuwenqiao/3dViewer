@@ -210,3 +210,184 @@ pub(super) fn mesh_rims(
     mesh.refinement_exhausted = false;
     Some(())
 }
+
+#[cfg(feature = "inventor")]
+pub(super) fn trimmed_cone(
+    c: &cadmpeg_ir::geometry::analytic::ConeSurface,
+    sense: Sense,
+    mesh: &mut FaceMesh,
+    options: Options,
+) -> Option<()> {
+    use cadmpeg_ir::math::Vector3;
+    use std::collections::{HashSet, VecDeque};
+    if c.ratio().get() != 1. || c.half_angle().get().cos() <= 0. {
+        return None;
+    }
+    let origin = c.origin().get();
+    let axis = *c.frame().axis().as_raw();
+    let radius = c.radius().get();
+    let h = c.half_angle().get();
+    let slope = h.tan();
+    let sign = if sense == Sense::Forward { 1. } else { -1. };
+    let mut positions = Vec::new();
+    let mut ids = HashMap::new();
+    let mut queue = VecDeque::new();
+    let mut next = HashMap::new();
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+    let radial = |d: Vector3| d - axis.scale(d.dot(axis));
+    for e in &mesh.coedges {
+        let mut last = None;
+        for &p in &e.points {
+            let key = [p.x, p.y, p.z].map(|v| (v as f32).to_bits());
+            let i = *ids.entry(key).or_insert(positions.len());
+            if i == positions.len() {
+                let v = p.vector_from(origin).dot(axis);
+                min = min.min(v);
+                max = max.max(v);
+                positions.push(p);
+            }
+            if let Some(j) = last
+                && i != j
+            {
+                let pair = if sign > 0. { (j, i) } else { (i, j) };
+                if next.insert(pair.0, pair.1).is_some() {
+                    return None;
+                }
+                queue.push_back(pair);
+            }
+            last = Some(i);
+        }
+    }
+    // 只处理绕轴方向相反的两个闭环。螺纹在局部可以回折或跨越多个周期。
+    if next.len() != positions.len()
+        || positions.len() < 6
+        || positions.len() > options.max_vertices
+    {
+        return None;
+    }
+    let mut turns = 0;
+    for _ in 0..2 {
+        let mut i = *next.keys().next()?;
+        let start = i;
+        let mut turn = 0.;
+        loop {
+            let j = next.remove(&i)?;
+            let a = radial(positions[i].vector_from(origin));
+            let b = radial(positions[j].vector_from(origin));
+            turn += a.cross(b).dot(axis).atan2(a.dot(b));
+            i = j;
+            if i == start {
+                break;
+            }
+        }
+        if (turn.abs() - std::f64::consts::TAU).abs() > 1e-8 {
+            return None;
+        }
+        turns += if turn > 0. { 1 } else { -1 };
+    }
+    if turns != 0 || !next.is_empty() {
+        return None;
+    }
+    // 经度保持不变，高度单调映射为球面纬度。借用球面三角化连接
+    // 两个环，不切周期缝，也不移动边界点。实际顶点和法线仍由圆锥给出。
+    let mid = (min + max) * 0.5;
+    let scale = (radius + mid * slope) * h.cos();
+    if scale <= 0. {
+        return None;
+    }
+    let mut dirs = Vec::new();
+    let mut normals = Vec::new();
+    for &p in &positions {
+        let d = p.vector_from(origin);
+        let r = radial(d).unit()?;
+        dirs.push((r + axis.scale((axis.dot(d) - mid) / scale)).unit()?);
+        normals.push((r - axis.scale(slope)).unit()?.scale(sign));
+    }
+    let edges = queue.iter().copied().collect::<HashSet<_>>();
+    let mut todo = crate::sphere::triangulate(&dirs, 2, queue, edges)?;
+    let mut tris = Vec::new();
+    let mut mids = HashMap::new();
+    // 各顶点在径向的投影最多可偏离理论半径 chord / cos(h)。
+    // 允许方向限制在各自经度的 ±45° 内，三个角区间两两相交即有公共方向。
+    // 该方向的投影给出三角形内径向长度下界，顶点半径的线性插值给出上界。
+    let slack = |p: Vector3| {
+        let r = radius + p.dot(axis) * slope;
+        let actual = radial(p).norm();
+        if r <= 0. || actual <= 0. || (actual - r).abs() * h.cos() > options.chord {
+            return None;
+        }
+        Some(
+            ((r - options.chord / h.cos()) / actual)
+                .clamp(std::f64::consts::FRAC_1_SQRT_2, 1.)
+                .acos(),
+        )
+    };
+    while let Some([x, y, z]) = todo.pop() {
+        let [a, b, d] = [x, y, z].map(|i| crate::sphere::rounded(positions[i], origin));
+        let [sa, sb, sd] = [slack(a)?, slack(b)?, slack(d)?];
+        let split = [
+            (x, y, z, a, b, sa + sb),
+            (y, z, x, b, d, sb + sd),
+            (z, x, y, d, a, sd + sa),
+        ]
+        .into_iter()
+        .map(|(i, j, k, p, q, alpha)| {
+            (
+                i,
+                j,
+                k,
+                radial(p).dot(radial(q)) / (radial(p).norm() * radial(q).norm()),
+                alpha,
+            )
+        })
+        .filter(|&(i, j, _, cos, alpha)| {
+            cos < alpha.cos() || normals[i].dot(normals[j]) < options.angle.cos()
+        })
+        .min_by(|a, b| a.3.total_cmp(&b.3));
+        // 每个超差段只分一次，两侧必须取到同一个中点，禁止单边细分。
+        if let Some((i, j, k, _, _)) = split {
+            let m = if let Some(m) = mids.remove(&(j, i)) {
+                m
+            } else {
+                let m = positions.len();
+                if m >= options.max_vertices || mids.insert((i, j), m).is_some() {
+                    return None;
+                }
+                let u = positions[i].vector_from(origin);
+                let v = positions[j].vector_from(origin);
+                let w = (u + v).dot(axis) * 0.5;
+                let n = (radial(u).unit()? + radial(v).unit()?).unit()?;
+                positions.push(origin.translated(axis, w).translated(n, radius + w * slope));
+                normals.push((n - axis.scale(slope)).unit()?.scale(sign));
+                m
+            };
+            todo.extend([[i, m, k], [m, j, k]]);
+        } else {
+            let meridian = |p: Vector3| {
+                radial(a)
+                    .cross(radial(p))
+                    .dot(axis)
+                    .atan2(radial(a).dot(radial(p)))
+            };
+            if meridian(b) * (d - a).dot(axis) <= meridian(d) * (b - a).dot(axis)
+                || (b - a)
+                    .cross(d - a)
+                    .dot(normals[x] + normals[y] + normals[z])
+                    * sign
+                    <= 0.
+            {
+                return None;
+            }
+            tris.push(if sign > 0. { [x, y, z] } else { [y, x, z] });
+        }
+    }
+    if !mids.is_empty() {
+        return None;
+    }
+    mesh.positions = positions;
+    mesh.normals = normals;
+    mesh.triangles = tris;
+    mesh.refinement_exhausted = false;
+    Some(())
+}

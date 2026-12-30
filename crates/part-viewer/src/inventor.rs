@@ -477,6 +477,67 @@ mod tests {
     }
 
     #[test]
+    fn thread_forming_tip_preserves_the_reversing_helix_and_cone_chord() {
+        let bytes = include_bytes!("../../../tests/fixtures/thread-forming.ipt");
+        let (part, preview) = read(bytes).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let mut mesh = PartMesh::default();
+        let mut uncertain = 0;
+        let missing = append_faces(&ir, false, [23], &mut mesh, &mut uncertain, &preview.facets, false);
+        assert!(missing.is_empty() && !mesh.indices.is_empty());
+        let mut boundary = HashSet::new();
+        let angle = 0.28221530164371067_f64;
+        for tri in mesh.indices.chunks_exact(3) {
+            for j in 0..3 {
+                let (a, b) = (tri[j], tri[(j + 1) % 3]);
+                if !boundary.remove(&(b, a)) {
+                    assert!(boundary.insert((a, b)));
+                }
+                let [x, y, z] = [0, 1, 2].map(|k| {
+                    (f64::from(mesh.positions[a as usize * 3 + k])
+                        + f64::from(mesh.positions[b as usize * 3 + k])) * 0.5
+                });
+                let gap = (x.hypot(y) - 25.4) * angle.cos() - (z - 63.0093) * angle.sin();
+                assert!(gap.abs() <= 0.01, "螺纹锥面偏差 {gap} mm");
+            }
+        }
+        assert_eq!(uncertain, 0);
+        let options = Options::default();
+        let index = cadmpeg_ir::index::ModelIndex::new_model_only(&ir);
+        let mut builder = Tessellator::new(&ir, crate::tolerance::sampling(&ir, options));
+        crate::tolerance::sample_trim(&ir, &index, &mut builder, options);
+        let face = &ir.geometry.faces[23];
+        let mut original = builder.face(&face.id).unwrap();
+        let mut rims = HashSet::new();
+        for edge in &original.coedges {
+            for pair in edge.points.windows(2) {
+                let key = |i: usize| [pair[i].x, pair[i].y, pair[i].z].map(|x| (x as f32).to_bits());
+                rims.insert((key(0), key(1)));
+            }
+        }
+        assert_eq!(boundary.len(), rims.len());
+        for (a, b) in boundary {
+            let key = |i: u32| [0, 1, 2].map(|k| mesh.positions[i as usize * 3 + k].to_bits());
+            assert!(rims.remove(&(key(a), key(b))), "锥面存在未与螺纹配对的边");
+        }
+
+        // 同一螺纹作为内孔时，轮廓方向、边界和细分点法线都必须反向。
+        let surface = ir.geometry.surfaces.iter().find(|s| s.id == face.surface).unwrap();
+        let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cone(c)) = &surface.geometry else {
+            panic!("预期为螺纹锥面");
+        };
+        for edge in &mut original.coedges {
+            edge.points.reverse();
+            edge.uv.reverse();
+        }
+        crate::rims::trimmed_cone(c, cadmpeg_ir::topology::Sense::Reversed, &mut original, options).unwrap();
+        assert!(crate::sphere::matches_trim(&original));
+        for (p, n) in original.positions.iter().zip(&original.normals) {
+            assert!(p.x * n.x + p.y * n.y < 0. && n.z > 0.);
+        }
+    }
+
+    #[test]
     fn solid_face_overrides_keep_the_switch_green_and_opaque() {
         let bytes = include_bytes!("../../../tests/fixtures/green-switch.ipt");
         let (part, preview) = read(bytes).unwrap();
