@@ -6,7 +6,7 @@ import {run as runTests} from 'node:test';
 import {mkdirSync, writeFileSync, existsSync, readdirSync, readFileSync} from 'node:fs';
 import {join, resolve, dirname, relative} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {commitScope, stagedPlan, stagedPaths, localPaths, cargoInputs, partOwner} from './commit-inputs.mjs';
+import {commitScope, stagedPlan, stagedPaths, localPaths, cargoInputs, partOwner, partLib, stagedModules} from './commit-inputs.mjs';
 import * as acorn from 'acorn';
 import {lockBuild} from './build-lock.mjs';
 
@@ -288,12 +288,16 @@ function phoenixRevision() {
 }
 
 // 与 part-viewer 的 cfg(feature) 保持一致，未明确归属的零件源码由两种格式共享。
-export function wasmDigest(name, entries, toolchain, outputs) {
+export function wasmDigest(name, entries, toolchain, outputs, modules) {
   const hash = createHash('sha256').update(name).update(toolchain);
   for (const entry of entries) {
     const path = entry.slice(entry.indexOf('\t') + 1);
     if (name === 'phoenix' && /^(?:crates\/|vendor\/|Cargo\.)/.test(path)) continue;
-    const owner = partOwner(path);
+    if (path === partLib && modules) {
+      hash.update('\0').update(path).update('\0').update(modules.input(name));
+      continue;
+    }
+    const owner = partOwner(path,modules);
     if (owner && owner !== name) continue;
     if (path.startsWith('vendor/cadmpeg/test-support/')) continue;
     hash.update('\0').update(entry);
@@ -337,7 +341,8 @@ function buildWasm(modules) {
     phoenix: ['libs/phoenix/phoenix_io.js','libs/phoenix/phoenix_io_bg.wasm','libs/phoenix/preview-key.js'],
   };
   const receipt = name => 'target/commit-wasm-' + name + '.sha256';
-  const digest = name => wasmDigest(name, entries, toolchain, artifacts[name].map(file => readFileSync(file)));
+  const digest = name => wasmDigest(name, entries, toolchain, artifacts[name].map(file => readFileSync(file)),
+    name === 'phoenix' ? undefined : stagedModules());
   const rebuild = modules.filter(name => !existsSync(receipt(name)) ||
     !artifacts[name].every(file => existsSync(file)) || readFileSync(receipt(name),'utf8') !== digest(name));
   if (!rebuild.length) {

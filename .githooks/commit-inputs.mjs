@@ -18,10 +18,30 @@ const formats = {
 const partFormats = ['inventor','solidworks'];
 const countsFile = '.githooks/test-counts.json';
 
-// 和 lib.rs 的 cfg(feature) 对齐，未指定特性的模块由两种格式共享。
-export function partOwner(path) {
-  if (/^(?:crates\/part-viewer\/src\/(?:inventor|strips|trimmed|vertex_blend)[./]|vendor\/cadmpeg\/codec-inventor\/|libs\/part\/swz_inventor[._])/.test(path)) return 'inventor';
-  if (/^(?:crates\/part-viewer\/src\/sld(?:prt|asm)[./]|vendor\/cadmpeg\/codec-sldprt\/|libs\/part\/swz_solidworks[._])/.test(path)) return 'solidworks';
+export const partLib = 'crates/part-viewer/src/lib.rs';
+
+// 从 crate 根的独立模块声明推导整个子树。只裁掉明确属于另一格式的声明，
+// 共享代码、未知条件和无法确定归属的文件都保留在两边的输入中。
+export function partModules(source) {
+  const owners = new Map();
+  const declarations = /^(?:#\[cfg\(\s*feature\s*=\s*"(inventor|solidworks)"\s*\)\]\s*)?(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;[ \t]*(?:\/\/[^\n]*)?(?:\r?\n|$)/gm;
+  for (const [,feature,name] of source.matchAll(declarations))
+    owners.set(name,owners.has(name) ? undefined : feature);
+  const input = feature => source.replace(declarations,(text,owner) => owner && owner !== feature ? '' : text);
+  return {owners,input};
+}
+
+// 每个钩子进程只在用到零件源码时读取一次索引。工作区的未暂存声明不能改变选测范围。
+let indexedModules;
+export function stagedModules() {
+  return indexedModules ??= partModules(execFileSync('git',['show',':'+partLib],{encoding:'utf8'}));
+}
+
+export function partOwner(path, modules) {
+  const file = /^crates\/part-viewer\/src\/(\w+)(?:\.rs$|\/)/.exec(path);
+  if (file && path !== partLib) return (modules ?? stagedModules()).owners.get(file[1]);
+  if (/^(?:vendor\/cadmpeg\/codec-inventor\/|libs\/part\/swz_inventor[._])/.test(path)) return 'inventor';
+  if (/^(?:vendor\/cadmpeg\/codec-sldprt\/|libs\/part\/swz_solidworks[._])/.test(path)) return 'solidworks';
 }
 
 // 只在提交夹具时读取索引里的 Rust 引用，普通网页样本无需触发本机测试编译。
@@ -47,7 +67,8 @@ export function cargoInputs(text, release = false, host = false) {
 
 // 使用 HEAD 和暂存对象。新增、删除与重命名都走常规检查，不拿工作区文件推测提交内容。
 export function stagedPlan(staged, forceFull = false) {
-  const files = staged.filter(path => manifests.includes(path) || path === 'package.json' || path === 'package-lock.json' || path === countsFile);
+  const files = staged.filter(path => manifests.includes(path) ||
+    [partLib,'package.json','package-lock.json',countsFile].includes(path));
   const changes = new Map();
   if (files.length) {
     for (const path of paths('diff','--cached','--diff-filter=M','--no-renames','--name-only','--',...files)) {
@@ -92,6 +113,7 @@ export function testPlan(staged, {changes = new Map(), forceFull = false, fixtur
       browser('*');
     }
   };
+  const [previous,current] = changes.get(partLib)?.map(partModules) ?? [];
   const checks = new Set();
   const vendorTests = () => add('test-support','container','codec-sldprt','codec-inventor');
   const rustWorkspace = () => { part(); vendorTests(); };
@@ -192,7 +214,14 @@ export function testPlan(staged, {changes = new Map(), forceFull = false, fixtur
       part('solidworks');
       browser('sldprt');
     } else if (path.startsWith('crates/part-viewer/')) {
-      const owner = partOwner(path);
+      let owner;
+      if (path === partLib && current) {
+        const affected = partFormats.filter(name => previous.input(name) !== current.input(name));
+        if (affected.length === 1) owner = affected[0];
+      } else {
+        // 删除或重命名的模块要按原声明选测，不能只查新索引。
+        owner = partOwner(path,current) ?? (previous && partOwner(path,previous));
+      }
       part(owner);
       if (owner) format(owner);
       else partFormats.forEach(format);

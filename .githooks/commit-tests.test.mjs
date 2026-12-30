@@ -218,12 +218,12 @@ test('全测仅由手动发布入口发起，门禁和空暂存区不构建，�
 });
 
 test('零件单格式修改只调用本格式 Rust、网格和浏览器，公共修改取并集', () => {
-  const lib = readFileSync('crates/part-viewer/src/lib.rs','utf8');
+  const lib = execFileSync('git',['show',':crates/part-viewer/src/lib.rs'],{encoding:'utf8'});
   const modules = [...lib.matchAll(/#\[cfg\(feature = "(inventor|solidworks)"\)\]\s+mod (\w+);/g)];
   assert.ok(modules.length >= 6);
   for (const [,owner,name] of modules) {
     const path = 'crates/part-viewer/src/'+name+'.rs';
-    const plan = inputs.testPlan([path]);
+    const plan = inputs.stagedPlan([path]);
     assert.deepEqual(plan.partFeatures,[owner],path);
     assert.deepEqual(gate.rustTarget('part',plan.partFeatures),
       ['-p','swz-part-viewer','--no-default-features','--features',owner]);
@@ -233,7 +233,10 @@ test('零件单格式修改只调用本格式 Rust、网格和浏览器，公共
     assert.deepEqual(plan.units,inventor ? ['tests/unit/inventor-mesh.test.mjs'] : []);
     const other = inventor ? 'solidworks' : 'inventor';
     assert.equal(gate.wasmDigest(other,['a\t'+path],'1',[]),gate.wasmDigest(other,[],'1',[]));
-    assert.doesNotThrow(() => commitScope([path],['crates/part-viewer/src/'+(inventor?'sldprt':'inventor')+'.rs']));
+    const unrelated = ['crates/part-viewer/src/'+(inventor?'sldprt':'inventor')+'.rs'];
+    assert.doesNotThrow(() => commitScope([path],unrelated));
+    assert.doesNotThrow(() => commitScope(unrelated,[path]));
+    assert.throws(() => commitScope([path],[path]),error => error.message.includes(path));
     assert.throws(() => commitScope([path],['crates/part-viewer/src/rims.rs']), /rims/);
   }
   const both = inputs.testPlan(['crates/part-viewer/src/rims.rs']);
@@ -243,6 +246,44 @@ test('零件单格式修改只调用本格式 Rust、网格和浏览器，公共
   assert.deepEqual(inputs.testPlan(['vendor/cadmpeg/codec-inventor/src/lib.rs']).jobs,['codec-inventor','part','wasm','web']);
   assert.deepEqual(inputs.testPlan(['vendor/cadmpeg/test-support/src/lib.rs']).jobs,
     ['codec-inventor','codec-sldprt','container','test-support']);
+});
+
+test('以暂存声明自动识别新模块、目录和子模块，删除及改归属也按影响范围选测', () => {
+  const root = 'crates/part-viewer/src/';
+  const lib = root+'lib.rs';
+  const shared = 'mod common;\n';
+  for (const feature of ['inventor','solidworks']) {
+    const other = feature === 'inventor' ? 'solidworks' : 'inventor';
+    const declaration = '#[cfg(feature = "'+feature+'")]\npub(crate) mod fresh;\n';
+    const updated = shared+declaration;
+    const plan = (before,after,files) => inputs.testPlan([lib,...files.map(f => root+f)],
+      {changes:new Map([[lib,[before,after]]])});
+    const expected = inputs.testPlan([root+(feature === 'inventor' ? 'inventor.rs' : 'sldprt.rs')]);
+    for (const files of [[],['fresh.rs'],['fresh/mod.rs','fresh/detail.rs']]) {
+      assert.deepEqual(plan(shared,updated,files),expected);
+      assert.deepEqual(plan(updated,shared,files),expected);
+    }
+    const both = inputs.testPlan([root+'rims.rs']);
+    assert.deepEqual(plan(updated,updated.replace(feature,other),['fresh.rs']),both);
+    assert.deepEqual(plan(shared,updated+'fn common_change() {}\n',['fresh.rs']),both);
+    assert.deepEqual(plan(shared,updated,['common.rs']),both);
+  }
+});
+
+test('新模块源码和声明只使本格式的 WASM 缓存失效，未知文件保留两种检查', () => {
+  const root = 'crates/part-viewer/src/';
+  assert.deepEqual(inputs.testPlan([root+'unknown.rs']).partFeatures,['inventor','solidworks']);
+  assert.deepEqual(inputs.testPlan([root+'sldprt/sketch/tests.rs']).partFeatures,['solidworks']);
+  const before = 'mod shared;\n';
+  const after = before+'#[cfg(feature = "inventor")]\nmod rolling;\n';
+  const digest = (name,source,files) => gate.wasmDigest(name,
+    ['blob\t'+root+'lib.rs',...files.map(file => 'blob\t'+root+file)],'tool',[],inputs.partModules(source));
+  for (const name of ['inventor','solidworks']) {
+    const original = digest(name,before,[]);
+    const changed = digest(name,after,['rolling.rs']);
+    assert.equal(changed === original, name === 'solidworks');
+    assert.notEqual(digest(name,after+'fn common_change() {}\n',['rolling.rs']),changed);
+  }
 });
 
 test('按测试消费者选 WASM，单独改变用例数量只验证对应文件', () => {
