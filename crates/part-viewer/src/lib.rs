@@ -890,7 +890,7 @@ fn append_faces(
                     }))
             {
                 if rings == 1 || rims::mesh_rims(model, &surface.geometry, face.sense, mesh, options).is_none() {
-                    rims::trimmed_cone(c, face.sense, rings, mesh, options);
+                    rims::trimmed_band(&surface.geometry, face.sense, rings, mesh, options);
                 }
             }
         }

@@ -498,6 +498,83 @@ mod tests {
     }
 
     #[test]
+    fn helical_flanks_have_no_inverted_triangles() {
+        let bytes = include_bytes!("../../../tests/fixtures/helical-bores.ipt");
+        let (part, preview) = read(bytes).unwrap();
+        let (mut ir, _, _) = part.into_parts();
+        let vector = |data: &[f32], i: u32| {
+            let i = 3 * i as usize;
+            Vector3::new(data[i].into(), data[i + 1].into(), data[i + 2].into())
+        };
+        let flanks = [4, 10, 13, 19, 21, 34, 40, 45];
+        restore_surfaces(&mut ir, &flanks);
+        let mut mesh = PartMesh::default();
+        let mut uncertain = 0;
+        let missing = append_faces(&ir, false, flanks, &mut mesh, &mut uncertain, &preview.facets, true);
+        assert!(missing.is_empty() && !mesh.indices.is_empty());
+        for tri in mesh.indices.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|k| vector(&mesh.positions, tri[k]));
+            let [u, v, w] = [0, 1, 2].map(|k| vector(&mesh.normals, tri[k]));
+            assert!((b - a).cross(c - a).dot(u + v + w) > 0., "螺纹侧面翻转或退化");
+        }
+        assert_eq!(uncertain, 0);
+    }
+    #[test]
+    fn helical_bores_do_not_bridge_turns_on_nearly_cylindrical_cones() {
+        let bytes = include_bytes!("../../../tests/fixtures/helical-bores.ipt");
+        let (part, preview) = read(bytes).unwrap();
+        let (ir, _, _) = part.into_parts();
+        for i in [9, 26, 28, 29] {
+            let mut mesh = PartMesh::default();
+            let mut uncertain = 0;
+            let missing = append_faces(&ir, false, [i], &mut mesh, &mut uncertain, &preview.facets, false);
+            assert!(missing.is_empty() && !mesh.indices.is_empty());
+            let id = &ir.geometry.faces[i].surface;
+            let surface = ir.geometry.surfaces.iter().find(|s| &s.id == id).unwrap();
+            let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cone(c)) = &surface.geometry else {
+                panic!("预期为锥面");
+            };
+            let o = c.origin().get();
+            for tri in mesh.indices.chunks_exact(3) {
+                for j in 0..3 {
+                    let a = tri[j] as usize * 3;
+                    let b = tri[(j + 1) % 3] as usize * 3;
+                    let mid = |k: usize| (f64::from(mesh.positions[a + k]) + f64::from(mesh.positions[b + k])) * 0.5;
+                    let gap = ((mid(0) - o.x).hypot(mid(2) - o.z) - 1.543).abs();
+                    assert!(gap <= 0.01, "螺纹孔面 {i} 跨圈偏差 {gap} mm");
+                }
+            }
+            assert_eq!(uncertain, 0);
+        }
+    }
+
+    #[test]
+    fn helical_faucet_wall_keeps_the_original_thread_edges() {
+        let bytes = include_bytes!("../../../tests/fixtures/spout.ipt");
+        let (part, _) = read(bytes).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let face = &ir.geometry.faces[90];
+        let index = cadmpeg_ir::index::ModelIndex::new_model_only(&ir);
+        let options = Options::default();
+        let mut builder = Tessellator::new(&ir, crate::tolerance::sampling(&ir, options));
+        crate::tolerance::sample_trim(&ir, &index, &mut builder, options);
+        let original = builder.face(&face.id).unwrap();
+        assert!(original.refinement_exhausted);
+        let mesh = crate::strips::repair(&ir, &index, face, Some(&original), options).unwrap();
+        assert!(!mesh.refinement_exhausted && !mesh.triangles.is_empty());
+        assert_eq!(mesh.coedges.len(), original.coedges.len(), "螺纹切开后丢失共享边");
+        assert!(crate::sphere::matches_trim(&mesh));
+        for (old, new) in original.coedges.iter().zip(&mesh.coedges) {
+            assert_eq!(old.points, new.points);
+        }
+        for tri in &mesh.triangles {
+            let [a, b, c] = tri.map(|i| mesh.positions[i]);
+            let n = b.vector_from(a).cross(c.vector_from(a));
+            assert!(tri.iter().all(|&i| n.dot(mesh.normals[i]) > 0.));
+        }
+    }
+
+    #[test]
     fn narrow_motor_walls_keep_their_circle_samples_instead_of_coarse_facets() {
         let bytes = include_bytes!("../../../tests/fixtures/motor-rims.ipt");
         let (part, preview) = read(bytes).unwrap();
@@ -567,14 +644,11 @@ mod tests {
 
         // 同一螺纹作为内孔时，轮廓方向、边界和细分点法线都必须反向。
         let surface = ir.geometry.surfaces.iter().find(|s| s.id == face.surface).unwrap();
-        let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cone(c)) = &surface.geometry else {
-            panic!("预期为螺纹锥面");
-        };
         for edge in &mut original.coedges {
             edge.points.reverse();
             edge.uv.reverse();
         }
-        crate::rims::trimmed_cone(c, cadmpeg_ir::topology::Sense::Reversed, 2, &mut original, options).unwrap();
+        crate::rims::trimmed_band(&surface.geometry, cadmpeg_ir::topology::Sense::Reversed, 2, &mut original, options).unwrap();
         assert!(crate::sphere::matches_trim(&original));
         for (p, n) in original.positions.iter().zip(&original.normals) {
             assert!(p.x * n.x + p.y * n.y < 0. && n.z > 0.);

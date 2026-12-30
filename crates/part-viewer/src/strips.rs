@@ -848,6 +848,12 @@ pub(super) fn repair(
     }
     if let Some(old) = original.filter(|m| m.deviation <= options.chord) {
         match surface {
+            SurfaceGeometry::Procedural { cache: Some(SolvedSurfaceGeometry::Nurbs(s)), .. }
+                if old.refinement_exhausted && face.loops.stated().count() == 1
+                    && (s.u_count() == 2 || s.v_count() == 2) =>
+            {
+                return crate::trimmed::paired_grid(s, face.sense, old, options);
+            }
             SurfaceGeometry::Solved(SolvedSurfaceGeometry::Torus(t))
                 if old.coedges.len() >= 2 && face.loops.boundary()?.len() == old.coedges.len()
                     && (old.refinement_exhausted || old.triangles.iter().any(|tri| {
@@ -885,6 +891,17 @@ pub(super) fn repair(
                         refinement_exhausted: false,
                         ..old.clone()
                     });
+                }
+                if face.loops.stated().count() == 1 {
+                    let mut mesh = FaceMesh {
+                        positions: Vec::new(), normals: Vec::new(), triangles: Vec::new(),
+                        coedges: old.coedges.clone(), deviation: old.deviation, refinement_exhausted: true,
+                    };
+                    if crate::rims::trimmed_band(surface, face.sense, 1, &mut mesh, options).is_some()
+                        && verified_cylinder(c, face.sense, &mesh, options)
+                    {
+                        return Some(mesh);
+                    }
                 }
                 return perforated_cylinder(index, face, c, options, Some(old));
             }

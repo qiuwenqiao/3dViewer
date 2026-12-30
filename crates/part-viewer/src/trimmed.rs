@@ -393,6 +393,139 @@ impl Patch<'_> {
     }
 }
 
+impl<'a> Patch<'a> {
+    fn new(s: &'a NurbsSurface, sense: Sense, options: Options) -> Self {
+        let uk = s.u_knots().as_slice();
+        let vk = s.v_knots().as_slice();
+        Self {
+            s,
+            u: [uk[s.u_degree() as usize], uk[s.u_count()]],
+            v: [vk[s.v_degree() as usize], vk[s.v_count()]],
+            options,
+            sign: if s.normal_reversed() ^ (sense == Sense::Reversed) {
+                -1.
+            } else {
+                1.
+            },
+        }
+    }
+}
+
+// 多圈螺纹的参数域狭长，跨越多个螺距的初始三角形在细分后仍可能翻面。
+// 对边采样一一对应时，用四条原始共边做双向插值，只重新计算内部点。
+pub(super) fn paired_grid(
+    s: &NurbsSurface,
+    sense: Sense,
+    old: &FaceMesh,
+    options: Options,
+) -> Option<FaceMesh> {
+    let [a, b, c, d] = old.coedges.as_slice() else {
+        return None;
+    };
+    let (cols, rows) = (a.uv.len(), b.uv.len());
+    if s.u_periodic()
+        || s.v_periodic()
+        || cols < 2
+        || rows < 2
+        || cols != c.uv.len()
+        || rows != d.uv.len()
+        || cols.checked_mul(rows)? > options.max_vertices
+        || old.coedges.iter().any(|e| e.points.len() != e.uv.len())
+    {
+        return None;
+    }
+    let patch = Patch::new(s, sense, options);
+    let mut mesh = FaceMesh {
+        positions: Vec::with_capacity(rows * cols),
+        normals: Vec::with_capacity(rows * cols),
+        triangles: Vec::with_capacity((rows - 1) * (cols - 1) * 2),
+        coedges: old.coedges.clone(),
+        deviation: old.deviation,
+        refinement_exhausted: false,
+    };
+    let mut uv = Vec::with_capacity(rows * cols);
+    for j in 0..rows {
+        for i in 0..cols {
+            let x = cols - 1 - i;
+            let y = rows - 1 - j;
+            let (param, point) = if j == 0 {
+                (a.uv[i], Some(a.points[i]))
+            } else if x == 0 {
+                (b.uv[j], Some(b.points[j]))
+            } else if y == 0 {
+                (c.uv[x], Some(c.points[x]))
+            } else if i == 0 {
+                (d.uv[y], Some(d.points[y]))
+            } else {
+                let u = i as f64 / (cols - 1) as f64;
+                let v = j as f64 / (rows - 1) as f64;
+                let p = mix(a.uv[i], c.uv[x], v);
+                let q = mix(d.uv[y], b.uv[j], u);
+                let r = mix(mix(a.uv[0], b.uv[0], u), mix(d.uv[0], c.uv[0], u), v);
+                ([p[0] + q[0] - r[0], p[1] + q[1] - r[1]], None)
+            };
+            let (on, normal) = patch.sample(param)?;
+            let p = point.unwrap_or(on);
+            if crate::sphere::rounded(p, on).norm() > options.chord {
+                return None;
+            }
+            mesh.positions.push(p);
+            mesh.normals.push(normal.unit()?.scale(patch.sign));
+            uv.push(param);
+        }
+    }
+    // 两种对角线可能分别顺着和横跨螺牙。选弦高小的一条，并用导出精度
+    // 复核所有边、三角形重心及绕序，不能逐片翻转来隐藏网格折叠。
+    let gap = |a: usize, b: usize| {
+        let m = patch.sample(mix(uv[a], uv[b], 0.5))?.0;
+        let [x, y] = [a, b].map(|i| crate::sphere::rounded(mesh.positions[i], m));
+        Some((x + y).norm() * 0.5)
+    };
+    let mut reversed = None;
+    for j in 1..rows {
+        for i in 1..cols {
+            let w = j * cols + i;
+            let (x, y, z) = (w - cols - 1, w - cols, w - 1);
+            let ac = gap(x, w)?;
+            let bd = gap(y, z)?;
+            if ac.min(bd) > options.chord
+                || gap(x, y)? > options.chord
+                || gap(x, z)? > options.chord
+                || (i + 1 == cols && gap(y, w)? > options.chord)
+                || (j + 1 == rows && gap(z, w)? > options.chord)
+            {
+                return None;
+            }
+            let pair = if ac < bd {
+                [[x, y, w], [x, w, z]]
+            } else {
+                [[x, y, z], [y, w, z]]
+            };
+            for mut tri in pair {
+                let [a, b, c] = tri.map(|i| uv[i]);
+                let det = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+                let reverse = det * patch.sign < 0.;
+                if det == 0. || *reversed.get_or_insert(reverse) != reverse {
+                    return None;
+                }
+                if reverse {
+                    tri.swap(1, 2);
+                }
+                let m = patch.sample(mix(mix(a, b, 0.5), c, 1. / 3.))?.0;
+                let [a, b, c] = tri.map(|i| crate::sphere::rounded(mesh.positions[i], m));
+                let [u, v, w] = tri.map(|i| mesh.normals[i]);
+                if (a + b + c).norm() > 3. * options.chord
+                    || (b - a).cross(c - a).dot(u + v + w) <= 0.
+                    || u.dot(v).min(v.dot(w)).min(w.dot(u)) < options.angle.cos()
+                {
+                    return None;
+                }
+                mesh.triangles.push(tri);
+            }
+        }
+    }
+    crate::sphere::matches_trim(&mesh).then_some(mesh)
+}
 pub(super) fn mesh(
     index: &ModelIndex,
     face: &Face,
@@ -412,19 +545,7 @@ pub(super) fn mesh(
     if (early && !s.u_periodic()) || s.v_periodic() || face.loops.boundary()?.len() != 1 {
         return None;
     }
-    let uk = s.u_knots().as_slice();
-    let vk = s.v_knots().as_slice();
-    let patch = Patch {
-        s,
-        u: [uk[s.u_degree() as usize], uk[s.u_count()]],
-        v: [vk[s.v_degree() as usize], vk[s.v_count()]],
-        options,
-        sign: if s.normal_reversed() ^ (face.sense == Sense::Reversed) {
-            -1.
-        } else {
-            1.
-        },
-    };
+    let patch = Patch::new(s, face.sense, options);
     if let Some(curves) = patch.boundary(index, face, early)
         && let Some(m) = patch.build(&curves)
     {

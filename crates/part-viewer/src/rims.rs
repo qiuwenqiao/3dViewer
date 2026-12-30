@@ -211,9 +211,47 @@ pub(super) fn mesh_rims(
     Some(())
 }
 
+// 沿原始有向环累计经度后，不同圈的螺牙不会在周期缝上重叠。
+// 仅在两侧经度都单调时按弧中点归并，并拒绝跨越半圈的连接。
 #[cfg(feature = "inventor")]
-pub(super) fn trimmed_cone(
-    c: &cadmpeg_ir::geometry::analytic::ConeSurface,
+fn helical_strip(rim: &[(usize, f64)]) -> Option<Vec<[usize; 3]>> {
+    let n = rim.len();
+    let start = (0..n).min_by(|&i, &j| rim[i].1.total_cmp(&rim[j].1))?;
+    let at = |i: usize| rim[(start + i) % n];
+    let u = |i| at(i).1;
+    let end = (1..n).max_by(|&i, &j| u(i).total_cmp(&u(j)))?;
+    if u(end) - u(0) <= std::f64::consts::TAU
+        || (0..end).any(|i| u(i) >= u(i + 1))
+        || (end..n).any(|i| u(i) <= u(i + 1))
+    {
+        return None;
+    }
+    let mut triangles = Vec::with_capacity(n - 2);
+    let mut push = |indices: [usize; 3]| {
+        let [a, b, c] = indices.map(u);
+        if a.max(b).max(c) - a.min(b).min(c) >= std::f64::consts::PI {
+            return None;
+        }
+        triangles.push(indices.map(|i| at(i).0));
+        Some(())
+    };
+    let (mut i, mut j) = (1, n - 1);
+    push([0, i, j])?;
+    while j > i + 1 {
+        if j == end || (i < end && u(i) + u(i + 1) <= u(j) + u(j - 1)) {
+            push([i, i + 1, j])?;
+            i += 1;
+        } else {
+            push([i, j - 1, j])?;
+            j -= 1;
+        }
+    }
+    Some(triangles)
+}
+
+#[cfg(feature = "inventor")]
+pub(super) fn trimmed_band(
+    surface: &SurfaceGeometry,
     sense: Sense,
     rings: usize,
     mesh: &mut FaceMesh,
@@ -221,13 +259,17 @@ pub(super) fn trimmed_cone(
 ) -> Option<()> {
     use cadmpeg_ir::math::Vector3;
     use std::collections::{HashSet, VecDeque};
-    if c.ratio().get() != 1. || c.half_angle().get().cos() <= 0. {
-        return None;
-    }
-    let origin = c.origin().get();
-    let axis = *c.frame().axis().as_raw();
-    let radius = c.radius().get();
-    let h = c.half_angle().get();
+    let (origin, axis, radius, h) = match surface {
+        SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cone(c))
+            if c.ratio().get() == 1. && c.half_angle().get().cos() > 0. =>
+        {
+            (c.origin().get(), *c.frame().axis().as_raw(), c.radius().get(), c.half_angle().get())
+        }
+        SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(c)) => {
+            (c.origin().get(), *c.frame().axis().as_raw(), c.radius().get(), 0.)
+        }
+        _ => return None,
+    };
     let slope = h.tan();
     let sign = if sense == Sense::Forward { 1. } else { -1. };
     let mut positions = Vec::new();
@@ -268,11 +310,15 @@ pub(super) fn trimmed_cone(
         return None;
     }
     let mut total = 0.;
+    let mut rim = Vec::new();
     for _ in 0..rings {
-        let mut i = *next.keys().next()?;
+        let mut i = if rings == 1 { 0 } else { *next.keys().next()? };
         let start = i;
         let mut turn = 0.;
         loop {
+            if rings == 1 {
+                rim.push((i, turn));
+            }
             let j = next.remove(&i)?;
             let a = radial(positions[i].vector_from(origin));
             let b = radial(positions[j].vector_from(origin));
@@ -290,8 +336,12 @@ pub(super) fn trimmed_cone(
     if total.abs() > 1e-8 || !next.is_empty() {
         return None;
     }
-    // 经度保持不变，高度单调映射为球面纬度。借用球面三角化连接
-    // 裁剪边，不切周期缝，也不移动边界点。实际顶点和法线仍由圆锥给出。
+    // 普通圆柱仍由原来的圆柱修剪流程处理。锥面回折或有两环时，
+    // 可保留经度并将高度单调映射到球面纬度，借用球面三角化连接裁剪边。
+    let helical = helical_strip(&rim);
+    if helical.is_none() && matches!(surface, SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(_))) {
+        return None;
+    }
     let mid = (min + max) * 0.5;
     let scale = (radius + mid * slope) * h.cos();
     if scale <= 0. {
@@ -302,11 +352,17 @@ pub(super) fn trimmed_cone(
     for &p in &positions {
         let d = p.vector_from(origin);
         let r = radial(d).unit()?;
-        dirs.push((r + axis.scale((axis.dot(d) - mid) / scale)).unit()?);
+        if helical.is_none() {
+            dirs.push((r + axis.scale((axis.dot(d) - mid) / scale)).unit()?);
+        }
         normals.push((r - axis.scale(slope)).unit()?.scale(sign));
     }
-    let edges = queue.iter().copied().collect::<HashSet<_>>();
-    let mut todo = crate::sphere::triangulate(&dirs, rings, queue, edges)?;
+    let mut todo = if let Some(triangles) = helical {
+        triangles
+    } else {
+        let edges = queue.iter().copied().collect::<HashSet<_>>();
+        crate::sphere::triangulate(&dirs, rings, queue, edges)?
+    };
     let mut tris = Vec::new();
     let mut mids = HashMap::new();
     // 各顶点在径向的投影最多可偏离理论半径 chord / cos(h)。
