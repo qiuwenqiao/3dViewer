@@ -498,6 +498,36 @@ mod tests {
     }
 
     #[test]
+    fn horn_torus_uses_the_limiting_normal_for_each_sector() {
+        for (bytes, i) in [
+            (include_bytes!("../../../tests/fixtures/switch-contact.ipt").as_slice(), 9),
+            (include_bytes!("../../../tests/fixtures/horn-corner.ipt").as_slice(), 261),
+        ] {
+            let (part, _) = read(bytes).unwrap();
+            let (ir, _, _) = part.into_parts();
+            let index = cadmpeg_ir::index::ModelIndex::new_model_only(&ir);
+            let face = &ir.geometry.faces[i];
+            let options = Options::default();
+            let mut builder = Tessellator::new(&ir, crate::tolerance::sampling(&ir, options));
+            crate::tolerance::sample_trim(&ir, &index, &mut builder, options);
+            let original = builder.face(&face.id).unwrap();
+            let mesh = crate::strips::repair(&ir, &index, face, Some(&original), options)
+                .unwrap_or_else(|| original.clone());
+            assert!(!mesh.triangles.is_empty() && crate::sphere::matches_trim(&mesh));
+            assert_eq!(mesh.coedges, original.coedges);
+            for tri in &mesh.triangles {
+                let [a, b, c] = tri.map(|j| mesh.positions[j]);
+                let [x, y, z] = tri.map(|j| mesh.normals[j]);
+                let normal = b.vector_from(a).cross(c.vector_from(a));
+                assert!([x, y, z].into_iter().all(|n| normal.dot(n) > 0.), "面 {i} 尖点翻面");
+                let cos = x.dot(y).min(y.dot(z)).min(z.dot(x));
+                assert!(cos >= options.angle.cos(), "面 {i} 尖点法线跳变 {} rad", cos.acos());
+            }
+            assert!(!mesh.refinement_exhausted);
+        }
+    }
+
+    #[test]
     fn motor_hub_torus_keeps_both_the_chord_and_the_normal_limit() {
         let bytes = include_bytes!("../../../tests/fixtures/motor-hub.ipt");
         let (part, preview) = read(bytes).unwrap();

@@ -597,6 +597,158 @@ fn torus_within(
         .all(|t| torus_within(t, axis, major, minor, chord, depth - 1))
 }
 
+// 两条子午线在轴上相接时，经度没有唯一值。以外圆弧划分扇区，
+// 每个三角形保留同一个顶点位置，按所属扇区给出极限法线。
+fn horn_sector(
+    t: &cadmpeg_ir::geometry::analytic::TorusSurface,
+    sense: Sense,
+    old: &FaceMesh,
+    options: Options,
+) -> Option<FaceMesh> {
+    let center = t.center().get();
+    let axis = *t.frame().axis().as_raw();
+    let major = t.major_radius().get();
+    let minor = t.minor_radius().get().abs();
+    let eps = options.chord * 1e-4;
+    if (major - minor).abs() > eps || !(2..=3).contains(&old.coedges.len()) || old.deviation > options.chord {
+        return None;
+    }
+    let sign = if sense == Sense::Forward { 1. } else { -1. };
+    let count = old.coedges.len();
+    let points = |i: usize| old.coedges[i % count].points.as_slice();
+    let k = (0..count).find(|&i| points(i).first().is_some_and(|p| p.distance(center) <= eps))?;
+    let (left, right) = (points(k), points(k + count - 1));
+    let h = left.len().checked_sub(1)?;
+    if h < 2 || right.len() != left.len() || left[0] != right[h] {
+        return None;
+    }
+    let direction = |p: cadmpeg_ir::math::Point3| {
+        let d = p.vector_from(center);
+        axis.cross(d.cross(axis)).unit()
+    };
+    // 三条边时沿原纬线分列。两条闭合子午线时，由最大回转半径限定列宽。
+    let arc = points(k + 1);
+    let directions = if count == 3 {
+        if arc.len() < 2 || left[h] != arc[0] || right[0] != *arc.last()? {
+            return None;
+        }
+        arc.iter()
+            .map(|&p| {
+                let d = p.vector_from(center);
+                if (d.dot(axis).abs() - minor).abs() > eps || (d.cross(axis).norm() - major).abs() > eps {
+                    return None;
+                }
+                direction(p)
+            })
+            .collect::<Option<Vec<_>>>()?
+    } else {
+        if left[h] != left[0] || right[0] != left[0] {
+            return None;
+        }
+        let u = direction(left[h / 2])?;
+        let v = direction(right[h - h / 2])?;
+        let angle = u.cross(v).dot(axis).atan2(u.dot(v));
+        let limit = (2. * (1. - options.chord / (major + minor)).clamp(-1., 1.).acos()).min(options.angle);
+        let n = (angle.abs() / limit).ceil() as usize;
+        if n == 0 || n >= options.max_vertices {
+            return None;
+        }
+        (0..=n)
+            .map(|i| {
+                let (sin, cos) = (angle * i as f64 / n as f64).sin_cos();
+                u.scale(cos) + axis.cross(u).scale(sin)
+            })
+            .collect()
+    };
+    let w = directions.len();
+    let rows = if count == 3 { h } else { h - 1 };
+    if w.checked_mul(h)?.checked_mul(2)? > options.max_vertices {
+        return None;
+    }
+    let mut mesh = FaceMesh {
+        positions: Vec::new(),
+        normals: Vec::new(),
+        triangles: Vec::new(),
+        coedges: old.coedges.clone(),
+        deviation: old.deviation,
+        refinement_exhausted: false,
+    };
+    let cos = options.angle.cos();
+    for row in 1..=rows {
+        let d = left[row].vector_from(center);
+        let height = axis.dot(d);
+        let radius = axis.cross(d).norm();
+        for (col, &dir) in directions.iter().enumerate() {
+            let p = center.translated(axis, height).translated(dir, radius);
+            let edge = if col == 0 {
+                left[row]
+            } else if col == w - 1 {
+                right[h - row]
+            } else if row == h {
+                arc[col]
+            } else {
+                p
+            };
+            if p.distance(edge) > eps {
+                return None;
+            }
+            mesh.positions.push(edge);
+            mesh.normals.push(
+                (dir.scale(radius - major) + axis.scale(height))
+                    .unit()?
+                    .scale(sign),
+            );
+        }
+    }
+    let within = |mesh: &FaceMesh, tri: [usize; 3]| {
+        let p = tri.map(|i| crate::sphere::rounded(mesh.positions[i], center));
+        torus_within(p, axis, major, minor, options.chord, 5)
+    };
+    for col in 0..w - 1 {
+        let pole = mesh.positions.len();
+        mesh.positions.push(left[0]);
+        mesh.normals
+            .push((directions[col] + directions[col + 1]).unit()?.scale(-sign));
+        mesh.triangles.push([pole, col, col + 1]);
+        if count == 2 {
+            let last = (rows - 1) * w + col;
+            mesh.triangles.push([last, pole, last + 1]);
+        }
+        for row in 1..rows {
+            let a = (row - 1) * w + col;
+            let (b, c, d) = (a + w, a + w + 1, a + 1);
+            // 对角线超限时，把新点放在环面上，保留单元四条公共边。
+            if mesh.normals[a].dot(mesh.normals[c]) >= cos
+                && [[a, b, c], [a, c, d]].iter().all(|t| within(&mesh, *t))
+            {
+                mesh.triangles.extend([[a, b, c], [a, c, d]]);
+            } else {
+                let dir = (directions[col] + directions[col + 1]).unit()?;
+                let normal =
+                    (mesh.normals[a] + mesh.normals[b] + mesh.normals[c] + mesh.normals[d]).unit()?;
+                let mid = mesh.positions.len();
+                mesh.positions
+                    .push(center.translated(dir, major).translated(normal, minor * sign));
+                mesh.normals.push(normal);
+                mesh.triangles
+                    .extend([[a, b, mid], [b, c, mid], [c, d, mid], [d, a, mid]]);
+            }
+        }
+    }
+    for tri in &mesh.triangles {
+        let p = tri.map(|i| crate::sphere::rounded(mesh.positions[i], center));
+        let n = (p[1] - p[0]).cross(p[2] - p[0]);
+        if (0..3).any(|j| {
+            let u = mesh.normals[tri[j]];
+            n.dot(u) <= 0. || u.dot(mesh.normals[tri[(j + 1) % 3]]) < cos
+        }) || !torus_within(p, axis, major, minor, options.chord, 5)
+        {
+            return None;
+        }
+    }
+    crate::sphere::matches_trim(&mesh).then_some(mesh)
+}
+
 fn verified_torus(
     t: &cadmpeg_ir::geometry::analytic::TorusSurface,
     sense: Sense,
@@ -853,6 +1005,12 @@ pub(super) fn repair(
         return None;
     }
     if let Some(old) = original.filter(|m| m.deviation <= options.chord) {
+        if let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Torus(t)) = surface
+            && face.loops.stated().count() == 1
+            && let Some(mesh) = horn_sector(t, face.sense, old, options)
+        {
+            return Some(mesh);
+        }
         match surface {
             SurfaceGeometry::Procedural { cache: Some(SolvedSurfaceGeometry::Nurbs(s)), .. }
                 if old.refinement_exhausted && face.loops.stated().count() == 1
