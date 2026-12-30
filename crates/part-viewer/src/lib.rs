@@ -780,6 +780,15 @@ fn append_faces(
         .map(|body| &body.id).collect();
     let mut builder = Tessellator::new(ir, tolerance::sampling(ir, options));
     let index = std::cell::OnceCell::new();
+    #[cfg(feature = "inventor")]
+    let mut threads = if solidworks || !ir.geometry.procedural_surfaces.iter().any(|s| matches!(
+        s.definition(), cadmpeg_ir::geometry::procedural_surfaces::ProceduralSurfaceDefinition::Helix { .. }
+    )) {
+        HashMap::new()
+    } else {
+        let model = index.get_or_init(|| cadmpeg_ir::index::ModelIndex::new_model_only(ir));
+        trimmed::round_threads(ir, model, &mut builder, options, retried)
+    };
     if ir.geometry.loops.iter().any(|l| matches!(&l.boundary,
         cadmpeg_ir::topology::LoopBoundary::Ring(r) if r.coedges().len() == 2))
     {
@@ -830,6 +839,8 @@ fn append_faces(
         };
         #[cfg(feature = "inventor")]
         let mut built = if let Some(mesh) = ball {
+            Ok(mesh)
+        } else if let Some(mesh) = threads.remove(&face.id) {
             Ok(mesh)
         } else if solidworks {
             builder.face(&face.id)

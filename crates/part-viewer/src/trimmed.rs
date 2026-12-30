@@ -17,6 +17,7 @@ struct Patch<'a> {
     u: [f64; 2],
     v: [f64; 2],
     sign: f64,
+    wrap_u: bool,
     options: Options,
 }
 
@@ -28,7 +29,7 @@ impl Patch<'_> {
     fn sample(&self, [u, v]: Uv) -> Option<(Point3, Vector3)> {
         let [a, b] = self.u;
         let [c, d] = self.v;
-        let u = if self.s.u_periodic() {
+        let u = if self.wrap_u {
             a + (u - a).rem_euclid(b - a)
         } else {
             u
@@ -393,7 +394,167 @@ impl Patch<'_> {
     }
 }
 
+// 圆弧牙侧的法线可比端面截线的切向转得更快。先让端面预采共边，
+// 螺旋长边仍用正常弦高，避免沿整条螺纹成倍增加采样。
+pub(super) fn round_threads(
+    ir: &cadmpeg_ir::CadIr,
+    index: &ModelIndex,
+    builder: &mut cadmpeg_tessellate::Tessellator,
+    options: Options,
+    retried: bool,
+) -> std::collections::HashMap<cadmpeg_ir::ids::FaceId, FaceMesh> {
+    use cadmpeg_ir::geometry::{
+        helix::HelixSurfaceProfile, procedural_surfaces::ProceduralSurfaceDefinition as Def,
+    };
+    use std::collections::{HashMap, HashSet};
+    let mut result = HashMap::new();
+    let saved = builder.options();
+    let mut planes = HashSet::new();
+    let mut threads = Vec::new();
+    for face in &ir.geometry.faces {
+        let Some(SurfaceGeometry::Procedural {
+            construction,
+            cache,
+        }) = index
+            .surfaces(face.surface.as_str(), StandardIndex)
+            .map(|s| &s.geometry)
+        else {
+            continue;
+        };
+        let Some(Def::Helix {
+            construction: helix,
+        }) = index
+            .procedural_surfaces(construction.as_str(), StandardIndex)
+            .map(|s| s.definition())
+        else {
+            continue;
+        };
+        if !matches!(helix.profile(), HelixSurfaceProfile::Circle(_)) {
+            continue;
+        }
+        let mut loops = face.loops.stated();
+        let Some(LoopBoundary::Ring(ring)) = loops
+            .next()
+            .and_then(|id| index.loops(id.as_str(), StandardIndex))
+            .map(|l| &l.boundary)
+        else {
+            continue;
+        };
+        if loops.next().is_some() || ring.coedges().len() != 4 {
+            continue;
+        }
+        for id in ring.coedges() {
+            let Some(end) = index
+                .coedges(id.as_str(), StandardIndex)
+                .and_then(|e| index.coedges(e.radial_next.as_str(), StandardIndex))
+                .and_then(|e| index.loops(e.owner_loop.as_str(), StandardIndex))
+                .and_then(|l| index.faces(l.face.as_str(), StandardIndex))
+            else {
+                continue;
+            };
+            if matches!(
+                index
+                    .surfaces(end.surface.as_str(), StandardIndex)
+                    .map(|s| &s.geometry),
+                Some(SurfaceGeometry::Solved(SolvedSurfaceGeometry::Plane(_)))
+            ) && planes.insert(&end.id)
+            {
+                builder.set_options(Options {
+                    angle: saved.angle * 0.5,
+                    chord: saved.chord * 0.25,
+                    max_vertices: 0,
+                    ..saved
+                });
+                let _ = builder.face(&end.id);
+            }
+        }
+        if retried && let Some(SolvedSurfaceGeometry::Nurbs(s)) = cache {
+            threads.push((face, s));
+        }
+    }
+    builder.set_options(Options {
+        max_vertices: 0,
+        ..saved
+    });
+    for (face, s) in threads {
+        let Ok(mut trace) = builder.face(&face.id) else {
+            continue;
+        };
+        let [a, b, c, d] = trace.coedges.as_slice() else {
+            continue;
+        };
+        if a.points.len() != c.points.len()
+            || b.points.len() != d.points.len()
+            || a.points.len().saturating_mul(b.points.len()) > options.max_vertices
+            || trace
+                .coedges
+                .iter()
+                .any(|e| e.from_pcurve || e.derived.is_some())
+        {
+            continue;
+        }
+        // 恢复的圆截面由四段圆弧拼成。只在求值时回绕，插值保留展开的 U。
+        let mut patch = Patch::new(s, face.sense, options);
+        patch.wrap_u = true;
+        if patch.reproject(&mut trace).is_some()
+            && let Some(mesh) = grid(&patch, &trace)
+        {
+            result.insert(face.id.clone(), mesh);
+        }
+    }
+    builder.set_options(saved);
+    result
+}
+
 impl<'a> Patch<'a> {
+    // 当最邻近投影选中相邻圈，用两端短边给出的参数作为长边起止，
+    // 沿局部切平面迭代。保留三维采样点，逐点重新检查距支撑面的偏差。
+    fn reproject(&self, mesh: &mut FaceMesh) -> Option<()> {
+        let options = self.options;
+        let [lo, hi] = self.u;
+        let mut peak = 0f64;
+        for i in 0..4 {
+            let prev = &mesh.coedges[(i + 3) % 4];
+            let next = &mesh.coedges[(i + 1) % 4];
+            let a = *prev.uv.last()?;
+            let b = *next.uv.first()?;
+            let e = &mut mesh.coedges[i];
+            let len = e.uv.len();
+            if len < 2 || len != e.points.len() {
+                return None;
+            }
+            let long = (a[1] - b[1]).abs() > std::f64::consts::TAU;
+            for (k, (p, uv)) in e.points.iter().zip(&mut e.uv).enumerate() {
+                let pass = |v: Uv| self.sample(v).map(|q| q.0.distance(*p));
+                if long && pass(*uv).is_none_or(|g| g > options.chord) {
+                    let mut seed = mix(a, b, k as f64 / (len - 1) as f64);
+                    for _ in 0..8 {
+                        let u = lo + (seed[0] - lo).rem_euclid(hi - lo);
+                        let q = nurbs_surface_partials(Standard, self.s, u, seed[1])
+                            .ok()?
+                            .into_raw();
+                        let d = p.vector_from(q.point);
+                        if d.norm() <= options.chord * 0.02 {
+                            break;
+                        }
+                        let n = q.du.cross(q.dv);
+                        let det = n.dot(n);
+                        if det <= 0. {
+                            return None;
+                        }
+                        seed[0] += d.cross(q.dv).dot(n) / det;
+                        seed[1] =
+                            (seed[1] + q.du.cross(d).dot(n) / det).clamp(self.v[0], self.v[1]);
+                    }
+                    *uv = seed;
+                }
+                peak = peak.max(pass(*uv)?);
+            }
+        }
+        mesh.deviation = peak;
+        (peak <= options.chord).then_some(())
+    }
+
     fn new(s: &'a NurbsSurface, sense: Sense, options: Options) -> Self {
         let uk = s.u_knots().as_slice();
         let vk = s.v_knots().as_slice();
@@ -402,6 +563,7 @@ impl<'a> Patch<'a> {
             u: [uk[s.u_degree() as usize], uk[s.u_count()]],
             v: [vk[s.v_degree() as usize], vk[s.v_count()]],
             options,
+            wrap_u: s.u_periodic(),
             sign: if s.normal_reversed() ^ (sense == Sense::Reversed) {
                 -1.
             } else {
@@ -419,6 +581,12 @@ pub(super) fn paired_grid(
     old: &FaceMesh,
     options: Options,
 ) -> Option<FaceMesh> {
+    grid(&Patch::new(s, sense, options), old)
+}
+
+fn grid(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
+    let s = patch.s;
+    let options = patch.options;
     let [a, b, c, d] = old.coedges.as_slice() else {
         return None;
     };
@@ -434,7 +602,6 @@ pub(super) fn paired_grid(
     {
         return None;
     }
-    let patch = Patch::new(s, sense, options);
     let mut mesh = FaceMesh {
         positions: Vec::with_capacity(rows * cols),
         normals: Vec::with_capacity(rows * cols),

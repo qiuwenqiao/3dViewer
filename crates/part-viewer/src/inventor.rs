@@ -498,6 +498,35 @@ mod tests {
     }
 
     #[test]
+    fn round_helical_threads_stay_on_their_turn_across_the_profile_seam() {
+        let bytes = include_bytes!("../../../tests/fixtures/round-threads.ipt");
+        let (part, preview) = read(bytes).unwrap();
+        let (mut ir, _, _) = part.into_parts();
+        let faces = [4, 5, 9, 10];
+        restore_surfaces(&mut ir, &faces);
+        let mut mesh = PartMesh::default();
+        let mut uncertain = 0;
+        let missing = append_faces(&ir, false, faces, &mut mesh, &mut uncertain, &preview.facets, true);
+        assert!(missing.is_empty() && !mesh.indices.is_empty());
+        let vector = |data: &[f32], i: u32| {
+            let i = 3 * i as usize;
+            Vector3::new(data[i].into(), data[i + 1].into(), data[i + 2].into())
+        };
+        for tri in mesh.indices.chunks_exact(3) {
+            let [a,b,c] = [0,1,2].map(|k| vector(&mesh.positions, tri[k]));
+            let [u,v,w] = [0,1,2].map(|k| vector(&mesh.normals, tri[k]));
+            assert!((b-a).cross(c-a).dot(u+v+w) > 0., "圆弧牙侧翻折");
+            assert!(u.dot(v).min(v.dot(w)).min(w.dot(u)) >= Options::default().angle.cos() - 1e-6,
+                "牙底或牙顶法线跳变");
+            for p in [(a+b).scale(0.5), (b+c).scale(0.5), (a+c).scale(0.5)] {
+                let r = p.x.hypot(if p.y > 15. {p.y - 30.} else {p.y});
+                assert!((2.2485..=2.3194).contains(&r) || (2.9395..=3.01).contains(&r),
+                    "螺纹跨圈，弦中点半径 {r} mm");
+            }
+        }
+        assert_eq!(uncertain, 0);
+    }
+    #[test]
     fn helical_flanks_have_no_inverted_triangles() {
         let bytes = include_bytes!("../../../tests/fixtures/helical-bores.ipt");
         let (part, preview) = read(bytes).unwrap();
