@@ -6,7 +6,7 @@ import {run as runTests} from 'node:test';
 import {mkdirSync, writeFileSync, existsSync, readdirSync, readFileSync} from 'node:fs';
 import {join, resolve, dirname, relative} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {commitScope, stagedPlan, stagedPaths, localPaths, cargoInputs} from './commit-inputs.mjs';
+import {commitScope, stagedPlan, stagedPaths, localPaths, cargoInputs, partOwner} from './commit-inputs.mjs';
 import * as acorn from 'acorn';
 import {lockBuild} from './build-lock.mjs';
 
@@ -65,14 +65,17 @@ export function checkSource(path, code) {
 function lintSources() {
   const out = execFileSync(
     'git',
-    ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', 'tests', '.githooks', 'tools', 'native'],
+    ['ls-files', '-z', '--cached', '--', 'tests', '.githooks', 'tools', 'native'],
     {encoding: 'utf8'},
   );
+  const local = new Set(localPaths());
+  const source = path => local.has(path) ? execFileSync('git',['show',':'+path],{encoding:'utf8'}) : readFileSync(path,'utf8');
   for (const path of out.split('\0').filter(Boolean)) {
+    if (path === 'tests/e2e/part-worker-case.mjs') checkSource(path,source(path));
     if (/\.(?:test|spec)\.[cm]?[jt]sx?$/.test(path)) {
       if (!/^(?:tests\/unit\/.*\.test\.m?js|tests\/e2e\/.*\.spec\.mjs|tools\/model-visual\/.*\.test\.m?js|native\/step\/(?:spring|geometry)\.test\.mjs|\.githooks\/commit-tests\.test\.mjs)$/.test(path))
         throw new Error('未接入提交门禁的用例文件 ' + path);
-      checkSource(path, readFileSync(path, 'utf8'));
+      checkSource(path,source(path));
     }
   }
 }
@@ -125,9 +128,15 @@ export function rustPassedNames(output) {
   return names;
 }
 
-function rustTests(job, execute = true) {
-  const target = job === 'ffi' ? ['--manifest-path','crates/model3d-ffi/Cargo.toml']
-    : ['-p', 'swz-part-viewer'];
+export function rustTarget(job, features) {
+  if (job === 'ffi') return ['--manifest-path','crates/model3d-ffi/Cargo.toml'];
+  const args = ['-p','swz-part-viewer'];
+  if (features.length === 1) args.push('--no-default-features','--features',features[0]);
+  return args;
+}
+
+function rustTests(job, execute = true, features = ['inventor','solidworks']) {
+  const target = rustTarget(job,features);
   const args = ['test','--locked',...target,'--lib','--'];
   if (!execute) {
     const ignored = rustNames(run('cargo', [...args,'--ignored','--list']));
@@ -135,7 +144,17 @@ function rustTests(job, execute = true) {
   }
   const output = run('cargo', [...args,...(execute ? ['--format','pretty','--color','never'] : ['--list'])]);
   const names = execute ? rustPassedNames(output) : rustNames(output);
-  if (job === 'part') checkSldprtTests('rust', names);
+  if (job === 'part' && features.includes('solidworks')) checkSldprtTests('rust', names);
+  if (job === 'part' && features.includes('inventor')) {
+    const required = ['tests::merges_adjacent_same_color_ranges',
+      'inventor::tests::cylinder_wall_keeps_twenty_staggered_holes_across_the_seam',
+      'inventor::tests::cylinder_with_aligned_rims_has_a_complete_wall',
+      'inventor::tests::spindle_keeps_the_trimmed_band_and_outward_normals',
+      'vertex_blend::vertex_blend_survives_viewer_precision',
+      'vertex_blend::independent_samples_required_for_vertex_blend'];
+    const missing = required.filter(name => !names.includes(name));
+    if (missing.length) throw new Error('缺少 IPT Rust 回归用例 ' + missing.join(', '));
+  }
   if (!names.length || (job === 'ffi' && names.length < 6)) throw new Error(job + ' Rust 用例清单不完整');
   if (execute) console.log(job, names.length, 'passed, 0 ignored, 0 filtered out');
 }
@@ -274,8 +293,9 @@ export function wasmDigest(name, entries, toolchain, outputs) {
   for (const entry of entries) {
     const path = entry.slice(entry.indexOf('\t') + 1);
     if (name === 'phoenix' && /^(?:crates\/|vendor\/|Cargo\.)/.test(path)) continue;
-    if (name === 'solidworks' && /^(?:crates\/part-viewer\/src\/inventor[./]|vendor\/cadmpeg\/codec-inventor\/)/.test(path)) continue;
-    if (name === 'inventor' && /^(?:crates\/part-viewer\/src\/sld(?:prt|asm)[./]|vendor\/cadmpeg\/codec-sldprt\/)/.test(path)) continue;
+    const owner = partOwner(path);
+    if (owner && owner !== name) continue;
+    if (path.startsWith('vendor/cadmpeg/test-support/')) continue;
     hash.update('\0').update(entry);
   }
   for (const bytes of outputs) hash.update(createHash('sha256').update(bytes).digest());
@@ -301,7 +321,7 @@ function wasmToolchain() {
   return hash.digest('hex');
 }
 
-function buildWasm() {
+function buildWasm(modules) {
   const entries = run('git',['ls-files','--stage','-z','--','Cargo.toml','Cargo.lock','crates/part-viewer',
     'vendor/cadmpeg','tools/build-wasm.mjs','.githooks/phoenix-io.rev']).split('\0').filter(Boolean);
   // dev/test 的调试信息不影响 release 产物。
@@ -318,10 +338,10 @@ function buildWasm() {
   };
   const receipt = name => 'target/commit-wasm-' + name + '.sha256';
   const digest = name => wasmDigest(name, entries, toolchain, artifacts[name].map(file => readFileSync(file)));
-  const rebuild = Object.keys(artifacts).filter(name => !existsSync(receipt(name)) ||
+  const rebuild = modules.filter(name => !existsSync(receipt(name)) ||
     !artifacts[name].every(file => existsSync(file)) || readFileSync(receipt(name),'utf8') !== digest(name));
   if (!rebuild.length) {
-    console.log('WASM 输入、工具链和产物一致，复用全部模块');
+    console.log('WASM 输入、工具链和产物一致，复用',modules.join(', '));
     return;
   }
   console.log('重建 WASM 模块',rebuild.join(', '));
@@ -343,7 +363,7 @@ async function runPlan(plan) {
   for (const job of ['ios','android']) if (has(job)) mobile(job);
   const vendors = ['test-support','container','codec-inventor','codec-sldprt'].filter(has);
   if (vendors.length) vendorTests(vendors);
-  for (const job of ['ffi','part']) if (has(job)) rustTests(job);
+  for (const job of ['ffi','part']) if (has(job)) rustTests(job,true,plan.partFeatures);
   if (has('step')) nativeStep();
   if (has('preview')) {
     const scripts = readFileSync('tools/preview.html','utf8').matchAll(/<script>([\s\S]*?)<\/script>/g);
@@ -373,7 +393,7 @@ async function runPlan(plan) {
     if (process.platform === 'win32') execute('cmd.exe',['/d','/c','tools\\kernels\\build.cmd', ...plan.kernels]);
     else execute('python3',['tools/kernels/build.py', ...plan.kernels]);
   }
-  if (has('wasm')) buildWasm();
+  if (has('wasm')) buildWasm(plan.wasm);
   if (has('web')) execute(process.execPath,['tools/build-web.mjs']);
   if (has('pack')) execute(process.execPath,['tools/pack-dist.mjs','--check']);
   if (plan.units.length || has('visual')) await runNodeTests(plan);
@@ -394,12 +414,12 @@ if (import.meta.main) {
     if (flag !== '--plan') {
       const check = () => commitScope(mode === 'full' ? [] : staged,localPaths(),plan);
       if (check() !== 'docs') {
-        const lock = await lockBuild();
+        const lock = plan.jobs.length || plan.kernels.length || plan.specs.length ? await lockBuild() : null;
         try {
           await runPlan(plan);
           check();
         } finally {
-          lock.close();
+          lock?.close();
         }
       }
     }

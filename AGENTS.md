@@ -26,4 +26,4 @@
 
 优先选择能复现问题的最小测试。提交阶段（`pre-commit`）仅运行确定性代码、解析与浏览器功能用例，允许对浏览器截图进行确定性像素断言。不得与外部参照软件的基准截图比图，也不得读取离线视觉报告来判定提交通过。外部基准对照仅用于独立的视觉筛查与复核。禁止新增 `.skip`、`.only`、`.todo` 或条件跳过用例掩盖问题。
 
-本仓库通过本地 Git 的 pre-commit 钩子执行 `npm run test:commit`。仅提交仓库根目录或 `docs/` 下的 Markdown 文档时免跑构建和功能测试。克隆后运行 `npm ci` 或 `npm install` 会自动启用钩子。禁用安装脚本时可手动执行 `npm run prepare`。如已有其他钩子配置，请先整合并确认，再执行 `git config --local core.hooksPath .githooks`。提交修复 BUG 的代码时，提交说明必须写清 **BUG 的现象、导致原因、修复原理**。
+本仓库通过本地 Git 的 pre-commit 钩子执行 `npm run test:commit`。提交检查只按暂存变更及受影响的依赖选测，可用 `npm run test:plan` 预览。未识别的输入应明确提示补充选测规则。全量编译测试仅由用户在产品发布前手动执行 `npm run test:full`，提交、安装和普通验证均不得自动触发。仅提交仓库根目录或 `docs/` 下的 Markdown 文档时免跑构建和功能测试。克隆后运行 `npm ci` 或 `npm install` 会自动启用钩子。禁用安装脚本时可手动执行 `npm run prepare`。如已有其他钩子配置，请先整合并确认，再执行 `git config --local core.hooksPath .githooks`。提交修复 BUG 的代码时，提交说明必须写清 **BUG 的现象、导致原因、修复原理**。

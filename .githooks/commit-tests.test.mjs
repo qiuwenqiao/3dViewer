@@ -82,7 +82,6 @@ test('格式、共享依赖和混合提交覆盖实际调用方', () => {
   assert.deepEqual(plan.kernels, ['ifc']);
   const shared = inputs.testPlan(['vendor/cadmpeg/container/src/compound.rs']);
   for (const job of ['ffi','part','container','codec-inventor','codec-sldprt']) assert.ok(shared.jobs.includes(job));
-  for (const path of ['.githooks/commit-inputs.mjs','unknown.xyz']) assert.ok(inputs.testPlan([path]).full);
   assert.deepEqual(inputs.testPlan(['source/engine/threejs/threeconverter.js']).specs, ['*']);
 });
 
@@ -167,6 +166,8 @@ test('只改 dev/test 调试信息时校验变更清单，混入业务代码仍�
   }
   const both = new Map([['Cargo.toml',[base,after.replace('opt-level = 2','opt-level = 3')]]]);
   assert.ok(inputs.testPlan(['Cargo.toml'],{changes:both}).jobs.includes('wasm'));
+  const release = new Map([['Cargo.toml',[base,base.replace('2','3')]]]);
+  assert.deepEqual(inputs.testPlan(['Cargo.toml'],{changes:release}).jobs,['wasm','web']);
 });
 
 test('全仓、工作区和 Web 全套各有独立触发条件', () => {
@@ -176,21 +177,107 @@ test('全仓、工作区和 Web 全套各有独立触发条件', () => {
     assert.ok(!plan.jobs.includes('ffi') && !plan.jobs.includes('step'));
     assert.ok(plan.specs.includes('inventor') && plan.specs.includes('sldprt'));
   }
-  for (const path of ['package-lock.json','playwright.commit.config.ts','.githooks/test-counts.json']) {
+  for (const path of ['package-lock.json','playwright.commit.config.ts']) {
     const plan = inputs.testPlan([path]);
     assert.deepEqual(plan.specs,['*']);
     assert.ok(!plan.full && !plan.jobs.includes('part') && !plan.jobs.includes('codec-sldprt'));
   }
-  const npmPlan = (scripts, deps = {}) => inputs.testPlan(['package.json'], {
-    changes:new Map([['package.json',['{"scripts":{},"deps":{}}',JSON.stringify({scripts,deps})]]]),
+  const npmPlan = (scripts, dependencies = {}) => inputs.testPlan(['package.json'], {
+    changes:new Map([['package.json',['{"scripts":{},"dependencies":{}}',JSON.stringify({scripts,dependencies})]]]),
   });
-  assert.ok(npmPlan({'test:commit':'node gate.mjs'}).full);
+  assert.deepEqual(npmPlan({'test:commit':'node gate.mjs'}).jobs,[]);
   assert.deepEqual(npmPlan({prepare:'node install.mjs'}).jobs,['install']);
   assert.deepEqual(npmPlan({}, {three:'1'}).specs,['*']);
+  assert.deepEqual(npmPlan({}, {acorn:'1'}).jobs,[]);
+  assert.deepEqual(npmPlan({}, {pngjs:'1'}).specs,['inventor-replay','sldprt']);
   assert.deepEqual(inputs.testPlan(['vendor/corpus/sample.ipt']).jobs,['codec-inventor']);
   assert.ok(!inputs.testPlan(['tests/fixtures/.gitattributes']).full);
   const forced = inputs.testPlan(['ios/NL3DViewer/test.m'],{forceFull:true});
   assert.ok(forced.full && forced.jobs.includes('ios') && forced.jobs.includes('ffi'));
-  assert.ok(inputs.testPlan(['.githooks/commit-tests.mjs']).full);
-  assert.ok(inputs.testPlan(['unknown.xyz']).fullReasons.some(r => r.includes('unknown.xyz')));
+});
+
+test('全测仅由手动发布入口发起，门禁和空暂存区不构建，未知输入必须明确归属', () => {
+  const {scripts} = JSON.parse(readFileSync('package.json','utf8'));
+  assert.match(scripts['test:commit'], /commit-tests\.mjs staged$/);
+  assert.match(scripts['test:full'], /commit-tests\.mjs full$/);
+  for (const paths of [[],['.gitattributes'],['.githooks/pre-commit','.githooks/commit-inputs.mjs',
+    '.githooks/build-lock.mjs','.githooks/commit-tests.mjs']]) {
+    const plan = inputs.testPlan(paths);
+    assert.equal(plan.full,false);
+    assert.deepEqual([plan.jobs,plan.specs,plan.units],[[],[],[]]);
+  }
+  for (const path of ['unknown.xyz','vendor/other/code.rs','tests/fixtures/new.dat']) {
+    const plan = inputs.testPlan([path]);
+    assert.equal(plan.full,false);
+    assert.throws(() => commitScope([path],[],plan),error => error.message.includes(path));
+  }
+  const files = execFileSync('git',['ls-files','-z'],{encoding:'utf8'}).split('\0').filter(Boolean);
+  const plan = inputs.testPlan(files);
+  assert.equal(plan.full,false);
+  assert.deepEqual(plan.unmapped,[]);
+});
+
+test('零件单格式修改只调用本格式 Rust、网格和浏览器，公共修改取并集', () => {
+  const lib = readFileSync('crates/part-viewer/src/lib.rs','utf8');
+  const modules = [...lib.matchAll(/#\[cfg\(feature = "(inventor|solidworks)"\)\]\s+mod (\w+);/g)];
+  assert.ok(modules.length >= 6);
+  for (const [,owner,name] of modules) {
+    const path = 'crates/part-viewer/src/'+name+'.rs';
+    const plan = inputs.testPlan([path]);
+    assert.deepEqual(plan.partFeatures,[owner],path);
+    assert.deepEqual(gate.rustTarget('part',plan.partFeatures),
+      ['-p','swz-part-viewer','--no-default-features','--features',owner]);
+    assert.deepEqual(plan.wasm,[owner],path);
+    const inventor = owner === 'inventor';
+    assert.deepEqual(plan.specs,inventor ? ['inventor','inventor-modules'] : ['batch-sldprt','part-modules','sldprt']);
+    assert.deepEqual(plan.units,inventor ? ['tests/unit/inventor-mesh.test.mjs'] : []);
+    const other = inventor ? 'solidworks' : 'inventor';
+    assert.equal(gate.wasmDigest(other,['a\t'+path],'1',[]),gate.wasmDigest(other,[],'1',[]));
+    assert.doesNotThrow(() => commitScope([path],['crates/part-viewer/src/'+(inventor?'sldprt':'inventor')+'.rs']));
+    assert.throws(() => commitScope([path],['crates/part-viewer/src/rims.rs']), /rims/);
+  }
+  const both = inputs.testPlan(['crates/part-viewer/src/rims.rs']);
+  assert.deepEqual(both.partFeatures,['inventor','solidworks']);
+  assert.deepEqual(both.wasm,both.partFeatures);
+  assert.deepEqual(inputs.testPlan(['crates/part-viewer/src/trimmed.rs','crates/part-viewer/src/sldasm.rs']),both);
+  assert.deepEqual(inputs.testPlan(['vendor/cadmpeg/codec-inventor/src/lib.rs']).jobs,['codec-inventor','part','wasm','web']);
+  assert.deepEqual(inputs.testPlan(['vendor/cadmpeg/test-support/src/lib.rs']).jobs,
+    ['codec-inventor','codec-sldprt','container','test-support']);
+});
+
+test('按测试消费者选 WASM，单独改变用例数量只验证对应文件', () => {
+  const mesh = 'tests/unit/inventor-mesh.test.mjs';
+  const path = '.githooks/test-counts.json';
+  const count = n => JSON.stringify({node:{[mesh]:n},browser:{step:31}});
+  const plan = inputs.testPlan([path],{changes:new Map([[path,[count(27),count(28)]]])});
+  assert.deepEqual(plan,inputs.testPlan([mesh]));
+  assert.deepEqual(plan.jobs,['wasm']);
+  assert.deepEqual(plan.wasm,['inventor']);
+  for (const file of ['source/engine/import/3mfloader.js','source/engine/import/stepmesh.js']) {
+    const selected = inputs.testPlan([file]);
+    assert.deepEqual(selected.wasm,[]);
+    assert.ok(!selected.specs.includes('batch-sldprt'));
+  }
+  assert.deepEqual(inputs.testPlan(['tests/e2e/batch-3mf.spec.mjs']).wasm,[]);
+  assert.deepEqual(inputs.testPlan(['tools/model-visual/inventor/validate.mjs']).wasm,[]);
+  assert.deepEqual(inputs.testPlan(['libs/part/swz_solidworks.js']).wasm,['solidworks']);
+  assert.deepEqual(inputs.testPlan(['tests/unit/engine.test.mjs']).jobs,[]);
+});
+
+test('夹具按索引中的 Rust 引用编译，未选格式的本地测试和夹具不阻塞提交', () => {
+  const fixture = name => inputs.stagedPlan(['tests/fixtures/'+name]);
+  assert.deepEqual(fixture('perforated-hub.ipt').partFeatures,['inventor']);
+  assert.deepEqual(fixture('brass-wheel.ipt').partFeatures,[]);
+  assert.deepEqual(fixture('new900/066.3mf').specs,['batch-3mf']);
+  assert.deepEqual(fixture('new900/066.3mf').wasm,[]);
+  const paths = ['crates/part-viewer/src/inventor.rs'];
+  assert.doesNotThrow(() => commitScope(paths,['tests/e2e/sldprt.spec.mjs','tests/fixtures/glass-box.sldprt']));
+  for (const path of ['tests/e2e/inventor.spec.mjs','tests/fixtures/vertex-blend.ipt','tests/unit/inventor-mesh.test.mjs'])
+    assert.throws(() => commitScope(paths,[path]),error => error.message.includes(path));
+});
+
+test('拆分后各组最低执行数仍覆盖原有的 14 个批量模型和 3 个工作线程用例', () => {
+  const {browser} = JSON.parse(readFileSync('.githooks/test-counts.json','utf8'));
+  for (const [names,minimum] of [[['batch-3mf','batch-cad','batch-sldprt'],14],[['part-modules','inventor-modules'],3]])
+    assert.ok(names.reduce((n,name) => n + browser[name],0) >= minimum);
 });
