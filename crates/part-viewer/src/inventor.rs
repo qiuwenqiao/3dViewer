@@ -37,7 +37,81 @@ pub(super) fn preview<'a>(
     let (mut decoded, sketch) = InventorCodec::preview(ctx, snapshot, root)?;
     crate::rolling::build(&mut decoded.ir, &sketch.rolling);
     orient_spindles(&mut decoded.ir, ctx)?;
+    restore_plane_curves(&mut decoded.ir);
     Ok((decoded, sketch))
+}
+
+// 平面参数曲线可以逐控制点映射到三维，保持节点、权重与参数不变。
+// 仅恢复原拟合偏离端点、映射后两个拓扑端点均吻合的参数边。
+fn restore_plane_curves(ir: &mut CadIr) {
+    use cadmpeg_ir::geometry::{
+        CurveGeometry, SolvedCurveGeometry, procedural_curves::ProceduralCurveDefinition,
+        surface_curves::SurfaceCurveFamily,
+    };
+    if !ir.geometry.procedural_curves.iter().any(|p| matches!(p.definition(),
+        ProceduralCurveDefinition::SurfaceCurve { family: SurfaceCurveFamily::Parametric { .. }, .. }))
+    {
+        return;
+    }
+    let model = cadmpeg_ir::index::ModelIndex::new_model_only(ir);
+    let mut fixes = HashMap::new();
+    for edge in &ir.geometry.edges {
+        if let Some(id) = edge.curve()
+            && !fixes.contains_key(id)
+            && let Some(n) = plane_curve(&model, edge)
+        {
+            fixes.insert(id.clone(), n);
+        }
+    }
+    for curve in &mut ir.geometry.curves {
+        if let Some(n) = fixes.remove(&curve.id)
+            && let CurveGeometry::Procedural { cache, .. } = &mut curve.geometry
+        {
+            *cache = Some(SolvedCurveGeometry::Nurbs(n));
+        }
+    }
+}
+
+fn plane_curve(
+    model: &cadmpeg_ir::index::ModelIndex,
+    edge: &cadmpeg_ir::topology::Edge,
+) -> Option<cadmpeg_ir::geometry::nurbs::NurbsCurve> {
+    use cadmpeg_ir::eval::{
+        admission::EvaluationAdmission::Standard, decode::nurbs_curve_point_at, surface_partials_solved,
+    };
+    use cadmpeg_ir::geometry::{
+        CurveGeometry, SolvedCurveGeometry, nurbs::{NurbsCurve, NurbsPoles3}, pcurve::PcurveGeometry,
+        procedural_curves::ProceduralCurveDefinition, surface_curves::SurfaceCurveFamily,
+    };
+    use cadmpeg_ir::index::StandardIndex;
+    let cadmpeg_ir::topology::EdgeCarrier::Bounded(id, range) = &edge.carrier else { return None };
+    let CurveGeometry::Procedural { construction, cache: Some(SolvedCurveGeometry::Nurbs(old)) } =
+        &model.curves(id.as_str(), StandardIndex)?.geometry else { return None };
+    let ProceduralCurveDefinition::SurfaceCurve { family: SurfaceCurveFamily::Parametric { context, .. }, .. } =
+        model.procedural_curves(construction.as_str(), StandardIndex)?.definition() else { return None };
+    let mut sides = context.sides().iter().filter(|s| s.pcurve.is_some());
+    let side = sides.next()?;
+    let pc = side.pcurve.as_ref()?;
+    if sides.next().is_some() || pc.parameter_range.is_some() { return None; }
+    let PcurveGeometry::Nurbs { nurbs, .. } = &pc.geometry else { return None };
+    let SurfaceGeometry::Solved(s @ SolvedSurfaceGeometry::Plane(_)) =
+        &model.surfaces(side.surface.as_ref()?.as_str(), StandardIndex)?.geometry else { return None };
+    let [l, h]: [f64; 2] = (*range).into();
+    let [a, b] = crate::rolling::ends(model, edge)?;
+    let gap = |n: &NurbsCurve| {
+        let p = nurbs_curve_point_at(Standard, n, l).ok()?.get();
+        let q = nurbs_curve_point_at(Standard, n, h).ok()?.get();
+        Some(p.distance(a).max(q.distance(b)))
+    };
+    if gap(old)? <= 1e-7 { return None; }
+    let poles = nurbs.control_points().into_iter().map(|p| {
+        let p = p.get();
+        Some(surface_partials_solved(Standard, s, p.u, p.v).ok()?.into_raw().point)
+    }).collect::<Option<Vec<_>>>()?;
+    let weights = nurbs.weights().map(|w| w.iter().map(|v| v.get()).collect());
+    let points = NurbsPoles3::from_lanes(poles, weights).ok()?;
+    let n = NurbsCurve::new(nurbs.degree(), nurbs.knots().clone(), points, nurbs.periodic()).ok()?;
+    (gap(&n)? <= 1e-7).then_some(n)
 }
 
 // 即使首轮无法生成任何网格，也能从原始闭合圆边取得小圆锥的实际底半径。
@@ -1585,6 +1659,11 @@ mod tests {
     #[test]
     fn folded_poles_on_cover_keep_both_fillet_tips_after_shared_sampling() {
         check_orientation(include_bytes!("../../../tests/fixtures/pole-cover.ipt"), [144, 200], false);
+    }
+
+    #[test]
+    fn screw_drive_plane_curves_meet_the_cone_without_folding() {
+        check_orientation(include_bytes!("../../../tests/fixtures/drive-screw.ipt"), [6, 8, 9, 20, 26], false);
     }
 
     fn check_orientation<const N: usize>(bytes: &[u8], flanks: [usize; N], restore: bool) {
