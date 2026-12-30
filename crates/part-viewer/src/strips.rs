@@ -515,6 +515,48 @@ fn torus_band(
     crate::sphere::matches_trim(&m).then_some(m)
 }
 
+// 圆柱展开缝在裁剪边端点处折返时，两侧可能只差一个三角形。
+// 只处理两条裸边和一条缺失裁剪边形成的闭环，保留原始坐标及法线。
+fn close_slot(
+    c: &cadmpeg_ir::geometry::analytic::CylinderSurface,
+    sense: Sense,
+    old: &FaceMesh,
+    options: Options,
+) -> Option<FaceMesh> {
+    let (missing, exposed) = crate::sphere::boundary_diff(old)?;
+    if missing.len() != 1 || exposed.len() != 2 {
+        return None;
+    }
+    let &(start, end) = missing.iter().next()?;
+    let &(_, mid) = exposed.iter().find(|&&(a, _)| a == start)?;
+    if !exposed.contains(&(mid, end)) {
+        return None;
+    }
+    let key = |i: usize| {
+        let p = old.positions[i];
+        [p.x, p.y, p.z].map(|x| (x as f32).to_bits())
+    };
+    for (j, tri) in old.triangles.iter().enumerate() {
+        for k in 0..3 {
+            let [a, b, d] = [0, 1, 2].map(|i| tri[(k + i) % 3]);
+            if !exposed.contains(&(key(a), key(b))) {
+                continue;
+            }
+            let tip = if key(a) == start { end } else { start };
+            let p = old.triangles.iter().flatten().copied().find(|&i| key(i) == tip)?;
+            let mut mesh = old.clone();
+            mesh.triangles[j] = [a, p, d];
+            mesh.triangles.push([p, b, d]);
+            if verified_cylinder(c, sense, &mesh, options) {
+                mesh.refinement_exhausted = false;
+                return Some(mesh);
+            }
+        }
+    }
+    None
+}
+
+
 // 孔边加密后圆柱展开可能在窄三角形上提前停止。沿轴投影到圆盘，
 // 半径最大值在顶点，最小值在边上（各径向向量两两成锐角，排除轴心）。
 // 对输出精度和全部有向裁剪边独立验证，避免改用不共边的分条网格。
@@ -1068,6 +1110,11 @@ pub(super) fn repair(
                     if crate::rims::trimmed_band(surface, face.sense, rings, &mut mesh, options).is_some()
                         && verified_cylinder(c, face.sense, &mesh, options)
                     {
+                        return Some(mesh);
+                    }
+                }
+                if rings == 2 {
+                    if let Some(mesh) = close_slot(c, face.sense, old, options) {
                         return Some(mesh);
                     }
                 }

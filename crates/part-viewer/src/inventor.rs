@@ -498,6 +498,32 @@ mod tests {
     }
 
     #[test]
+    fn rotor_cylinder_keeps_the_short_axial_edge_at_the_seam() {
+        let bytes = include_bytes!("../../../tests/fixtures/slotted-rotor.ipt");
+        let (part, _) = read(bytes).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let index = cadmpeg_ir::index::ModelIndex::new_model_only(&ir);
+        let face = &ir.geometry.faces[0];
+        let options = Options::default();
+        let mut builder = Tessellator::new(&ir, crate::tolerance::sampling(&ir, options));
+        crate::tolerance::sample_trim(&ir, &index, &mut builder, options);
+        let original = builder.face(&face.id).unwrap();
+        let mesh = crate::strips::repair(&ir, &index, face, Some(&original), options)
+            .unwrap_or_else(|| original.clone());
+        // 槽壁上长约 0.108 mm 的轴向边必须直接连接两个端点。
+        let at = |i: usize, z: f64| {
+            let p = mesh.positions[i];
+            (p.x - 43.948937).abs() < 1e-5 && (p.y + 23.843048).abs() < 1e-5 && (p.z - z).abs() < 1e-5
+        };
+        assert!(mesh.triangles.iter().any(|t| (0..3).any(|i| {
+            at(t[i], -14.673429) && at(t[(i + 1) % 3], -14.565617)
+        })), "展开缝缺少轴向槽边");
+        assert_eq!(mesh.coedges, original.coedges);
+        assert!(crate::sphere::matches_trim(&mesh));
+        assert!(!mesh.refinement_exhausted);
+    }
+
+    #[test]
     fn cylinder_seam_does_not_span_the_roller_slot() {
         let bytes = include_bytes!("../../../tests/fixtures/slotted-roller.ipt");
         let (part, preview) = read(bytes).unwrap();

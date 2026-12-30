@@ -396,6 +396,15 @@ pub(super) fn matches_trim(mesh: &FaceMesh) -> bool {
 
 #[cfg(feature = "inventor")]
 pub(super) fn unpaired(mesh: &FaceMesh) -> Option<HashSet<([u32; 3], [u32; 3])>> {
+    let (trim, edges) = boundary_diff(mesh)?;
+    trim.is_empty().then_some(edges)
+}
+
+#[cfg(feature = "inventor")]
+type Segments = HashSet<([u32; 3], [u32; 3])>;
+
+#[cfg(feature = "inventor")]
+pub(super) fn boundary_diff(mesh: &FaceMesh) -> Option<(Segments, Segments)> {
     let key = |p: Point3| [p.x, p.y, p.z].map(|v| (v as f32).to_bits());
     let mut trim = HashSet::new();
     for e in &mesh.coedges {
@@ -418,7 +427,7 @@ pub(super) fn unpaired(mesh: &FaceMesh) -> Option<HashSet<([u32; 3], [u32; 3])>>
             }
         }
     }
-    trim.is_empty().then_some(edges)
+    Some((trim, edges))
 }
 
 // 只有原始弦段能构成球面三角网边时才重建。每条内部边必须
