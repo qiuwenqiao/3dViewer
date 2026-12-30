@@ -463,10 +463,16 @@ pub(crate) fn preview_colors(
     }).is_some();
     let mut styles = BTreeMap::new();
     for style in &inventory.rendering_styles {
-        styles
-            .entry(style.name.as_str())
-            .and_modify(|v| *v = None)
-            .or_insert(rendering_diffuse(style));
+        // 表面处理保存内部样式名，显示名可能已随文档语言本地化。
+        // 两个名字指向同一条记录时只登记一次，不猜测重名样式。
+        let internal = style.extension.as_ref()
+            .and_then(|ext| ext.style_label.strip_prefix("1:")?.strip_suffix('\n'))
+            .filter(|name| !name.is_empty() && *name != style.name);
+        for name in std::iter::once(style.name.as_str()).chain(internal) {
+            styles.entry(name)
+                .and_modify(|v| *v = None)
+                .or_insert_with(|| rendering_diffuse(style));
+        }
     }
     let mut counts = BTreeMap::new();
     for key in keys.values() {
@@ -503,7 +509,8 @@ pub(crate) fn preview_colors(
                     }
                 }
                 OVERRIDES if data.starts_with(&[1, 0, 0, 0, 0]) => {
-                    match style_names(ctx, record.payload) {
+                    let version = segment.registry.map(|join| join.version_major);
+                    match style_names(ctx, record.payload, version) {
                         Ok(pairs) => {
                             for (key, name) in pairs {
                                 if let Some(&Some(c)) = styles.get(name.as_str()) {
@@ -593,6 +600,7 @@ fn preview_color(
 fn style_names(
     ctx: &DecodeContext<'_>,
     payload: View<'_>,
+    version: Option<u8>,
 ) -> Result<Vec<(u32, String)>, CodecError> {
     let mut cursor = Cursor::new(payload);
     cursor.skip(9, "override header")?;
@@ -605,7 +613,13 @@ fn style_names(
         let name = cursor.utf16(ctx, "override style name")?;
         pairs.push((key, name));
     }
-    cursor.zeroes(4, "override footer")?;
+    // PmGraphics 28 的列表在最后一个名字结束，29 多一个状态字节。
+    let footer = match version {
+        Some(28) => 0,
+        Some(29) => 5,
+        _ => 4,
+    };
+    cursor.zeroes(footer, "override footer")?;
     if !cursor.remainder()?.window().is_empty() {
         return Err(CodecError::malformed("trailing face override bytes"));
     }

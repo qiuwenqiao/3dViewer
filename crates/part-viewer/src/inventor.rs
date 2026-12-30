@@ -883,6 +883,27 @@ mod tests {
     }
 
     #[test]
+    fn finish_overrides_resolve_internal_names_in_localized_parts() {
+        // 各取两个有表面处理的面，再检查未覆盖的组色。
+        for (bytes, faces) in [
+            (include_bytes!("../../../tests/fixtures/finish-switch.ipt").as_slice(),
+                [(63, [179, 0, 0, 255]), (157, [0, 0, 0, 255]), (58, [76, 76, 76, 255])]),
+            (include_bytes!("../../../tests/fixtures/finish-lens.ipt").as_slice(),
+                [(7, [141, 182, 235, 255]), (9, [69, 69, 69, 255]), (10, [191, 191, 191, 255])]),
+        ] {
+            let (part, preview) = read(bytes).unwrap();
+            let (ir, _, _) = part.into_parts();
+            for (i, expected) in faces {
+                let mut mesh = PartMesh::default();
+                let missing = append_faces(&ir, false, [i], &mut mesh, &mut 0, &preview.facets, false);
+                assert!(missing.is_empty() && !mesh.indices.is_empty());
+                let rgba: Vec<_> = mesh.color_values.iter().map(|v| (v * 255.).round() as u8).collect();
+                assert_eq!(rgba, expected, "面 {i} 外观不符");
+            }
+        }
+    }
+
+    #[test]
     fn solid_face_overrides_keep_the_switch_green_and_opaque() {
         let bytes = include_bytes!("../../../tests/fixtures/green-switch.ipt");
         let (part, preview) = read(bytes).unwrap();
