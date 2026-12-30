@@ -897,6 +897,12 @@ mod tests {
         check_orientation(include_bytes!("../../../tests/fixtures/split-lead-screw.ipt"), [85, 102], false);
     }
 
+    #[test]
+    fn crank_extrusion_preserves_both_trims_along_the_profile() {
+        // 两侧分别由多段曲线构成，沿 U 推进，末端有恒定 U 的母线。
+        check_orientation(include_bytes!("../../../tests/fixtures/crank-extrusion.ipt"), [79], false);
+    }
+
     fn check_orientation<const N: usize>(bytes: &[u8], flanks: [usize; N], restore: bool) {
         let (part, preview) = read(bytes).unwrap();
         let (mut ir, _, _) = part.into_parts();

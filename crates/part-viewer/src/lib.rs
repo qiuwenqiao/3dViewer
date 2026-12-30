@@ -799,7 +799,7 @@ fn append_faces(
     if !solidworks && ir.geometry.surfaces.iter().any(|s| matches!(
         &s.geometry,
         SurfaceGeometry::Procedural { cache: Some(SolvedSurfaceGeometry::Nurbs(n)), .. }
-            if n.u_count() == 2 && n.v_count() > 2
+            if trimmed::profile_axis(n).is_some()
     )) {
         let model = index.get_or_init(|| cadmpeg_ir::index::ModelIndex::new_model_only(ir));
         trimmed::sample_ruled(ir, model, &mut builder, options);

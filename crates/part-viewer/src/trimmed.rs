@@ -702,7 +702,19 @@ impl<'a> Patch<'a> {
     }
 }
 
-// 长螺纹的斜切端可能沿着近似直线，曲线本身满足弦高，两个参数
+// 直纹面沿一维线性插值，另一维是轮廓的推进方向。
+pub(super) fn profile_axis(s: &NurbsSurface) -> Option<usize> {
+    if s.u_periodic() || s.v_periodic() {
+        return None;
+    }
+    match (s.u_count(), s.v_count()) {
+        (2, 3..) => Some(1),
+        (3.., 2) => Some(0),
+        _ => None,
+    }
+}
+
+// 斜切端可能沿着近似直线，曲线本身满足弦高，两个参数
 // 的中点却已偏离曲面。先检查原共边，再把确实超差的边界加密。
 pub(super) fn sample_ruled(
     ir: &cadmpeg_ir::CadIr,
@@ -713,15 +725,15 @@ pub(super) fn sample_ruled(
     let saved = builder.options();
     let probe = Options { max_vertices: 0, ..saved };
     let mut trial = cadmpeg_tessellate::Tessellator::new(ir, probe);
+    let half = Options { chord: saved.chord * 0.5, ..probe };
+    let mut finer = cadmpeg_tessellate::Tessellator::new(ir, half);
     for face in &ir.geometry.faces {
         let Some(SurfaceGeometry::Procedural {
             cache: Some(SolvedSurfaceGeometry::Nurbs(s)), ..
         }) = index.surfaces(face.surface.as_str(), StandardIndex).map(|s| &s.geometry) else {
             continue;
         };
-        if s.u_count() != 2 || s.v_count() <= 2 || s.u_periodic() || s.v_periodic()
-            || face.loops.stated().count() != 1
-        {
+        if profile_axis(s).is_none() || face.loops.stated().count() != 1 {
             continue;
         }
         let Ok(mesh) = trial.face(&face.id) else { continue };
@@ -729,12 +741,19 @@ pub(super) fn sample_ruled(
             continue;
         }
         let patch = Patch::new(s, face.sense, options);
-        if mesh.coedges.iter().any(|e| {
+        let exceeds = |mesh: &FaceMesh| mesh.coedges.iter().any(|e| {
             e.uv.len() == e.points.len() && (1..e.uv.len()).any(|i| {
                 grid_gap(&patch, &e.points, &e.uv, i - 1, i).is_some_and(|g| g > options.chord)
             })
-        }) {
-            builder.set_options(Options { chord: saved.chord * 0.5, ..probe });
+        });
+        if exceeds(&mesh) {
+            // 曲线重采样会改变分段位置，减半后仍需检查曲面上的中点。
+            let sampling = if finer.face(&face.id).is_ok_and(|m| exceeds(&m)) {
+                Options { chord: half.chord * 0.5, ..probe }
+            } else {
+                half
+            };
+            builder.set_options(sampling);
             let _ = builder.face(&face.id);
         }
     }
@@ -842,11 +861,10 @@ fn grid(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
     crate::sphere::matches_trim(&mesh).then_some(mesh)
 }
 
-// 按 V 单调的两条裁剪路径拼接直纹面，保留每一段原始共边。
+// 按轮廓参数单调的两条裁剪路径拼接直纹面，保留每一段原始共边。
 fn ruled_strip(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
-    if patch.s.u_count() != 2 || patch.s.u_periodic() || patch.s.v_periodic()
-        || old.coedges.len() < 4
-    {
+    let along = profile_axis(patch.s)?;
+    if old.coedges.len() < 4 {
         return None;
     }
     let mut uv = Vec::new();
@@ -876,14 +894,15 @@ fn ruled_strip(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
     if len > patch.options.max_vertices {
         return None;
     }
-    let lo = (0..len).min_by(|&i, &j| uv[i][1].total_cmp(&uv[j][1]))?;
-    let hi = (0..len).max_by(|&i, &j| uv[i][1].total_cmp(&uv[j][1]))?;
+    let lo = (0..len).min_by(|&i, &j| uv[i][along].total_cmp(&uv[j][along]))?;
+    let hi = (0..len).max_by(|&i, &j| uv[i][along].total_cmp(&uv[j][along]))?;
     let side = |step: usize| {
         let mut path = vec![lo];
         let mut i = lo;
         while i != hi {
             let j = (i + step) % len;
-            if j != hi && uv[j][1] <= uv[i][1] {
+            // 起止端均允许一段轮廓参数恒定的母线。
+            if i != lo && j != hi && uv[j][along] <= uv[i][along] {
                 return None;
             }
             path.push(j);
@@ -893,13 +912,13 @@ fn ruled_strip(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
     };
     let a = side(1)?;
     let b = side(len - 1)?;
-    // 两侧共边可在螺纹中间拆段。按 V 中点推进，不跨越相邻螺距。
+    // 两侧共边可在螺纹中间拆段。按参数中点推进，不跨越相邻螺距。
     let (mut i, mut j) = (0, 0);
     let mut pending = Vec::new();
     while i + 1 < a.len() || j + 1 < b.len() {
         let (x, y) = (a[i], b[j]);
         let z = if j + 1 == b.len()
-            || (i + 1 < a.len() && uv[x][1] + uv[a[i + 1]][1] < uv[y][1] + uv[b[j + 1]][1])
+            || (i + 1 < a.len() && uv[x][along] + uv[a[i + 1]][along] < uv[y][along] + uv[b[j + 1]][along])
         {
             i += 1;
             a[i]
