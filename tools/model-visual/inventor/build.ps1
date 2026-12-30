@@ -16,7 +16,7 @@ foreach ($version in '10.0.*','8.0.*') {
 if (!$core -or !$desktop) { throw '未找到 .NET 10 或 8 桌面运行库' }
 if ((Get-Item -LiteralPath $Interop).VersionInfo.FileMajorPart -ne 31) { throw '请使用 Inventor 2027 接口程序集' }
 $dest = (New-Item -ItemType Directory -Force -Path $OutputDir).FullName
-$sources = "$PSScriptRoot\SwzCapture.cs", "$PSScriptRoot\CaptureInbox.cs"
+$sources = "$PSScriptRoot\SwzCapture.cs", "$PSScriptRoot\CaptureInbox.cs", "$PSScriptRoot\BitmapCapture.cs"
 $refs = 'System.Private.CoreLib','System.Runtime','System.Runtime.InteropServices','System.Collections',
     'System.ComponentModel.Primitives','System.ComponentModel','System.Text.Json','System.Memory',
     'mscorlib','netstandard','System.Threading','System.Windows.Forms.Primitives','System.Windows.Forms' |

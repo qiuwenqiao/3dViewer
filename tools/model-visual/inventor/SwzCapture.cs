@@ -396,11 +396,12 @@ public sealed class SwzCapture : ApplicationAddInServer
                         if (body.Visible && body.Faces.Count > 0) IncludeDisplayMesh(body, min, max);
                 }
                 var frames = new List<object>();
+                var bitmaps = new BitmapCapture();
                 foreach (var axes in shots.EnumerateArray()) {
                     string name = axes.GetProperty("view").GetString();
                     try {
                         Progress("render", name);
-                        frames.Add(CaptureView(view, min, max, job, axes, Path.Combine(dir, name + ".png")));
+                        frames.Add(CaptureView(view, min, max, job, axes, Path.Combine(dir, name + ".png"), bitmaps));
                     } catch (Exception ex) {
                         File.WriteAllText(Path.Combine(dir, name + ".error.txt"), $"{Engine} {file} {name}\n{ex}");
                     }
@@ -439,7 +440,7 @@ public sealed class SwzCapture : ApplicationAddInServer
     //        [IN] axes 视角名称及正交基向量
     //        [IN] path 要输出的 PNG 文件路径
     //Result: 与回放器一致的取景数据，无法确认正交相机时抛出异常
-    private object CaptureView(View view, double[] min, double[] max, JsonElement job, JsonElement axes, string path)
+    private object CaptureView(View view, double[] min, double[] max, JsonElement job, JsonElement axes, string path, BitmapCapture bitmaps)
     {
         var size = (axes.TryGetProperty("size", out var pixels) ? pixels : job.GetProperty("size")).Deserialize<int[]>();
         var rgb = job.GetProperty("rgb").Deserialize<int[]>();
@@ -498,7 +499,7 @@ public sealed class SwzCapture : ApplicationAddInServer
         var au = active.UpVector;
         var actual = new { eye = ae, target = at, up = new[]{au.X,au.Y,au.Z}, perspective = active.Perspective, width = aw * 10, height = ah * 10 };
         if (app.Visible) throw new InvalidOperationException("只读宿主在采集时重新显示");
-        camera.SaveAsBitmap(path, size[0], size[1], background);
+        bitmaps.Save(path, output => camera.SaveAsBitmap(output, size[0], size[1], background));
         return new { view = axes.GetProperty("view").GetString(), size, center, right, up, normal, unit, actual,
             planarEdgeOn = Math.Min(spanX, spanY) < diag * 1e-5 };
     }

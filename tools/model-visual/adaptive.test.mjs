@@ -208,6 +208,38 @@ test('IPT 无原生前景且查看器有孤立几何时同步安排原生轮廓�
   assert.ok(shots[1].x > .9 && shots[1].y > .85 && !shots[1].allowEmpty);
 });
 
+test('每次新开文档的第一次原生导出可能空白或缺件，正式视图必须完整并保留实际异常', () => {
+  const file = fileURLToPath(new URL('./inventor/BitmapCapture.cs', import.meta.url));
+  const result = spawnSync('pwsh', ['-NoProfile', '-Command', `
+    $ErrorActionPreference = 'Stop'
+    Add-Type -Path $env:BITMAP_SOURCE
+    foreach ($cold in 0,16519) {
+      $capture = [BitmapCapture]::new()
+      $frames = @{}
+      $render = [Action[string]]{ param($path)
+        $frames[$path] = if ($frames.Count -eq 0) { $cold } else { 37279 }
+      }
+      $capture.Save('right-roi1.png', $render)
+      $capture.Save('iso.png', $render)
+      if ($frames['right-roi1.png'] -ne 37279 -or $frames['iso.png'] -ne 37279) {
+        throw "首张正式视图仍不完整 $($frames['right-roi1.png'])"
+      }
+      if ($frames.Count -ne 3 -or $frames['right-roi1.png.initial.png'] -ne $cold) {
+        throw '首帧证据或导出次数异常'
+      }
+    }
+    $failed = [BitmapCapture]::new()
+    try { $failed.Save('front.png', [Action[string]]{ throw '原生导出失败' }); throw '吞掉采集错误' }
+    catch { if ($_.Exception.ToString() -notmatch '原生导出失败') { throw } }
+    $frames = @{}
+    $failed.Save('top.png', $render)
+    if ($frames['top.png'] -ne 37279 -or $frames.Count -ne 2) { throw '首次失败后未重新准备视图' }
+    Write-Output 'frames verified'
+  `], {encoding:'utf8', env:{...process.env, BITMAP_SOURCE:file}});
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), 'frames verified');
+});
+
 test('Inventor 请求文件共享冲突时先等待再接收一次，持续占用仍须报错', () => {
   const file = fileURLToPath(new URL('./inventor/CaptureInbox.cs', import.meta.url));
   const dir = mkdtempSync(join(tmpdir(), 'swz-inbox-'));
