@@ -4,13 +4,28 @@ import {views} from './validate.mjs';
 
 export function hdPlan(summary, frames) {
   const reasons = [];
-  if (summary.triangleCount >= 20000) reasons.push('三角面数 ≥ 20000');
-  if (summary.warning) reasons.push(summary.warning);
-  if (frames.some(f => f.metrics?.nativeInk < 4096)) reasons.push('全局前景少于 4096 像素');
+  if (summary?.triangleCount >= 20000) reasons.push('三角面数 ≥ 20000');
+  if (summary?.warning) reasons.push(summary.warning);
+  if (frames.some(f => (f.metrics?.nativeInk ?? f.nativeInk) < 4096)) reasons.push('全局前景少于 4096 像素');
   if (frames.some(f => f.metrics?.iou < 90)) reasons.push('全局 IoU 低于 90%');
   if (frames.some(f => f.evidence?.regions?.length || ['pending','regressed'].includes(f.status))) reasons.push('全局差异');
   if (!reasons.length) return [];
   return views.map(v => ({...v, size: [2048,2048], x: .5, y: .5, zoom: 1, reasons}));
+}
+
+// 薄件侧视可能没有覆盖任何像素。采集失败时不存在回放行，
+// 仍按实际前景数触发高清复核，原失败记录继续阻止通过。
+export function hdPlans(items, {rows, frames, failures}) {
+  const hd = new Map();
+  for (const {sha256} of items) {
+    const row = rows.find(r => r.sha256 === sha256 && r.status === 'ok');
+    const shots = hdPlan(row?.primary.summary, [
+      ...frames.filter(f => f.id === sha256),
+      ...failures.filter(f => f.sha256 === sha256),
+    ]);
+    if (shots.length) hd.set(sha256, shots);
+  }
+  return hd;
 }
 
 // 用高清图的二值轮廓定位细节，避免将高光当成几何缺损。

@@ -9,7 +9,8 @@ import {verifyInventorMesh} from './replay.mjs';
 import {sha256Bytes} from './library.mjs';
 import assert from 'node:assert/strict';
 import {PNG} from 'pngjs';
-import {hdPlan, localPlan} from './inventor/plan.mjs';
+import {compareModelImages} from './compare.mjs';
+import {hdPlan, hdPlans, localPlan} from './inventor/plan.mjs';
 import {validateFrame, views} from './inventor/validate.mjs';
 
 test('独立采集重复列出同一 IPT 时按各自的目录报告四视角错误', () => {
@@ -45,6 +46,36 @@ test('IPT 简单模型只采全局，复杂度、细小投影、轮廓偏差与�
     assert.deepEqual(shots.map(s => s.view), ['iso','front','right','top']);
     assert.ok(shots.every(s => s.size[0] === 2048 && s.zoom === 1));
   }
+});
+
+test('IPT 全局空白或前景不足时保留错误并安排四个高清视角', () => {
+  const image = new PNG({width: 512, height: 512});
+  const shot = views[1];
+  const center = [0,0,0];
+  const frame = {...shot, size: [512,512], center, unit: 11.2/512,
+    actual: {width: 11.2, height: 11.2, perspective: false, target: center, eye: [0,0,20], up: shot.up}};
+  for (const nativeInk of [0, 1, 23]) {
+    image.data.fill(Buffer.from([30,41,59,255]));
+    image.data.fill(255, 512*256*4+400, 512*256*4+400+4*nativeInk);
+    assert.throws(() => nativeInk
+      ? compareModelImages(image, image, {engine: ENGINES.INVENTOR})
+      : validateFrame(frame, {min: [-5,-5,-5], max: [5,5,5]}, PNG.sync.write(image)), err => {
+      assert.match(err.message, /前景/);
+      assert.equal(err.nativeInk, nativeInk);
+      const failure = {sha256: 'thin', view: shot.view, error: err.message, nativeInk: err.nativeInk};
+      const plans = hdPlans([{sha256: 'thin'}, {sha256: 'other'}], {
+        rows: nativeInk ? [{sha256: 'thin', status: 'ok', primary: {summary: {}}}] : [],
+        frames: nativeInk ? [{...failure, id: 'thin', status: 'invalid'}] : [],
+        failures: nativeInk ? [] : [failure],
+      });
+      assert.deepEqual([...plans.keys()], ['thin']);
+      const shots = plans.get('thin');
+      assert.deepEqual(shots.map(s => s.view), ['iso','front','right','top']);
+      assert.ok(shots.every(s => s.size[0] === 2048 && s.reasons.includes('全局前景少于 4096 像素')));
+      return true;
+    });
+  }
+  assert.deepEqual(hdPlan({}, [{error: '打开失败'}]), []);
 });
 
 test('IPT 多尺度差异分组覆盖全部区块，局部放大不重复计入重叠区', () => {

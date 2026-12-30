@@ -304,6 +304,7 @@ export function auditModels(manifestItems, options = {}) {
           view: viewName,
           status: 'invalid',
           error: err.message,
+          nativeInk: err.nativeInk,
         });
       }
     }
