@@ -904,6 +904,37 @@ mod tests {
     }
 
     #[test]
+    fn finish_override_resolves_external_red_paint() {
+        let bytes = include_bytes!("../../../tests/fixtures/finish-red.ipt");
+        let (part, preview) = read(bytes).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let mut mesh = PartMesh::default();
+        let missing = append_faces(&ir, false, [4], &mut mesh, &mut 0, &preview.facets, false);
+        assert!(missing.is_empty() && !mesh.indices.is_empty());
+        assert_eq!(mesh.color_values, [0.7, 0., 0., 1.]);
+    }
+
+    #[test]
+    fn finish_override_uses_the_bound_material_only_on_the_lamp() {
+        let bytes = include_bytes!("../../../tests/fixtures/finish-lamp.ipt");
+        let (part, preview) = read(bytes).unwrap();
+        let (ir, _, _) = part.into_parts();
+        // 灯罩的 Yellow 来自外部材质库，中心小圆面另有 Clear - Yellow，
+        // 背板沿用组色。三者不能互相覆盖。
+        for (i, expected) in [
+            (582, [221, 221, 13, 255]),
+            (703, [212, 207, 0, 255]),
+            (56, [191, 191, 191, 255]),
+        ] {
+            let mut mesh = PartMesh::default();
+            let missing = append_faces(&ir, false, [i], &mut mesh, &mut 0, &preview.facets, false);
+            assert!(missing.is_empty() && !mesh.indices.is_empty());
+            let rgba: Vec<_> = mesh.color_values.iter().map(|v| (v * 255.).round() as u8).collect();
+            assert_eq!(rgba, expected, "面 {i} 外观不符");
+        }
+    }
+
+    #[test]
     fn solid_face_overrides_keep_the_switch_green_and_opaque() {
         let bytes = include_bytes!("../../../tests/fixtures/green-switch.ipt");
         let (part, preview) = read(bytes).unwrap();

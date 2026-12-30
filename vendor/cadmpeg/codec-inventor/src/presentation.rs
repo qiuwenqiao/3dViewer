@@ -474,6 +474,17 @@ pub(crate) fn preview_colors(
                 .or_insert_with(|| rendering_diffuse(style));
         }
     }
+    // 表面处理可以只引用 InventorMaterialLibrary 的内部名，文档没有
+    // 对应的渲染样式。仅补齐已核实的库色，保留文档定义和重名冲突。
+    const INVENTOR_LIBRARY: &str = "AFEFC330-5E61-4E24-814F-AE810148B79D";
+    let mut libraries = inventory.rendering_styles.iter()
+        .filter_map(|style| style.extension.as_ref())
+        .map(|ext| ext.asset_library_id.as_str())
+        .filter(|id| !id.is_empty());
+    if libraries.next() == Some(INVENTOR_LIBRARY) && libraries.all(|id| id == INVENTOR_LIBRARY) {
+        styles.entry("Red").or_insert(Color::new(0.7, 0.0, 0.0, 1.0)); // Paint-046
+        styles.entry("Yellow").or_insert(Color::new(0.867, 0.867, 0.05, 1.0)); // Paint-079
+    }
     let mut counts = BTreeMap::new();
     for key in keys.values() {
         *counts.entry(*key).or_insert(0_usize) += 1;
