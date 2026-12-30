@@ -580,7 +580,7 @@ pub(crate) fn preview_colors(
             mapped
                 .entry(u64::from(face.key))
                 .and_modify(|v| *v = None)
-                .or_insert(Some((local, group)));
+                .or_insert(Some((local, group, face.styles.index() != 0)));
         }
     }
     for face in &mut ir.geometry.faces {
@@ -588,12 +588,15 @@ pub(crate) fn preview_colors(
             continue;
         };
         if counts.get(key) == Some(&1) {
-            if let Some(&Some((local, group))) = mapped.get(key) {
+            if let Some(&Some((local, group, has_face_style))) = mapped.get(key) {
+                // 导入实体改过外观后，ASM 面仍可能保留旧色。没有独立样式
+                // 的显示面继承所在组的当前颜色，缺少组色时才使用几何面色。
+                let color = if has_face_style { face.color } else { group.or(face.color) };
                 // 显式玻璃表面处理使用玻璃材质的不透明度，透过前镜片可以看到后镜片。
                 // 普通面着色和实体组仍按原有的不透明度规则合成。
                 face.color = match local {
                     Some((glass, true)) => Some(glass),
-                    _ => preview_color(local.map(|(c, _)| c), face.color, group, visible_surfaces),
+                    _ => preview_color(local.map(|(c, _)| c), color, group, visible_surfaces),
                 };
             }
         }

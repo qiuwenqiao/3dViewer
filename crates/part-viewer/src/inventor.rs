@@ -1381,6 +1381,27 @@ mod tests {
     }
 
     #[test]
+    fn group_finish_replaces_imported_colors_only_on_faces_without_a_style() {
+        let (part, preview) = read(include_bytes!("../../../tests/fixtures/shift-gear.ipt")).unwrap();
+        let mesh = finish_inventor(part, preview).unwrap();
+        // 换挡齿轮的齿圈为金色，内圈为缎面青铜，文档默认材质是铝。
+        let colors: Vec<_> = mesh.color_values.chunks_exact(4)
+            .map(|c| std::array::from_fn::<_, 4, _>(|j| (c[j] * 255.).round() as u8))
+            .collect();
+        assert_eq!(colors.len(), 19);
+        for (i, rgba) in colors.iter().enumerate() {
+            let expected = if i % 2 == 0 { [179, 141, 1, 255] } else { [105, 77, 59, 255] };
+            assert_eq!(*rgba, expected);
+        }
+
+        // 胎面有独立面样式，不能改为组的黑色橡胶。
+        let (part, preview) = read(include_bytes!("../../../tests/fixtures/tread.ipt")).unwrap();
+        let mesh = finish_inventor(part, preview).unwrap();
+        let rgba: Vec<_> = mesh.color_values.iter().map(|v| (v * 255.).round() as u8).collect();
+        assert_eq!(rgba, [128, 128, 128, 255]);
+    }
+
+    #[test]
     fn cached_group_preserves_current_material_rgb_and_opacity() {
         for (bytes, expected) in [
             (include_bytes!("../../../tests/fixtures/clear-beak.ipt").as_slice(), [204, 204, 204, 117]),
