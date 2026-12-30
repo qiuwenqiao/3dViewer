@@ -201,6 +201,8 @@ pub(crate) fn preview_bodies(
     use cadmpeg_ir::topology::BodyKind;
 
     let mut entries = BTreeMap::new();
+    let mut solid_ids = std::collections::BTreeSet::new();
+    let mut solids_hidden = true;
     let mut sheet_entries = BTreeMap::new();
     let mut sheet_ids = std::collections::BTreeSet::new();
     let mut unique_ids = true;
@@ -238,8 +240,20 @@ pub(crate) fn preview_bodies(
                 }
                 // 未编号实体的编号槽为零，名称和隐藏位仍有效。
                 // 曲面整组配对依赖唯一编号，不套用实体的名称规则。
-                (4, 0) if matches!(cursor.u32("browser solid id"), Ok(0)) => &mut entries,
-                (4, 1) => &mut entries,
+                (4, 0) if matches!(cursor.u32("browser solid id"), Ok(0)) => {
+                    solids_hidden = false;
+                    &mut entries
+                }
+                (4, 1) => {
+                    solids_hidden &= *flags == 4 && !name.is_empty()
+                        && cursor.u32("browser solid id")
+                            .is_ok_and(|id| id != 0 && solid_ids.insert(id));
+                    &mut entries
+                }
+                (4, _) => {
+                    solids_hidden = false;
+                    continue;
+                }
                 _ => continue,
             };
             if matches!(*flags, 0 | 4) && !name.is_empty() {
@@ -274,6 +288,12 @@ pub(crate) fn preview_bodies(
         && !sheet_ids.is_empty()
         && sheet_ids.len()
             == ir.geometry.bodies.iter().filter(|b| is_surface(b)).count();
+    // 改名后浏览器可能仍保存旧名。仅当编号完整唯一、数量吻合且全部隐藏时，
+    // 才能脱离名称判断整组实体的状态。具有实体拓扑的曲面不参与配对。
+    let hide_solids = solids_hidden && !solid_ids.is_empty()
+        && solid_ids.len() == entries.len()
+        && solid_ids.len() == ir.geometry.bodies.iter()
+            .filter(|b| b.kind == BodyKind::Solid && !is_surface(b)).count();
     let fallback = library_style(inventory).and_then(rendering_diffuse);
     for body in &mut ir.geometry.bodies {
         let sheet = is_surface(body);
@@ -284,7 +304,8 @@ pub(crate) fn preview_bodies(
         let hidden = if sheet {
             unique_ids && (hide_sheets || named_hidden)
         } else {
-            named_hidden
+            named_hidden || hide_solids && body.kind == BodyKind::Solid
+                && body.name.as_ref().is_some_and(|name| counts.get(name) == Some(&1))
         };
         if hidden {
             body.visible = Some(false);
@@ -1618,6 +1639,24 @@ mod tests {
                 ).unwrap();
                 assert_eq!(ir.geometry.bodies[0].visible, (flags == 4).then_some(false));
                 assert_eq!(ir.geometry.bodies[1].visible, None);
+
+                // 浏览器保留旧名，实体已改名，另一片体不应受到实体隐藏位影响。
+                ir.geometry.bodies[0].name = Some("Srf2".into());
+                ir.geometry.bodies[0].visible = None;
+                super::preview_bodies(
+                    &ctx, &container.rse, &styles, &mut ir, &[], &Default::default(),
+                ).unwrap();
+                assert_eq!(ir.geometry.bodies[0].visible, (flags == 4 && id != 0).then_some(false));
+                assert_eq!(ir.geometry.bodies[1].visible, None);
+
+                // 只有一条记录却有两个实体时，不能推定整组隐藏。
+                ir.geometry.bodies[0].visible = None;
+                ir.geometry.bodies[1].kind = BodyKind::Solid;
+                ir.geometry.bodies[1].name = Some("Srf3".into());
+                super::preview_bodies(
+                    &ctx, &container.rse, &styles, &mut ir, &[], &Default::default(),
+                ).unwrap();
+                assert!(ir.geometry.bodies.iter().all(|body| body.visible.is_none()));
             }
             if kind == 2 && sheets == 1 {
                 // 浏览器唯一命名的闭合曲面也是实体拓扑。另一实体不能随之隐藏。
