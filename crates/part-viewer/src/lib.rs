@@ -624,6 +624,41 @@ fn append_mesh(
     }
 }
 
+// 负半径的球面参数 (u,v) 在正半径下对应 (u+π,-v)。对 NURBS 控制点
+// 做同一仿射变换，保持三维裁剪曲线、节点、权重和参数方向。
+// 只有该球面的全部用法都可转换且没有其他曲面共享参数曲线时才整体替换。
+fn remap_sphere_trim(
+    geometry: &cadmpeg_ir::document::Topology,
+    surface: &cadmpeg_ir::ids::SurfaceId,
+) -> Option<Vec<(usize, cadmpeg_ir::geometry::pcurve::PcurveGeometry)>> {
+    use cadmpeg_ir::geometry::pcurve::PcurveGeometry;
+    use cadmpeg_ir::math::Point2;
+    use cadmpeg_ir::units::FinitePoint2;
+    let faces: HashSet<_> = geometry.faces.iter().filter(|f| &f.surface == surface)
+        .map(|f| &f.id).collect();
+    let loops: HashSet<_> = geometry.loops.iter().filter(|l| faces.contains(&l.face))
+        .map(|l| &l.id).collect();
+    let mut ids = HashSet::new();
+    let mut other = HashSet::new();
+    for (owner, curve) in geometry.coedges.iter()
+        .flat_map(|c| c.pcurves.iter().map(|p| (&c.owner_loop, &p.pcurve)))
+        .chain(geometry.loops.iter().flat_map(|l| l.vertex_pcurves().map(|p| (&l.id, &p.pcurve))))
+    {
+        if loops.contains(owner) { ids.insert(curve); } else { other.insert(curve); }
+    }
+    if ids.is_empty() || !ids.is_disjoint(&other) { return None; }
+    let mut edits = Vec::new();
+    for (i, p) in geometry.pcurves.iter().enumerate().filter(|(_, p)| ids.contains(&p.id)) {
+        let PcurveGeometry::Nurbs { mut nurbs } = p.geometry.clone() else { return None };
+        nurbs.try_map_control_points_in_place(|p| {
+            let uv = p.get();
+            FinitePoint2::new(Point2::new(uv.u + std::f64::consts::PI, -uv.v)).ok_or(())
+        }).ok()?;
+        edits.push((i, PcurveGeometry::Nurbs { nurbs }));
+    }
+    (edits.len() == ids.len()).then_some(edits)
+}
+
 //////////////////////////////////////////////////////////////////////////
 //Desc:  校正空间边界反求参数时的球面极轴与半径符号，保持原来的面法向。
 //Params: [IN/OUT] ir 仅用于生成预览的模型
@@ -660,7 +695,7 @@ fn normalize_spheres(ir: &mut CadIr) {
         })
         .map(|ring| &ring.face)
         .collect();
-    let preserved: HashSet<_> = geometry
+    let mut preserved: HashSet<_> = geometry
         .faces
         .iter()
         .filter(|face| parametrized_faces.contains(&face.id))
@@ -668,6 +703,16 @@ fn normalize_spheres(ir: &mut CadIr) {
         .collect();
     let mut reversed = HashSet::new();
     let mut spheres = HashSet::new();
+    for surface in &geometry.surfaces {
+        if !rotate.contains(&surface.id) && preserved.contains(&surface.id)
+            && matches!(&surface.geometry, SurfaceGeometry::Solved(SolvedSurfaceGeometry::Sphere(s))
+                if s.radius().get() < 0.)
+            && let Some(edits) = remap_sphere_trim(geometry, &surface.id)
+        {
+            for (i, curve) in edits { geometry.pcurves[i].geometry = curve; }
+            preserved.remove(&surface.id);
+        }
+    }
     for surface in &mut geometry.surfaces {
         if let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Sphere(sphere)) =
             &mut surface.geometry

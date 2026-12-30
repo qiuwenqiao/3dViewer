@@ -1829,6 +1829,47 @@ mod tests {
         check_orientation(include_bytes!("../../../tests/fixtures/rod-blend.ipt"), [30, 61], false);
     }
 
+    #[test]
+    fn inward_spherical_band_keeps_its_native_trim_and_normals() {
+        use cadmpeg_ir::geometry::pcurve::{Pcurve, PcurveGeometry, PcurveNurbs};
+        use cadmpeg_ir::ids::PcurveId;
+        use cadmpeg_ir::math::Point2;
+        use cadmpeg_ir::topology::PcurveUse;
+        let sphere = SphereSurface::try_new(
+            Point3::new(0., 0., 0.), Vector3::new(0., 0., 1.), Vector3::new(1., 0., 0.), -1.,
+        ).unwrap();
+        let mut ir = circular_band_ir(SolvedSurfaceGeometry::Sphere(sphere), 0.8, [0.6, -0.6]);
+        let id = PcurveId::mint("test:ipt:pcurve#latitude").unwrap();
+        let v = -0.6_f64.asin();
+        let nurbs = PcurveNurbs::from_lanes(
+            1, vec![0., 0., TAU, TAU],
+            vec![Point2::new(-TAU / 2., v), Point2::new(TAU / 2., v)], None, false,
+        ).unwrap();
+        ir.geometry.pcurves.push(Pcurve {
+            id: id.clone(), metadata: Default::default(), geometry: PcurveGeometry::Nurbs { nurbs },
+        });
+        ir.geometry.coedges[0].pcurves.push(PcurveUse {
+            pcurve: id, isoparametric: None, parameter_range: None,
+        });
+        normalize_spheres(&mut ir);
+        let SurfaceGeometry::Solved(s) = &ir.geometry.surfaces[0].geometry else { panic!() };
+        let boundary = &ir.geometry.pcurves[0].geometry;
+        use cadmpeg_ir::eval::{admission::EvaluationAdmission::Standard,
+            pcurve_point_and_tangent, surface_partials_solved};
+        for i in 0..=16 {
+            let t = TAU * i as f64 / 16.;
+            let uv = pcurve_point_and_tangent(Standard, boundary, t).point.unwrap().get();
+            let p = surface_partials_solved(Standard, s, uv.u, uv.v).unwrap().into_raw().point;
+            assert!(p.distance(Point3::new(0.8 * t.cos(), 0.8 * t.sin(), 0.6)) < 1e-10);
+        }
+        let mesh = mesh_faces(&mut ir, false);
+        assert!(!mesh.indices.is_empty() && mesh.warning.is_empty(), "{}", mesh.warning);
+        for (p, n) in mesh.positions.chunks_exact(3).zip(mesh.normals.chunks_exact(3)) {
+            assert!(p[2].abs() <= 0.60001);
+            assert!(p[0] * n[0] + p[1] * n[1] + p[2] * n[2] < -0.999);
+        }
+    }
+
     fn check_orientation<const N: usize>(bytes: &[u8], flanks: [usize; N], restore: bool) {
         let (part, preview) = read(bytes).unwrap();
         let (mut ir, _, _) = part.into_parts();
