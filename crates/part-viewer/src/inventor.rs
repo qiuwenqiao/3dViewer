@@ -3805,15 +3805,59 @@ mod tests {
 
     #[test]
     fn torus_seam_avoids_the_step_in_a_trimmed_rim() {
+        check_stepped_rim(36., 4., 0.72, 0.025);
+    }
+
+    #[test]
+    fn spindle_seam_meets_the_pole_without_cracks() {
+        check_stepped_rim(0.2, 2.5, 0.1, 5.38);
+    }
+
+    #[test]
+    fn spindle_cap_meets_chord_inside_the_face_without_a_warning() {
+        check_spindle_cap(0.2, 2.5, -0.008);
+    }
+
+    #[test]
+    fn spindle_inner_cap_keeps_the_pole_and_the_smaller_equator() {
+        check_spindle_cap(-65.5425225, 85.5425225, 0.);
+    }
+
+    fn check_spindle_cap(major: f64, minor: f64, z: f64) {
+        let t = TorusSurface::try_new(
+            Point3::new(0., 0., 0.),
+            Vector3::new(0., 0., 1.),
+            Vector3::new(1., 0., 0.),
+            major.abs(),
+            minor,
+        )
+        .unwrap();
+        let radius = major + (minor * minor - z * z).sqrt();
+        let mut ir = circular_band_ir(SolvedSurfaceGeometry::Torus(t), radius, [z, 0.]);
+        let pole = Point3::new(0., 0., (minor * minor - major * major).sqrt());
+        let g = &mut ir.geometry;
+        g.points[1] = Point::new(
+            g.points[1].id.clone(),
+            FinitePoint3::new(pole).unwrap(),
+            None,
+        );
+        g.edges[1].carrier = EdgeCarrier::Free;
+        if major < 0. {
+            g.faces[0].sense = Sense::Reversed;
+        }
+        check_trimmed_torus(ir, major, minor);
+    }
+
+    fn check_stepped_rim(major: f64, minor: f64, step: f64, width: f64) {
         let o = Point3::new(0., 0., 0.);
         let axis = Vector3::new(0., 0., 1.);
         let x = Vector3::new(1., 0., 0.);
-        let t = TorusSurface::try_new(o, axis, x, 36., 4.).unwrap();
+        let t = TorusSurface::try_new(o, axis, x, major, minor).unwrap();
         let upper = 1.1864_f64;
         let mut ir = circular_band_ir(
             SolvedSurfaceGeometry::Torus(t),
-            36. + 4. * upper.cos(),
-            [0., 4. * upper.sin()],
+            major + minor * upper.cos(),
+            [0., minor * upper.sin()],
         );
         let g = &mut ir.geometry;
         g.coedges.remove(0);
@@ -3821,31 +3865,38 @@ mod tests {
         g.curves.remove(0);
         g.vertices.remove(0);
         g.points.remove(0);
+        if major < minor {
+            let pole = Point3::new(0., 0., (minor * minor - major * major).sqrt());
+            g.points[0] = Point::new(
+                g.points[0].id.clone(),
+                FinitePoint3::new(pole).unwrap(),
+                None,
+            );
+            g.edges[0].carrier = EdgeCarrier::Free;
+        }
         let angle = std::f64::consts::PI - 0.01;
-        let step = 0.72_f64;
-        let width = 0.025_f64;
         let radial = |u: f64| Vector3::new(u.cos(), u.sin(), 0.);
         let a = radial(angle);
         let b = radial(angle + width);
-        let section = |v: f64| 36. + 4. * v.cos();
-        let height = 4. * step.sin();
+        let section = |v: f64| major + minor * v.cos();
+        let height = minor * step.sin();
         let corners = [
-            o.translated(a, 40.),
+            o.translated(a, major + minor),
             o.translated(a, section(step)).translated(axis, height),
             o.translated(b, section(step)).translated(axis, height),
-            o.translated(b, 40.),
+            o.translated(b, major + minor),
         ];
         let arcs = [
-            (o.translated(a, 36.), a.cross(axis), a, 4., step),
+            (o.translated(a, major), a.cross(axis), a, minor, step),
             (o.translated(axis, height), axis, a, section(step), width),
             (
-                o.translated(b, 36.),
+                o.translated(b, major),
                 axis.cross(b),
                 b.scale(step.cos()) + axis.scale(step.sin()),
-                4.,
+                minor,
                 step,
             ),
-            (o, axis, b, 40., TAU - width),
+            (o, axis, b, major + minor, TAU - width),
         ];
         let vertex = |i| VertexId::mint(&format!("test:ipt:step#{i}")).unwrap();
         let mut edges = Vec::new();
@@ -3892,6 +3943,10 @@ mod tests {
             edges.push(id);
         }
         g.loops[0].boundary = LoopBoundary::Ring(LoopRing::new(edges, vec![]).unwrap());
+        check_trimmed_torus(ir, major, minor);
+    }
+
+    fn check_trimmed_torus(mut ir: CadIr, major: f64, minor: f64) {
         let m = mesh_faces(&mut ir, false);
         assert!(!m.indices.is_empty());
         let mut peak = 0_f64;
@@ -3904,8 +3959,14 @@ mod tests {
                     m.positions[k + 2].into(),
                 )
             });
-            for p in [(a + b).scale(0.5), (b + c).scale(0.5), (c + a).scale(0.5)] {
-                peak = peak.max(((p.x.hypot(p.y) - 36.).hypot(p.z) - 4.).abs());
+            for p in [
+                a,
+                (a + b).scale(0.5),
+                (b + c).scale(0.5),
+                (c + a).scale(0.5),
+                (a + b + c).scale(1. / 3.),
+            ] {
+                peak = peak.max(((p.x.hypot(p.y) - major).hypot(p.z) - minor).abs());
             }
         }
         assert!(peak <= 0.01, "缺口处偏差 {peak}");
@@ -3918,10 +3979,69 @@ mod tests {
         let key = |p: Point3| [p.x, p.y, p.z].map(|x| (x as f32).to_bits());
         for edge in boundary {
             for pair in edge.points.windows(2) {
-                assert!(edges.remove(&(key(pair[0]), key(pair[1]))));
+                if pair[0] == pair[1] {
+                    assert!(
+                        m.positions
+                            .chunks_exact(3)
+                            .any(|p| [p[0], p[1], p[2]].map(f32::to_bits) == key(pair[0]))
+                    );
+                } else {
+                    assert!(edges.remove(&(key(pair[0]), key(pair[1]))));
+                }
             }
         }
         assert!(edges.is_empty(), "多余的接缝边 {}", edges.len());
+    }
+
+    #[test]
+    fn spindle_with_two_collapsed_rings_keeps_the_closed_inner_sheet() {
+        let (part, preview) =
+            read(include_bytes!("../../../tests/fixtures/closed-spindle.ipt")).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let mut m = PartMesh::default();
+        let mut uncertain = 0;
+        let missing = append_faces(
+            &ir,
+            false,
+            [0],
+            &mut m,
+            &mut uncertain,
+            &preview.facets,
+            false,
+        );
+        assert!(missing.is_empty() && !m.indices.is_empty());
+        assert!(open_mesh_edges(&m).is_empty());
+        let mut peak = 0_f64;
+        for tri in m.indices.chunks_exact(3) {
+            let p = |j: usize| {
+                let k = tri[j] as usize * 3;
+                let v = Vector3::new(
+                    m.positions[k] as f64 - 0.02020742109292,
+                    m.positions[k + 1].into(),
+                    m.positions[k + 2].into(),
+                );
+                let n = Vector3::new(
+                    m.normals[k].into(),
+                    m.normals[k + 1].into(),
+                    m.normals[k + 2].into(),
+                );
+                assert!(n.dot(v) > 0.);
+                v
+            };
+            let [a, b, c] = [0, 1, 2].map(p);
+            for q in [
+                a,
+                (a + b).scale(0.5),
+                (b + c).scale(0.5),
+                (c + a).scale(0.5),
+                (a + b + c).scale(1. / 3.),
+            ] {
+                let gap = (q.y.hypot(q.z) + 0.32331884068388).hypot(q.x) - 4.01411151159162;
+                peak = peak.max(gap.abs());
+            }
+        }
+        assert!(peak <= 0.01, "内叶弦高 {peak}");
+        assert_eq!(uncertain, 0);
     }
 
     #[test]

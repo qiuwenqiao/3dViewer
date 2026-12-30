@@ -1008,6 +1008,12 @@ fn append_faces(
                     )
                 {
                     Ok(m)
+                } else if existing.is_none()
+                    && let Some(SurfaceGeometry::Solved(SolvedSurfaceGeometry::Torus(t))) = surface
+                    && let Some(data) = &stored
+                    && let Some(m) = strips::closed_spindle(model, face, t, data, options)
+                {
+                    Ok(m)
                 } else if stored.is_some()
                     && let Some(m) = vertex_blend::mesh(ir, model, face, display, options)
                 {

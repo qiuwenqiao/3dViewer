@@ -929,6 +929,316 @@ fn perforated_torus(
     verified_torus(t, sense, &mesh, options).then_some(mesh)
 }
 
+// 一个环退化为轴上极点，另一环绕轴一周。沿裁剪顶点所在的子午线
+// 收拢到原极点，每个扇区独立取极限法线，不在参数缝处重复细分。
+fn spindle_cap(
+    t: &cadmpeg_ir::geometry::analytic::TorusSurface,
+    old: &FaceMesh,
+    options: Options,
+) -> Option<FaceMesh> {
+    let mut rim = Vec::new();
+    let mut pole = None;
+    for e in &old.coedges {
+        if let [a, b] = e.points.as_slice()
+            && a == b
+        {
+            if pole.replace(*a).is_some() {
+                return None;
+            }
+        } else {
+            if e.points.len() < 2
+                || rim
+                    .last()
+                    .is_some_and(|p: &Point3| p.distance(e.points[0]) > EPS)
+            {
+                return None;
+            }
+            rim.extend_from_slice(&e.points[usize::from(!rim.is_empty())..]);
+        }
+    }
+    if rim.len() < 4 || rim.pop()?.distance(rim[0]) > EPS {
+        return None;
+    }
+    let mut m = polar_patch(t, pole?, rim, options)?;
+    m.coedges = old.coedges.clone();
+    m.deviation = old.deviation;
+    crate::sphere::matches_trim(&m).then_some(m)
+}
+
+// 两个环都退化为极点时，没有非退化裁剪边能区分内外叶。
+// 只在原存网格明确给出内叶、两极和朝向时采用解析重建。
+pub(super) fn closed_spindle(
+    index: &ModelIndex,
+    face: &Face,
+    t: &cadmpeg_ir::geometry::analytic::TorusSurface,
+    stored: &FaceMesh,
+    options: Options,
+) -> Option<FaceMesh> {
+    use cadmpeg_ir::geometry::{CurveGeometry, SolvedCurveGeometry};
+    use std::f64::consts::TAU;
+    let o = t.center().get();
+    let axis = *t.frame().axis().as_raw();
+    let major = t.major_radius().get();
+    let minor = t.minor_radius().get().abs();
+    if major >= minor || face.loops.stated().count() != 2 {
+        return None;
+    }
+    let mut poles = [None; 2];
+    for id in face.loops.stated() {
+        let LoopBoundary::Ring(ring) = &index.loops(id.as_str(), StandardIndex)?.boundary else {
+            return None;
+        };
+        let [co] = ring.coedges() else { return None };
+        let edge = index.edges(
+            index.coedges(co.as_str(), StandardIndex)?.edge.as_str(),
+            StandardIndex,
+        )?;
+        let curve = &index
+            .curves(edge.curve()?.as_str(), StandardIndex)?
+            .geometry;
+        let CurveGeometry::Solved(SolvedCurveGeometry::Degenerate(_)) = curve else {
+            return None;
+        };
+        let [p, q] = crate::rolling::ends(index, edge)?;
+        if p != q {
+            return None;
+        }
+        poles[usize::from(p.vector_from(o).dot(axis) > 0.)] = Some(p);
+    }
+    let [Some(south), Some(north)] = poles else {
+        return None;
+    };
+    let mut sign = None;
+    let mut outer_error = 0f64;
+    for (&p, n) in stored.positions.iter().zip(&stored.normals) {
+        let v = p.vector_from(o);
+        let rho = v.cross(axis).norm();
+        let h = v.dot(axis);
+        if ((rho + major).hypot(h) - minor).abs() > options.chord {
+            return None;
+        }
+        outer_error = outer_error.max(((rho - major).hypot(h) - minor).abs());
+        let outward = n.dot(v) > 0.;
+        if sign.replace(outward).is_some_and(|old| old != outward) {
+            return None;
+        }
+    }
+    if outer_error <= options.chord
+        || [south, north].iter().any(|p| {
+            !stored
+                .positions
+                .iter()
+                .any(|q| p.distance(*q) <= options.chord)
+        })
+    {
+        return None;
+    }
+    let radius = minor - major;
+    let step = (2. * (1. - options.chord * 0.5 / radius).max(-1.).acos()).min(options.angle * 0.5);
+    let count = (TAU / step).ceil() as usize;
+    if count > options.max_vertices / 2 {
+        return None;
+    }
+    let x = *t.frame().reference().as_raw();
+    let y = axis.cross(x);
+    let mut equator: Vec<_> = (0..count)
+        .map(|j| {
+            let (s, c) = (TAU * j as f64 / count as f64).sin_cos();
+            o.translated(x.scale(c) + y.scale(s), radius)
+        })
+        .collect();
+    if !sign? {
+        equator.reverse()
+    }
+    let mut mesh = polar_patch(t, north, equator.clone(), options)?;
+    equator.reverse();
+    let other = polar_patch(t, south, equator, options)?;
+    let base = mesh.positions.len();
+    if base + other.positions.len() > options.max_vertices {
+        return None;
+    }
+    mesh.positions.extend(other.positions);
+    mesh.normals.extend(other.normals);
+    mesh.triangles
+        .extend(other.triangles.into_iter().map(|t| t.map(|i| i + base)));
+    crate::sphere::matches_trim(&mesh).then_some(mesh)
+}
+
+fn polar_patch(
+    t: &cadmpeg_ir::geometry::analytic::TorusSurface,
+    pole: Point3,
+    rim: Vec<Point3>,
+    options: Options,
+) -> Option<FaceMesh> {
+    let o = t.center().get();
+    let axis = *t.frame().axis().as_raw();
+    let major = t.major_radius().get();
+    let minor = t.minor_radius().get().abs();
+    if major >= minor {
+        return None;
+    }
+
+    let z = pole.vector_from(o);
+    if z.cross(axis).norm() > EPS || (z.dot(axis).hypot(major) - minor).abs() > EPS {
+        return None;
+    }
+    // 内叶的管圆心位于实际径向的反面。
+    let distance = |r: f64| {
+        rim.iter()
+            .map(|p| {
+                let v = p.vector_from(o);
+                ((v.cross(axis).norm() - r).hypot(v.dot(axis)) - minor).abs()
+            })
+            .fold(0., f64::max)
+    };
+    let r = if distance(-major) < distance(major) {
+        -major
+    } else {
+        major
+    };
+    let tip = z.dot(axis).atan2(-r);
+    let mut radial = Vec::new();
+    let mut lat = Vec::new();
+    let mut error = 0f64;
+    for &p in &rim {
+        let v = p.vector_from(o);
+        let h = v.dot(axis);
+        let u = (v - axis.scale(h)).unit()?;
+        let theta = h.atan2(v.cross(axis).norm() - r);
+        if theta.abs() >= tip.abs() {
+            return None;
+        }
+        let ideal = u.scale(r + minor * theta.cos()) + axis.scale(minor * theta.sin());
+        error = error.max((crate::sphere::rounded(p, o) - ideal).norm());
+        radial.push(u);
+        lat.push(theta);
+    }
+    let turn = |a: usize, b: usize| {
+        radial[a]
+            .cross(radial[b])
+            .dot(axis)
+            .atan2(radial[a].dot(radial[b]))
+    };
+    let n = rim.len();
+    let total = (0..n).map(|j| turn(j, (j + 1) % n)).sum::<f64>();
+    if (total.abs() - std::f64::consts::TAU).abs() > EPS {
+        return None;
+    }
+    // 有向边界先沿纬圈走，再向极点收拢。绕向与极点所在半轴共同确定法线。
+    let sign = (total * tip).signum();
+    let mut active: Vec<_> = (0..n).collect();
+    let mut triangles = Vec::new();
+    // 短折返边在极点方向重叠。先切去一个边界耳，不移动共边。
+    let mut j = 0;
+    while j < active.len() {
+        let m = active.len();
+        let [a, b] = [0, 1].map(|k| active[(j + k) % m]);
+        if turn(a, b) * total > EPS {
+            j += 1;
+            continue;
+        }
+        if m <= 3 {
+            return None;
+        }
+        let k = if (lat[b] - lat[a]) * tip > 0. {
+            j
+        } else {
+            (j + 1) % m
+        };
+        let ear = [active[(k + m - 1) % m], active[k], active[(k + 1) % m]];
+        if turn(ear[0], ear[2]) * total <= EPS {
+            j += 1;
+            continue;
+        }
+        triangles.push(ear);
+        active.remove(k);
+        j = 0;
+    }
+    let m = active.len();
+    // 在最靠近赤道处估算环向弦高所占的法向误差，剩余额度给子午线。
+    // 最后对单精度三角形逐片验证，估算本身不作为通过依据。
+    let mut rows = 1usize;
+    for (j, &a) in active.iter().enumerate() {
+        let b = active[(j + 1) % m];
+        let span = turn(a, b) * total.signum();
+        if span <= 0. {
+            return None;
+        }
+        let closest = if lat[a] * tip < 0. || lat[b] * tip < 0. {
+            0.
+        } else {
+            lat[a].abs().min(lat[b].abs())
+        };
+        let allowance = options.chord
+            - error
+            - (r + minor * closest.cos()) * closest.cos() * (1. - (0.5 * span).cos());
+        if allowance <= 0. || span >= options.angle {
+            return None;
+        }
+        let limit = (2. * (1. - allowance / minor).max(-1.).acos()).min(options.angle - span);
+        rows = rows.max(((tip - lat[a]).abs().max((tip - lat[b]).abs()) / limit).ceil() as usize);
+    }
+    if rows.checked_mul(m)?.checked_add(n)? > options.max_vertices {
+        return None;
+    }
+    let mut positions = rim;
+    let mut normals: Vec<_> = (0..n)
+        .map(|i| (radial[i].scale(lat[i].cos()) + axis.scale(lat[i].sin())).scale(sign))
+        .collect();
+    for row in 1..=rows {
+        let base = positions.len();
+        for (j, &a) in active.iter().enumerate() {
+            let next = (j + 1) % m;
+            let b = active[next];
+            let theta = lat[a] + (tip - lat[a]) * row as f64 / rows as f64;
+            let u = if row == rows {
+                (radial[a] + radial[b]).unit()?
+            } else {
+                radial[a]
+            };
+            let normal = u.scale(theta.cos()) + axis.scale(theta.sin());
+            positions.push(if row == rows {
+                pole
+            } else {
+                o.translated(u.scale(r) + normal.scale(minor), 1.)
+            });
+            normals.push(normal.scale(sign));
+            let (p, q) = if row == 1 {
+                (a, b)
+            } else {
+                (base - m + j, base - m + next)
+            };
+            let (x, y) = (base + j, base + next);
+            if row == rows {
+                triangles.push([p, q, x]);
+            } else if (tip - lat[a]).abs() > (tip - lat[b]).abs() {
+                triangles.extend([[p, q, x], [q, y, x]]);
+            } else {
+                triangles.extend([[p, q, y], [p, y, x]]);
+            }
+        }
+    }
+    for tri in &triangles {
+        let p = tri.map(|i| crate::sphere::rounded(positions[i], o));
+        let normal = (p[1] - p[0]).cross(p[2] - p[0]);
+        if (0..3).any(|k| {
+            normal.dot(normals[tri[k]]) <= 0.
+                || normals[tri[k]].dot(normals[tri[(k + 1) % 3]]) < options.angle.cos()
+        }) || !torus_within(p, axis, r, minor, options.chord, 9)
+        {
+            return None;
+        }
+    }
+    Some(FaceMesh {
+        positions,
+        normals,
+        triangles,
+        coedges: Vec::new(),
+        deviation: 0.,
+        refinement_exhausted: false,
+    })
+}
+
 // 对光滑环面上两条平行的整圆逐点配对。两圆相距很近时，展开后的
 // 长对角线可能横跨半圈，沿边二分又会使紧贴裁剪边的三角形翻转。
 fn torus_band(
@@ -1569,6 +1879,11 @@ pub(super) fn refine_torus(
         return;
     };
     if t.major_radius().get() <= t.minor_radius().get().abs() {
+        if face.loops.stated().count() == 2
+            && let Some(cap) = spindle_cap(t, mesh, options)
+        {
+            *mesh = cap;
+        }
         return;
     }
     if !mesh.refinement_exhausted {
