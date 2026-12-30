@@ -1225,6 +1225,16 @@ mod tests {
     }
 
     #[test]
+    fn helical_probe_preserves_refined_shared_edges_on_nearby_flanks() {
+        check_orientation(include_bytes!("../../../tests/fixtures/refined-flanks.ipt"), [6, 8], true);
+    }
+
+    #[test]
+    fn threaded_cone_retains_the_valid_annulus_at_the_grease_fitting() {
+        check_orientation(include_bytes!("../../../tests/fixtures/threaded-cone.ipt"), [0], false);
+    }
+
+    #[test]
     fn split_lead_screw_flanks_keep_their_winding_and_chord() {
         check_orientation(include_bytes!("../../../tests/fixtures/split-lead-screw.ipt"), [8, 36, 80], false);
     }

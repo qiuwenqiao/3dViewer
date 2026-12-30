@@ -773,8 +773,17 @@ pub(super) fn round_threads(
         max_vertices: 0,
         ..saved
     });
+    // 直线截面只需试算边界。提前写入共享缓存会阻止后续的共边加密，
+    // 即使该面根本没有跨圈，也会改变原本正常的螺纹和邻面。
+    let mut probe = None;
     for (face, s, pitch) in threads {
-        let Ok(mut trace) = builder.face(&face.id) else {
+        let trace = if pitch.is_some() {
+            probe.get_or_insert_with(|| cadmpeg_tessellate::Tessellator::new(ir, builder.options()))
+                .face(&face.id)
+        } else {
+            builder.face(&face.id)
+        };
+        let Ok(mut trace) = trace else {
             continue;
         };
         if let Some(pitch) = pitch {

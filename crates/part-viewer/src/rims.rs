@@ -325,6 +325,25 @@ pub(super) fn trimmed_band(
     mesh: &mut FaceMesh,
     options: Options,
 ) -> Option<()> {
+    // 双环先保留已通过全部校验的连接。只有原连接失败才沿螺旋折返点切开；
+    // 单靠两侧经度单调不能保证斜切端展开后的三角形方向正确。
+    connect_band(surface, sense, rings, mesh, options, false).or_else(|| {
+        if rings != 2 {
+            return None;
+        }
+        connect_band(surface, sense, rings, mesh, options, true)
+    })
+}
+
+#[cfg(feature = "inventor")]
+fn connect_band(
+    surface: &SurfaceGeometry,
+    sense: Sense,
+    rings: usize,
+    mesh: &mut FaceMesh,
+    options: Options,
+    unfold: bool,
+) -> Option<()> {
     use cadmpeg_ir::math::Vector3;
     use std::collections::{HashSet, VecDeque};
     let (origin, axis, radius, h) = match surface {
@@ -393,7 +412,7 @@ pub(super) fn trimmed_band(
         loop {
             if rings == 1 {
                 rim.push((i, turn));
-            } else {
+            } else if unfold {
                 path.push(i);
             }
             let j = next.remove(&i)?;
@@ -406,7 +425,7 @@ pub(super) fn trimmed_band(
         if rings == 2 && (turn.abs() - std::f64::consts::TAU).abs() > 1e-8 {
             return None;
         }
-        if rings == 2 {
+        if unfold {
             paths[usize::from(turn < 0.)] = path;
         }
         total += turn;
@@ -416,8 +435,8 @@ pub(super) fn trimmed_band(
     }
     // 单环普通圆柱仍由原来的圆柱修剪流程处理。锥面回折或有两环时，
     // 可保留经度并将高度单调映射到球面纬度，借用球面三角化连接裁剪边。
-    let helical = if rings == 2 {
-        helical_rims(paths, angle)
+    let helical = if unfold {
+        Some(helical_rims(paths, angle)?)
     } else {
         helical_strip(&rim)
     };
