@@ -292,6 +292,7 @@ export function testPlan(staged, {changes = new Map(), forceFull = false, fixtur
     } else if (path === 'tools/build-web.mjs' || path.startsWith('source/website/') ||
                root === 'public' || (root === 'website' && path !== 'website/phoenix.js')) {
       if (path.startsWith('source/website/')) unit('model-regressions');
+      if (path === 'tools/build-web.mjs') unit('build-web');
       browser('*');
     } else if (['source','website','libs'].includes(root)) {
       add('unit','visual');
