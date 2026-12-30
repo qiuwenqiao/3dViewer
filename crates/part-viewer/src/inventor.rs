@@ -946,6 +946,30 @@ mod tests {
     }
 
     #[test]
+    fn legacy_linked_part_reads_both_occurrences_and_rejects_invalid_table_state() {
+        let bytes = include_bytes!("../../../tests/fixtures/linked-part.ipt");
+        let (part, preview) = read(bytes).unwrap();
+        let mesh = finish_inventor(part, preview).unwrap();
+        assert_eq!(mesh.indices.len(), 12 * 3);
+        assert!(mesh.warning.is_empty(), "{}", mesh.warning);
+
+        // 此样本 UFRxDoc 的两条实例记录之前是表状态，未知值仍须报告。
+        let mut invalid = bytes.to_vec();
+        assert_eq!(&invalid[69296..69304], &[2, 0, 0, 0, 1, 0, 0, 0]);
+        invalid[69300] = 2;
+        let (part, preview) = read(&invalid).unwrap();
+        let damaged = finish_inventor(part, preview).unwrap();
+        assert!(damaged.warning.contains("部分数据无法解析"), "{}", damaged.warning);
+
+        // 状态有效但第二条记录的标题长度越界时也不能报告解析成功。
+        invalid[69300] = 1;
+        invalid[69803..69807].copy_from_slice(&u32::MAX.to_le_bytes());
+        let (part, preview) = read(&invalid).unwrap();
+        let damaged = finish_inventor(part, preview).unwrap();
+        assert!(damaged.warning.contains("部分数据无法解析"), "{}", damaged.warning);
+    }
+
+    #[test]
     fn solid_face_overrides_keep_the_switch_green_and_opaque() {
         let bytes = include_bytes!("../../../tests/fixtures/green-switch.ipt");
         let (part, preview) = read(bytes).unwrap();

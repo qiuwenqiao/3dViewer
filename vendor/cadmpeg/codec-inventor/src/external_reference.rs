@@ -570,7 +570,9 @@ fn parse_occurrences<'a>(
     let count = cursor.count32("occurrence count", 1_000_000)?;
     let mut occurrences = Vec::new();
     let table_state = cursor.u32("occurrence table reserved value")?;
-    if save_year < 2026 || table_state > 1 {
+    // Schema 12 的第 21 版实例表也使用状态 1，记录仍遵循旧版布局。
+    let legacy_linked = schema == 12 && section_version == 21 && count != 0 && table_state == 1;
+    if !legacy_linked && (save_year < 2026 || table_state > 1) {
         require_u32(table_state, 0, "occurrence table reserved value")?;
     }
     let mut stop = None;
@@ -605,6 +607,12 @@ fn parse_occurrences<'a>(
                 break;
             }
         }
+    }
+    if let (true, Some(issue)) = (legacy_linked, &stop) {
+        return Err(CodecError::malformed(format_args!(
+            "UFRxDoc linked occurrence {} at offset {}: {}",
+            issue.index, issue.offset, issue.detail
+        )));
     }
     Ok(OccurrenceTable { occurrences, stop })
 }
