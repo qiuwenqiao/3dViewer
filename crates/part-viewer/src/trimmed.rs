@@ -7,8 +7,8 @@ use cadmpeg_ir::geometry::{
 };
 use cadmpeg_ir::index::{ModelIndex, StandardIndex};
 use cadmpeg_ir::math::{Point3, Vector3};
-use cadmpeg_ir::topology::{Face, LoopBoundary, Sense};
-use cadmpeg_tessellate::{FaceMesh, Options};
+use cadmpeg_ir::topology::{Face, LoopBoundary, LoopRing, Sense};
+use cadmpeg_tessellate::{CoedgeTrace, FaceMesh, Options};
 
 type Uv = [f64; 2];
 const EPS: f64 = 1e-10;
@@ -45,19 +45,7 @@ impl Patch<'_> {
 
     // 参数曲线的端点有时落在周期缝的另一侧。保留展开坐标，沿 U
     // 平移整周期再从实际侧边处分段，避免把末段接回穿过叶片的弦。
-    fn boundary(&self, index: &ModelIndex, face: &Face, early: bool) -> Option<Vec<Vec<Uv>>> {
-        let loops = face.loops.boundary()?;
-        let mut curves = Vec::new();
-        for id in loops {
-            curves.extend(self.ring(index, id.as_str(), early)?);
-        }
-        Some(curves)
-    }
-
-    fn ring(&self, index: &ModelIndex, id: &str, early: bool) -> Option<Vec<Vec<Uv>>> {
-        let LoopBoundary::Ring(ring) = &index.loops(id, StandardIndex)?.boundary else {
-            return None;
-        };
+    fn ring(&self, index: &ModelIndex, ring: &LoopRing, early: bool) -> Option<(Vec<Vec<Uv>>, f64)> {
         if early && ring.coedges().len() != 4 {
             return None;
         }
@@ -186,6 +174,21 @@ impl Patch<'_> {
         } else if early {
             return None;
         }
+        // 完整周期的曲线须先按侧边展开，原参数起点可能在环上任意位置。
+        let mut gap = 0.0_f64;
+        for (cid, line) in ring.coedges().iter().zip(&curves) {
+            // 同一环的参数曲线可能整体偏移，彼此闭合仍会与相邻面分离。
+            // 参数方向可以反转，两个端点必须同时对应同一条三维边。
+            let edge = index.coedges(cid.as_str(), StandardIndex)?;
+            let topology = index.edges(edge.edge.as_str(), StandardIndex)?;
+            if let Some([a, b]) = crate::rolling::ends(index, topology) {
+                let x = self.sample(line[0])?.0;
+                let y = self.sample(*line.last()?)?.0;
+                let forward = x.distance(a).max(y.distance(b));
+                let reverse = x.distance(b).max(y.distance(a));
+                gap = gap.max(forward.min(reverse));
+            }
+        }
         // 每条曲线的末端与下条曲线的起点必须在弦高内重合。
         let mut spans = Vec::new();
         for k in 0..curves.len() {
@@ -213,7 +216,7 @@ impl Patch<'_> {
             }
         }
         curves.extend(spans);
-        Some(curves)
+        Some((curves, gap))
     }
 }
 
@@ -958,7 +961,8 @@ pub(super) fn mesh(
     else {
         return None;
     };
-    let pierced = match face.loops.boundary()?.len() {
+    let loops = face.loops.boundary()?;
+    let pierced = match loops.len() {
         0 => return None,
         1 => false,
         _ => true,
@@ -967,14 +971,53 @@ pub(super) fn mesh(
         return None;
     }
     let patch = Patch::new(s, face.sense, options);
-    if let Some(curves) = patch.boundary(index, face, early)
-        && let Some(m) = patch.build(&curves, pierced)
-    {
-        return Some(m);
+    let mut curves = Vec::new();
+    let mut gap = 0.0_f64;
+    let mut trace = None;
+    let mut start = 0;
+    for id in loops {
+        let LoopBoundary::Ring(ring) = &index.loops(id.as_str(), StandardIndex)?.boundary else {
+            return None;
+        };
+        let Some((lines, offset)) = patch.ring(index, ring, early) else {
+            if early || pierced {
+                return None;
+            }
+            break;
+        };
+        let end = start + ring.coedges().len();
+        // 只反求有偏移的环。外轮廓和每个孔各自闭合，禁止跨环补线。
+        if offset > options.chord && !early
+            && let Some(edges) = trace.get_or_insert_with(|| shared_edges(ir, face, options))
+            && let Some(group) = edges.get(start..end)
+            && group.iter().map(|c| &c.coedge).eq(ring.coedges().iter())
+            && let Some(projected) = projected_ring(&patch, group)
+        {
+            curves.extend(projected);
+        } else {
+            gap = gap.max(offset);
+            curves.extend(lines);
+        }
+        start = end;
     }
-    if early || pierced {
+    if let Some(mut mesh) = patch.build(&curves, pierced) {
+        // 源文件的三维边可能不在支撑面上。保留已闭合的曲面并上报实测偏差，
+        // 避免无法反求时整面消失，或将未对齐的边界误判为达标。
+        mesh.deviation = mesh.deviation.max(gap);
+        return Some(mesh);
+    }
+    if early || pierced || trace.is_some() {
         return None;
     }
+    let edges = shared_edges(ir, face, options)?;
+    patch.build(&projected_ring(&patch, &edges)?, false)
+}
+
+fn shared_edges(
+    ir: &cadmpeg_ir::CadIr,
+    face: &Face,
+    options: Options,
+) -> Option<Vec<CoedgeTrace>> {
     // 仅使用细采样的共享边，内部三角形由下方重新生成。
     let trace = cadmpeg_tessellate::Tessellator::new(
         ir,
@@ -987,11 +1030,19 @@ pub(super) fn mesh(
     )
     .face(&face.id)
     .ok()?;
-    let mut lines = Vec::new();
     if trace.coedges.is_empty() || trace.coedges.len() > 32 {
         return None;
     }
-    for c in &trace.coedges {
+    Some(trace.coedges)
+}
+
+fn projected_ring(
+    patch: &Patch,
+    edges: &[CoedgeTrace],
+) -> Option<Vec<Vec<Uv>>> {
+    let options = patch.options;
+    let mut lines = Vec::new();
+    for c in edges {
         let mut line = c.uv.clone();
         if line.len() != c.points.len() {
             return None;
@@ -1000,7 +1051,7 @@ pub(super) fn mesh(
             // 曲线的参数采样可能与三维边不同步。只沿局部切平面反求，
             // 以原三维边的距离判定收敛，不允许投到参数域外。
             for _ in 0..8 {
-                let q = nurbs_surface_partials(Standard, s, uv[0], uv[1])
+                let q = nurbs_surface_partials(Standard, patch.s, uv[0], uv[1])
                     .ok()?
                     .into_raw();
                 let d = p.vector_from(q.point);
@@ -1034,5 +1085,5 @@ pub(super) fn mesh(
         }
         line.push(end);
     }
-    patch.build(&lines, false)
+    Some(lines)
 }

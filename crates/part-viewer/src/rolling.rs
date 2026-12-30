@@ -260,7 +260,7 @@ fn foot(
     ((p.distance(q) - r).abs() <= CONTACT).then_some(q)
 }
 
-fn ends(idx: &ModelIndex, e: &Edge) -> Option<[Point3; 2]> {
+pub(super) fn ends(idx: &ModelIndex, e: &Edge) -> Option<[Point3; 2]> {
     let ends = e.ends.as_ref()?;
     let point = |v: &cadmpeg_ir::ids::VertexId| {
         let v = idx.vertices(v.as_str(), StandardIndex)?;
