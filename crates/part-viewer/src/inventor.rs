@@ -114,6 +114,39 @@ fn plane_curve(
     (gap(&n)? <= 1e-7).then_some(n)
 }
 
+// cadmpeg 合并面内与共边二分耗尽的标记。锥尖扇形通过面内校验后，
+// 只接受同一个采样缓存中邻面已确认的、反向逐点相同的边界。
+pub(super) fn cone_edges_confirmed(
+    model: &cadmpeg_ir::index::ModelIndex,
+    mesh: &cadmpeg_tessellate::FaceMesh,
+    builder: &mut cadmpeg_tessellate::Tessellator<'_>,
+    chord: f64,
+) -> Option<()> {
+    use cadmpeg_ir::geometry::{CurveGeometry, SolvedCurveGeometry};
+    use cadmpeg_ir::index::StandardIndex;
+    if mesh.coedges.is_empty() { return None; }
+    for trace in &mesh.coedges {
+        let co = model.coedges(trace.coedge.as_str(), StandardIndex)?;
+        let edge = model.edges(co.edge.as_str(), StandardIndex)?;
+        if matches!(trace.points.as_slice(), [a,b] if a == b)
+            && matches!(model.curves(edge.curve()?.as_str(), StandardIndex)?.geometry,
+                CurveGeometry::Solved(SolvedCurveGeometry::Degenerate(_)))
+        {
+            continue;
+        }
+        let other = model.coedges(co.radial_next.as_str(), StandardIndex)?;
+        if other.radial_next != co.id || other.edge != co.edge { return None; }
+        let id = &model.loops(other.owner_loop.as_str(), StandardIndex)?.face;
+        let peer = builder.face(id).ok()?;
+        if peer.refinement_exhausted || peer.deviation > chord
+            || !peer.coedges.iter().any(|e| e.coedge == other.id && e.points.iter().rev().eq(&trace.points))
+        {
+            return None;
+        }
+    }
+    Some(())
+}
+
 // 即使首轮无法生成任何网格，也能从原始闭合圆边取得小圆锥的实际底半径。
 pub(super) fn cone_rim_radius(
     index: &cadmpeg_ir::index::ModelIndex, face: &cadmpeg_ir::topology::Face,
@@ -323,6 +356,7 @@ fn chord_error(
     edge: &cadmpeg_ir::topology::Edge,
     co: &cadmpeg_ir::topology::Coedge,
     options: Options,
+    require_offset: bool,
 ) -> Option<f64> {
     use cadmpeg_ir::geometry::{CurveGeometry, SolvedCurveGeometry};
     use cadmpeg_ir::geometry::procedural_curves::ProceduralCurveDefinition;
@@ -339,6 +373,7 @@ fn chord_error(
     ).ok().map(|p| p.get());
     let (p, q) = (point(l)?, point(h)?);
     let mut error = p.distance(a).max(q.distance(b));
+    if require_offset && error <= 1e-7 { return None; }
     for (gap, vertex) in [(p.distance(a), &ends.start), (q.distance(b), &ends.end)] {
         let tol = model.vertices(vertex.as_str(), StandardIndex)?.tolerance.map_or(0., |t| t.get());
         if gap > tol + 1e-7 { return None; }
@@ -369,6 +404,85 @@ fn chord_error(
     (error <= options.chord).then_some(error)
 }
 
+fn stored_chord(
+    facets: &cadmpeg_codec_inventor::Facets,
+    a: cadmpeg_ir::math::Point3,
+    b: cadmpeg_ir::math::Point3,
+    chord: f64,
+) -> bool {
+    use cadmpeg_ir::math::Point3;
+    let point = |i: usize| {
+        let [x, y, z] = facets.positions[i].map(f64::from);
+        Point3::new(x, y, z)
+    };
+    facets.triangles.iter().filter(|t| {
+        let tri = t.map(|i| point(i as usize));
+        let [x, y, z] = tri;
+        y.vector_from(x).cross(z.vector_from(x)).norm() > 0. && (0..3).any(|i| {
+            let (p, q) = (tri[i], tri[(i + 1) % 3]);
+            p.distance(a).max(q.distance(b)).min(p.distance(b).max(q.distance(a))) < chord * 0.01
+        })
+    }).take(2).count() == 1
+}
+
+// 容差边可能一侧已按原件直连，另一侧仍然在端点处折返。两侧均有
+// 独立拟合曲线时，先用控制多边形和两份存储网格确认，再统一采样。
+pub(super) fn shared_chords(ir: &mut CadIr, display: &HashMap<FaceId, cadmpeg_codec_inventor::Facets>) {
+    use cadmpeg_ir::geometry::{Curve, CurveGeometry, SolvedCurveGeometry, analytic::LineCurve};
+    use cadmpeg_ir::ids::CurveId;
+    use cadmpeg_ir::index::StandardIndex;
+    use cadmpeg_ir::topology::EdgeCarrier;
+    if display.is_empty() || !ir.geometry.coedges.iter().any(|c| c.use_curve.is_some()) {
+        return;
+    }
+    let options = Options::default();
+    let model = cadmpeg_ir::index::ModelIndex::new_model_only(ir);
+    let mut probe = None;
+    let mut lines = HashMap::new();
+    for co in &ir.geometry.coedges {
+        if co.use_curve.is_none() || co.id.as_str() >= co.radial_next.as_str() {
+            continue;
+        }
+        let Some(other) = model.coedges(co.radial_next.as_str(), StandardIndex) else { continue };
+        if other.use_curve.is_none() || other.radial_next != co.id { continue; }
+        let Some(edge) = model.edges(co.edge.as_str(), StandardIndex) else { continue };
+        let Some([a, b]) = crate::rolling::ends(&model, edge) else { continue };
+        let Some(dir) = b.vector_from(a).unit() else { continue };
+        let Some(left) = model.loops(co.owner_loop.as_str(), StandardIndex) else { continue };
+        let Some(right) = model.loops(other.owner_loop.as_str(), StandardIndex) else { continue };
+        if left.face == right.face || chord_error(&model, edge, co, options, true).is_none()
+            || ![&left.face, &right.face].into_iter().all(|id|
+                display.get(id).is_some_and(|f| stored_chord(f, a, b, options.chord)))
+        {
+            continue;
+        }
+        let trial = probe.get_or_insert_with(|| Tessellator::new(ir,
+            Options { max_vertices: 0, ..crate::tolerance::sampling(ir, options) }));
+        // 两侧可能仅一侧从参数曲线取点。以直接采样的空间边确认折返。
+        if [(&left.face, co), (&right.face, other)].into_iter().any(|(face, side)| {
+            trial.face(face).is_ok_and(|m| m.coedges.iter().any(|e| {
+                e.coedge == side.id && !e.from_pcurve && e.points.windows(3).any(|w| {
+                    w[1].vector_from(w[0]).unit().zip(w[2].vector_from(w[1]).unit())
+                        .is_some_and(|(u, v)| u.dot(v) < options.angle.cos())
+                })
+            }))
+        }) {
+            lines.insert(edge.id.clone(), (a, dir));
+        }
+    }
+    if lines.is_empty() { return; }
+    for (i, edge) in ir.geometry.edges.iter_mut().enumerate() {
+        let Some(&(a, dir)) = lines.get(&edge.id) else { continue };
+        let Ok(line) = LineCurve::try_new(a, dir) else { continue };
+        let Ok(id) = CurveId::mint(format!("inventor:preview:chord#{i}")) else { continue };
+        edge.carrier = EdgeCarrier::Curve(id.clone());
+        ir.geometry.curves.push(Curve {
+            id, source_object: None, parameter_range: None,
+            geometry: CurveGeometry::Solved(SolvedCurveGeometry::Line(line)),
+        });
+    }
+}
+
 // 每个零件只在需要修整平面时复制一次。记录改过的边，下一面仍从原始几何开始。
 #[derive(Default)]
 pub(super) struct PlaneRepair {
@@ -393,7 +507,6 @@ pub(super) fn straighten(
     use cadmpeg_ir::ids::CurveId;
     use cadmpeg_ir::topology::EdgeCarrier;
     use cadmpeg_ir::index::StandardIndex;
-    use cadmpeg_ir::math::Point3;
     if !mesh.refinement_exhausted {
         return None;
     }
@@ -428,7 +541,7 @@ pub(super) fn straighten(
                 w[1].vector_from(w[0]).unit().zip(w[2].vector_from(w[1]).unit())
                     .is_some_and(|(u, v)| u.dot(v) < options.angle.cos())
             }) { continue; }
-            let Some(error) = chord_error(model, edge, co, options) else { continue };
+            let Some(error) = chord_error(model, edge, co, options, false) else { continue };
             Some(error)
         };
         let Some(other) = model.coedges(co.radial_next.as_str(), StandardIndex)
@@ -436,21 +549,7 @@ pub(super) fn straighten(
             .and_then(|c| model.loops(c.owner_loop.as_str(), StandardIndex))
             .and_then(|ring| display.get(&ring.face))
         else { continue };
-        let boundary = |facets: &cadmpeg_codec_inventor::Facets| {
-            let point = |i: usize| {
-                let [x, y, z] = facets.positions[i].map(f64::from);
-                Point3::new(x, y, z)
-            };
-            facets.triangles.iter().filter(|t| {
-                let tri = t.map(|i| point(i as usize));
-                let [x, y, z] = tri;
-                y.vector_from(x).cross(z.vector_from(x)).norm() > 0. && (0..3).any(|i| {
-                    let (p, q) = (tri[i], tri[(i + 1) % 3]);
-                    p.distance(a).max(q.distance(b)).min(p.distance(b).max(q.distance(a))) < chord * 0.01
-                })
-            }).take(2).count() == 1
-        };
-        if !std::ptr::eq(data, other) && boundary(data) && boundary(other) {
+        if !std::ptr::eq(data, other) && stored_chord(data, a, b, chord) && stored_chord(other, a, b, chord) {
             if let Some(error) = gap {
                 residual = residual.max(error);
             } else {
@@ -1694,6 +1793,35 @@ mod tests {
             }
         }
         assert_eq!(uncertain, 0);
+    }
+
+    #[test]
+    fn shared_short_chord_preserves_the_cone_and_thread_without_a_gap() {
+        let bytes = include_bytes!("../../../tests/fixtures/probe-thread.ipt");
+        let (part, preview) = read(bytes).unwrap();
+        let (mut ir, _, _) = part.into_parts();
+        let mesh = mesh_with_display(&mut ir, false, &preview.facets);
+        assert!(mesh.warning.is_empty(), "{}", mesh.warning);
+        // 螺纹收尾与锥面只共享这一条短边，导出后须一正一反各出现一次。
+        let ends = [[0.86678666_f32, 1.4227568, -5.], [0.88705695, 1.4118366, -5.0007997]];
+        let mut count = [0; 2];
+        for t in mesh.indices.chunks_exact(3) {
+            for j in 0..3 {
+                let at = |k: usize| {
+                    let i = t[k % 3] as usize * 3;
+                    &mesh.positions[i..i+3]
+                };
+                for k in 0..2 {
+                    if at(j) == ends[k] && at(j+1) == ends[1-k] { count[k] += 1; }
+                }
+            }
+        }
+        assert_eq!(count, [1, 1]);
+    }
+
+    #[test]
+    fn rebuilt_cone_confirms_the_rim_with_the_adjoining_face() {
+        check_orientation(include_bytes!("../../../tests/fixtures/clear-beak.ipt"), [1], false);
     }
 
     fn check_orientation<const N: usize>(bytes: &[u8], flanks: [usize; N], restore: bool) {

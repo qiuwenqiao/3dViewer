@@ -741,6 +741,8 @@ fn mesh_with_display(
 ) -> PartMesh {
     let mut result = PartMesh::default();
     let mut uncertain = 0;
+    #[cfg(feature = "inventor")]
+    if !solidworks { inventor::shared_chords(ir, display); }
     let missing = append_faces(ir, solidworks, 0..ir.geometry.faces.len(), &mut result, &mut uncertain,
         #[cfg(feature = "inventor")] display, #[cfg(feature = "inventor")] false);
     #[cfg(feature = "inventor")]
@@ -920,8 +922,12 @@ fn append_faces(
                         (b - a).cross(d - a).dot(x + y + z) <= 0.
                     }))
             {
-                if rings == 1 || rims::mesh_rims(model, &surface.geometry, face.sense, mesh, options).is_none() {
-                    rims::trimmed_band(&surface.geometry, face.sense, rings, mesh, options);
+                if (rings == 1 || rims::mesh_rims(model, &surface.geometry, face.sense, mesh, options).is_none())
+                    && rims::trimmed_band(&surface.geometry, face.sense, rings, mesh, options).is_some()
+                    && mesh.refinement_exhausted
+                    && inventor::cone_edges_confirmed(model, mesh, &mut builder, options.chord).is_some()
+                {
+                    mesh.refinement_exhausted = false;
                 }
             }
         }
