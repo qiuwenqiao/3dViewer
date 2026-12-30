@@ -355,11 +355,9 @@ fn hide_construction_bodies(
     }
 }
 
-// 库样式可只有材料标识而无内嵌 Protein 资产。扩展之后依次为环境、
-// 漫反射、镜面和自发光四组 RGBA。只采纳完整、规范的色组。
-fn library_style<'a>(
+fn default_style<'a>(
     inventory: &'a PresentationInventory<'_>,
-) -> Option<&'a PmAppRenderingStyle<'a>> {
+) -> Option<(&'a RecordIdentity, &'a PmAppRenderingStyle<'a>)> {
     let [default] = inventory.default_styles.as_slice() else {
         return None;
     };
@@ -372,9 +370,14 @@ fn library_style<'a>(
             && style.identity.record_ordinal == ordinal
     });
     let style = styles.next()?;
-    if styles.next().is_some() {
-        return None;
-    }
+    styles.next().is_none().then_some((&default.identity, style))
+}
+
+// 库样式可只有材料标识而无内嵌 Protein 资产。
+fn library_style<'a>(
+    inventory: &'a PresentationInventory<'_>,
+) -> Option<&'a PmAppRenderingStyle<'a>> {
+    let (_, style) = default_style(inventory)?;
     if style.segment_version_major > 16 {
         let extension = style.extension.as_ref()?;
         if !extension.asset_guid.is_empty() || extension.material_id.is_empty() {
@@ -459,7 +462,12 @@ pub(crate) fn preview_colors(
         let binding = ir.model.appearance_bindings.iter().find(|binding| {
             matches!(binding.target.entity, AppearanceTarget::Body(_))
         })?;
-        ir.model.appearances.iter().find(|a| a.id == binding.appearance)?.base_color
+        let appearance = ir.model.appearances.iter_mut().find(|a| a.id == binding.appearance)?;
+        // 匹配到文档默认资产但缺少本色时，取绑定该资产的显示样式的漫反射色。
+        if appearance.base_color.is_none() {
+            appearance.base_color = default_style(inventory).and_then(|(_, s)| rendering_diffuse(s));
+        }
+        appearance.base_color
     }).is_some();
     let mut styles = BTreeMap::new();
     for style in &inventory.rendering_styles {
@@ -655,39 +663,13 @@ fn project_default_bindings(
     appearances: &[Appearance],
     bodies: &[BodyId],
 ) -> Result<PresentationProjection, CodecError> {
-    let [default] = inventory.default_styles.as_slice() else {
+    let Some((identity, style)) = default_style(inventory) else {
         return Ok(PresentationProjection {
             appearances: Vec::new(),
             bindings: Vec::new(),
             assumed_diffuse_bindings: 0,
             additional_style_bindings: 0,
             unresolved_defaults: usize::from(!inventory.default_styles.is_empty()),
-            unresolved_face_overrides: BTreeMap::new(),
-        });
-    };
-    let selected = inventory
-        .reference_targets
-        .resolve(
-            default.identity.segment_token.as_str(),
-            default.rendering_style_reference,
-        )
-        .map_or_else(Vec::new, |ordinal| {
-            inventory
-                .rendering_styles
-                .iter()
-                .filter(|style| {
-                    style.identity.segment_token == default.identity.segment_token
-                        && style.identity.record_ordinal == ordinal
-                })
-                .collect::<Vec<_>>()
-        });
-    let [style] = selected.as_slice() else {
-        return Ok(PresentationProjection {
-            appearances: Vec::new(),
-            bindings: Vec::new(),
-            assumed_diffuse_bindings: 0,
-            additional_style_bindings: 0,
-            unresolved_defaults: 1,
             unresolved_face_overrides: BTreeMap::new(),
         });
     };
@@ -751,7 +733,7 @@ fn project_default_bindings(
             source_entity_id: None,
             visible: None,
             channels: BTreeMap::default(),
-            native_ref: native_record_id(default_style_id(&default.identity)),
+            native_ref: native_record_id(default_style_id(identity)),
         });
     }
     Ok(PresentationProjection {

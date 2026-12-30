@@ -105,14 +105,17 @@ pub(crate) fn project_catalog(
                     .cmp(&right.slot)
                     .then_with(|| left.asset_guid.cmp(&right.asset_guid))
             });
-            let base_color = [
-                "generic_diffuse",
-                "opaque_albedo",
-                "surface_albedo",
-                "common_Tint_color",
-            ]
-            .into_iter()
-            .find_map(|id| color_property(record, id));
+            let base_color = ["generic_diffuse", "opaque_albedo", "surface_albedo"]
+                .into_iter()
+                .find_map(|id| color_property(record, id))
+                .or_else(|| {
+                    // 停用着色后仍保留上一次的颜色，不能用它替代材质本色。
+                    let toggle = record.properties.get("common_Tint_toggle").and_then(|p| p.value());
+                    if matches!(toggle, Some(cadmpeg_protein::property::PropertyValue::Boolean(false))) {
+                        return None;
+                    }
+                    color_property(record, "common_Tint_color")
+                });
             let next_entity = admitted_entities
                 .checked_add(1)
                 .ok_or_else(|| CodecError::Malformed("Inventor entity count overflows".into()))?;
@@ -236,6 +239,31 @@ mod tests {
             }],
             rejected: Vec::new(),
         }]
+    }
+
+    #[test]
+    fn disabled_tint_is_not_an_appearance_base_color() {
+        let mut instances = one_float_appearance();
+        let value = |value| DecodedProperty {
+            value_offset: 0,
+            content: cadmpeg_protein::property::PropertyContent::Value {
+                value,
+                connections: Vec::new(),
+            },
+        };
+        let record = &mut instances[0].records[0];
+        record.schema = "MetalSchema".into();
+        record.properties.insert("common_Tint_color".into(), value(PropertyValue::Color(
+            [0.315, 0.315, 0.315, 1.0].map(|c| cadmpeg_ir::scalar::FiniteReal::new(c).unwrap()),
+        )));
+        for enabled in [false, true] {
+            instances[0].records[0].properties.insert(
+                "common_Tint_toggle".into(),
+                value(PropertyValue::Boolean(enabled)),
+            );
+            let catalog = project_fixture(&instances).unwrap();
+            assert_eq!(catalog.appearances[0].base_color.is_some(), enabled);
+        }
     }
 
     fn one_connected_texture() -> [ProteinInstanceRecords; 1] {

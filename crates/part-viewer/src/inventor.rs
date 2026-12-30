@@ -999,6 +999,7 @@ mod tests {
         for (bytes, expected) in [
             (include_bytes!("../../../tests/fixtures/clear-beak.ipt").as_slice(), [204, 204, 204, 117]),
             (include_bytes!("../../../tests/fixtures/aluminum-handle.ipt").as_slice(), [254, 254, 255, 255]),
+            (include_bytes!("../../../tests/fixtures/polished-aluminum.ipt").as_slice(), [244, 244, 244, 255]),
         ] {
             let (part, preview) = read(bytes).unwrap();
             let mesh = finish_inventor(part, preview).unwrap();
