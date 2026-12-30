@@ -80,7 +80,7 @@ pub(super) fn orthogonal(
     old: &FaceMesh,
     options: Options,
 ) -> Option<FaceMesh> {
-    if old.coedges.len() != 4 {
+    if old.coedges.len() < 4 {
         return None;
     }
     taper_grid(&orthogonal_patch(index, face, options)?, old)
@@ -97,7 +97,11 @@ fn taper_grid(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
         coedges, deviation, positions: Vec::new(), normals: Vec::new(), triangles: Vec::new(),
         refinement_exhausted: false,
     };
-    grid(patch, &boundary).or_else(|| monotone_strip(patch, &boundary, 0, false))
+    // 母线可能被切成多段。反求后的短端若有折返，先分出折返段，
+    // 与主带一起校验原有向边界和拔模面的弦高。
+    grid(patch, &boundary)
+        .or_else(|| monotone_strip(patch, &boundary, 0, false))
+        .or_else(|| monotone_strip(patch, &boundary, 0, true))
 }
 
 struct Patch<'a> {
@@ -892,8 +896,7 @@ pub(super) fn sample_ruled(
             continue;
         }
         if mesh.deviation > options.chord {
-            if mesh.coedges.len() == 4
-                && let Some(patch) = orthogonal_patch(index, face, options)
+            if let Some(patch) = orthogonal_patch(index, face, options)
                 && taper_grid(&patch, &mesh).is_none()
                 && finer.face(&face.id).is_ok_and(|m| taper_grid(&patch, &m).is_some())
             {

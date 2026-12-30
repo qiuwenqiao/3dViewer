@@ -1217,6 +1217,15 @@ mod tests {
     }
 
     #[test]
+    fn split_taper_tip_keeps_both_segments_on_each_fan_blade() {
+        check_orientation(
+            include_bytes!("../../../tests/fixtures/split-taper-fan.ipt"),
+            [1, 12, 13, 18, 39, 42],
+            false,
+        );
+    }
+
+    #[test]
     fn crank_extrusion_preserves_both_trims_along_the_profile() {
         // 两侧分别由多段曲线构成，沿 U 推进，末端有恒定 U 的母线。
         check_orientation(include_bytes!("../../../tests/fixtures/crank-extrusion.ipt"), [79], false);
