@@ -477,6 +477,29 @@ mod tests {
     }
 
     #[test]
+    fn narrow_motor_walls_keep_their_circle_samples_instead_of_coarse_facets() {
+        let bytes = include_bytes!("../../../tests/fixtures/motor-rims.ipt");
+        let (part, preview) = read(bytes).unwrap();
+        let (ir, _, _) = part.into_parts();
+        for i in [18, 21] {
+            let mut mesh = PartMesh::default();
+            let mut uncertain = 0;
+            let missing = append_faces(&ir, false, [i], &mut mesh, &mut uncertain, &preview.facets, false);
+            assert!(missing.is_empty() && !mesh.indices.is_empty());
+            for tri in mesh.indices.chunks_exact(3) {
+                for j in 0..3 {
+                    let a = tri[j] as usize * 3;
+                    let b = tri[(j + 1) % 3] as usize * 3;
+                    let mid = |k: usize| (f64::from(mesh.positions[a + k]) + f64::from(mesh.positions[b + k])) * 0.5;
+                    let gap = (mid(0).hypot(mid(2)) - 12.45).abs();
+                    assert!(gap <= 0.01, "电机圆柱面 {i} 弦高 {gap} mm");
+                }
+            }
+            assert_eq!(uncertain, 0);
+        }
+    }
+
+    #[test]
     fn thread_forming_tip_preserves_the_reversing_helix_and_cone_chord() {
         let bytes = include_bytes!("../../../tests/fixtures/thread-forming.ipt");
         let (part, preview) = read(bytes).unwrap();

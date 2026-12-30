@@ -867,6 +867,14 @@ fn append_faces(
             && let Some(model) = index.get()
         {
             strips::refine_torus(ir, model, face, mesh, &mut builder, options);
+            // 圆柱也必须在读取存储网格之前重建。存储网格没有可配对的共边。
+            if mesh.refinement_exhausted && mesh.deviation <= options.chord
+                && face.loops.boundary().is_some_and(|rings| rings.len() == 2)
+                && let Some(surface) = model.surfaces(face.surface.as_str(), cadmpeg_ir::index::StandardIndex)
+                && matches!(surface.geometry, SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(_)))
+            {
+                rims::mesh_rims(model, &surface.geometry, face.sense, mesh, options);
+            }
             // 窄锥带在周期缝附近可能反复细分，也可能在未报错时留下裂缝或反向三角形。
             // 先按原始两圈圆边的母线配对，否则退回存储网格后就失去了共边。
             if face.loops.stated().count() == 2 && mesh.deviation <= options.chord
@@ -945,20 +953,6 @@ fn append_faces(
             missing.push(i);
             continue;
         };
-        // IPT 的两条同轴圆边有时会在周期缝上反复细分。仅在两圈边界段
-        // 可以逐段反向配对、弦高和法线转角均达标时替换侧壁网格。
-        #[cfg(feature = "inventor")]
-        if !solidworks && mesh.refinement_exhausted && mesh.deviation <= options.chord
-            && face.loops.boundary().is_some_and(|rings| rings.len() == 2)
-        {
-            use cadmpeg_ir::index::{ModelIndex, StandardIndex};
-            let model = index.get_or_init(|| ModelIndex::new_model_only(ir));
-            if let Some(surface) = model.surfaces(face.surface.as_str(), StandardIndex)
-                && matches!(surface.geometry, SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(_)))
-            {
-                rims::mesh_rims(model, &surface.geometry, face.sense, &mut mesh, options);
-            }
-        }
         #[cfg(feature = "solidworks")]
         if solidworks && mesh.refinement_exhausted && mesh.deviation <= options.chord {
             let model = index.get_or_init(|| cadmpeg_ir::index::ModelIndex::new_model_only(ir));
