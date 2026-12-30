@@ -594,9 +594,9 @@ pub(crate) fn preview_colors(
 }
 
 fn group_color(data: &[u8], has_default: bool) -> Option<Color> {
-    // 头值为 2 的组色可能保留切换材质前的缓存。让查看器解析
-    // 文档绑定，才能同时应用独立存放的透明度属性。
-    if has_default && data.starts_with(&2_u32.to_le_bytes()) {
+    // 头值为 2、3 的组色都可能缓存切换材质前的颜色。有文档外观时
+    // 由查看器解析当前颜色和独立存放的透明度，否则保留组色。
+    if has_default && matches!(data, [2 | 3, 0, 0, 0, ..]) {
         return None;
     }
     diffuse(data.get(20..)?)
@@ -1727,13 +1727,15 @@ mod tests {
     #[test]
     fn cached_group_red_does_not_replace_clear_document_material() {
         let mut bytes = vec![0; 89];
-        bytes[..4].copy_from_slice(&2_u32.to_le_bytes());
         bytes[36..40].copy_from_slice(&0.8_f32.to_le_bytes());
         bytes[48..52].copy_from_slice(&1.0_f32.to_le_bytes());
         let clear = Color::from_rgba8(255, 255, 255, 106);
         let red = Color::new(f64::from(0.8_f32), 0.0, 0.0, 1.0).unwrap();
-        assert_eq!(super::group_color(&bytes, true).or(Some(clear)), Some(clear));
-        assert_eq!(super::group_color(&bytes, false), Some(red));
+        for header in [2, 3] {
+            bytes[0] = header;
+            assert_eq!(super::group_color(&bytes, true).or(Some(clear)), Some(clear));
+            assert_eq!(super::group_color(&bytes, false), Some(red));
+        }
         bytes[0] = 1;
         assert_eq!(super::group_color(&bytes, true), Some(red));
     }

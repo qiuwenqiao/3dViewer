@@ -995,6 +995,20 @@ mod tests {
     }
 
     #[test]
+    fn cached_group_preserves_current_material_rgb_and_opacity() {
+        for (bytes, expected) in [
+            (include_bytes!("../../../tests/fixtures/clear-beak.ipt").as_slice(), [204, 204, 204, 117]),
+            (include_bytes!("../../../tests/fixtures/aluminum-handle.ipt").as_slice(), [254, 254, 255, 255]),
+        ] {
+            let (part, preview) = read(bytes).unwrap();
+            let mesh = finish_inventor(part, preview).unwrap();
+            assert!(!mesh.indices.is_empty());
+            let rgba: Vec<_> = mesh.color_values.iter().map(|v| (v * 255.).round() as u8).collect();
+            assert_eq!(rgba, expected);
+        }
+    }
+
+    #[test]
     fn finish_overrides_resolve_internal_names_in_localized_parts() {
         // 各取两个有表面处理的面，再检查未覆盖的组色。
         for (bytes, faces) in [
