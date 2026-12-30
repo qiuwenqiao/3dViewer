@@ -1552,9 +1552,119 @@ fn torus_within(
         .all(|t| torus_within(t, axis, major, minor, chord, depth - 1))
 }
 
+// 两侧圆弧可能采用不同分段，切口还会沿子午方向偏转。
+// 在各自的原始边上计算经度变化，内部列沿纬线分摊偏角。
+fn bent_sector(
+    t: &cadmpeg_ir::geometry::analytic::TorusSurface,
+    sense: Sense,
+    old: &FaceMesh,
+    options: Options,
+    left: &[Point3],
+    right: &[Point3],
+    arc: &[Point3],
+) -> Option<FaceMesh> {
+    use std::f64::consts::FRAC_PI_2;
+    let o = t.center().get();
+    let axis = *t.frame().axis().as_raw();
+    let r = t.major_radius().get();
+    let minor = t.minor_radius().get().abs();
+    let eps = options.chord * 1e-4;
+    if (r - minor).abs() > eps
+        || arc.len() < 3
+        || left.len() < 3
+        || right.len() < 3
+        || left[0].distance(o) > eps
+        || right.last() != left.first()
+        || left.last() != arc.first()
+        || right.first() != arc.last()
+    {
+        return None;
+    }
+    let sign = if sense == Sense::Forward { 1. } else { -1. };
+    let z = axis.scale(left.last()?.vector_from(o).dot(axis).signum());
+    let dir = |p: Point3| axis.cross(p.vector_from(o).cross(axis)).unit();
+    let rail = |edge: &[Point3]| {
+        let end = dir(*edge.last()?)?;
+        let mut path = Vec::new();
+        for &p in &edge[1..] {
+            let d = p.vector_from(o);
+            let u = dir(p)?;
+            let v = d.dot(z).atan2(r - d.cross(axis).norm());
+            if v <= path.last().map_or(0., |q: &[f64; 2]| q[0]) || v > FRAC_PI_2 + eps {
+                return None;
+            }
+            path.push([v, end.cross(u).dot(axis).atan2(end.dot(u))]);
+        }
+        Some(path)
+    };
+    let right = right.iter().rev().copied().collect::<Vec<_>>();
+    let (a, b) = (rail(left)?, rail(&right)?);
+    // 列内加密一级，为两侧分段错开的斜边预留弦高和转角。
+    let n = 2 * (left.len().max(right.len()) - 1);
+    if (n + 1).checked_mul(arc.len())? > options.max_vertices {
+        return None;
+    }
+    let mut mesh = FaceMesh {
+        positions: vec![],
+        normals: vec![],
+        triangles: vec![],
+        coedges: old.coedges.clone(),
+        refinement_exhausted: false,
+        deviation: old.deviation,
+    };
+    let mut prev = Vec::new();
+    for (j, &p) in arc.iter().enumerate() {
+        let d = p.vector_from(o);
+        if (d.dot(z) - minor).abs() > eps || (d.cross(axis).norm() - r).abs() > eps {
+            return None;
+        }
+        let u = dir(p)?;
+        let f = j as f64 / (arc.len() - 1) as f64;
+        let edge = if j == 0 {
+            Some(left)
+        } else if j + 1 == arc.len() {
+            Some(right.as_slice())
+        } else {
+            None
+        };
+        let steps = edge.map_or(n, |e| e.len() - 1);
+        let mut col = Vec::new();
+        for i in 1..=steps {
+            let v = FRAC_PI_2 * i as f64 / steps as f64;
+            let q = if let Some(e) = edge {
+                e[i]
+            } else if i == steps {
+                p
+            } else {
+                let angle = at(&a, v) * (1. - f) + at(&b, v) * f;
+                let w = u.scale(angle.cos()) + axis.cross(u).scale(angle.sin());
+                o.translated(w, r - minor * v.cos())
+                    .translated(z, minor * v.sin())
+            };
+            let normal = (q.vector_from(o) - dir(q)?.scale(r)).unit()?.scale(sign);
+            col.push(mesh.positions.len());
+            mesh.positions.push(q);
+            mesh.normals.push(normal);
+        }
+        if let Some(&first) = prev.first() {
+            let i = mesh.positions.len();
+            mesh.positions.push(left[0]);
+            mesh.normals.push(
+                (dir(mesh.positions[first])? + dir(mesh.positions[col[0]])?)
+                    .unit()?
+                    .scale(-sign),
+            );
+            mesh.triangles.push([i, first, col[0]]);
+            stitch_sections(&col, &prev, &mesh.normals, &mut mesh.triangles);
+        }
+        prev = col;
+    }
+    checked_sector(t, r, options, mesh)
+}
+
 // 两条子午线在轴上相接时，经度没有唯一值。以外圆弧划分扇区，
 // 每个三角形保留同一个顶点位置，按所属扇区给出极限法线。
-fn horn_sector(
+fn polar_sector(
     t: &cadmpeg_ir::geometry::analytic::TorusSurface,
     sense: Sense,
     old: &FaceMesh,
@@ -1565,23 +1675,35 @@ fn horn_sector(
     let major = t.major_radius().get();
     let minor = t.minor_radius().get().abs();
     let eps = options.chord * 1e-4;
-    if (major - minor).abs() > eps || !(2..=3).contains(&old.coedges.len()) || old.deviation > options.chord {
+    if major > minor + eps || !(2..=3).contains(&old.coedges.len()) || old.deviation > options.chord {
         return None;
     }
-    let sign = if sense == Sense::Forward { 1. } else { -1. };
     let count = old.coedges.len();
     let points = |i: usize| old.coedges[i % count].points.as_slice();
-    let k = (0..count).find(|&i| points(i).first().is_some_and(|p| p.distance(center) <= eps))?;
+    let k = (0..count).find(|&i| points(i).first().is_some_and(|p| {
+        p.vector_from(center).cross(axis).norm() <= eps
+    }))?;
     let (left, right) = (points(k), points(k + count - 1));
     let h = left.len().checked_sub(1)?;
+    if count == 3 && left.len() != right.len() {
+        return bent_sector(t, sense, old, options, left, right, points(k + 1));
+    }
     if h < 2 || right.len() != left.len() || left[0] != right[h] {
         return None;
     }
+    // 纺锤面的两极分离。用离轴的子午线采样辨认内外叶；
+    // 内叶的圆心位于径向反侧，解析法线也要反向。
+    let height = |p: Point3| p.vector_from(center).dot(axis);
+    let middle = left[h / 2].vector_from(center);
+    let inner = major < minor - eps
+        && ((middle.cross(axis).norm() + major).hypot(middle.dot(axis)) - minor).abs() <= eps;
+    let major = if inner { -major } else { major };
+    let sign = if (sense == Sense::Forward) != inner { 1. } else { -1. };
     let direction = |p: cadmpeg_ir::math::Point3| {
         let d = p.vector_from(center);
         axis.cross(d.cross(axis)).unit()
     };
-    // 三条边时沿原纬线分列。两条闭合子午线时，由最大回转半径限定列宽。
+    // 三条边时沿原纬线分列。两条子午线在两端相接时，由最大回转半径限定列宽。
     let arc = points(k + 1);
     let directions = if count == 3 {
         if arc.len() < 2 || left[h] != arc[0] || right[0] != *arc.last()? {
@@ -1590,14 +1712,19 @@ fn horn_sector(
         arc.iter()
             .map(|&p| {
                 let d = p.vector_from(center);
-                if (d.dot(axis).abs() - minor).abs() > eps || (d.cross(axis).norm() - major).abs() > eps {
+                let end = left[h].vector_from(center);
+                if (d.dot(axis) - end.dot(axis)).abs() > eps
+                    || (d.cross(axis).norm() - end.cross(axis).norm()).abs() > eps
+                {
                     return None;
                 }
                 direction(p)
             })
             .collect::<Option<Vec<_>>>()?
     } else {
-        if left[h] != left[0] || right[0] != left[0] {
+        if left[h] != right[0] || left[h].vector_from(center).cross(axis).norm() > eps
+            || (height(left[h]) + height(left[0])).abs() > eps
+        {
             return None;
         }
         let u = direction(left[h / 2])?;
@@ -1660,14 +1787,19 @@ fn horn_sector(
         torus_within(p, axis, major, minor, options.chord, 5)
     };
     for col in 0..w - 1 {
-        let pole = mesh.positions.len();
-        mesh.positions.push(left[0]);
-        mesh.normals
-            .push((directions[col] + directions[col + 1]).unit()?.scale(-sign));
-        mesh.triangles.push([pole, col, col + 1]);
+        let dir = (directions[col] + directions[col + 1]).unit()?;
+        let mut pole = |p: Point3| {
+            let normal = (axis.scale(height(p)) - dir.scale(major)).unit()?;
+            mesh.positions.push(p);
+            mesh.normals.push(normal.scale(sign));
+            Some(mesh.positions.len() - 1)
+        };
+        let first = pole(left[0])?;
+        mesh.triangles.push([first, col, col + 1]);
         if count == 2 {
             let last = (rows - 1) * w + col;
-            mesh.triangles.push([last, pole, last + 1]);
+            let end = if left[h] == left[0] { first } else { pole(left[h])? };
+            mesh.triangles.push([last, end, last + 1]);
         }
         for row in 1..rows {
             let a = (row - 1) * w + col;
@@ -1690,6 +1822,19 @@ fn horn_sector(
             }
         }
     }
+    checked_sector(t, major, options, mesh)
+}
+
+fn checked_sector(
+    t: &cadmpeg_ir::geometry::analytic::TorusSurface,
+    major: f64,
+    options: Options,
+    mesh: FaceMesh,
+) -> Option<FaceMesh> {
+    let center = t.center().get();
+    let axis = *t.frame().axis().as_raw();
+    let minor = t.minor_radius().get().abs();
+    let cos = options.angle.cos();
     for tri in &mesh.triangles {
         let p = tri.map(|i| crate::sphere::rounded(mesh.positions[i], center));
         let n = (p[1] - p[0]).cross(p[2] - p[0]);
@@ -1735,12 +1880,19 @@ fn verified_torus(
     } else {
         major
     };
+    let mut visible = false;
     !mesh.coedges.is_empty()
-        && !mesh.triangles.is_empty()
         && mesh.deviation <= options.chord
         && mesh.triangles.iter().all(|tri| {
             let p = tri.map(|i| crate::sphere::rounded(mesh.positions[i], origin));
             let n = (p[1] - p[0]).cross(p[2] - p[0]);
+            // 仅排除输出时两点完全重合的片。三点共线仍须拒绝，
+            // 以免漏掉长边与两条短边不匹配的开口。
+            if n.norm() == 0. {
+                let [a, b, c] = tri.map(|i| crate::sphere::vertex_key(mesh.positions[i]));
+                return a == b || b == c || c == a;
+            }
+            visible = true;
             (0..3).all(|i| {
                 let a = p[i];
                 let Some(u) = axis.cross(a.cross(axis)).unit() else {
@@ -1752,6 +1904,7 @@ fn verified_torus(
                     && v.dot(mesh.normals[tri[(i + 1) % 3]]) >= cos
             }) && torus_within(p, axis, major, minor, options.chord, 5)
         })
+        && visible
         && crate::sphere::matches_trim(mesh)
 }
 
@@ -2052,7 +2205,7 @@ pub(super) fn repair(
     if let Some(old) = original.filter(|m| m.deviation <= options.chord) {
         if let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Torus(t)) = surface
             && face.loops.stated().count() == 1
-            && let Some(mesh) = horn_sector(t, face.sense, old, options)
+            && let Some(mesh) = polar_sector(t, face.sense, old, options)
         {
             return Some(mesh);
         }

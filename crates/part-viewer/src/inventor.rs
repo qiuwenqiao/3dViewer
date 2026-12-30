@@ -2962,6 +2962,21 @@ mod tests {
         };
         for tri in mesh.indices.chunks_exact(3) {
             let [a, b, c] = [0, 1, 2].map(|k| point(tri[k]));
+            let normal = (b - a).cross(c - a);
+            let vertex_normal = |k: u32| {
+                let j = k as usize * 3;
+                Vector3::new(
+                    mesh.normals[j].into(),
+                    mesh.normals[j + 1].into(),
+                    mesh.normals[j + 2].into(),
+                )
+            };
+            for j in 0..3 {
+                let n = vertex_normal(tri[j]);
+                assert!(normal.dot(n) > 0., "{i} 号环面翻转或退化");
+                let next = vertex_normal(tri[(j + 1) % 3]);
+                assert!(n.dot(next) >= Options::default().angle.cos(), "{i} 号环面法线夹角超限");
+            }
             // 最远点可能在三角形内部，边中点与重心均可达标。
             for p in (0..=16).flat_map(|j| (0..=16 - j).map(move |k| {
                 let u = j as f64 / 16.;
@@ -2979,7 +2994,14 @@ mod tests {
         let mut open = open_mesh_edges(&mesh);
         let limits = Options::default();
         let model = cadmpeg_ir::index::ModelIndex::new_model_only(&ir);
-        let mut builder = Tessellator::new(&ir, crate::tolerance::sampling(&ir, limits));
+        // 只重读原始裁剪线，避免为检查共边再次细分整个面。
+        let mut builder = Tessellator::new(
+            &ir,
+            Options {
+                max_vertices: 0,
+                ..crate::tolerance::sampling(&ir, limits)
+            },
+        );
         crate::tolerance::sample_trim(&ir, &model, &mut builder, limits);
         let key = |p: Point3| [p.x, p.y, p.z].map(|x| (x as f32).to_bits());
         for edge in builder.face(&face.id).unwrap().coedges {
@@ -3007,6 +3029,55 @@ mod tests {
             2,
             -1.,
         );
+    }
+
+    #[test]
+    fn spindle_checks_the_triangles_left_after_single_precision_conversion() {
+        check_spindle_trim(
+            include_bytes!("../../../tests/fixtures/pole-cover.ipt"),
+            260,
+            1.,
+        );
+    }
+
+    #[test]
+    fn horn_sector_keeps_the_bent_side_and_unequal_meridian_samples() {
+        let body = include_bytes!("../../../tests/fixtures/spot-body.ipt");
+        for i in [18, 36] {
+            check_spindle_trim(body, i, 1.);
+        }
+    }
+
+    #[test]
+    fn spindle_sector_preserves_both_poles_and_meridians() {
+        let plate = include_bytes!("../../../tests/fixtures/component-plate.ipt");
+        for i in [51, 37, 45, 53] {
+            check_spindle_trim(plate, i, -1.);
+        }
+    }
+
+    #[test]
+    fn spindle_sector_retains_the_equatorial_arc_at_a_single_pole() {
+        let cap = include_bytes!("../../../tests/fixtures/polar-half.ipt");
+        for i in [0, 3] {
+            check_spindle_trim(cap, i, -1.);
+        }
+    }
+
+    #[test]
+    fn spindle_sector_uses_the_outer_sheet_of_the_elbow() {
+        let elbow = include_bytes!("../../../tests/fixtures/polar-elbow.ipt");
+        for i in [9, 7] {
+            check_spindle_trim(elbow, i, 1.);
+        }
+    }
+
+    #[test]
+    fn spindle_sector_limits_normal_turn_at_the_mirrored_window_corners() {
+        let window = include_bytes!("../../../tests/fixtures/window-crown.ipt");
+        for i in [46, 41] {
+            check_spindle_trim(window, i, 1.);
+        }
     }
 
     #[test]
