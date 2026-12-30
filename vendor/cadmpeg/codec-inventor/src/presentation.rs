@@ -468,10 +468,13 @@ pub(crate) fn preview_colors(
         let internal = style.extension.as_ref()
             .and_then(|ext| ext.style_label.strip_prefix("1:")?.strip_suffix('\n'))
             .filter(|name| !name.is_empty() && *name != style.name);
+        let glazing = style.extension.as_ref()
+            .is_some_and(|ext| ext.material_id.starts_with("Glazing-"));
+        let finish = rendering_diffuse(style).map(|color| (color, glazing));
         for name in std::iter::once(style.name.as_str()).chain(internal) {
             styles.entry(name)
                 .and_modify(|v| *v = None)
-                .or_insert_with(|| rendering_diffuse(style));
+                .or_insert(finish);
         }
     }
     // 表面处理可以只引用 InventorMaterialLibrary 的内部名，文档没有
@@ -482,8 +485,12 @@ pub(crate) fn preview_colors(
         .map(|ext| ext.asset_library_id.as_str())
         .filter(|id| !id.is_empty());
     if libraries.next() == Some(INVENTOR_LIBRARY) && libraries.all(|id| id == INVENTOR_LIBRARY) {
-        styles.entry("Red").or_insert(Color::new(0.7, 0.0, 0.0, 1.0)); // Paint-046
-        styles.entry("Yellow").or_insert(Color::new(0.867, 0.867, 0.05, 1.0)); // Paint-079
+        for (name, color) in [
+            ("Red", Color::new(0.7, 0.0, 0.0, 1.0)), // Paint-046
+            ("Yellow", Color::new(0.867, 0.867, 0.05, 1.0)), // Paint-079
+        ] {
+            styles.entry(name).or_insert(color.map(|c| (c, false)));
+        }
     }
     let mut counts = BTreeMap::new();
     for key in keys.values() {
@@ -574,7 +581,12 @@ pub(crate) fn preview_colors(
         };
         if counts.get(key) == Some(&1) {
             if let Some(&Some((local, group))) = mapped.get(key) {
-                face.color = preview_color(local, face.color, group, visible_surfaces);
+                // 显式玻璃表面处理使用玻璃材质的不透明度，透过前镜片可以看到后镜片。
+                // 普通面着色和实体组仍按原有的不透明度规则合成。
+                face.color = match local {
+                    Some((glass, true)) => Some(glass),
+                    _ => preview_color(local.map(|(c, _)| c), face.color, group, visible_surfaces),
+                };
             }
         }
     }

@@ -2,6 +2,7 @@
 //Desc:  用原生 IPT 检查草图线、空零件提示和曲面三角化，避免仅靠加载成功判断模型完整。
 import {test, expect} from '@playwright/test';
 import {readFileSync} from 'node:fs';
+import {PNG} from 'pngjs';
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  通过查看器的文件入口加载原件，读取最终场景。
@@ -54,6 +55,21 @@ for (const [name, minimum] of [['springs.ipt', 20000], ['swept-wire.ipt', 10000]
 test('IPT 不透明黄铜的本征色沿用文件中的 sRGB，不重复提亮', async ({page}) => {
     const model = await openPart(page, 'brass-wheel.ipt');
     expect(model.materials.map(m => m.color)).toContainEqual([203, 154, 59]);
+});
+
+test('IPT 玻璃表面处理保留透光率，正对镜筒能看到后镜片', async ({page}) => {
+    await page.setViewportSize({width: 512, height: 512});
+    const model = await openPart(page, 'finish-lens.ipt');
+    const glass = model.materials.find(m => m.color?.join(',') === '141,182,235');
+    expect(glass?.opacity).toBeCloseTo(0.66, 2);
+    await page.evaluate(() => window.modelViewerTest.setOrthographicView({
+        center: [0,0,-3], right: [0,0,-1], up: [0,1,0], unit: 0.02,
+        size: [512,512], background: [30,41,59,255], unlit: true,
+    }));
+    // 半径 0.5 mm 内叠加两层镜片，1 mm 处前镜片后方为灰色内壁。
+    const {data} = PNG.sync.read(await page.screenshot());
+    const blue = x => data[4 * (256 * 512 + x) + 2];
+    expect(blue(256)).toBeGreaterThan(blue(306) + 5);
 });
 
 test('IPT 深色塑料的镜面色和光泽传到浏览器材质', async ({page}) => {

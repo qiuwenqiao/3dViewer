@@ -889,7 +889,7 @@ mod tests {
             (include_bytes!("../../../tests/fixtures/finish-switch.ipt").as_slice(),
                 [(63, [179, 0, 0, 255]), (157, [0, 0, 0, 255]), (58, [76, 76, 76, 255])]),
             (include_bytes!("../../../tests/fixtures/finish-lens.ipt").as_slice(),
-                [(7, [141, 182, 235, 255]), (9, [69, 69, 69, 255]), (10, [191, 191, 191, 255])]),
+                [(7, [141, 182, 235, 168]), (9, [69, 69, 69, 255]), (10, [191, 191, 191, 255])]),
         ] {
             let (part, preview) = read(bytes).unwrap();
             let (ir, _, _) = part.into_parts();
