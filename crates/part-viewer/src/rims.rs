@@ -238,7 +238,13 @@ fn helical_strip(rim: &[(usize, f64)]) -> Option<Vec<[usize; 3]>> {
     let (mut i, mut j) = (1, n - 1);
     push([0, i, j])?;
     while j > i + 1 {
-        if j == end || (i < end && u(i) + u(i + 1) <= u(j) + u(j - 1)) {
+        // 两侧共享最末点。提前连到它会把较短端弧的剩余采样
+        // 单独扇接成端盖，展开到圆柱上面积为零。
+        if j == end
+            || (i < end
+                && (j - 1 == end
+                    || (i + 1 < end && u(i) + u(i + 1) <= u(j) + u(j - 1))))
+        {
             push([i, i + 1, j])?;
             i += 1;
         } else {
@@ -247,6 +253,27 @@ fn helical_strip(rim: &[(usize, f64)]) -> Option<Vec<[usize; 3]>> {
         }
     }
     Some(triangles)
+}
+
+#[cfg(all(test, feature = "inventor"))]
+#[test]
+fn helical_strip_keeps_the_last_arc_on_the_cylinder_wall() {
+    // 螺距 1 mm，末端圆弧分成两段，合计仍短于长边的最后一步。
+    let mut wall = Vec::new();
+    for i in 0..=48 {
+        wall.push((0.153 * i as f64, i as f64 / 48.));
+    }
+    wall.push((0.153 * 48. - 0.038, 1.));
+    for i in (0..=48).rev() {
+        wall.push((0.153 * i as f64 - 0.076, i as f64 / 48.));
+    }
+    let rim: Vec<_> = wall.iter().enumerate().map(|(i, &(u, _))| (i, u)).collect();
+    let triangles = helical_strip(&rim).unwrap();
+    assert_eq!(triangles.len(), wall.len() - 2);
+    for t in triangles {
+        let [(a, x), (b, y), (c, z)] = t.map(|i| wall[i]);
+        assert!((b - a) * (z - x) > (c - a) * (y - x), "圆柱展开后翻折或退化 {t:?}");
+    }
 }
 
 #[cfg(feature = "inventor")]
