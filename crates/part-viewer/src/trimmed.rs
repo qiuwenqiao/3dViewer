@@ -808,7 +808,11 @@ pub(super) fn paired_grid(
     options: Options,
 ) -> Option<FaceMesh> {
     let patch = Patch::new(s, sense, options);
-    grid(&patch, old).or_else(|| monotone_strip(&patch, old, profile_axis(s)?))
+    grid(&patch, old).or_else(|| {
+        let along = profile_axis(s)?;
+        monotone_strip(&patch, old, along, false)
+            .or_else(|| folded_strip(s, sense, old, options))
+    })
 }
 
 fn grid(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
@@ -900,7 +904,7 @@ fn grid(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
     crate::sphere::matches_trim(&mesh).then_some(mesh)
 }
 
-// 双向弯曲的窄面也可能在短端翻面，即使原细分已经满足弦高。
+// 直纹面和双向弯曲的窄面都可能在短端翻面，即使原细分已经满足弦高。
 pub(super) fn folded_strip(
     s: &NurbsSurface,
     sense: Sense,
@@ -915,7 +919,12 @@ pub(super) fn folded_strip(
         return None;
     }
     let patch = Patch::new(s, sense, options);
-    if let Some(mesh) = monotone_strip(&patch, old, 0).or_else(|| monotone_strip(&patch, old, 1)) {
+    if let Some(along) = profile_axis(s) {
+        return monotone_strip(&patch, old, along, true);
+    }
+    if let Some(mesh) = monotone_strip(&patch, old, 0, false)
+        .or_else(|| monotone_strip(&patch, old, 1, false))
+    {
         return Some(mesh);
     }
 
@@ -951,8 +960,54 @@ pub(super) fn folded_strip(
     Some(mesh)
 }
 
+#[test]
+fn folded_ruled_tip_keeps_both_segments_of_the_short_edge() {
+    use cadmpeg_ir::geometry::nurbs::{NurbsPoleGrid, NurbsSurfaceAxis};
+    use cadmpeg_ir::ids::CoedgeId;
+    let rows = [0., 1.].map(|x| [0., 0.5, 1.].map(|y| Point3::new(x, y, 0.)).to_vec());
+    let s = NurbsSurface::new(
+        NurbsSurfaceAxis::new(1, vec![0., 0., 1., 1.], false),
+        NurbsSurfaceAxis::new(2, vec![0., 0., 0., 1., 1., 1.], false),
+        NurbsPoleGrid::Polynomial { rows: rows.to_vec() }, false,
+    ).unwrap();
+    // 凹口被扇形跨过，原三角网格仍保留完整外环且弦高为零。
+    // 末端的短边有两段，过早接到终点会把这两段单独连成退化片。
+    let uv = [[0., 0.99], [0.01, 0.995], [0.02, 1.], [0.25, 0.5], [0.9, 0.], [0., 0.], [0., 0.5]];
+    let positions = uv.map(|[x, y]| Point3::new(x, y, 0.));
+    let coedges = [(0, 2), (2, 3), (3, 4), (4, 5), (5, 7)].map(|(a, b)| CoedgeTrace {
+        coedge: CoedgeId::mint(&format!("test:ruled:edge#{a}")).unwrap(),
+        points: (a..=b).map(|i| positions[i % 7]).collect(),
+        uv: (a..=b).map(|i| uv[i % 7]).collect(),
+        from_pcurve: false, derived: None,
+    });
+    let mut old = FaceMesh {
+        coedges: coedges.to_vec(), positions: positions.to_vec(),
+        normals: vec![Vector3::new(0., 0., -1.); 7],
+        triangles: vec![[4, 5, 6], [4, 6, 0], [4, 0, 1], [4, 1, 2], [4, 2, 3]],
+        deviation: 0., refinement_exhausted: false,
+    };
+    let folded = folded_strip(&s, Sense::Reversed, &old, Options::default());
+    old.refinement_exhausted = true;
+    let paired = paired_grid(&s, Sense::Reversed, &old, Options::default());
+    assert!(paired.is_some());
+    for mesh in [folded.unwrap(), paired.unwrap()] {
+        assert_eq!(mesh.triangles.len(), 5);
+        assert!(crate::sphere::matches_trim(&mesh));
+        for tri in &mesh.triangles {
+            let [a, b, c] = tri.map(|i| crate::sphere::rounded(mesh.positions[i], positions[5]));
+            assert!((b - a).cross(c - a).z < 0.);
+        }
+    }
+}
+
 // 按轮廓参数单调的两条裁剪路径拼接，保留每一段原始共边。
-fn monotone_strip(patch: &Patch, old: &FaceMesh, along: usize) -> Option<FaceMesh> {
+// 直纹面翻面时，两侧均推进到末段才接终点，避免把短边自身的相邻两段连成一片。
+fn monotone_strip(
+    patch: &Patch,
+    old: &FaceMesh,
+    along: usize,
+    folded_tip: bool,
+) -> Option<FaceMesh> {
     if old.coedges.len() < 4 {
         return None;
     }
@@ -1009,7 +1064,9 @@ fn monotone_strip(patch: &Patch, old: &FaceMesh, along: usize) -> Option<FaceMes
     while i + 1 < a.len() || j + 1 < b.len() {
         let (x, y) = (a[i], b[j]);
         let z = if j + 1 == b.len()
-            || (i + 1 < a.len() && if ruled {
+            || (i + 1 < a.len() && if folded_tip && (i + 2 == a.len() || j + 2 == b.len()) {
+                i + 2 < a.len()
+            } else if ruled {
                 uv[x][along] + uv[a[i + 1]][along] < uv[y][along] + uv[b[j + 1]][along]
             } else {
                 mesh.positions[y].distance(mesh.positions[a[i + 1]])

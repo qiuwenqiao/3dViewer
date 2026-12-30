@@ -1189,7 +1189,7 @@ pub(super) fn repair(
                 return crate::trimmed::paired_grid(s, face.sense, old, options);
             }
             SurfaceGeometry::Procedural { cache: Some(SolvedSurfaceGeometry::Nurbs(s)), .. }
-                if s.u_count() > 2 && s.v_count() > 2 && face.loops.stated().count() == 1 =>
+                if face.loops.stated().count() == 1 && (s.u_count() > 2 || s.v_count() > 2) =>
             {
                 return crate::trimmed::folded_strip(s, face.sense, old, options);
             }
