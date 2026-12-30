@@ -788,20 +788,26 @@ pub(super) fn refine_torus(
         return;
     }
     let saved = builder.options();
-    builder.set_options(Options {
-        chord: saved.chord * 0.75,
-        ..saved
-    });
-    let retry = builder.face(&face.id);
-    builder.set_options(saved);
-    if let Ok(mut refined) = retry
-        && refined.coedges == mesh.coedges
-        && split_seam(t, &mut refined).is_some()
-        && verified_torus(t, face.sense, &refined, options)
-    {
-        refined.refinement_exhausted = false;
-        *mesh = refined;
-    } else if face.loops.stated().count() == 2 && !crate::sphere::matches_trim(mesh)
+    // 窄三角形提前停止与分裂顺序有关，收紧面内弦高并不保证
+    // 剩余长边更短。再试原值与收紧值的中点，仍逐片验证全部限值。
+    for scale in [0.75, 0.875] {
+        builder.set_options(Options {
+            chord: saved.chord * scale,
+            ..saved
+        });
+        let retry = builder.face(&face.id);
+        builder.set_options(saved);
+        if let Ok(mut refined) = retry
+            && refined.coedges == mesh.coedges
+            && split_seam(t, &mut refined).is_some()
+            && verified_torus(t, face.sense, &refined, options)
+        {
+            refined.refinement_exhausted = false;
+            *mesh = refined;
+            return;
+        }
+    }
+    if face.loops.stated().count() == 2 && !crate::sphere::matches_trim(mesh)
         && let Some(mut alt) = move_seam(ir, index, face, mesh, saved)
         && verified_torus(t, face.sense, &alt, options)
     {

@@ -38,15 +38,17 @@ pub(super) fn sample_trim(
         ..saved
     };
     let mut trial = cadmpeg_tessellate::Tessellator::new(ir, probe);
-    // 各级独立缓存，避免上一轮的粗边被下一轮直接复用。
-    let mut finer = [0.5, 0.25, 0.125].map(|scale| {
-        let options = Options {
-            chord: probe.chord * scale * scale,
-            angle: probe.angle * scale,
-            ..probe
-        };
-        (options, None)
-    });
+    // 先逐级收紧弦高。过早收紧切向转角会在偏离曲线的拓扑端点
+    // 耗尽二分深度，连带破坏邻面。各级分别缓存并实测支撑面法线。
+    let mut finer = [(0.5, 0.5), (0.25, 0.5), (0.125, 0.5), (0.125, 0.125)]
+        .map(|(scale, turn)| {
+            let options = Options {
+                chord: probe.chord * scale * scale,
+                angle: probe.angle * turn,
+                ..probe
+            };
+            (options, None)
+        });
     let mut pending = Vec::new();
     for face in &ir.geometry.faces {
         let Some(SurfaceGeometry::Solved(surface)) = model
@@ -136,7 +138,7 @@ pub(super) fn sample_trim(
         }
     }
     // 缓存以拓扑边为键，两侧需要不同密度时先生成较密的一侧。
-    pending.sort_by(|a, b| a.0.total_cmp(&b.0));
+    pending.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
     for (chord, angle, id) in pending {
         builder.set_options(Options { chord, angle, ..probe });
         let _ = builder.face(id);

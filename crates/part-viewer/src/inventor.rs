@@ -498,6 +498,64 @@ mod tests {
     }
 
     #[test]
+    fn motor_hub_torus_keeps_both_the_chord_and_the_normal_limit() {
+        let bytes = include_bytes!("../../../tests/fixtures/motor-hub.ipt");
+        let (part, preview) = read(bytes).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let face = &ir.geometry.faces[170];
+        let surface = ir.geometry.surfaces.iter().find(|s| s.id == face.surface).unwrap();
+        let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Torus(t)) = &surface.geometry else {
+            panic!("预期为轮毂圆角");
+        };
+        let o = t.center().get();
+        let axis = *t.frame().axis().as_raw();
+        let options = Options::default();
+        let mut mesh = PartMesh::default();
+        let mut uncertain = 0;
+        let missing = append_faces(&ir, false, [170], &mut mesh, &mut uncertain, &preview.facets, false);
+        assert!(missing.is_empty() && !mesh.indices.is_empty());
+        let vector = |data: &[f32], i: u32| {
+            let j = 3 * i as usize;
+            Vector3::new(data[j].into(), data[j + 1].into(), data[j + 2].into())
+        };
+        for tri in mesh.indices.chunks_exact(3) {
+            for j in 0..3 {
+                let (a, b) = (tri[j], tri[(j + 1) % 3]);
+                let p = (vector(&mesh.positions, a) + vector(&mesh.positions, b)).scale(0.5)
+                    - Vector3::new(o.x, o.y, o.z);
+                let rho = p.cross(axis).norm() - t.major_radius().get();
+                let gap = (rho.hypot(p.dot(axis)) - t.minor_radius().get().abs()).abs();
+                assert!(gap <= options.chord, "轮毂圆角弦高 {gap} mm");
+                let cos = vector(&mesh.normals, a).dot(vector(&mesh.normals, b));
+                assert!(cos >= options.angle.cos() - 1e-6, "轮毂圆角法线夹角 {} rad", cos.acos());
+            }
+        }
+        assert_eq!(uncertain, 0);
+    }
+
+    #[test]
+    fn fillet_sampling_preserves_the_adjacent_flat_contacts() {
+        let bytes = include_bytes!("../../../tests/fixtures/board-fillet.ipt");
+        let (part, preview) = read(bytes).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let mut mesh = PartMesh::default();
+        let mut uncertain = 0;
+        let missing = append_faces(&ir, false, [1856, 2338, 2340], &mut mesh, &mut uncertain, &preview.facets, false);
+        assert!(missing.is_empty() && !mesh.indices.is_empty());
+        assert_eq!(uncertain, 0, "圆角及相邻平面必须同时满足精度要求");
+        for tri in mesh.indices.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|j| {
+                let k = 3 * tri[j] as usize;
+                let p = &mesh.positions[k..k + 3];
+                Vector3::new(p[0].into(), p[1].into(), p[2].into())
+            });
+            let k = 3 * tri[0] as usize;
+            let n = &mesh.normals[k..k + 3];
+            assert!((b - a).cross(c - a).dot(Vector3::new(n[0].into(), n[1].into(), n[2].into())) > 0.);
+        }
+    }
+
+    #[test]
     fn torus_trim_limits_surface_normals_even_when_the_curve_is_flat() {
         let bytes = include_bytes!("../../../tests/fixtures/mount-blends.ipt");
         let (part, preview) = read(bytes).unwrap();
