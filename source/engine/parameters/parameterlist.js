@@ -1,6 +1,7 @@
 import { Coord3D } from '../geometry/coord3d.js';
 import { RGBAColor, RGBColor } from '../model/color.js';
 import { Camera, ProjectionMode } from '../viewer/camera.js';
+import { IsLineStyle } from '../viewer/linestyle.js';
 import { EdgeSettings } from '../viewer/viewermodel.js';
 
 export let ParameterConverter =
@@ -196,7 +197,7 @@ export let ParameterConverter =
             return null;
         }
         let edgeSettingsParameters = [
-            edgeSettings.showEdges ? 'on' : 'off',
+            IsLineStyle (edgeSettings.displayStyle) ? edgeSettings.displayStyle : (edgeSettings.showEdges ? 'on' : 'off'),
             this.RGBColorToString (edgeSettings.edgeColor),
             this.IntegerToString (edgeSettings.edgeThreshold),
         ].join (',');
@@ -221,6 +222,7 @@ export let ParameterConverter =
             ),
             this.StringToInteger (paramParts[4])
         );
+        if (IsLineStyle (paramParts[0])) edgeSettings.displayStyle = paramParts[0];
         return edgeSettings;
     }
 };

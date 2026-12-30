@@ -545,6 +545,7 @@ export class SidebarSettingsPanel extends SidebarPanel
         this.settings.defaultLineColor = defaultSettings.defaultLineColor;
         this.settings.defaultColor = defaultSettings.defaultColor;
         this.settings.edgeSettings = defaultSettings.edgeSettings;
+        this.callbacks.onEdgeDisplayChanged ();
         this.settings.themeId = defaultSettings.themeId;
         this.UpdateControlsStatus ();
         this.callbacks.onEnvironmentMapChanged ();

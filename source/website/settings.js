@@ -1,5 +1,6 @@
 import { NavigationMode, ProjectionMode } from '../engine/viewer/camera.js';
 import { RGBAColor, RGBColor } from '../engine/model/color.js';
+import { DisplayStyle } from '../engine/viewer/linestyle.js';
 import { EdgeSettings } from '../engine/viewer/viewermodel.js';
 import { CookieGetBoolVal, CookieGetRGBColorVal, CookieGetIntVal, CookieGetStringVal, CookieSetBoolVal, CookieSetRGBColorVal, CookieSetIntVal, CookieSetStringVal, CookieSetRGBAColorVal, CookieGetRGBAColorVal } from './cookiehandler.js';
 import { GetPreferredColorScheme } from './utils.js';
@@ -38,6 +39,8 @@ export class Settings
         this.defaultLineColor = CookieGetRGBColorVal ('ov_default_line_color', new RGBColor (100, 100, 100));
         this.defaultColor = CookieGetRGBColorVal ('ov_default_color', new RGBColor (200, 200, 200));
         this.edgeSettings.showEdges = CookieGetBoolVal ('ov_show_edges', false);
+        const savedStyle = CookieGetStringVal ('ov_display_style', '');
+        if (Object.values (DisplayStyle).includes (savedStyle)) this.edgeSettings.displayStyle = savedStyle;
         this.edgeSettings.edgeColor = CookieGetRGBColorVal ('ov_edge_color', new RGBColor (0, 0, 0));
         this.edgeSettings.edgeThreshold = CookieGetIntVal ('ov_edge_threshold', 1);
     }
@@ -50,6 +53,7 @@ export class Settings
         CookieSetRGBAColorVal ('ov_background_color', this.backgroundColor);
         CookieSetRGBColorVal ('ov_default_line_color', this.defaultLineColor);
         CookieSetRGBColorVal ('ov_default_color', this.defaultColor);
+        CookieSetStringVal ('ov_display_style', this.edgeSettings.displayStyle);
         CookieSetBoolVal ('ov_show_edges', this.edgeSettings.showEdges);
         CookieSetRGBColorVal ('ov_edge_color', this.edgeSettings.edgeColor);
         CookieSetIntVal ('ov_edge_threshold', this.edgeSettings.edgeThreshold);

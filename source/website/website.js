@@ -29,6 +29,7 @@ import { CloseAllDialogs } from './dialog.js';
 import { CreateVerticalSplitter } from './splitter.js';
 import { EnumeratePlugins, PluginType } from './pluginregistry.js';
 import { EnvironmentSettings } from '../engine/viewer/shadingmodel.js';
+import { DisplayStyle } from '../engine/viewer/linestyle.js';
 import { IntersectionMode } from '../engine/viewer/viewermodel.js';
 import { Loc } from '../engine/core/localization.js';
 
@@ -560,6 +561,7 @@ export class Website
 
     UpdateEdgeDisplay ()
     {
+        this.displayStyleSelect.value = this.settings.edgeSettings.displayStyle;
         this.settings.SaveToCookies ();
         this.viewer.SetEdgeSettings (this.settings.edgeSettings);
     }
@@ -768,6 +770,22 @@ export class Website
             this.sidebar.UpdateControlsVisibility ();
         });
         AddSeparator (this.toolbar, ['only_full_width', 'only_on_model']);
+        this.displayStyleSelect = AddDomElement (this.toolbar.mainDiv, 'select', 'only_on_model');
+        this.displayStyleSelect.setAttribute ('aria-label', Loc ('Display Style'));
+        this.displayStyleSelect.title = Loc ('Display Style');
+        for (const [style, label] of [
+            [DisplayStyle.ShadedEdges, 'Shaded With Edges'], [DisplayStyle.Shaded, 'Shaded'],
+            [DisplayStyle.HiddenRemoved, 'Hidden Lines Removed'], [DisplayStyle.HiddenVisible, 'Hidden Lines Visible'],
+            [DisplayStyle.Wireframe, 'Wireframe']
+        ]) {
+            AddDomElement (this.displayStyleSelect, 'option', null, Loc (label)).value = style;
+        }
+        this.displayStyleSelect.value = this.settings.edgeSettings.displayStyle;
+        this.displayStyleSelect.addEventListener ('change', () => {
+            this.settings.edgeSettings.displayStyle = this.displayStyleSelect.value;
+            this.UpdateEdgeDisplay ();
+            this.sidebar.UpdateControlsStatus ();
+        });
         let measureToolButton = AddPushButton (this.toolbar, 'measure', Loc ('Measure'), ['only_full_width', 'only_on_model'], (isSelected) => {
             HandleEvent ('measure_tool_activated', isSelected ? 'on' : 'off');
             this.navigator.SetSelection (null);
@@ -921,7 +939,7 @@ export class Website
                 this.viewer.Render ();
             },
             onEdgeDisplayChanged : () => {
-                HandleEvent ('edge_display_changed', this.settings.showEdges ? 'on' : 'off');
+                HandleEvent ('edge_display_changed', this.settings.edgeSettings.showEdges ? 'on' : 'off');
                 this.UpdateEdgeDisplay ();
             },
             onResizeRequested : () => {

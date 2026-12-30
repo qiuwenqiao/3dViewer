@@ -1828,6 +1828,52 @@ function CenterDistantVertices (vertices)
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  按装配保存的颜色、强度和坐标系创建光源。
+function AddAssemblyLights (root, definitions)
+{
+	const ambient = new THREE.Color (0, 0, 0);
+	const sky = new THREE.Color (0, 0, 0);
+	const viewLights = new THREE.Group ();
+	const fixedLights = new THREE.Group ();
+	for (const light of definitions) {
+		// SOLIDWORKS 的 COLORREF 从低位到高位分别保存 R、G、B。
+		const color = new THREE.Color ((light.color & 255) / 255, ((light.color >> 8) & 255) / 255, (light.color >> 16) / 255);
+		const fill = color.clone ().multiplyScalar (light.ambient);
+		if (light.kind === 'ambient') {
+			ambient.add (fill);
+			continue;
+		}
+		// eDrawings 的补光沿屏幕上方向呈半球分布，迎面平面的权重为 1/2。
+		sky.add (fill);
+		const group = light.fixed ? fixedLights : viewLights;
+		// 文件保存的是漫反射系数，Three.js 的 Lambert 着色器会除以 π。
+		const intensity = light.diffuse * Math.PI;
+		let direct;
+		if (light.kind === 'directional') {
+			direct = new THREE.DirectionalLight (color, intensity);
+			group.add (direct.target);
+		} else if (light.kind === 'point') {
+			direct = new THREE.PointLight (color, intensity, 0, 0);
+		} else {
+			direct = new THREE.SpotLight (color, intensity, 0, light.angle * Math.PI / 180, 0, 0);
+			direct.target.position.fromArray (light.target);
+			group.add (direct.target);
+		}
+		direct.position.fromArray (light.position);
+		group.add (direct);
+	}
+	root.add (new THREE.AmbientLight (ambient, Math.PI), fixedLights);
+	root.userData.hasAssemblyLights = true;
+	if (sky.r || sky.g || sky.b) {
+		root.userData.assemblySkyColor = sky;
+	}
+	if (viewLights.children.length > 0) {
+		root.add (viewLights);
+		root.userData.assemblyViewLights = viewLights;
+	}
+}
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  建立场景并登记模型独占的材质缓存，以便切换模型时统一回收。
 //Params: [IN] model 源模型
 //        [IN] conversionParams 转换选项
@@ -3013,6 +3059,9 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 	let stateHandler = new ThreeConversionStateHandler (callbacks);
 	let materialHandler = new ThreeMaterialHandler (model, stateHandler, conversionParams, conversionOutput);
 	let threeObject = new THREE.Object3D ();
+	if (model.assemblyLights) {
+		AddAssemblyLights (threeObject, model.assemblyLights);
+	}
 	// 保留缓存引用以覆盖后续按需创建、切换后已不在场景中的变体材质。
 	threeObject.__swzMaterialCaches = [
 		materialHandler.modelToThreeMaterial, materialHandler.modelToThreeMaterialNoTangent,

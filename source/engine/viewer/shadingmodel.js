@@ -57,8 +57,19 @@ export class ShadingModel
         this.scene.add (this.directionalLight);
     }
 
-    SetShadingType (type)
+    SetShadingType (type, model = null)
     {
+        this.ambientLight.visible = !model?.userData?.hasAssemblyLights;
+        this.directionalLight.visible = this.ambientLight.visible;
+        this.viewLights = model?.userData?.assemblyViewLights;
+        if (this.skyLight) {
+            this.scene.remove (this.skyLight);
+        }
+        const sky = model?.userData?.assemblySkyColor;
+        this.skyLight = sky ? new THREE.HemisphereLight (sky, 0, Math.PI) : null;
+        if (this.skyLight) {
+            this.scene.add (this.skyLight);
+        }
         this.type = type;
         this.UpdateShading ();
     }
@@ -97,8 +108,18 @@ export class ShadingModel
         this.environmentSettings = environmentSettings;
     }
 
-    UpdateByCamera (camera)
+    UpdateByCamera (camera, orientation)
     {
+        if (this.skyLight) {
+            this.skyLight.position.set (0, 1, 0).applyQuaternion (orientation);
+        }
+        if (this.viewLights) {
+            const group = this.viewLights;
+            group.parent.getWorldQuaternion (group.quaternion).invert ().multiply (orientation);
+        }
+        if (!this.directionalLight.visible) {
+            return;
+        }
         const view = new THREE.Vector3 (
             camera.eye.x - camera.center.x,
             camera.eye.y - camera.center.y,

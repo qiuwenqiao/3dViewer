@@ -16,6 +16,18 @@ export class Assembly {
         wasm.__wbg_assembly_free(ptr, 0);
     }
     /**
+     * @returns {AssemblyLight[] | undefined}
+     */
+    get lights() {
+        const ret = wasm.assembly_lights(this.__wbg_ptr);
+        let v1;
+        if (ret[0] !== 0) {
+            v1 = getArrayJsValueFromWasm0(ret[0], ret[1]).slice();
+            wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        }
+        return v1;
+    }
+    /**
      * @returns {Instance | undefined}
      */
     next_instance() {
@@ -32,6 +44,148 @@ export class Assembly {
     }
 }
 if (Symbol.dispose) Assembly.prototype[Symbol.dispose] = Assembly.prototype.free;
+
+export class AssemblyLight {
+    static __wrap(ptr) {
+        const obj = Object.create(AssemblyLight.prototype);
+        obj.__wbg_ptr = ptr;
+        AssemblyLightFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+    }
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        AssemblyLightFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_assemblylight_free(ptr, 0);
+    }
+    /**
+     * @returns {number}
+     */
+    get ambient() {
+        const ret = wasm.__wbg_get_assemblylight_ambient(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * @returns {number}
+     */
+    get angle() {
+        const ret = wasm.__wbg_get_assemblylight_angle(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * @returns {number}
+     */
+    get color() {
+        const ret = wasm.__wbg_get_assemblylight_color(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * @returns {number}
+     */
+    get diffuse() {
+        const ret = wasm.__wbg_get_assemblylight_diffuse(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * @returns {boolean}
+     */
+    get fixed() {
+        const ret = wasm.__wbg_get_assemblylight_fixed(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
+     * @returns {string}
+     */
+    get kind() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.__wbg_get_assemblylight_kind(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * @returns {Float64Array}
+     */
+    get position() {
+        const ret = wasm.__wbg_get_assemblylight_position(this.__wbg_ptr);
+        var v1 = getArrayF64FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 8, 8);
+        return v1;
+    }
+    /**
+     * @returns {Float64Array}
+     */
+    get target() {
+        const ret = wasm.__wbg_get_assemblylight_target(this.__wbg_ptr);
+        var v1 = getArrayF64FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 8, 8);
+        return v1;
+    }
+    /**
+     * @param {number} arg0
+     */
+    set ambient(arg0) {
+        wasm.__wbg_set_assemblylight_ambient(this.__wbg_ptr, arg0);
+    }
+    /**
+     * @param {number} arg0
+     */
+    set angle(arg0) {
+        wasm.__wbg_set_assemblylight_angle(this.__wbg_ptr, arg0);
+    }
+    /**
+     * @param {number} arg0
+     */
+    set color(arg0) {
+        wasm.__wbg_set_assemblylight_color(this.__wbg_ptr, arg0);
+    }
+    /**
+     * @param {number} arg0
+     */
+    set diffuse(arg0) {
+        wasm.__wbg_set_assemblylight_diffuse(this.__wbg_ptr, arg0);
+    }
+    /**
+     * @param {boolean} arg0
+     */
+    set fixed(arg0) {
+        wasm.__wbg_set_assemblylight_fixed(this.__wbg_ptr, arg0);
+    }
+    /**
+     * @param {string} arg0
+     */
+    set kind(arg0) {
+        const ptr0 = passStringToWasm0(arg0, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.__wbg_set_assemblylight_kind(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
+     * @param {Float64Array} arg0
+     */
+    set position(arg0) {
+        const ptr0 = passArrayF64ToWasm0(arg0, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.__wbg_set_assemblylight_position(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
+     * @param {Float64Array} arg0
+     */
+    set target(arg0) {
+        const ptr0 = passArrayF64ToWasm0(arg0, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.__wbg_set_assemblylight_target(this.__wbg_ptr, ptr0, len0);
+    }
+}
+if (Symbol.dispose) AssemblyLight.prototype[Symbol.dispose] = AssemblyLight.prototype.free;
 
 export class FileSource {
     __destroy_into_raw() {
@@ -973,6 +1127,10 @@ function __wbg_get_imports() {
         __wbg___wbindgen_throw_344f42d3211c4765: function(arg0, arg1) {
             throw new Error(getStringFromWasm0(arg0, arg1));
         },
+        __wbg_assemblylight_new: function(arg0) {
+            const ret = AssemblyLight.__wrap(arg0);
+            return ret;
+        },
         __wbg_call_a6e5c5dce5018821: function() { return handleError(function (arg0, arg1, arg2) {
             const ret = arg0.call(arg1, arg2);
             return ret;
@@ -1091,6 +1249,9 @@ function __wbg_get_imports() {
 const AssemblyFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_assembly_free(ptr, 1));
+const AssemblyLightFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_assemblylight_free(ptr, 1));
 const FileSourceFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_filesource_free(ptr, 1));

@@ -2,6 +2,94 @@
 //Desc:  验证守望者三维查看器的 OpenCascade GLB 毫米换算、材质颜色、侧栏弹性布局、明暗主题与缩略图采集。
 import {test, expect} from '@playwright/test';
 
+test('显示样式切换保留面色并分别消除、虚绘或实绘被遮挡的边', async ({page}) => {
+  const {PNG} = await import('pngjs');
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => Boolean(window.modelViewer));
+  await page.evaluate(async () => {
+    const obj = ['v -1 -1 0', 'v 1 -1 0', 'v 1 1 0', 'v -1 1 0', 'f 1 2 3 4',
+      'v -0.5 -0.5 -0.3', 'v 0.5 -0.5 -0.3', 'v 0.5 0.5 -0.3', 'v -0.5 0.5 -0.3', 'f 5 6 7 8'];
+    await window.modelViewer.openFile(new File([obj.join('\n')], 'plates.obj'));
+  });
+  const menu = page.getByRole('combobox', {name: '显示样式', includeHidden: true});
+  await expect(menu).toBeVisible();
+  await expect(menu.locator('option')).toHaveText(['带边线上色', '上色', '消除隐藏线', '隐藏线可见', '线架图']);
+  await page.evaluate(() => window.modelViewerTest.setOrthographicView({
+    center: [0, 0, 0], right: [1, 0, 0], up: [0, 1, 0], space: 'scene',
+    size: [256, 256], unit: 1 / 100, background: [255, 255, 255, 255],
+  }));
+  const frames = {};
+  for (const value of ['shaded', 'shaded-edges', 'hidden-removed', 'hidden-visible', 'wireframe', 'shaded']) {
+    await menu.selectOption(value, {force: true});
+    const image = PNG.sync.read(await page.screenshot({clip: {x: 0, y: 0, width: 256, height: 256}}));
+    // 统计一条水平边的覆盖列数，容许栅格化时落在相邻像素行。
+    function coverage(y, x0, x1) {
+      let count = 0;
+      for (let x = x0; x < x1; x++) {
+        if ([y - 1, y, y + 1].some(row => image.data[4 * (row * 256 + x)] < 245)) count++;
+      }
+      return count;
+    }
+    const frame = {rear: coverage(78, 82, 174), front: coverage(28, 50, 206),
+      face: image.data[4 * (110 * 256 + 123)], pixels: image.data};
+    if (frames[value]) expect(frame.pixels.equals(frames[value].pixels)).toBe(true);
+    frames[value] = frame;
+  }
+  expect(frames.shaded.face).toBeLessThan(245);
+  expect(frames['shaded-edges'].face).toBe(frames.shaded.face);
+  expect(frames['shaded-edges'].pixels.equals(frames.shaded.pixels)).toBe(false);
+  for (const style of ['hidden-removed', 'hidden-visible', 'wireframe']) {
+    expect(frames[style].face).toBe(255);
+    expect(frames[style].front).toBeGreaterThan(145);
+  }
+  expect(frames['hidden-removed'].rear).toBe(0);
+  expect(frames['hidden-visible'].rear).toBeGreaterThan(25);
+  expect(frames['hidden-visible'].rear).toBeLessThan(70);
+  expect(frames.wireframe.rear).toBeGreaterThan(85);
+});
+
+test('光滑圆柱只在侧面轮廓处描边，转动后不显示正面的三角片接缝', async ({page}) => {
+  const {PNG} = await import('pngjs');
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => Boolean(window.modelViewer));
+  await page.evaluate(async () => {
+    const vertices = [], normals = [], faces = [];
+    for (let i = 0; i < 12; i++) {
+      const angle = i * Math.PI / 6;
+      const x = Math.sin(angle), z = Math.cos(angle);
+      for (const y of [-1, 1]) vertices.push('v ' + [x, y, z].join(' '));
+      normals.push('vn ' + [x, 0, z].join(' '));
+      const j = (i + 1) % 12;
+      const corner = (side, top) => (2 * side + 1 + top) + '//' + (side + 1);
+      faces.push('f ' + [corner(i, 0), corner(j, 0), corner(j, 1), corner(i, 1)].join(' '));
+    }
+    await window.modelViewer.openFile(new File([[...vertices, ...normals, ...faces].join('\n')], 'tube.obj'));
+  });
+  const menu = page.getByRole('combobox', {name: '显示样式', includeHidden: true});
+  for (const angle of [0, Math.PI / 12]) {
+    await page.evaluate(a => window.modelViewerTest.setOrthographicView({
+      center: [0, 0, 0], up: [0, 1, 0], right: [Math.cos(a), 0, -Math.sin(a)],
+      size: [256, 256], unit: 0.01, space: 'scene', background: [255, 255, 255, 255],
+    }), angle);
+    let shaded;
+    for (const style of ['shaded', 'shaded-edges', 'hidden-removed']) {
+      await menu.selectOption(style, {force: true});
+      const {data} = PNG.sync.read(await page.screenshot({clip: {x: 0, y: 0, width: 256, height: 256}}));
+      const row = Array.from({length: 256}, (_, x) => data[4 * (128 * 256 + x)]);
+      if (style === 'hidden-removed') {
+        expect(Math.min(...row.slice(45, 211))).toBe(255);
+        expect(Math.min(...row.slice(24, 36))).toBeLessThan(240);
+        expect(Math.min(...row.slice(220, 232))).toBeLessThan(240);
+      } else if (style === 'shaded') {
+        // 下一次截图用相同相机和材质核对实心曲面内部的像素。
+        shaded = row.slice(45, 211);
+      } else {
+        expect(row.slice(45, 211)).toEqual(shaded);
+      }
+    }
+  }
+});
+
 test('OpenCascade GLB 与普通 glTF 的尺寸单位、材质颜色、侧栏滚动及缩略图采集一致', async ({page}) => {
   for (const cad of [true, false]) {
     await page.goto('/3d/website/index.html');

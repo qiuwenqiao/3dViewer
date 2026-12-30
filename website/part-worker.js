@@ -60,7 +60,13 @@ async function readAssembly(parser, content, buffers) {
     const instances = [];
     const sources = new Map();
     let missing = 0;
+    let lights;
     try {
+        lights = scene.lights?.map(light => {
+            const {kind, color, ambient, diffuse, fixed, position, target, angle} = light;
+            light.free();
+            return {kind, color, ambient, diffuse, fixed, position, target, angle};
+        });
         for (let item = scene.next_instance(); item; item = scene.next_instance()) {
             const {name, matrix, mesh, file} = item;
             item.free();
@@ -102,7 +108,7 @@ async function readAssembly(parser, content, buffers) {
     }
     const warning = missing ? '有 ' + missing + ' 个组件缺少可用网格，请核对装配引用。'
         : meshes.find(m => m.warning)?.warning || '';
-    return {meshes, instances, warning};
+    return {meshes, instances, warning, lights};
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -113,8 +119,8 @@ self.onmessage = async ({data}) => {
     try {
         // Worker 只加载当前主文件需要的解码器，授权密钥也由同一实例创建和消费。
         const name = data.extension === 'ipt' ? 'swz_inventor' : 'swz_solidworks';
-        const parser = await import('../libs/part/' + name + '.js?v=13');
-        const response = await fetch(new URL('../libs/part/' + name + '_bg.wasm.gz?v=13', import.meta.url));
+        const parser = await import('../libs/part/' + name + '.js?v=14');
+        const response = await fetch(new URL('../libs/part/' + name + '_bg.wasm.gz?v=14', import.meta.url));
         if (!response.ok) {
             throw new Error('零件解析器加载失败，HTTP ' + response.status);
         }

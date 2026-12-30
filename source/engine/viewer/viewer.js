@@ -9,6 +9,7 @@ import { Camera, NavigationMode, ProjectionMode } from './camera.js';
 import { GetDomElementInnerDimensions } from './domutils.js';
 import { Navigation } from './navigation.js';
 import { ShadingModel } from './shadingmodel.js';
+import { IsLineStyle, LineStyleRenderer } from './linestyle.js';
 import { TransparencyRenderer } from './transparency.js';
 import { ViewerModel, ViewerMainModel } from './viewermodel.js';
 
@@ -448,9 +449,14 @@ export class Viewer
             }
         }
 
-        this.shadingModel.UpdateByCamera (navigationCamera);
+        this.shadingModel.UpdateByCamera (navigationCamera, this.camera.quaternion);
         this.mainModel.UpdateAnnotations (this.camera);
-        this.transparency.Render (this.renderer, this.scene, this.camera);
+        if (IsLineStyle (this.mainModel.edgeSettings.displayStyle)) {
+            this.lineStyles ??= new LineStyleRenderer ();
+            this.lineStyles.Render (this.renderer, this.scene, this.camera, this.mainModel, this.extraModel);
+        } else {
+            this.transparency.Render (this.renderer, this.scene, this.camera);
+        }
     }
 
     SetMainObject (object)
@@ -458,7 +464,7 @@ export class Viewer
         this.ClearAnimation ();
         const shadingType = GetShadingTypeOfObject (object);
         this.mainModel.SetMainObject (object);
-        this.shadingModel.SetShadingType (shadingType);
+        this.shadingModel.SetShadingType (shadingType, object);
 
         if (object && Array.isArray (object.userData?.animations) && object.userData.animations.length > 0) {
             this.animationClips = object.userData.animations;
@@ -819,6 +825,7 @@ export class Viewer
         this.materialVariantController = null;
         this.gltfCameras = [];
         this.mainModel.Clear ();
+        this.shadingModel.SetShadingType (this.shadingModel.type);
         this.extraModel.Clear ();
         this.transparency.Dispose ();
         this.Render ();
@@ -992,6 +999,7 @@ export class Viewer
     Destroy ()
     {
         this.Clear ();
+        this.lineStyles?.Dispose ();
         this.renderer.dispose ();
     }
 }

@@ -757,6 +757,54 @@ function assemblyFile(storage, exploded = false) {
   return Buffer.concat([words(1, 0x4000000), block('Contents/DisplayLists', Buffer.concat(entries)), ...chunks]);
 }
 
+test('SLDASM 使用保存的环境光和方向光，切换无灯光装配时恢复查看器照明', async ({page}) => {
+  const original = assemblyFile('inline');
+  const start = 8 + 26 + 'Contents/DisplayLists'.length;
+  const end = start + original.readUInt32LE(8 + 14);
+  const doubles = (...values) => Buffer.from(new Float64Array(values).buffer);
+  function light(type, ambient, diffuse, color, direction, disabled = 0) {
+    return Buffer.concat([
+      Buffer.from([255, 255, 1, 0, type.length, 0]), Buffer.from(type),
+      doubles(ambient, diffuse, 0), words(color, disabled, 1, 0, 1), utf16('Saved'), utf16('Light'),
+      words(0, 0, 0), doubles(1), words(1), doubles(16), words(0, 12),
+      direction ? Buffer.concat([doubles(...direction), Buffer.alloc(8)]) : Buffer.alloc(0),
+    ]);
+  }
+  const table = Buffer.concat([words(1, 1), Buffer.from([2, 0]),
+    light('moAmbientLight_c', .25, 0, 0x0000ff),
+    light('moDirectionLight_c', .125, .5, 0x00ff00, [0, 2, 0])]);
+  const disabled = Buffer.concat([words(1, 1), Buffer.from([1, 0]),
+    light('moAmbientLight_c', 1, 0, 0xffffff, null, 1)]);
+  const display = inflateRawSync(original.subarray(start, end));
+  const withTable = data => Buffer.concat([original.subarray(0, 8),
+    block('Contents/DisplayLists', Buffer.concat([data,
+      Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('moVisualProperties_c'), visualRecord([192, 192, 192]), display])), original.subarray(end)]);
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => Boolean(window.modelViewer));
+  const result = await page.evaluate(async files => {
+    const snapshots = [];
+    const proto = window.OV.Engine.Viewer.prototype, render = proto.Render;
+    let viewer;
+    proto.Render = function () { viewer = this; render.call(this); };
+    try {
+      for (const bytes of files) {
+        await window.modelViewer.openFile(new File([new Uint8Array(bytes)], 'same.sldasm'));
+        const lights = [];
+        viewer.scene.traverseVisible(o => {
+          if (o.isLight) lights.push([o.type, ...o.color.toArray().map(v => v * o.intensity / Math.PI)]);
+        });
+        snapshots.push(lights);
+      }
+    } finally { proto.Render = render; }
+    return snapshots;
+  }, [original, withTable(table), withTable(table.subarray(0, table.length - 16)), withTable(disabled), original].map(b => [...b]));
+  expect(result[1]).toEqual([['AmbientLight', .25, 0, 0], ['DirectionalLight', 0, .5, 0], ['HemisphereLight', 0, .125, 0]]);
+  expect(result[0]).not.toEqual(result[1]);
+  expect(result[2]).toEqual(result[0]);
+  expect(result[3]).toEqual([['AmbientLight', 0, 0, 0]]);
+  expect(result[4]).toEqual(result[0]);
+});
+
 test('SLDPRT 扩展面表按重复的三顶点带恢复独立三角形并校验数量', async ({page}) => {
   const part = count => Buffer.concat([words(1, 0x4000000), block('Contents/DisplayLists', Buffer.concat([
     Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempBodyTessData_c'), Buffer.from([1, 0]),

@@ -2,6 +2,8 @@
 //Desc:  按 SolidWorks 装配显示记录恢复组件、共享网格与世界坐标变换。
 
 use super::*;
+mod lights;
+use lights::AssemblyLight;
 
 #[wasm_bindgen(getter_with_clone)]
 pub struct Instance {
@@ -15,10 +17,16 @@ pub struct Instance {
 pub struct Assembly {
     pub(super) meshes: Vec<PartMesh>,
     pub(super) instances: Vec<Instance>,
+    lights: Option<Vec<AssemblyLight>>,
 }
 
 #[wasm_bindgen]
 impl Assembly {
+    #[wasm_bindgen(getter)]
+    pub fn lights(&self) -> Option<Vec<AssemblyLight>> {
+        self.lights.clone()
+    }
+
     //////////////////////////////////////////////////////////////////////////
     //Desc:  依次交出实例，避免在工作线程中多次复制同一份顶点。
     //Result: 下一个实例，读取结束时为空
@@ -856,7 +864,7 @@ pub(super) fn assemble(
         });
         meshes.push(sketch);
     }
-    Ok(Assembly { meshes, instances })
+    Ok(Assembly { meshes, instances, lights: lights::read(data) })
 }
 
 #[cfg(test)]
