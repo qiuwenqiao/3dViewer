@@ -796,6 +796,15 @@ fn append_faces(
         tolerance::sample_narrow_walls(ir, model, &mut builder);
     }
     #[cfg(feature = "inventor")]
+    if !solidworks && ir.geometry.surfaces.iter().any(|s| matches!(
+        &s.geometry,
+        SurfaceGeometry::Procedural { cache: Some(SolvedSurfaceGeometry::Nurbs(n)), .. }
+            if n.u_count() == 2 && n.v_count() > 2
+    )) {
+        let model = index.get_or_init(|| cadmpeg_ir::index::ModelIndex::new_model_only(ir));
+        trimmed::sample_ruled(ir, model, &mut builder, options);
+    }
+    #[cfg(feature = "inventor")]
     if !solidworks && ir.geometry.surfaces.iter().any(|s| {
         matches!(s.geometry, SurfaceGeometry::Solved(
             SolvedSurfaceGeometry::Sphere(_) | SolvedSurfaceGeometry::Torus(_) | SolvedSurfaceGeometry::Cone(_)))

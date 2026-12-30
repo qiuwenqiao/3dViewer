@@ -881,6 +881,16 @@ mod tests {
         check_orientation(include_bytes!("../../../tests/fixtures/oblique-thread.ipt"), [46], false);
     }
 
+    #[test]
+    fn split_lead_screw_flanks_keep_their_winding_and_chord() {
+        check_orientation(include_bytes!("../../../tests/fixtures/split-lead-screw.ipt"), [8, 36, 80], false);
+    }
+
+    #[test]
+    fn oblique_screw_trim_keeps_the_end_segment_within_chord() {
+        check_orientation(include_bytes!("../../../tests/fixtures/split-socket-screw.ipt"), [24], false);
+    }
+
     fn check_orientation<const N: usize>(bytes: &[u8], flanks: [usize; N], restore: bool) {
         let (part, preview) = read(bytes).unwrap();
         let (mut ir, _, _) = part.into_parts();

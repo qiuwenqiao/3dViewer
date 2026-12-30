@@ -702,6 +702,45 @@ impl<'a> Patch<'a> {
     }
 }
 
+// 长螺纹的斜切端可能沿着近似直线，曲线本身满足弦高，两个参数
+// 的中点却已偏离曲面。先检查原共边，再把确实超差的边界加密。
+pub(super) fn sample_ruled(
+    ir: &cadmpeg_ir::CadIr,
+    index: &ModelIndex,
+    builder: &mut cadmpeg_tessellate::Tessellator,
+    options: Options,
+) {
+    let saved = builder.options();
+    let probe = Options { max_vertices: 0, ..saved };
+    let mut trial = cadmpeg_tessellate::Tessellator::new(ir, probe);
+    for face in &ir.geometry.faces {
+        let Some(SurfaceGeometry::Procedural {
+            cache: Some(SolvedSurfaceGeometry::Nurbs(s)), ..
+        }) = index.surfaces(face.surface.as_str(), StandardIndex).map(|s| &s.geometry) else {
+            continue;
+        };
+        if s.u_count() != 2 || s.v_count() <= 2 || s.u_periodic() || s.v_periodic()
+            || face.loops.stated().count() != 1
+        {
+            continue;
+        }
+        let Ok(mesh) = trial.face(&face.id) else { continue };
+        if mesh.coedges.len() < 4 || mesh.deviation > options.chord {
+            continue;
+        }
+        let patch = Patch::new(s, face.sense, options);
+        if mesh.coedges.iter().any(|e| {
+            e.uv.len() == e.points.len() && (1..e.uv.len()).any(|i| {
+                grid_gap(&patch, &e.points, &e.uv, i - 1, i).is_some_and(|g| g > options.chord)
+            })
+        }) {
+            builder.set_options(Options { chord: saved.chord * 0.5, ..probe });
+            let _ = builder.face(&face.id);
+        }
+    }
+    builder.set_options(saved);
+}
+
 // 多圈螺纹的参数域狭长，跨越多个螺距的初始三角形在细分后仍可能翻面。
 // 对边采样一一对应时，用四条原始共边做双向插值，只重新计算内部点。
 pub(super) fn paired_grid(
@@ -803,11 +842,10 @@ fn grid(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
     crate::sphere::matches_trim(&mesh).then_some(mesh)
 }
 
-// 斜切螺牙的两端不同宽，对边也没有相同数量的采样点。沿 V 单调的
-// 两条原边界之间插入直纹面的中线，只在两侧都有完整采样段后起分带。
+// 按 V 单调的两条裁剪路径拼接直纹面，保留每一段原始共边。
 fn ruled_strip(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
     if patch.s.u_count() != 2 || patch.s.u_periodic() || patch.s.v_periodic()
-        || old.coedges.len() != 4
+        || old.coedges.len() < 4
     {
         return None;
     }
@@ -835,6 +873,9 @@ fn ruled_strip(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
         }
     }
     let len = uv.len();
+    if len > patch.options.max_vertices {
+        return None;
+    }
     let lo = (0..len).min_by(|&i, &j| uv[i][1].total_cmp(&uv[j][1]))?;
     let hi = (0..len).max_by(|&i, &j| uv[i][1].total_cmp(&uv[j][1]))?;
     let side = |step: usize| {
@@ -842,7 +883,7 @@ fn ruled_strip(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
         let mut i = lo;
         while i != hi {
             let j = (i + step) % len;
-            if uv[j][1] <= uv[i][1] {
+            if j != hi && uv[j][1] <= uv[i][1] {
                 return None;
             }
             path.push(j);
@@ -850,62 +891,66 @@ fn ruled_strip(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
         }
         Some(path)
     };
-    let mut a = side(1)?;
-    let mut b = side(len - 1)?;
-    let straight = |path: &[usize]| path.iter().all(|&i| (uv[i][0] - uv[lo][0]).abs() < EPS);
-    if !straight(&a) {
-        std::mem::swap(&mut a, &mut b);
-    }
-    if !straight(&a) || a.len() < 3 || b.len() < 3 || len + a.len() > patch.options.max_vertices {
-        return None;
-    }
-    // 尖端保留第一条斜边，直接在尖点与首个边界样本之间插点可能使窄三角形反向。
-    let mut mid = vec![lo, b[1]];
-    let mut j = 1;
-    for &i in &a[1..a.len() - 1] {
-        let v = uv[i][1];
-        if v <= uv[b[1]][1] {
-            continue;
-        }
-        while uv[b[j + 1]][1] < v {
+    let a = side(1)?;
+    let b = side(len - 1)?;
+    // 两侧共边可在螺纹中间拆段。按 V 中点推进，不跨越相邻螺距。
+    let (mut i, mut j) = (0, 0);
+    let mut pending = Vec::new();
+    while i + 1 < a.len() || j + 1 < b.len() {
+        let (x, y) = (a[i], b[j]);
+        let z = if j + 1 == b.len()
+            || (i + 1 < a.len() && uv[x][1] + uv[a[i + 1]][1] < uv[y][1] + uv[b[j + 1]][1])
+        {
+            i += 1;
+            a[i]
+        } else {
             j += 1;
+            b[j]
+        };
+        if x != y && z != x && z != y {
+            pending.push([x, y, z]);
         }
-        let (p, q) = (uv[b[j]], uv[b[j + 1]]);
-        let other = mix(p, q, (v - p[1]) / (q[1] - p[1]));
-        let param = mix(uv[i], other, 0.5);
-        let (point, n) = patch.sample(param)?;
-        mid.push(uv.len());
-        uv.push(param);
-        mesh.positions.push(point);
-        mesh.normals.push(n.unit()?.scale(patch.sign));
     }
-    mid.push(hi);
-    // 依次推进 V 中点较小的边，使横向连线不跨圈。
+    // 斜切牙面横向连线也可能超弦高。优先对分误差最大的边，两侧
+    // 必须复用同一个中点。原共边只能在三角化前统一采样。
+    let mut mids = std::collections::HashMap::new();
     let mut reversed = None;
-    for (left, right) in [(&a[..], &mid[..]), (&mid[1..], &b[1..])] {
-        let (mut i, mut j) = (0, 0);
-        while i + 1 < left.len() || j + 1 < right.len() {
-            let (x, y) = (left[i], right[j]);
-            let z = if j + 1 == right.len()
-                || (i + 1 < left.len()
-                    && uv[x][1] + uv[left[i + 1]][1] < uv[y][1] + uv[right[j + 1]][1])
-            {
-                i += 1;
-                left[i]
-            } else {
-                j += 1;
-                right[j]
-            };
-            if x != y && z != x && z != y {
-                let mut tri = [x, y, z];
-                for (i, j) in [(x, y), (y, z), (z, x)] {
-                    if grid_gap(patch, &mesh.positions, &uv, i, j)? > patch.options.chord {
-                        return None;
-                    }
-                }
-                check_grid_triangle(patch, &mesh, &uv, &mut tri, &mut reversed)?;
-                mesh.triangles.push(tri);
+    while let Some(mut tri) = pending.pop() {
+        let [x, y, z] = tri;
+        let mut worst = patch.options.chord;
+        let mut split = None;
+        for (i, j, k) in [(x, y, z), (y, z, x), (z, x, y)] {
+            let gap = grid_gap(patch, &mesh.positions, &uv, i, j)?;
+            if gap > worst {
+                worst = gap;
+                split = Some((i, j, k));
             }
+        }
+        if let Some((i, j, k)) = split {
+            let key = (i.min(j), i.max(j));
+            if key.1 < len && (key.1 - key.0 == 1 || key == (0, len - 1)) {
+                return None;
+            }
+            let mid = if let Some(&m) = mids.get(&key) {
+                m
+            } else {
+                let m = uv.len();
+                if m >= patch.options.max_vertices {
+                    return None;
+                }
+                let p = mix(uv[i], uv[j], 0.5);
+                let (point, n) = patch.sample(p)?;
+                uv.push(p);
+                mesh.positions.push(point);
+                mesh.normals.push(n.unit()?.scale(patch.sign));
+                mids.insert(key, m);
+                m
+            };
+            pending.push([i, mid, k]);
+            pending.push([mid, j, k]);
+        } else {
+            check_grid_triangle(patch, &mesh, &uv, &mut tri, &mut reversed)?;
+            mesh.triangles.push(tri);
         }
     }
     crate::sphere::matches_trim(&mesh).then_some(mesh)
