@@ -15,11 +15,22 @@ async function decodeFile(parser, extension, content) {
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  只读取顶层文档的照明，装配中引用的零件不能改变场景光源。
+function readLights(source) {
+    return source.lights?.map(light => {
+        const {kind, color, ambient, diffuse, fixed, position, target, angle} = light;
+        light.free();
+        return {kind, color, ambient, diffuse, fixed, position, target, angle};
+    });
+}
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  将 WASM 局部网格转为可转交给主线程的数组。
 //Params: [IN] mesh 工作线程拥有的网格，读取后释放
 //        [OUT] buffers 本次导入要转移的缓冲区
+//        [IN] standalone 是否单独打开 SolidWorks 零件
 //Result: 包含三角面或独立草图折线、外观和告警信息的网格
-function readMesh(mesh, buffers) {
+function readMesh(mesh, buffers, standalone = false) {
     const {positions, normals, indices, color_ranges: colorRanges, color_values: colorValues, solid, display_opacity: displayOpacity, warning} = mesh;
     const {thread_ranges: threadRanges, thread_v: threadV, line_start: lineStart, line_ends: lineEnds,
         line_colors: lineColors, line_normals: lineNormals, line_styles: lineStyles, weld_radii: weldRadii} = mesh;
@@ -36,6 +47,7 @@ function readMesh(mesh, buffers) {
         buffers.push(bytes.buffer, ranges.buffer, uv.buffer);
         return {bytes, ranges, uv, screenRect};
     });
+    const lights = standalone ? readLights(mesh) : undefined;
     const specular = mesh.specular;
     if (specular?.length) buffers.push(specular.buffer);
     mesh.free();
@@ -46,7 +58,7 @@ function readMesh(mesh, buffers) {
     if (lineNormals) buffers.push(lineNormals.buffer);
     if (lineStyles) buffers.push(lineStyles.buffer);
     if (weldRadii) buffers.push(weldRadii.buffer);
-    return {positions, normals, indices, specular, colorRanges, colorValues, threadRanges, threadV, solid, displayOpacity, warning, lineStart, lineEnds, lineColors, lineNormals, lineStyles, weldRadii, labels, images};
+    return {positions, normals, indices, lights, specular, colorRanges, colorValues, threadRanges, threadV, solid, displayOpacity, warning, lineStart, lineEnds, lineColors, lineNormals, lineStyles, weldRadii, labels, images};
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -62,11 +74,7 @@ async function readAssembly(parser, content, buffers) {
     let missing = 0;
     let lights;
     try {
-        lights = scene.lights?.map(light => {
-            const {kind, color, ambient, diffuse, fixed, position, target, angle} = light;
-            light.free();
-            return {kind, color, ambient, diffuse, fixed, position, target, angle};
-        });
+        lights = readLights(scene);
         for (let item = scene.next_instance(); item; item = scene.next_instance()) {
             const {name, matrix, mesh, file} = item;
             item.free();
@@ -119,8 +127,8 @@ self.onmessage = async ({data}) => {
     try {
         // Worker 只加载当前主文件需要的解码器，授权密钥也由同一实例创建和消费。
         const name = data.extension === 'ipt' ? 'swz_inventor' : 'swz_solidworks';
-        const parser = await import('../libs/part/' + name + '.js?v=14');
-        const response = await fetch(new URL('../libs/part/' + name + '_bg.wasm.gz?v=14', import.meta.url));
+        const parser = await import('../libs/part/' + name + '.js?v=15');
+        const response = await fetch(new URL('../libs/part/' + name + '_bg.wasm.gz?v=15', import.meta.url));
         if (!response.ok) {
             throw new Error('零件解析器加载失败，HTTP ' + response.status);
         }
@@ -132,7 +140,7 @@ self.onmessage = async ({data}) => {
         const buffers = [];
         const content = new Uint8Array(data.content);
         const result = data.extension === 'sldasm' ? await readAssembly(parser, content, buffers)
-            : readMesh(await decodeFile(parser, data.extension, content), buffers);
+            : readMesh(await decodeFile(parser, data.extension, content), buffers, data.extension === 'sldprt');
         self.postMessage(result, buffers);
     } catch (error) {
         console.error(error);

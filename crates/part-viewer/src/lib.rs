@@ -117,6 +117,10 @@ pub struct PartMesh {
     pub labels: Vec<PartLabel>,
     #[cfg(feature = "solidworks")]
     pub images: Vec<PartImage>,
+    /// 独立零件的显示灯表。缺失或不完整时保留查看器默认照明，空表表示所有灯都已关闭。
+    #[cfg(feature = "solidworks")]
+    #[wasm_bindgen(readonly)]
+    pub lights: Option<Vec<sldasm::lights::AssemblyLight>>,
     /// 每条折线结束顶点下标（右开）。
     pub line_ends: Vec<u32>,
     /// 连续同色三角形闭区间 [first0, last0, first1, last1, ...]，对应 Online3DViewer brep_faces。
@@ -1425,6 +1429,7 @@ fn finish_sldprt(source: AppearanceInput, mut display: sldprt::Display, part: De
     }
     // 正常面网格的法线只对应三角面顶点，在添加额外的折线顶点之前检查。
     let mut result = finish_mesh(result, incomplete)?;
+    result.lights = sldasm::lights::read(&display.data);
     sldprt::sketch::append(&display.data, &mut result, false, std::mem::take(&mut display.pictures));
     Ok(result)
 }

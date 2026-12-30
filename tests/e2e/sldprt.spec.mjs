@@ -757,8 +757,8 @@ function assemblyFile(storage, exploded = false) {
   return Buffer.concat([words(1, 0x4000000), block('Contents/DisplayLists', Buffer.concat(entries)), ...chunks]);
 }
 
-test('SLDASM 使用保存的环境光和方向光，切换无灯光装配时恢复查看器照明', async ({page}) => {
-  const original = assemblyFile('inline');
+// 读取实际进入场景的灯光，同时验证切换文档时不残留前一份文件的照明。
+async function checkSavedLights(page, extension, original) {
   const start = 8 + 26 + 'Contents/DisplayLists'.length;
   const end = start + original.readUInt32LE(8 + 14);
   const doubles = (...values) => Buffer.from(new Float64Array(values).buffer);
@@ -781,14 +781,14 @@ test('SLDASM 使用保存的环境光和方向光，切换无灯光装配时恢�
       Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('moVisualProperties_c'), visualRecord([192, 192, 192]), display])), original.subarray(end)]);
   await page.goto('/3d/website/index.html');
   await page.waitForFunction(() => Boolean(window.modelViewer));
-  const result = await page.evaluate(async files => {
+  const result = await page.evaluate(async ({files, extension}) => {
     const snapshots = [];
     const proto = window.OV.Engine.Viewer.prototype, render = proto.Render;
     let viewer;
     proto.Render = function () { viewer = this; render.call(this); };
     try {
       for (const bytes of files) {
-        await window.modelViewer.openFile(new File([new Uint8Array(bytes)], 'same.sldasm'));
+        await window.modelViewer.openFile(new File([new Uint8Array(bytes)], `same.${extension}`));
         const lights = [];
         viewer.scene.traverseVisible(o => {
           if (o.isLight) lights.push([o.type, ...o.color.toArray().map(v => v * o.intensity / Math.PI)]);
@@ -797,12 +797,20 @@ test('SLDASM 使用保存的环境光和方向光，切换无灯光装配时恢�
       }
     } finally { proto.Render = render; }
     return snapshots;
-  }, [original, withTable(table), withTable(table.subarray(0, table.length - 16)), withTable(disabled), original].map(b => [...b]));
+  }, {extension, files: [original, withTable(table), withTable(table.subarray(0, table.length - 16)), withTable(disabled), original].map(b => [...b])});
   expect(result[1]).toEqual([['AmbientLight', .25, 0, 0], ['DirectionalLight', 0, .5, 0], ['HemisphereLight', 0, .125, 0]]);
   expect(result[0]).not.toEqual(result[1]);
   expect(result[2]).toEqual(result[0]);
   expect(result[3]).toEqual([['AmbientLight', 0, 0, 0]]);
   expect(result[4]).toEqual(result[0]);
+}
+
+test('SLDASM 使用保存的环境光和方向光，切换无灯光装配时恢复查看器照明', async ({page}) => {
+  await checkSavedLights(page, 'sldasm', assemblyFile('inline'));
+});
+
+test('SLDPRT 独立零件使用保存的有色光源，残缺灯表恢复默认照明', async ({page}) => {
+  await checkSavedLights(page, 'sldprt', displayPart(Buffer.alloc(0)));
 });
 
 test('SLDPRT 扩展面表按重复的三顶点带恢复独立三角形并校验数量', async ({page}) => {

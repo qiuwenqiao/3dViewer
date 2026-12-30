@@ -2,7 +2,7 @@
 //Desc:  按 SolidWorks 装配显示记录恢复组件、共享网格与世界坐标变换。
 
 use super::*;
-mod lights;
+pub(super) mod lights;
 use lights::AssemblyLight;
 
 #[wasm_bindgen(getter_with_clone)]

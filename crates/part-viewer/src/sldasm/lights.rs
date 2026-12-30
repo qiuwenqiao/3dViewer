@@ -38,7 +38,7 @@ fn vector(bytes: &[u8], offset: usize, scale: f64) -> Option<Vec<f64>> {
 }
 
 // 灯光位于顶层显示列表的绘制命令和文档外观之间。只采用完整、可定位的表。
-pub(super) fn read(data: &[u8]) -> Option<Vec<AssemblyLight>> {
+pub(crate) fn read(data: &[u8]) -> Option<Vec<AssemblyLight>> {
     let at = data.windows(4).enumerate().find_map(|(i, tag)| {
         if tag != [255, 255, 1, 0] || i < 10 || &data[i - 10..i - 2] != TABLE_HEADER {
             return None;
@@ -50,7 +50,7 @@ pub(super) fn read(data: &[u8]) -> Option<Vec<AssemblyLight>> {
     })?;
     let count = u16::from_le_bytes(data[at - 2..at].try_into().ok()?);
     // MFC 类与对象共用序号。首个类引用给出当前表的基址，用后续类号、记录长度
-    // 和紧随其后的文档外观验证它。类号随装配变化，不能固定为某个样本的数值。
+    // 和紧随其后的文档外观验证它。类号随文档变化，不能固定为某个样本的数值。
     (0..CLASSES.len()).find_map(|first_ref| table(&data[at..], count, first_ref))
 }
 

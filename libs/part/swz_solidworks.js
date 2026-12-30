@@ -737,6 +737,19 @@ export class PartMesh {
         return v1;
     }
     /**
+     * 独立零件的显示灯表。缺失或不完整时保留查看器默认照明，空表表示所有灯都已关闭。
+     * @returns {AssemblyLight[] | undefined}
+     */
+    get lights() {
+        const ret = wasm.__wbg_get_partmesh_lights(this.__wbg_ptr);
+        let v1;
+        if (ret[0] !== 0) {
+            v1 = getArrayJsValueFromWasm0(ret[0], ret[1]).slice();
+            wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        }
+        return v1;
+    }
+    /**
      * 每条曲线的 COLORREF，未指定线色时沿用查看器默认线材质。
      * @returns {Uint32Array}
      */
