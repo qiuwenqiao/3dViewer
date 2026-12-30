@@ -498,6 +498,30 @@ mod tests {
     }
 
     #[test]
+    fn torus_trim_limits_surface_normals_even_when_the_curve_is_flat() {
+        let bytes = include_bytes!("../../../tests/fixtures/mount-blends.ipt");
+        let (part, preview) = read(bytes).unwrap();
+        let (ir, _, _) = part.into_parts();
+        for i in [0, 18] {
+            let mut mesh = PartMesh::default();
+            let mut uncertain = 0;
+            let missing = append_faces(&ir, false, [i], &mut mesh, &mut uncertain, &preview.facets, false);
+            assert!(missing.is_empty() && !mesh.indices.is_empty());
+            for tri in mesh.indices.chunks_exact(3) {
+                let [a, b, c] = [0, 1, 2].map(|j| {
+                    let k = 3 * tri[j] as usize;
+                    let n = &mesh.normals[k..k + 3];
+                    Vector3::new(n[0].into(), n[1].into(), n[2].into())
+                });
+                let cos = a.dot(b).min(a.dot(c)).min(b.dot(c));
+                assert!(cos >= Options::default().angle.cos() - 1e-6,
+                    "圆角面 {i} 法线夹角 {} rad", cos.acos());
+            }
+            assert_eq!(uncertain, 0);
+        }
+    }
+
+    #[test]
     fn round_helical_threads_stay_on_their_turn_across_the_profile_seam() {
         let bytes = include_bytes!("../../../tests/fixtures/round-threads.ipt");
         let (part, preview) = read(bytes).unwrap();

@@ -38,6 +38,15 @@ pub(super) fn sample_trim(
         ..saved
     };
     let mut trial = cadmpeg_tessellate::Tessellator::new(ir, probe);
+    // 各级独立缓存，避免上一轮的粗边被下一轮直接复用。
+    let mut finer = [0.5, 0.25, 0.125].map(|scale| {
+        let options = Options {
+            chord: probe.chord * scale * scale,
+            angle: probe.angle * scale,
+            ..probe
+        };
+        (options, None)
+    });
     let mut pending = Vec::new();
     for face in &ir.geometry.faces {
         let Some(SurfaceGeometry::Solved(surface)) = model
@@ -90,14 +99,46 @@ pub(super) fn sample_trim(
                 }
             }
         }
-        if over && offset < saved.chord {
-            pending.push(((saved.chord - offset) * 0.75, &face.id));
+        let mut chord = if over && offset < saved.chord {
+            (saved.chord - offset) * 0.75
+        } else {
+            saved.chord
+        };
+        let mut angle = saved.angle;
+        // 近直线的环面截线也可能沿小半径方向快速扭转。按支撑面法线
+        // 检查实际采样，边界固定后面内细分无法再拆这些边。
+        if let Some((axis, _)) = tube {
+            let normal = |p| {
+                let d = rounded(p, origin);
+                (d - axis.cross(d.cross(axis)).unit()?.scale(radius)).unit()
+            };
+            let exceeds = |mesh: &cadmpeg_tessellate::FaceMesh| {
+                mesh.coedges.iter().any(|edge| edge.points.windows(2).any(|pair| {
+                    matches!((normal(pair[0]), normal(pair[1])),
+                        (Some(a), Some(b)) if a.dot(b) < limits.angle.cos())
+                }))
+            };
+            if exceeds(&m) {
+                for (options, cache) in &mut finer {
+                    let test = cache.get_or_insert_with(|| cadmpeg_tessellate::Tessellator::new(ir, *options));
+                    if let Ok(next) = test.face(&face.id)
+                        && !exceeds(&next)
+                    {
+                        chord = chord.min(options.chord);
+                        angle = options.angle;
+                        break;
+                    }
+                }
+            }
+        }
+        if chord < saved.chord {
+            pending.push((chord, angle, &face.id));
         }
     }
     // 缓存以拓扑边为键，两侧需要不同密度时先生成较密的一侧。
     pending.sort_by(|a, b| a.0.total_cmp(&b.0));
-    for (chord, id) in pending {
-        builder.set_options(Options { chord, ..probe });
+    for (chord, angle, id) in pending {
+        builder.set_options(Options { chord, angle, ..probe });
         let _ = builder.face(id);
     }
     builder.set_options(saved);
