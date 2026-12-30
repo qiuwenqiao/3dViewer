@@ -118,12 +118,136 @@ fn crosses_trim(mesh: &cadmpeg_tessellate::FaceMesh, stored: &cadmpeg_tessellate
     false
 }
 
+// 容差顶点可能位于圆弧参数端点的内侧。网格器反复二分后会先走到
+// 参数端点，再沿原方向折回顶点。记录实际越过顶点且投影仍在弦高内的情况。
+pub(super) fn folded_corners(
+    ir: &CadIr, model: &cadmpeg_ir::index::ModelIndex, chord: f64,
+) -> HashSet<cadmpeg_ir::ids::VertexId> {
+    use cadmpeg_ir::geometry::{CurveGeometry, SolvedCurveGeometry};
+    use cadmpeg_ir::index::StandardIndex;
+    let mut vertices = HashSet::new();
+    for edge in &ir.geometry.edges {
+        let Some(ends) = &edge.ends else { continue };
+        let Some(range) = edge.param_range() else { continue };
+        if ends.start == ends.end { continue; }
+        for (j, id) in [&ends.start, &ends.end].into_iter().enumerate() {
+            let Some(v) = model.vertices(id.as_str(), StandardIndex) else { continue };
+            let Some(t) = v.tolerance.filter(|t| t.get() > chord) else { continue };
+            let Some(CurveGeometry::Solved(SolvedCurveGeometry::Circle(c))) = edge.curve()
+                .and_then(|key| model.curves(key.as_str(), StandardIndex)).map(|c| &c.geometry)
+            else { continue };
+            let Some(point) = model.points(v.point.as_str(), StandardIndex) else { continue };
+            let p = point.position().get().vector_from(c.center().get());
+            let n = *c.frame().axis().as_raw();
+            let x = *c.frame().reference().as_raw();
+            let (s, b) = range.get()[j].sin_cos();
+            let at = x.scale(b) + n.cross(x).scale(s);
+            let radius = c.radius().get();
+            let turn = at.cross(p).dot(n).atan2(at.dot(p));
+            let overshoot = if j == 0 { turn } else { -turn };
+            if overshoot * radius > chord
+                && (p - at.scale(radius)).norm() <= t.get()
+                && (p.cross(n).norm() - radius).hypot(p.dot(n)) <= chord
+            {
+                vertices.insert(id.clone());
+            }
+        }
+    }
+    vertices
+}
+
+// 共用同一个容差顶点的圆弧必须在相邻面上作相同的收拢。只合并顶点
+// 容差球内的连续采样点，并用新弦到圆轴的最近及最远距离校验整段弦高。
+pub(super) fn join_corner(
+    model: &cadmpeg_ir::index::ModelIndex,
+    corners: &HashSet<cadmpeg_ir::ids::VertexId>,
+    mesh: &mut cadmpeg_tessellate::FaceMesh,
+    options: Options,
+) {
+    use cadmpeg_ir::geometry::{CurveGeometry, SolvedCurveGeometry};
+    use cadmpeg_ir::index::StandardIndex;
+    use cadmpeg_ir::math::{Point3, Vector3};
+    if corners.is_empty() { return; }
+    let key = |p: Point3| [p.x, p.y, p.z].map(f64::to_bits);
+    let mut merge = HashMap::new();
+    for trace in &mesh.coedges {
+        if trace.points.len() < 3 { continue; }
+        let Some(co) = model.coedges(trace.coedge.as_str(), StandardIndex) else { continue };
+        let Some(e) = model.edges(co.edge.as_str(), StandardIndex) else { continue };
+        let Some(CurveGeometry::Solved(SolvedCurveGeometry::Circle(c))) = e.curve()
+            .and_then(|k| model.curves(k.as_str(), StandardIndex)).map(|c| &c.geometry)
+        else { continue };
+        for id in e.vertices().filter(|v| corners.contains(*v)) {
+            let Some(v) = model.vertices(id.as_str(), StandardIndex) else { continue };
+            let Some(vertex) = model.points(v.point.as_str(), StandardIndex) else { continue };
+            let Some(t) = v.tolerance else { continue };
+            let p = vertex.position().get();
+            let mut points = trace.points.clone();
+            if points[0] != p { points.reverse(); }
+            if points[0] != p { continue; }
+            let Some(stop) = points.iter().position(|q| q.distance(p) > t.get()) else { continue };
+            if stop <= 1 || stop == points.len() - 1 { continue; }
+            let axis = *c.frame().axis().as_raw();
+            let radial = |v: Vector3| v - axis.scale(axis.dot(v));
+            let [a, b] = [p, points[stop]].map(|q| crate::sphere::rounded(q, c.center().get()));
+            let (u, w) = (radial(a), radial(b));
+            let r = c.radius().get();
+            let d = w - u;
+            if d.dot(d) == 0. { continue; }
+            let near = (u + d.scale((-u.dot(d) / d.dot(d)).clamp(0., 1.))).norm();
+            let far = u.norm().max(w.norm());
+            let height = axis.dot(a).abs().max(axis.dot(b).abs());
+            if (r - near).max(far - r).hypot(height) > options.chord
+                || u.dot(w) < u.norm() * w.norm() * options.angle.cos()
+            {
+                continue;
+            }
+            for q in &points[1..stop] {
+                merge.insert(key(*q), p);
+            }
+        }
+    }
+    if merge.is_empty() { return; }
+    let Some((trim, edges)) = crate::sphere::boundary_diff(mesh) else { return };
+    let mut candidate = mesh.clone();
+    let mut remap = Vec::with_capacity(mesh.positions.len());
+    for (i, &p) in mesh.positions.iter().enumerate() {
+        let Some(&v) = merge.get(&key(p)) else { remap.push(i); continue };
+        let Some(j) = mesh.positions.iter().position(|&q| q == v) else { return };
+        remap.push(j);
+    }
+    for e in &mut candidate.coedges {
+        for p in &mut e.points {
+            if let Some(&v) = merge.get(&key(*p)) { *p = v; }
+        }
+        e.points.dedup();
+    }
+    candidate.triangles.clear();
+    for &t in &mesh.triangles {
+        let tri = t.map(|j| remap[j]);
+        if tri != t {
+            let [x, y, z] = tri;
+            if x == y || y == z || z == x { continue; }
+            let [a, b, c] = tri.map(|j| crate::sphere::rounded(mesh.positions[j], Point3::new(0., 0., 0.)));
+            let normal = mesh.normals[x] + mesh.normals[y] + mesh.normals[z];
+            if (b - a).cross(c - a).dot(normal) <= 0. { return; }
+        }
+        candidate.triangles.push(tri);
+    }
+    // 原网格可能还有其他未配对的边，禁止引入新的断边或反向片。
+    let Some((new_trim, new_edges)) = crate::sphere::boundary_diff(&candidate) else { return };
+    if !candidate.triangles.is_empty() && new_trim.is_subset(&trim) && new_edges.is_subset(&edges) {
+        *mesh = candidate;
+    }
+}
+
 // 容差顶点可偏离支撑直线。反复向支撑直线细分会在端点折返。
 // 仅当原件两侧都沿两个拓扑端点直连时，按该线段重新三角化平面。
 pub(super) fn straighten(
     ir: &CadIr,
     face: &cadmpeg_ir::topology::Face,
     model: &cadmpeg_ir::index::ModelIndex,
+    corners: &HashSet<cadmpeg_ir::ids::VertexId>,
     mesh: &cadmpeg_tessellate::FaceMesh,
     data: &cadmpeg_codec_inventor::Facets,
     display: &HashMap<FaceId, cadmpeg_codec_inventor::Facets>,
@@ -207,6 +331,7 @@ pub(super) fn straighten(
             (preserved && !m.triangles.is_empty()).then_some(m)
         })?;
     finish_plane(&mut fixed);
+    join_corner(model, corners, &mut fixed, options);
     // 原始曲边也可能绕过容差顶点。不得因拉直相邻边而撕开已有的闭环。
     if fixed.triangles.is_empty() || crate::sphere::matches_trim(mesh) && !crate::sphere::matches_trim(&fixed) {
         return None;
@@ -1733,6 +1858,43 @@ mod tests {
         let ctx = DecodeContext::new(&arena, &DecodePolicy::default(), DecodeDemand::at(DecodeDepth::Geometry));
         orient_spindles(&mut ir, &ctx).unwrap();
         mesh_faces(&mut ir, false)
+    }
+
+    #[test]
+    fn tolerant_arc_does_not_double_back_across_the_sector_endpoint() {
+        use cadmpeg_ir::geometry::analytic::{LineCurve, PlaneSurface};
+        let origin = Point3::new(0., 0., 0.);
+        let x = Vector3::new(1., 0., 0.);
+        let y = Vector3::new(0., 1., 0.);
+        let z = Vector3::new(0., 0., 1.);
+        let mut ir = spherical_triangle(origin, 2.5, [x, y, z]);
+        let g = &mut ir.geometry;
+        g.surfaces[0].geometry = SurfaceGeometry::Solved(SolvedSurfaceGeometry::Plane(
+            PlaneSurface::try_new(origin, z, x).unwrap(),
+        ));
+        g.faces[0].sense = Sense::Forward;
+        // 顶点偏离支撑圆 0.007 mm，参数起点却越过顶点约 0.027 mm。
+        for (i, p) in [(0, origin.translated(x, 2.507)), (2, origin)] {
+            g.points[i] = Point::new(g.vertices[i].point.clone(), FinitePoint3::new(p).unwrap(), None);
+        }
+        g.vertices[0].tolerance = Some(PositiveLength::new(0.047).unwrap());
+        g.edges[0].carrier = EdgeCarrier::new(
+            Some(g.curves[0].id.clone()), Some([-0.011, TAU / 4.]),
+        ).unwrap();
+        for (i, start, dir) in [(1, origin.translated(y, 2.5), y.scale(-1.)), (2, origin, x)] {
+            g.curves[i].geometry = CurveGeometry::Solved(SolvedCurveGeometry::Line(
+                LineCurve::try_new(start, dir).unwrap(),
+            ));
+            g.edges[i].carrier = EdgeCarrier::Curve(g.curves[i].id.clone());
+        }
+        let m = mesh_faces(&mut ir, false);
+        assert!(!m.indices.is_empty());
+        assert!(m.positions.chunks_exact(3).any(|p| p == [2.507, 0., 0.]));
+        assert!(m.positions.chunks_exact(3).all(|p| p[1] >= 0.), "圆弧越过扇形底边");
+        for t in m.indices.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|j| &m.positions[3 * t[j] as usize..]);
+            assert!((b[0]-a[0])*(c[1]-a[1]) > (b[1]-a[1])*(c[0]-a[0]));
+        }
     }
 
     fn spherical_triangle(origin: Point3, radius: f64, corners: [Vector3; 3]) -> CadIr {

@@ -820,6 +820,15 @@ fn append_faces(
     }
     #[cfg(feature = "inventor")]
     let planar = std::cell::OnceCell::new();
+    #[cfg(feature = "inventor")]
+    let corners = if !solidworks && ir.geometry.vertices.iter()
+        .any(|v| v.tolerance.is_some_and(|t| t.get() > options.chord))
+    {
+        let model = index.get_or_init(|| cadmpeg_ir::index::ModelIndex::new_model_only(ir));
+        inventor::folded_corners(ir, model, options.chord)
+    } else {
+        HashSet::new()
+    };
     let mut missing = Vec::new();
     for i in faces {
         let face = &ir.geometry.faces[i];
@@ -941,7 +950,7 @@ fn append_faces(
                 if stored.is_none()
                     && matches!(surface, Some(SurfaceGeometry::Solved(SolvedSurfaceGeometry::Plane(_))))
                     && let Some(old) = existing
-                    && let Some(m) = inventor::straighten(ir, face, model, old, data, display, options)
+                    && let Some(m) = inventor::straighten(ir, face, model, &corners, old, data, display, options)
                 {
                     Ok(m)
                 } else if stored.is_some()
@@ -981,6 +990,10 @@ fn append_faces(
             missing.push(i);
             continue;
         };
+        #[cfg(feature = "inventor")]
+        if !corners.is_empty() && let Some(model) = index.get() {
+            inventor::join_corner(model, &corners, &mut mesh, options);
+        }
         #[cfg(feature = "solidworks")]
         if solidworks && mesh.refinement_exhausted && mesh.deviation <= options.chord {
             let model = index.get_or_init(|| cadmpeg_ir::index::ModelIndex::new_model_only(ir));
