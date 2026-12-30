@@ -13,6 +13,11 @@ using Timer = System.Windows.Forms.Timer;
 [ComVisible(true), Guid("C9391897-F391-4DB0-97B5-C2F2E16BB2D9"), ClassInterface(ClassInterfaceType.None)]
 public sealed class SwzCapture : ApplicationAddInServer
 {
+    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] private static extern IntPtr GetThreadDesktop(uint thread);
+    [DllImport("user32.dll", EntryPoint = "GetUserObjectInformationW")]
+    private static extern bool GetDesktopInputState(IntPtr desktop, int field, out int input, int length, out int needed);
+
     private Application app;
     private Timer timer;
     private string root;
@@ -69,19 +74,27 @@ public sealed class SwzCapture : ApplicationAddInServer
             File.WriteAllText(Path.Combine(root ?? inbox, "error.txt"), ex.ToString());
             root = null;
         } finally {
-            if (app != null && (root != null || !string.IsNullOrEmpty(inbox))) timer.Start();
+            if (app != null) {
+                if (root != null || !string.IsNullOrEmpty(inbox)) timer.Start();
+                else if (app.Documents.Count == 0) app.Quit();
+            }
         }
     }
 
     private void RunJob()
     {
+        var desktop = GetThreadDesktop(GetCurrentThreadId());
+        if (!GetDesktopInputState(desktop, 6, out int input, sizeof(int), out _) || input != 0)
+            throw new InvalidOperationException("采集插件未运行在非输入桌面");
+        app.Visible = false;
         var version = app.SoftwareVersion;
         var internalBuild = version.BuildIdentifier;
         var build = internalBuild == 312334000 && version.Major == 31 && version.Minor == 2 && version.DisplayName.Contains("334") ? 334 : -1;
         var edition = version.ProductEdition;
         File.WriteAllText(Path.Combine(root, "host.json"), JsonSerializer.Serialize(new {
             version.DisplayName, version.Major, version.Minor, internalBuild, build, edition = edition.ToString(),
-            processId = System.Environment.ProcessId
+            processId = System.Environment.ProcessId, inputDesktop = input != 0, visible = app.Visible,
+            window = (long)app.MainFrameHWND
         }));
         if (edition != ProductEditionEnum.kProductEditionInventorRO || version.Major != 31 || build != 334)
             throw new InvalidOperationException($"要求 2027.2 只读版，实际为 {version.DisplayName} {edition} / {build}");
@@ -404,6 +417,7 @@ public sealed class SwzCapture : ApplicationAddInServer
         var at = Millimeters(active.Target);
         var au = active.UpVector;
         var actual = new { eye = ae, target = at, up = new[]{au.X,au.Y,au.Z}, perspective = active.Perspective, width = aw * 10, height = ah * 10 };
+        if (app.Visible) throw new InvalidOperationException("只读宿主在采集时重新显示");
         camera.SaveAsBitmap(path, size[0], size[1], background);
         return new { view = axes.GetProperty("view").GetString(), size, center, right, up, normal, unit, actual,
             planarEdgeOn = Math.Min(spanX, spanY) < diag * 1e-5 };

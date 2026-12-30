@@ -22,6 +22,10 @@ try {
         if (!$receipt.processId -or ($i -eq 2 -and ($ownerId -ne $receipt.processId -or !(Test-Path "$batch/accepted.txt")))) {
             throw '宿主未复用'
         }
+        if ($receipt.inputDesktop -ne $false -or $receipt.visible -ne $false -or
+            (Get-Process -Id $receipt.processId).MainWindowHandle -ne 0) {
+            throw '采集宿主未隐藏或位于交互桌面'
+        }
         $ownerId=$receipt.processId
         node "$PSScriptRoot/capture.mjs" check $batch | Out-Null
         if ($LASTEXITCODE -or (Get-Content -Raw "$batch/results.json" | ConvertFrom-Json).Count -ne 4) { throw "四视角验证失败 $batch" }

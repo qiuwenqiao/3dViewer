@@ -1,6 +1,6 @@
 # IPT 视觉回归
 
-主基准使用 Autodesk Inventor 2027.2 Build 334 只读模式。Windows 默认安装路径下需要 InvRO.exe 与 Autodesk.Inventor.Interop.dll，另需 PowerShell 7.4 或更新版本、.NET 10 桌面运行库及项目 Node 环境。首次运行前关闭其他 Inventor 会话。运行采集即会将本地编译的 SWZ IPT Capture 临时放入当前用户的 Autodesk ApplicationPlugins 目录，需已获用户授权。首次加载若被阻止，确认插件来源后在 Inventor 加载项管理器中允许该插件加载并自动加载。启动器不更改系统安全策略。
+主基准使用 Autodesk Inventor 2027.2 Build 334 只读模式。Windows 默认安装路径下需要 InvRO.exe 与 Autodesk.Inventor.Interop.dll，另需 PowerShell 7.4 或更新版本、.NET 10 桌面运行库及项目 Node 环境。首次运行前关闭其他 Inventor 会话。启动器在非输入桌面创建隐藏的只读宿主，插件检查桌面状态并在导图前核对应用仍然隐藏。IPT、IAM、IPN 均保留原生视图用于渲染，仍需登录 Windows 桌面会话。首次授权需在单独的可见会话完成。运行采集即会将本地编译的 SWZ IPT Capture 临时放入当前用户的 Autodesk ApplicationPlugins 目录，需已获用户授权。首次加载若被阻止，确认插件来源后在 Inventor 加载项管理器中允许该插件加载并自动加载。启动器不更改系统安全策略。
 
 在仓库根目录执行以下命令。清单固定了两份 tests/fixtures 零件及两份本机 sample/ipt/net100_2 零件的路径和 SHA-256，后两份样本须另行备齐。
 

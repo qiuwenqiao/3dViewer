@@ -29,13 +29,6 @@ function Save-CapturePlugin([string]$Origin) {
     Move-Item -LiteralPath $deploy -Destination "$Origin\plugin"
 }
 
-function Close-CaptureHost($Process) {
-    $Process.Refresh()
-    if (!$Process.HasExited -and (!$Process.CloseMainWindow() -or !$Process.WaitForExit(20000))) {
-        throw "请检查未退出的采集会话 $($Process.Id)"
-    }
-}
-
 $lock = $null
 $proc = $null
 $installed = $false
@@ -59,7 +52,7 @@ try {
                 throw '进程身份变化，拒绝接管'
             }
             # 仅在批次间轮换长驻宿主，插件会等所有文档关闭后再退出。
-            $rotate = $proc -and ((Get-Date) - $proc.StartTime).TotalMinutes -ge 60
+            $rotate = $proc -and (!$owner.isolated -or ((Get-Date) - $proc.StartTime).TotalMinutes -ge 60)
             if ($proc -and ($EndSession -or $rotate)) {
                 if (Test-Path "$session\request") { throw '还有待处理的采集请求' }
                 [IO.File]::WriteAllText("$session\stop", 'stop')
@@ -89,16 +82,16 @@ try {
             Copy-Item -LiteralPath "$Batch\build\$name" -Destination $deploy
         }
         $installed = $true
-        # ShellExecute 不继承 Node 等待关闭的标准错误管道。环境变量仅在启动期间传给宿主。
+        if (!('CaptureDesktop' -as [type])) { Add-Type -Path "$PSScriptRoot\CaptureDesktop.cs" }
         $previousRoot = $env:SWZ_INVENTOR_CAPTURE
         try {
             $env:SWZ_INVENTOR_CAPTURE = $Batch
-            $proc = Start-Process -FilePath $exe -ArgumentList '/language=CHS' -Verb Open -PassThru
+            $proc = [CaptureDesktop]::Start($exe)
         } finally {
             $env:SWZ_INVENTOR_CAPTURE = $previousRoot
         }
         if ($session) {
-            $owner = @{id=$proc.Id; started=$proc.StartTime.ToUniversalTime().Ticks; first=$Batch}
+            $owner = @{id=$proc.Id; started=$proc.StartTime.ToUniversalTime().Ticks; first=$Batch; isolated=$true}
             $owner |
                 ConvertTo-Json | Set-Content -LiteralPath $state
         }
@@ -131,6 +124,10 @@ try {
                 $proc.Refresh()
                 $info = @{Id=$proc.Id; Path=$proc.Path; Started=$proc.StartTime.ToUniversalTime().Ticks; Responding=$proc.Responding}
                 $receipt = Get-Content -LiteralPath "$Batch\host.json" -Raw | ConvertFrom-Json
+                if ($owner.isolated -and $receipt.window) {
+                    if (!('CaptureDesktop' -as [type])) { Add-Type -Path "$PSScriptRoot\CaptureDesktop.cs" }
+                    $info.Responding = ![CaptureDesktop]::IsHungAppWindow([IntPtr]$receipt.window)
+                }
                 $last.Refresh()
                 $idle = ([DateTime]::UtcNow - $last.LastWriteTimeUtc).TotalSeconds
                 $decision = Get-CaptureDecision $info $owner $receipt $exe $idle
@@ -151,8 +148,10 @@ try {
         Start-Sleep -Milliseconds 300
     }
     if (Test-Path "$Batch\error.txt") { throw (Get-Content -LiteralPath "$Batch\error.txt" -Raw) }
-    if ((Get-Content -Raw "$Batch\host.json" | ConvertFrom-Json).processId -ne $proc.Id) { throw '只读宿主 PID 回执不符' }
-    if (!$session) { Close-CaptureHost $proc }
+    $receipt = Get-Content -Raw "$Batch\host.json" | ConvertFrom-Json
+    if ($receipt.inputDesktop -ne $false -or $receipt.visible -ne $false) { throw '未确认只读宿主在非输入桌面隐藏采集' }
+    if ($receipt.processId -ne $proc.Id) { throw '只读宿主 PID 回执不符' }
+    if (!$session -and !$proc.WaitForExit(30000)) { throw "只读采集宿主未退出 $($proc.Id)" }
 } finally {
     if ($lock) { $lock.Dispose() }
     if ($installed -and (!$session -or !$proc)) { Save-CapturePlugin $Batch }
