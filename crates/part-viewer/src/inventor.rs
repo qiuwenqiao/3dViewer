@@ -903,6 +903,12 @@ mod tests {
         check_orientation(include_bytes!("../../../tests/fixtures/crank-extrusion.ipt"), [79], false);
     }
 
+    #[test]
+    fn d_sub_screw_keeps_the_trimmed_flank_facing_outward() {
+        // 二次加密后共边中点仍偏离曲面，不能改用折返的网格。
+        check_orientation(include_bytes!("../../../tests/fixtures/d-sub-screw.ipt"), [5], false);
+    }
+
     fn check_orientation<const N: usize>(bytes: &[u8], flanks: [usize; N], restore: bool) {
         let (part, preview) = read(bytes).unwrap();
         let (mut ir, _, _) = part.into_parts();

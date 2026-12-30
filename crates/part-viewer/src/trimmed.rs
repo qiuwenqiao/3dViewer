@@ -727,6 +727,8 @@ pub(super) fn sample_ruled(
     let mut trial = cadmpeg_tessellate::Tessellator::new(ir, probe);
     let half = Options { chord: saved.chord * 0.5, ..probe };
     let mut finer = cadmpeg_tessellate::Tessellator::new(ir, half);
+    let quarter = Options { chord: half.chord * 0.5, ..probe };
+    let mut finest = None;
     for face in &ir.geometry.faces {
         let Some(SurfaceGeometry::Procedural {
             cache: Some(SolvedSurfaceGeometry::Nurbs(s)), ..
@@ -741,15 +743,31 @@ pub(super) fn sample_ruled(
             continue;
         }
         let patch = Patch::new(s, face.sense, options);
-        let exceeds = |mesh: &FaceMesh| mesh.coedges.iter().any(|e| {
-            e.uv.len() == e.points.len() && (1..e.uv.len()).any(|i| {
-                grid_gap(&patch, &e.points, &e.uv, i - 1, i).is_some_and(|g| g > options.chord)
-            })
-        });
-        if exceeds(&mesh) {
-            // 曲线重采样会改变分段位置，减半后仍需检查曲面上的中点。
-            let sampling = if finer.face(&face.id).is_ok_and(|m| exceeds(&m)) {
-                Options { chord: half.chord * 0.5, ..probe }
+        let within = |m: &FaceMesh| {
+            let mut complete = m.coedges.len() == mesh.coedges.len();
+            for e in &m.coedges {
+                if e.uv.len() < 2 || e.uv.len() != e.points.len() {
+                    complete = false;
+                    continue;
+                }
+                for i in 1..e.uv.len() {
+                    match grid_gap(&patch, &e.points, &e.uv, i - 1, i) {
+                        Some(g) if g > options.chord => return Some(false),
+                        None => complete = false,
+                        _ => {}
+                    }
+                }
+            }
+            complete.then_some(true)
+        };
+        if within(&mesh) == Some(false) {
+            // 继续加密若仍不能让共边贴合曲面，只会改变后续三角化的
+            // 分段位置，可能在斜切端引入翻面。复测达标才采用第二次加密。
+            let sampling = if finer.face(&face.id).is_ok_and(|m| within(&m) == Some(false))
+                && finest.get_or_insert_with(|| cadmpeg_tessellate::Tessellator::new(ir, quarter))
+                    .face(&face.id).is_ok_and(|m| m.deviation <= options.chord && within(&m) == Some(true))
+            {
+                quarter
             } else {
                 half
             };
