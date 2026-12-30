@@ -318,6 +318,194 @@ fn helical_strip_keeps_the_last_arc_on_the_cylinder_wall() {
 }
 
 #[cfg(feature = "inventor")]
+// 锥尖有时独占一个零长裁剪环，没有能与底边逐段配对的圆环。
+// 在垂直轴线的平面检查有向轮廓，先切下回折的角，再沿母线连接锥尖。
+fn pointed_cone(
+    cone: &cadmpeg_ir::geometry::analytic::ConeSurface,
+    sense: Sense,
+    rings: usize,
+    mesh: &mut FaceMesh,
+    options: Options,
+) -> Option<()> {
+    use cadmpeg_ir::math::Vector3;
+    let origin = cone.origin().get();
+    let axis = *cone.frame().axis().as_raw();
+    let h = cone.half_angle().get();
+    let slope = h.tan();
+    if slope == 0. || h.cos() <= 0. {
+        return None;
+    }
+    let apex = origin.translated(axis, -cone.radius().get() / slope);
+    let sign = if sense == Sense::Forward { 1. } else { -1. };
+    let winding = -sign * slope.signum();
+    // 将椭圆截面缩放到单位圆。法线从圆截面映回时使用同一对称矩阵。
+    let ratio = cone.ratio().get();
+    let minor = axis.cross(*cone.frame().reference().as_raw());
+    let stretch = |p: Vector3| p + minor.scale(minor.dot(p) * (1. / ratio - 1.));
+    let radial = |p: Vector3| stretch(p - axis.scale(p.dot(axis)));
+    let normal = |d: Vector3| (stretch(d) - axis.scale(slope)).unit().map(|v| v.scale(sign));
+    // 单环扇区的两条母线在尖点相接，双环整锥的尖点单列为退化边。
+    if !mesh
+        .coedges
+        .iter()
+        .any(|e| e.points.first().is_some_and(|p| p.distance(apex) < 1e-8))
+    {
+        return None;
+    }
+    let mut positions = Vec::new();
+    let mut tip = None;
+    let mut prev = None;
+    for e in &mesh.coedges {
+        if let [a, b] = &e.points[..]
+            && a == b
+            && a.distance(apex) < 1e-8
+            && tip.is_none()
+        {
+            tip = Some(*a);
+            continue;
+        }
+        let (&last, points) = e.points.split_last()?;
+        if prev.is_some_and(|p| Some(&p) != points.first()) {
+            return None;
+        }
+        positions.extend_from_slice(points);
+        prev = Some(last);
+    }
+    if prev? != *positions.first()? {
+        return None;
+    }
+    let open = rings == 1;
+    if open && tip.is_none() {
+        let j = positions.iter().position(|p| p.distance(apex) < 1e-8)?;
+        positions.rotate_left(j);
+        tip = Some(positions.remove(0));
+    } else if rings != 2 {
+        return None;
+    }
+    let tip = tip?;
+    let n = positions.len();
+    if n < 3 || n * 2 > options.max_vertices {
+        return None;
+    }
+    let xyz: Vec<_> = positions
+        .iter()
+        .map(|&p| crate::sphere::rounded(p, apex))
+        .collect();
+    let mut normals = xyz
+        .iter()
+        .map(|&p| normal(radial(p).unit()?))
+        .collect::<Option<Vec<_>>>()?;
+    let cross = |p: Vector3, q: Vector3| p.cross(q).dot(axis) * winding;
+    let area = |i: usize, j: usize, k: usize| cross(xyz[j] - xyz[i], xyz[k] - xyz[i]);
+    let mut rim: Vec<_> = (0..n).collect();
+    let mut triangles = Vec::new();
+    // 仅从回折段的端点切耳，优先角跨度最小的对角线，保留扇区两端的母线。
+    loop {
+        let m = rim.len();
+        let mut back = (0..m - usize::from(open))
+            .filter(|&k| cross(xyz[rim[k]], xyz[rim[(k + 1) % m]]) <= 0.)
+            .peekable();
+        if back.peek().is_none() {
+            break;
+        }
+        if m == 3 {
+            return None;
+        }
+        let j = back
+            .flat_map(|k| [k, (k + 1) % m])
+            .filter(|&j| {
+                if open && (j == 0 || j + 1 == m) {
+                    return false;
+                }
+                let [a, b, c] = [rim[(j + m - 1) % m], rim[j], rim[(j + 1) % m]];
+                area(a, b, c) > 0.
+                    && rim.iter().all(|&k| {
+                        [a, b, c].contains(&k)
+                            || area(a, b, k) < 0.
+                            || area(b, c, k) < 0.
+                            || area(c, a, k) < 0.
+                    })
+            })
+            .max_by(|&u, &v| {
+                let cos = |j: usize| {
+                    let p = radial(xyz[rim[(j + m - 1) % m]]);
+                    let q = radial(xyz[rim[(j + 1) % m]]);
+                    p.dot(q) / (p.norm() * q.norm())
+                };
+                cos(u).total_cmp(&cos(v))
+            })?;
+        triangles.push([rim[(j + m - 1) % m], rim[j], rim[(j + 1) % m]]);
+        rim.remove(j);
+    }
+    // 每个扇形独立取尖点法线，避免跨越尖点插值。
+    let mut turn = 0.;
+    for i in 0..rim.len() - usize::from(open) {
+        let (a, b) = (rim[i], rim[(i + 1) % rim.len()]);
+        let (u, v) = (radial(xyz[a]).unit()?, radial(xyz[b]).unit()?);
+        if cross(u, v) <= 0. {
+            return None;
+        }
+        turn += cross(u, v).atan2(u.dot(v));
+        triangles.push([a, b, positions.len()]);
+        positions.push(tip);
+        normals.push(normal((u + v).unit()?)?);
+    }
+    if turn > std::f64::consts::TAU + 1e-8 || rings == 2 && (turn - std::f64::consts::TAU).abs() > 1e-8 {
+        return None;
+    }
+    let mut deviation = mesh.deviation;
+    for &t in &triangles {
+        let [a, b, c] = t.map(|i| crate::sphere::rounded(positions[i], apex));
+        let [x, y, z] = t.map(|i| normals[i]);
+        if (b - a).cross(c - a).dot(x + y + z) <= 0.
+            || x.dot(y).min(y.dot(z)).min(z.dot(x)) < options.angle.cos()
+        {
+            return None;
+        }
+        // 半径在三角形内不超过顶点半径的线性插值，下界由共同径向投影给出。
+        let mut ends = (a, b);
+        if t[2] < n {
+            let cosine =
+                |(u, v): (Vector3, Vector3)| radial(u).dot(radial(v)) / (radial(u).norm() * radial(v).norm());
+            for pair in [(b, c), (c, a)] {
+                if cosine(pair) < cosine(ends) {
+                    ends = pair;
+                }
+            }
+        }
+        let mid = (radial(ends.0).unit()? + radial(ends.1).unit()?).unit()?;
+        for p in [a, b, c] {
+            let r = p.dot(axis) * slope;
+            // 舍入后的尖点若落到另一侧，只能用到尖点本身的距离作界。
+            let outside = if r < 0. {
+                p.norm()
+            } else {
+                (radial(p).norm() - r) * h.cos() * ratio.max(1.)
+            };
+            // 在世界坐标中按切平面法线长度换算距离。
+            let inside = (r - mid.dot(radial(p))) / stretch(mid).norm().hypot(slope);
+            deviation = deviation.max(outside).max(inside);
+        }
+        if deviation > options.chord {
+            return None;
+        }
+    }
+    let fixed = FaceMesh {
+        positions,
+        normals,
+        triangles,
+        coedges: mesh.coedges.clone(),
+        deviation,
+        refinement_exhausted: mesh.refinement_exhausted,
+    };
+    if !crate::sphere::matches_trim(&fixed) {
+        return None;
+    }
+    *mesh = fixed;
+    Some(())
+}
+
+#[cfg(feature = "inventor")]
 pub(super) fn trimmed_band(
     surface: &SurfaceGeometry,
     sense: Sense,
@@ -325,6 +513,11 @@ pub(super) fn trimmed_band(
     mesh: &mut FaceMesh,
     options: Options,
 ) -> Option<()> {
+    if let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cone(c)) = surface
+        && pointed_cone(c, sense, rings, mesh, options).is_some()
+    {
+        return Some(());
+    }
     // 双环先保留已通过全部校验的连接。只有原连接失败才沿螺旋折返点切开；
     // 单靠两侧经度单调不能保证斜切端展开后的三角形方向正确。
     connect_band(surface, sense, rings, mesh, options, false).or_else(|| {

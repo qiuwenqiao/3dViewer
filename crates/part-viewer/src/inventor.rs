@@ -1666,6 +1666,19 @@ mod tests {
         check_orientation(include_bytes!("../../../tests/fixtures/drive-screw.ipt"), [6, 8, 9, 20, 26], false);
     }
 
+    #[test]
+    fn pointed_cones_close_the_apex_and_follow_the_reversing_trim() {
+        let cover = include_bytes!("../../../tests/fixtures/pole-cover.ipt");
+        check_orientation(cover, [55, 130], false);
+        check_orientation(include_bytes!("../../../tests/fixtures/cone-housing.ipt"), [17], false);
+    }
+
+    #[test]
+    fn pointed_cones_keep_the_elliptic_fan_sectors_open() {
+        let fan = include_bytes!("../../../tests/fixtures/elliptic-fan.ipt");
+        check_orientation(fan, [3, 6, 18, 26], false);
+    }
+
     fn check_orientation<const N: usize>(bytes: &[u8], flanks: [usize; N], restore: bool) {
         let (part, preview) = read(bytes).unwrap();
         let (mut ir, _, _) = part.into_parts();
