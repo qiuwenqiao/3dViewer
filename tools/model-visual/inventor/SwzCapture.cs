@@ -171,6 +171,58 @@ public sealed class SwzCapture : ApplicationAddInServer
         foreach (PresentationComponent child in component.SubComponents) AddScene(child, bodies);
     }
 
+    // COM 的 SAFEARRAY 出参需要显式按引用传递，保留宿主返回的完整数组。
+    private static object[] Facets(object body, string method, int firstOutput, params object[] args)
+    {
+        var modifier = new System.Reflection.ParameterModifier(args.Length);
+        for (int i = firstOutput; i < args.Length; ++i) modifier[i] = true;
+        body.GetType().InvokeMember(method, System.Reflection.BindingFlags.InvokeMethod,
+            null, body, args, new[] { modifier }, null, null);
+        return args;
+    }
+
+    // PreciseRangeBox 可能漏掉圆弧极值，保存的显示网格也可能超出解析面。
+    // 仅合入可见实体的显示三角形。所有级别使用同一个毫米包围盒。
+    private static void IncludeDisplayMesh(SurfaceBody body, double[] min, double[] max)
+    {
+        var sets = Facets(body, "GetExistingFacetTolerances", 0, 0, Array.Empty<double>());
+        if ((int)sets[0] == 0) return;
+        foreach (double tolerance in (double[])sets[1]) {
+            var data = Facets(body, "GetExistingFacets", 1,
+                tolerance, 0, 0, Array.Empty<double>(), Array.Empty<double>(), Array.Empty<int>());
+            var points = (double[])data[3];
+            var indices = (int[])data[5];
+            if (points.Length != 3 * (int)data[1] || indices.Length != 3 * (int)data[2])
+                throw new InvalidDataException("显示网格坐标或索引数量异常");
+            foreach (int index in indices) {
+                for (int k = 0; k < 3; ++k) {
+                    double mm = 10 * points[3 * (index - 1) + k];
+                    min[k] = Math.Min(min[k], mm);
+                    max[k] = Math.Max(max[k], mm);
+                }
+            }
+        }
+    }
+
+    // STEP 导入器把 PMI 保存在客户端图形中，普通三维标注开关不控制这些图形。
+    private static void HideImportedAnnotations(PartComponentDefinition part, List<string> settings)
+    {
+        const string pmiClient = "{FED04CF7-03CB-4BD0-AFD0-716867B48219}";
+        const GraphicsVisibilityEnum hidden = GraphicsVisibilityEnum.kNoGraphicsVisible;
+        foreach (ClientFeature feature in part.Features.ClientFeatures) {
+            if (!string.Equals(feature.ClientId, pmiClient, StringComparison.OrdinalIgnoreCase)
+                || feature.ClientGraphicsVisible == hidden) continue;
+            try { feature.ClientGraphicsVisible = hidden; }
+            catch (COMException ex) when (ex.HResult == unchecked((int)0x80004005) &&
+                                          feature.ClientGraphicsVisible == hidden) {
+                settings.Add(feature.Name + " 0x80004005, verified off");
+            }
+            if (feature.ClientGraphicsVisible != hidden)
+                throw new InvalidOperationException("导入标注未关闭 " + feature.Name);
+            settings.Add("ClientGraphics " + feature.Name + " -> off");
+        }
+    }
+
     // STL 仅供浏览器回放，基准始终由原件 Camera.SaveAsBitmap 生成。
     private static void ExportMesh(string dir, List<SurfaceBody> parts, List<PresentationBody> scene, List<Matrix> transforms)
     {
@@ -189,11 +241,8 @@ public sealed class SwzCapture : ApplicationAddInServer
                 }
             }
             void Tessellate(object body, Matrix transform = null) {
-                object[] args = { .005, 0, 0, new double[0], new double[0], new int[0] };
-                var modifier = new System.Reflection.ParameterModifier(args.Length);
-                for (int i = 1; i < args.Length; i++) modifier[i] = true;
-                body.GetType().InvokeMember("CalculateFacets", System.Reflection.BindingFlags.InvokeMethod,
-                    null, body, args, new[] { modifier }, null, null);
+                var args = Facets(body, "CalculateFacets", 1, .005, 0, 0,
+                    Array.Empty<double>(), Array.Empty<double>(), Array.Empty<int>());
                 var points = (double[])args[3];
                 if (transform != null) {
                     var m = new double[3,4];
@@ -314,6 +363,11 @@ public sealed class SwzCapture : ApplicationAddInServer
                     settings.Add(name + " " + before + " -> " + cmd.Pressed);
                     File.WriteAllLines(Path.Combine(dir, "settings.txt"), settings);
                 }
+                if (ext == ".ipt") {
+                    var part = ((PartDocument)doc).ComponentDefinition;
+                    HideImportedAnnotations(part, settings);
+                    File.WriteAllLines(Path.Combine(dir, "settings.txt"), settings);
+                }
                 // 文档的环境照片会覆盖 SaveAsBitmap 的纯色背景。保留环境光本身。
                 var lighting = ext == ".ipt" ? ((PartDocument)doc).ActiveLightingStyle
                     : ext == ".iam" ? ((AssemblyDocument)doc).ActiveLightingStyle
@@ -343,6 +397,10 @@ public sealed class SwzCapture : ApplicationAddInServer
                     view.ShowGroundShadows || view.ShowObjectShadows)
                     throw new InvalidOperationException("显示设置回读与采集要求不符。");
 
+                if (ext == ".ipt") {
+                    foreach (SurfaceBody body in ((PartDocument)doc).ComponentDefinition.SurfaceBodies)
+                        if (body.Visible && body.Faces.Count > 0) IncludeDisplayMesh(body, min, max);
+                }
                 var frames = new List<object>();
                 foreach (var axes in shots.EnumerateArray()) {
                     string name = axes.GetProperty("view").GetString();
