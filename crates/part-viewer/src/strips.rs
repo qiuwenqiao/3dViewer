@@ -1,0 +1,916 @@
+//! 有单一外环的张量积曲面。按参数列连接相邻截面，防止跨过周期缝或多圈扫掠的内孔。
+use cadmpeg_ir::eval::{
+    admission::EvaluationAdmission::Standard, nurbs_surface_partials, pcurve_point_and_tangent,
+};
+use cadmpeg_ir::geometry::{SolvedSurfaceGeometry, SurfaceGeometry, pcurve::PcurveGeometry};
+use cadmpeg_ir::index::{ModelIndex, StandardIndex};
+use cadmpeg_ir::math::Point3;
+use cadmpeg_ir::topology::{Face, LoopBoundary, Sense};
+use cadmpeg_tessellate::{FaceMesh, Options};
+
+const EPS: f64 = 1e-7;
+
+// 两端的裁剪曲线在展开的 u 轴上必须单值、连续且刚好覆盖一次。
+// 柱面缝可以在周期内任意起始位置，不能把两条缝都折回同一列。
+fn profile(mut spans: Vec<Vec<[f64; 2]>>, lo: f64, hi: f64) -> Option<Vec<[f64; 2]>> {
+    spans.sort_by(|a, b| a[0][0].total_cmp(&b[0][0]));
+    let mut line = Vec::<[f64; 2]>::new();
+    let mut u = lo;
+    for span in spans {
+        if (span[0][0] - u).abs() > EPS || span.windows(2).any(|p| p[1][0] <= p[0][0]) {
+            return None;
+        }
+        if let Some([_, v]) = line.pop() {
+            if f64::abs(span[0][1] - v) > EPS {
+                return None;
+            }
+        }
+        u = span.last()?[0];
+        line.extend(span);
+    }
+    ((u - hi).abs() < EPS && line.len() >= 2).then_some(line)
+}
+
+fn at(line: &[[f64; 2]], u: f64) -> f64 {
+    let i = line.partition_point(|p| p[0] < u).clamp(1, line.len() - 1);
+    let [a, x] = line[i - 1];
+    let [b, y] = line[i];
+    x + (y - x) * ((u - a) / (b - a)).clamp(0., 1.)
+}
+
+// 在每个非空节点区间检查弦高，细分时保留全部节点，避免整圈的端点和中点重合。
+fn refine(
+    mut axis: Vec<f64>,
+    limit: f64,
+    point: impl Fn(f64, f64) -> Option<Point3>,
+) -> Option<Vec<f64>> {
+    axis.sort_by(f64::total_cmp);
+    axis.dedup_by(|x, y| (*x - *y).abs() < 1e-12);
+    for _ in 0..14 {
+        if axis.len() > 8192 {
+            return None;
+        }
+        let mut next = vec![axis[0]];
+        for pair in axis.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let mid = (a + b) * 0.5;
+            for k in 0..=8 {
+                let t = k as f64 / 8.;
+                let m = point(mid, t)?;
+                if (point(a, t)?.vector_from(m) + point(b, t)?.vector_from(m)).norm() > limit {
+                    next.push(mid);
+                    break;
+                }
+            }
+            next.push(b);
+        }
+        if next.len() == axis.len() {
+            return Some(axis);
+        }
+        axis = next;
+    }
+    None
+}
+
+pub(super) fn mesh(index: &ModelIndex, face: &Face, options: Options) -> Option<FaceMesh> {
+    let mut loops = face.loops.boundary()?.into_iter();
+    let id = loops.next()?;
+    if loops.next().is_some() {
+        return None;
+    }
+    let SurfaceGeometry::Procedural {
+        cache: Some(SolvedSurfaceGeometry::Nurbs(s)),
+        ..
+    } = &index
+        .surfaces(face.surface.as_str(), StandardIndex)?
+        .geometry
+    else {
+        return None;
+    };
+    let LoopBoundary::Ring(ring) = &index.loops(id.as_str(), StandardIndex)?.boundary else {
+        return None;
+    };
+    let uk = &s.u_knots().as_slice()[s.u_degree() as usize..=s.u_count()];
+    let vk = &s.v_knots().as_slice()[s.v_degree() as usize..=s.v_count()];
+    let (u0, u1, v0, v1) = (uk[0], *uk.last()?, vk[0], *vk.last()?);
+    let period = u1 - u0;
+    if period <= EPS || v1 - v0 <= EPS || ring.coedges().len() > 32 {
+        return None;
+    }
+    let mut sides = Vec::new();
+    let mut spans = Vec::new();
+    for cid in ring.coedges() {
+        let coedge = index.coedges(cid.as_str(), StandardIndex)?;
+        let [p] = coedge.pcurves.as_slice() else {
+            return None;
+        };
+        let geom = &index.pcurves(p.pcurve.as_str(), StandardIndex)?.geometry;
+        let PcurveGeometry::Nurbs { nurbs, .. } = geom else {
+            return None;
+        };
+        let [a, b] = p.parameter_range?.endpoints();
+        let n = if nurbs.degree() == 1 && nurbs.knots().as_slice().len() == 4 {
+            1
+        } else {
+            512
+        };
+        let mut span = Vec::new();
+        for k in 0..=n {
+            let t = if k == n {
+                b
+            } else {
+                a + (b - a) * (k as f64 / n as f64)
+            };
+            // 周期参数曲线在末节点会折回首节点。展开后的直线应保留
+            // 两个不同的端点，否则整圈截面会收缩为一个点。
+            let knots = nurbs.knots().as_slice();
+            let uv = if n == 1 && (t - knots[3]).abs() < EPS {
+                nurbs.control_points().last()?.get()
+            } else {
+                pcurve_point_and_tangent(Standard, geom, t)
+                    .point
+                    .ok()?
+                    .get()
+            };
+            span.push([uv.u, uv.v]);
+        }
+        let [x, y] = span[0];
+        let [z, w] = span[n];
+        if (x - z).abs() < EPS && span.iter().all(|p| (p[0] - x).abs() < EPS) {
+            if !span
+                .windows(2)
+                .all(|pair| (pair[1][1] - pair[0][1]) * (w - y) > 0.)
+            {
+                return None;
+            }
+            sides.push((x, y.min(w), y.max(w)));
+        } else {
+            if x > z {
+                span.reverse();
+            }
+            spans.push(span);
+        }
+    }
+    let (mut origin, mut end, mut low, mut high) = (u0, u1, v0, v1);
+    if let [a, b] = sides.as_slice() {
+        origin = a.0.min(b.0);
+        end = a.0.max(b.0);
+        low = a.1.min(b.1);
+        high = a.2.max(b.2);
+        if low < v0 - EPS
+            || high > v1 + EPS
+            || end - origin > period + EPS
+            || (!s.u_periodic() && (origin < u0 - EPS || end > u1 + EPS))
+        {
+            return None;
+        }
+    }
+    if high - low < EPS || end - origin < EPS {
+        return None;
+    }
+    let mut ends = [Vec::new(), Vec::new()];
+    for span in spans {
+        let middle = (low + high) * 0.5;
+        let k = usize::from(span[0][1] > middle);
+        if span
+            .iter()
+            .any(|p| p[1] < v0 - EPS || p[1] > v1 + EPS || usize::from(p[1] > middle) != k)
+        {
+            return None;
+        }
+        ends[k].push(span);
+    }
+    let [bottom, top] = ends.map(|e| profile(e, origin, end));
+    let (bottom, top) = (bottom?, top?);
+    for &(u, a, b) in &sides {
+        if (at(&bottom, u) - a).abs() > EPS || (at(&top, u) - b).abs() > EPS {
+            return None;
+        }
+    }
+    let sample = |u: f64, v: f64| {
+        let u = if s.u_periodic() {
+            u0 + (u - u0).rem_euclid(period)
+        } else {
+            u.clamp(u0, u1)
+        };
+        Some(
+            nurbs_surface_partials(Standard, s, u, v.clamp(v0, v1))
+                .ok()?
+                .into_raw(),
+        )
+    };
+    // 缺少的侧边必须收敛到一点，例如半椭球的南北极。
+    for u in [origin, end] {
+        if let Some(i) = sides.iter().position(|x| (x.0 - u).abs() < EPS) {
+            sides.remove(i);
+        } else {
+            let pole = sample(u, v0)?.point;
+            for k in 1..=8 {
+                if sample(u, v0 + (v1 - v0) * k as f64 / 8.)?
+                    .point
+                    .vector_from(pole)
+                    .norm()
+                    > EPS
+                {
+                    return None;
+                }
+            }
+        }
+    }
+    if !sides.is_empty() {
+        return None;
+    }
+    let mut us = vec![origin, end];
+    for &u in uk {
+        us.push(
+            (if s.u_periodic() {
+                origin + (u - origin).rem_euclid(period)
+            } else {
+                u
+            })
+            .clamp(origin, end),
+        );
+    }
+    // 端口截线的采样点用于求各列起止位置，不必将每个采样点沿整条管线延拓。
+    for span in bottom.windows(2).chain(top.windows(2)) {
+        if span[1][0] - span[0][0] > period / 16. {
+            us.extend(span.iter().map(|p| p[0].clamp(origin, end)));
+        }
+    }
+    let us = refine(us, options.chord, |u, t| {
+        let (a, b) = (at(&bottom, u), at(&top, u));
+        Some(sample(u, a + (b - a) * t)?.point)
+    })?;
+    let mut vs = refine(vk.to_vec(), options.chord * 1.6, |v, t| {
+        Some(sample(origin + (end - origin) * t, v)?.point)
+    })?;
+    // 直纹面的母线没有弦高，但相邻母线可能扭转。只有一排面片时，
+    // 用实际连接的对角线检查曲面中点，沿母线加密且各列共享分割位置。
+    let mut deviation = 0.0_f64;
+    if vs.len() == 2 {
+        let section = |u, v| {
+            let (a, b) = (at(&bottom, u), at(&top, u));
+            sample(u, a + (b - a) * (v - v0) / (v1 - v0))
+        };
+        let cosine = options.angle.cos();
+        let normal = |u, v| {
+            let q = section(u, v)?;
+            q.du.cross(q.dv).unit()
+        };
+        loop {
+            if us.len() * vs.len() > options.max_vertices || vs.len() > 257 {
+                return None;
+            }
+            let mut next = vec![v0];
+            deviation = 0.;
+            for v in vs.windows(2) {
+                for u in us.windows(2) {
+                    let m = section((u[0] + u[1]) * 0.5, (v[0] + v[1]) * 0.5)?.point;
+                    let a = section(u[0], v[0])?;
+                    let b = section(u[1], v[1])?;
+                    let d = (a.point.vector_from(m) + b.point.vector_from(m)).norm() * 0.5;
+                    // 同一截面上的转角无法通过插入截面来减小，避免在极点反复二分。
+                    let twist = match (a.du.cross(a.dv).unit(), b.du.cross(b.dv).unit()) {
+                        (Some(x), Some(y)) if x.dot(y) < cosine => {
+                            normal(u[1], v[0]).is_some_and(|n| x.dot(n) >= cosine)
+                                && normal(u[0], v[1]).is_some_and(|n| y.dot(n) >= cosine)
+                        }
+                        _ => false,
+                    };
+                    if d > options.chord || twist {
+                        next.push((v[0] + v[1]) * 0.5);
+                        break;
+                    }
+                    deviation = deviation.max(d);
+                }
+                next.push(v[1]);
+            }
+            if next.len() == vs.len() {
+                break;
+            }
+            vs = next;
+        }
+    }
+    if us.len() * vs.len() > options.max_vertices {
+        return None;
+    }
+    let reverse = s.normal_reversed() ^ (face.sense == Sense::Reversed);
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut triangles = Vec::new();
+    for (i, &u) in us.iter().enumerate() {
+        let (a, b) = (at(&bottom, u), at(&top, u));
+        if a < v0 - EPS || b > v1 + EPS || a >= b {
+            return None;
+        }
+        for (j, &v) in vs.iter().enumerate() {
+            let v = a + (b - a) * (v - v0) / (v1 - v0);
+            let q = sample(u, v)?;
+            let mut normal = q.du.cross(q.dv);
+            if normal.norm() < 1e-10 {
+                let q = sample(u + (origin + period * 0.5 - u) * 1e-6, v)?;
+                normal = q.du.cross(q.dv);
+            }
+            let n = normal.unit()?;
+            let d = positions.len();
+            positions.push(q.point);
+            normals.push(if reverse { n.scale(-1.) } else { n });
+            if i > 0 && j > 0 {
+                let c = d - vs.len();
+                for mut tri in [[c - 1, d - 1, d], [c - 1, d, c]] {
+                    if reverse {
+                        tri.swap(1, 2);
+                    }
+                    triangles.push(tri);
+                }
+            }
+        }
+    }
+    Some(FaceMesh {
+        positions,
+        normals,
+        triangles,
+        coedges: Vec::new(),
+        deviation,
+        refinement_exhausted: false,
+    })
+}
+
+// 极窄的平面带两侧可能相距不足一个弦高，独立离散后发生自交。
+// 用有向边界面积与三角形总面积守恒检查，失败时在独立的边缓存内加密。
+fn area_matches(mesh: &FaceMesh) -> bool {
+    let Some(&origin) = mesh.positions.first() else {
+        return false;
+    };
+    let area = |a: Point3, b: Point3, c: Point3| b.vector_from(a).cross(c.vector_from(a));
+    let mut boundary = cadmpeg_ir::math::Vector3::new(0., 0., 0.);
+    for edge in &mesh.coedges {
+        for pair in edge.points.windows(2) {
+            boundary = boundary + area(origin, pair[0], pair[1]);
+        }
+    }
+    let total: f64 = mesh
+        .triangles
+        .iter()
+        .map(|t| {
+            let [a, b, c] = t.map(|k| mesh.positions[k]);
+            area(a, b, c).norm()
+        })
+        .sum();
+    (total - boundary.norm()).abs() <= total * 1e-6
+}
+
+pub(super) fn repair(
+    ir: &cadmpeg_ir::CadIr,
+    index: &ModelIndex,
+    face: &Face,
+    original: Option<&FaceMesh>,
+    options: Options,
+) -> Option<FaceMesh> {
+    use cadmpeg_tessellate::Tessellator;
+    let surface = &index
+        .surfaces(face.surface.as_str(), StandardIndex)?
+        .geometry;
+    if matches!(
+        surface,
+        SurfaceGeometry::Solved(SolvedSurfaceGeometry::Plane(_))
+    ) {
+        if let Some(old) = original
+            && let Some(m) = touching_hole(index, face, old, options)
+        {
+            return Some(m);
+        }
+        if original.is_some_and(area_matches) {
+            return None;
+        }
+        for scale in [0.1, 0.01] {
+            let fine = Options {
+                chord: options.chord * scale,
+                ..options
+            };
+            if let Ok(mesh) = Tessellator::new(ir, fine).face(&face.id)
+                && area_matches(&mesh)
+            {
+                return Some(mesh);
+            }
+        }
+        return None;
+    }
+    if let Some(old) = original.filter(|m| m.refinement_exhausted && m.deviation <= options.chord) {
+        match surface {
+            SurfaceGeometry::Solved(SolvedSurfaceGeometry::Sphere(s)) => {
+                return hemisphere(s, face.sense, old, options);
+            }
+            SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(c))
+                if old.coedges.len() > 2 =>
+            {
+                return perforated_cylinder(index, face, c, options, Some(old));
+            }
+            _ => {}
+        }
+    }
+    if face.loops.boundary()?.len() < 2 {
+        return None;
+    }
+    if let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(c)) = surface {
+        if original.is_none_or(|m| {
+            m.refinement_exhausted
+                && m.deviation <= options.chord
+                && face.loops.stated().count() > 2
+        }) {
+            return perforated_cylinder(index, face, c, options, original);
+        }
+        return None;
+    }
+    let torus = match surface {
+        SurfaceGeometry::Solved(SolvedSurfaceGeometry::Torus(t))
+            if t.major_radius().get() < t.minor_radius().get().abs()
+                && original.is_some_and(|m| m.refinement_exhausted) =>
+        {
+            Some(t)
+        }
+        SurfaceGeometry::Solved(SolvedSurfaceGeometry::Sphere(_)) if original.is_none() => None,
+        _ => return None,
+    };
+    // 自交环面多环裁剪有时选中了跨两极的补域。另一侧必须细分收敛，
+    // 且网格的所有点都在内叶，不能仅根据三角形数量或包围盒选面。
+    let mut alternate = ir.clone();
+    let f = alternate
+        .geometry
+        .faces
+        .iter_mut()
+        .find(|f| f.id == face.id)?;
+    f.sense = if f.sense == Sense::Forward {
+        Sense::Reversed
+    } else {
+        Sense::Forward
+    };
+    let mesh = Tessellator::new(&alternate, options).face(&face.id).ok()?;
+    if mesh.refinement_exhausted || mesh.deviation > options.chord || mesh.triangles.is_empty() {
+        return None;
+    }
+    if let Some(t) = torus {
+        let axis = *t.frame().axis().as_raw();
+        let inner = |p: &Point3| {
+            let d = p.vector_from(t.center().get());
+            ((axis.cross(d).norm() + t.major_radius().get()).hypot(axis.dot(d))
+                - t.minor_radius().get().abs())
+            .abs()
+                <= options.chord
+        };
+        if !mesh.positions.iter().all(inner) || original?.positions.iter().all(inner) {
+            return None;
+        }
+    }
+    (!mesh.triangles.is_empty()).then_some(mesh)
+}
+
+// 圆柱的每一条母线都可能穿孔。沿圆周分段，在相邻角度之间按奇偶规则
+// 连接有材料的高度区间。两条整圆之外只接受各自独立、闭合的单边孔。
+pub(super) fn perforated_cylinder(
+    index: &ModelIndex,
+    face: &Face,
+    c: &cadmpeg_ir::geometry::analytic::CylinderSurface,
+    options: Options,
+    original: Option<&FaceMesh>,
+) -> Option<FaceMesh> {
+    use cadmpeg_ir::eval::model_curve_point_by_id;
+    use cadmpeg_ir::geometry::{CurveGeometry, SolvedCurveGeometry};
+    use cadmpeg_ir::topology::EdgeCarrier;
+    use std::f64::consts::{PI, TAU};
+    let origin = c.origin().get();
+    let axis = *c.frame().axis().as_raw();
+    let x = *c.frame().reference().as_raw();
+    let y = axis.cross(x);
+    let radius = c.radius().get();
+    let mut levels = Vec::new();
+    let mut segments = Vec::new();
+    let mut cuts = Vec::new();
+    let count = (TAU
+        / options
+            .angle
+            .min(2. * (1. - options.chord.min(radius) / radius).acos()))
+    .ceil() as usize;
+    if count > options.max_vertices / 4 {
+        return None;
+    }
+    cuts.extend((0..=count).map(|k| TAU * k as f64 / count as f64));
+    if let Some(old) = original {
+        for trace in &old.coedges {
+            let project = |p: Point3| {
+                let d = p.vector_from(origin);
+                if (axis.cross(d).norm() - radius).abs() > options.chord {
+                    return None;
+                }
+                Some([d.dot(y).atan2(d.dot(x)).rem_euclid(TAU), d.dot(axis)])
+            };
+            for edge in trace.points.windows(2) {
+                let [u, h] = project(edge[0])?;
+                let [v, k] = project(edge[1])?;
+                cuts.extend([u, v]);
+                if cuts.len() > 16384 {
+                    return None;
+                }
+                let delta = (v - u + PI).rem_euclid(TAU) - PI;
+                if delta.abs() > 1e-12 {
+                    segments.push((u, h, delta, k - h));
+                }
+            }
+        }
+    } else {
+        for id in face.loops.boundary()? {
+            let LoopBoundary::Ring(ring) = &index.loops(id.as_str(), StandardIndex)?.boundary
+            else {
+                return None;
+            };
+            let [cid] = ring.coedges() else {
+                return None;
+            };
+            let coedge = index.coedges(cid.as_str(), StandardIndex)?;
+            let edge = index.edges(coedge.edge.as_str(), StandardIndex)?;
+            let EdgeCarrier::Bounded(id, range) = &edge.carrier else {
+                return None;
+            };
+            let [a, b]: [f64; 2] = (*range).into();
+            let curve = &index.curves(id.as_str(), StandardIndex)?.geometry;
+            if let CurveGeometry::Solved(SolvedCurveGeometry::Circle(circle)) = curve
+                && (b - a - TAU).abs() < EPS
+                && (circle.radius().get() - radius).abs() < EPS
+                && axis.cross(*circle.frame().axis().as_raw()).norm() < EPS
+            {
+                let delta = circle.center().get().vector_from(origin);
+                if axis.cross(delta).norm() > EPS {
+                    return None;
+                }
+                levels.push(axis.dot(delta));
+                continue;
+            }
+            let point = |t| Some(model_curve_point_by_id(Standard, index, id, t).ok()?.get());
+            let mut samples = Vec::new();
+            let mut prev = point(a)?;
+            let first = prev;
+            let mut stack = Vec::new();
+            for k in 0..16 {
+                let mut left = a + (b - a) * k as f64 / 16.;
+                let end = if k == 15 {
+                    b
+                } else {
+                    a + (b - a) * (k + 1) as f64 / 16.
+                };
+                stack.push((end, point(end)?));
+                while let Some((right, p)) = stack.pop() {
+                    let mid = (left + right) * 0.5;
+                    let m = point(mid)?;
+                    if (prev.vector_from(m) + p.vector_from(m)).norm() > options.chord {
+                        if stack.len() > 16 {
+                            return None;
+                        }
+                        stack.extend([(right, p), (mid, m)]);
+                        continue;
+                    }
+                    let d = prev.vector_from(origin);
+                    if (d.cross(axis).norm() - radius).abs() > options.chord {
+                        return None;
+                    }
+                    let u = d.dot(y).atan2(d.dot(x)).rem_euclid(TAU);
+                    cuts.push(u);
+                    samples.push([u, axis.dot(d)]);
+                    if cuts.len() > 8192 {
+                        return None;
+                    }
+                    left = right;
+                    prev = p;
+                }
+            }
+            if prev.distance(first) > options.chord {
+                return None;
+            }
+            samples.push(samples[0]);
+            let mut turn = 0.;
+            for pair in samples.windows(2) {
+                let [u, h] = pair[0];
+                let delta = (pair[1][0] - u + PI).rem_euclid(TAU) - PI;
+                turn += delta;
+                if delta.abs() > 1e-12 {
+                    segments.push((u, h, delta, pair[1][1] - h));
+                }
+            }
+            if turn.abs() > EPS {
+                return None;
+            }
+        }
+    }
+    let (lo, hi) = match levels.as_slice() {
+        [a, b] => (a.min(*b), a.max(*b)),
+        [] if original.is_some() => (f64::NEG_INFINITY, f64::INFINITY),
+        _ => return None,
+    };
+    if segments.is_empty() {
+        return None;
+    }
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-10);
+    let mut mesh = FaceMesh {
+        positions: Vec::new(),
+        normals: Vec::new(),
+        triangles: Vec::new(),
+        coedges: Vec::new(),
+        deviation: 0.,
+        refinement_exhausted: false,
+    };
+    for pair in cuts.windows(2) {
+        let (left, right) = (pair[0], pair[1]);
+        let mid = (left + right) * 0.5;
+        let mut hits = if original.is_some() {
+            Vec::new()
+        } else {
+            vec![[lo, lo], [hi, hi]]
+        };
+        for &(u, h, du, dh) in &segments {
+            let t = ((mid - u + PI).rem_euclid(TAU) - PI) / du;
+            if !(0.0..1.0).contains(&t) {
+                continue;
+            }
+            let value = |s: f64| h + dh * (t + (s - mid) / du).clamp(0., 1.);
+            let ends = [value(left), value(right)];
+            if ends.iter().any(|h| *h <= lo || *h >= hi) {
+                return None;
+            }
+            hits.push(ends);
+        }
+        if hits.len() % 2 != 0 {
+            return None;
+        }
+        hits.sort_by(|a, b| (a[0] + a[1]).total_cmp(&(b[0] + b[1])));
+        if hits
+            .windows(2)
+            .any(|w| w[0][0] > w[1][0] + EPS || w[0][1] > w[1][1] + EPS)
+        {
+            return None;
+        }
+        for bounds in hits.chunks_exact(2) {
+            let base = mesh.positions.len();
+            if base + 4 > options.max_vertices {
+                return None;
+            }
+            for (k, &u) in pair.iter().enumerate() {
+                let n = x.scale(u.cos()) + y.scale(u.sin());
+                for span in bounds {
+                    let d = n.scale(radius) + axis.scale(span[k]);
+                    mesh.positions.push(Point3::new(
+                        origin.x + d.x,
+                        origin.y + d.y,
+                        origin.z + d.z,
+                    ));
+                    mesh.normals.push(if face.sense == Sense::Forward {
+                        n
+                    } else {
+                        n.scale(-1.)
+                    });
+                }
+            }
+            for mut t in [[base, base + 2, base + 1], [base + 1, base + 2, base + 3]] {
+                if face.sense == Sense::Reversed {
+                    t.swap(1, 2);
+                }
+                mesh.triangles.push(t);
+            }
+        }
+    }
+    Some(mesh)
+}
+
+// 螺纹端面有时把内孔整圆接在外轮廓的同一顶点上。只有外缘
+// 单调绕轴一整圈、内圆反向且没有其它孔，才按半径逐段连接两圈。
+fn touching_hole(
+    index: &ModelIndex,
+    face: &Face,
+    old: &FaceMesh,
+    options: Options,
+) -> Option<FaceMesh> {
+    use cadmpeg_ir::geometry::{CurveGeometry, SolvedCurveGeometry};
+    use cadmpeg_ir::topology::EdgeCarrier;
+    use std::f64::consts::TAU;
+    if face.loops.boundary()?.len() != 1 || old.coedges.len() < 3 {
+        return None;
+    }
+    for trace in &old.coedges {
+        let e = index.coedges(trace.coedge.as_str(), StandardIndex)?;
+        let edge = index.edges(e.edge.as_str(), StandardIndex)?;
+        if !edge.ends.as_ref().is_some_and(|p| p.start == p.end) {
+            continue;
+        }
+        let EdgeCarrier::Bounded(curve, t) = &edge.carrier else {
+            continue;
+        };
+        let [a, b]: [f64; 2] = (*t).into();
+        if (b - a - TAU).abs() > EPS {
+            continue;
+        }
+        let CurveGeometry::Solved(SolvedCurveGeometry::Circle(circle)) =
+            &index.curves(curve.as_str(), StandardIndex)?.geometry
+        else {
+            continue;
+        };
+        let center = circle.center().get();
+        let radius = circle.radius().get();
+        let axis = *circle.frame().axis().as_raw();
+        let normal = *old.normals.first()?;
+        let mut mesh = FaceMesh {
+            positions: Vec::new(),
+            normals: Vec::new(),
+            triangles: Vec::new(),
+            coedges: Vec::new(),
+            deviation: old.deviation,
+            refinement_exhausted: old.refinement_exhausted,
+        };
+        let mut turn = 0.;
+        for outer in &old.coedges {
+            if outer.coedge == trace.coedge {
+                continue;
+            }
+            for pair in outer.points.windows(2) {
+                let mut rays = Vec::new();
+                let base = mesh.positions.len();
+                for &point in pair {
+                    let d = point.vector_from(center);
+                    if d.norm() < radius - options.chord || d.dot(axis).abs() > options.chord {
+                        return None;
+                    }
+                    let ray = d.unit()?;
+                    rays.push(ray);
+                    let p = ray.scale(radius);
+                    mesh.positions.extend([
+                        point,
+                        Point3::new(center.x + p.x, center.y + p.y, center.z + p.z),
+                    ]);
+                    mesh.normals.extend([normal; 2]);
+                }
+                let angle = normal
+                    .dot(rays[0].cross(rays[1]))
+                    .atan2(rays[0].dot(rays[1]));
+                if angle < -EPS || radius * (1. - (angle * 0.5).cos()) > options.chord {
+                    return None;
+                }
+                turn += angle;
+                mesh.triangles
+                    .extend([[base, base + 2, base + 1], [base + 1, base + 2, base + 3]]);
+            }
+        }
+        if (turn - TAU).abs() < EPS && mesh.positions.len() <= options.max_vertices {
+            return Some(mesh);
+        }
+    }
+    None
+}
+
+// 参数条带独立采样会在圆角与平面交界处留下透光缝。先找出平面真正使用的拓扑边。
+pub(super) fn planar_edges(
+    ir: &cadmpeg_ir::CadIr,
+    index: &ModelIndex,
+) -> std::collections::HashSet<cadmpeg_ir::ids::EdgeId> {
+    let mut edges = std::collections::HashSet::new();
+    for face in &ir.geometry.faces {
+        let Some(surface) = index.surfaces(face.surface.as_str(), StandardIndex) else { continue };
+        if !matches!(surface.geometry, SurfaceGeometry::Solved(SolvedSurfaceGeometry::Plane(_))) {
+            continue;
+        }
+        for id in face.loops.stated() {
+            let Some(boundary) = index.loops(id.as_str(), StandardIndex) else { continue };
+            if let LoopBoundary::Ring(ring) = &boundary.boundary {
+                for cid in ring.coedges() {
+                    if let Some(coedge) = index.coedges(cid.as_str(), StandardIndex) {
+                        edges.insert(coedge.edge.clone());
+                    }
+                }
+            }
+        }
+    }
+    edges
+}
+
+// 对开口的非周期圆角使用同一个三角化器的共边缓存。独立条带作为裁剪域校验，
+// 避免把跨周期缝、边界不闭合或未收敛的普通三角化结果引回模型。
+pub(super) fn shared_rim(
+    index: &ModelIndex,
+    face: &Face,
+    planar: &std::collections::HashSet<cadmpeg_ir::ids::EdgeId>,
+    strip: &FaceMesh,
+    builder: &mut cadmpeg_tessellate::Tessellator,
+) -> Option<FaceMesh> {
+    use cadmpeg_ir::geometry::procedural_surfaces::ProceduralSurfaceDefinition as Definition;
+    let SurfaceGeometry::Procedural { construction, cache: Some(SolvedSurfaceGeometry::Nurbs(s)), .. } =
+        &index.surfaces(face.surface.as_str(), StandardIndex)?.geometry else { return None };
+    let definition = index.procedural_surfaces(construction.as_str(), StandardIndex)?.definition();
+    // 精确曲面和扫掠面继续使用原有条带，避免在长曲面上沿整条路径加密。
+    if !matches!(definition, Definition::Blend(_) | Definition::Unknown { .. })
+        || s.u_periodic() || s.v_periodic() {
+        return None;
+    }
+    let id = face.loops.stated().next()?;
+    let LoopBoundary::Ring(ring) = &index.loops(id.as_str(), StandardIndex)?.boundary else { return None };
+    if !ring.coedges().iter().any(|cid| index.coedges(cid.as_str(), StandardIndex)
+        .is_some_and(|c| planar.contains(&c.edge))) {
+        return None;
+    }
+    // 对贴近平面的窄圆角加密弦高，防止单一粗弦代替整段边界。
+    let options = builder.options();
+    builder.set_options(Options { chord: options.chord * 0.25, angle: options.angle * 0.5, ..options });
+    let built = builder.face(&face.id);
+    builder.set_options(options);
+    let mesh = built.ok()?;
+    if mesh.refinement_exhausted || mesh.deviation > builder.options().chord
+        || mesh.coedges.len() != ring.coedges().len() {
+        return None;
+    }
+    let area = |m: &FaceMesh| m.triangles.iter().map(|t| {
+        let [a,b,c] = t.map(|k| m.positions[k]);
+        b.vector_from(a).cross(c.vector_from(a)).norm()
+    }).sum::<f64>();
+    ((area(&mesh) / area(strip) - 1.).abs() <= 0.01).then_some(mesh)
+}
+
+// 单条大圆穿过两极时，经度展开不能区分两个半球。沿有向大圆向面内
+// 收拢纬圈，保留共享边的每个采样点。最外圈的对角线给出最大转角。
+fn hemisphere(
+    sphere: &cadmpeg_ir::geometry::analytic::SphereSurface,
+    sense: Sense,
+    old: &FaceMesh,
+    options: Options,
+) -> Option<FaceMesh> {
+    let [edge] = old.coedges.as_slice() else {
+        return None;
+    };
+    let origin = sphere.center().get();
+    let radius = sphere.radius().get();
+    let ring = &edge.points;
+    if radius <= EPS || ring.len() < 4 || ring.first()?.distance(*ring.last()?) > EPS {
+        return None;
+    }
+    let sign = if sense == Sense::Forward { 1. } else { -1. };
+    let radial = |i: usize| ring[i].vector_from(origin).scale(1. / radius);
+    let pole = radial(0).cross(radial(1)).unit()?.scale(sign);
+    let mut total = 0.;
+    let mut largest = 0f64;
+    let count = ring.len() - 1;
+    for i in 0..count {
+        let (a, b) = (radial(i), radial(i + 1));
+        if (a.norm() - 1.).abs() > EPS
+            || a.dot(pole).abs() > EPS
+            || a.cross(b).dot(pole) * sign <= 0.
+        {
+            return None;
+        }
+        let d = a.dot(b).clamp(-1., 1.).acos();
+        largest = largest.max(d);
+        total += d;
+    }
+    if (total - std::f64::consts::TAU).abs() > EPS {
+        return None;
+    }
+    // 球面三角形内的重心组合满足 1-|p|² ≤ max(|a-b|²)/3。
+    let min_dot = options
+        .angle
+        .cos()
+        .max(1. - 1.5 * (1. - (1. - (options.chord / radius).min(1.)).powi(2)));
+    if largest.cos() <= min_dot {
+        return None;
+    }
+    let quarter = std::f64::consts::FRAC_PI_2;
+    let rows = (quarter / (min_dot / largest.cos()).acos()).ceil() as usize;
+    if rows.checked_mul(count)? >= options.max_vertices {
+        return None;
+    }
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut triangles = Vec::new();
+    for j in 0..rows {
+        let (z, r) = (quarter * j as f64 / rows as f64).sin_cos();
+        for i in 0..count {
+            let n = radial(i).scale(r) + pole.scale(z);
+            positions.push(if j == 0 {
+                ring[i]
+            } else {
+                origin.translated(n, radius)
+            });
+            normals.push(n.scale(sign));
+            let a = j * count + i;
+            let b = j * count + (i + 1) % count;
+            if j + 1 == rows {
+                triangles.push([a, b, rows * count]);
+            } else {
+                triangles.extend([[a, b, a + count], [b, b + count, a + count]]);
+            }
+        }
+    }
+    positions.push(origin.translated(pole, radius));
+    normals.push(pole.scale(sign));
+    Some(FaceMesh {
+        positions,
+        normals,
+        triangles,
+        coedges: Vec::new(),
+        deviation: old.deviation,
+        refinement_exhausted: false,
+    })
+}

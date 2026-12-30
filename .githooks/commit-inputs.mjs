@@ -242,6 +242,7 @@ export function commitScope(staged, local, plan = testPlan(staged)) {
     if (path.startsWith('vendor/')) return has('part','wasm','ffi','android','ios','container','codec-sldprt','codec-inventor');
     if (/^(?:crates\/|Cargo\.)/.test(path)) return has('part','wasm','test-support','container','codec-sldprt','codec-inventor');
     if (path.startsWith('tools/model-visual/')) {
+      if (path === 'tools/model-visual/inventor/guard.ps1' && has('visual')) return true;
       if (/\.(?:cs|addin|ps1|py)$/.test(path)) return has('plugin','edrawings','blender','freecad','powershell');
       return has('visual','web') || plan.units.length > 0;
     }

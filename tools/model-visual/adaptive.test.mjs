@@ -118,3 +118,74 @@ test('装配回放页面关闭后，下一件使用新页面，原失败仍保�
   assert.equal(rows[1].status, 'ok');
   assert.equal(rows[1].primary.summary.triangleCount, 27);
 });
+
+test('IPT 局部取景在保留差异区的同时带入最近原生轮廓，孤立多画有独立证据', () => {
+  const image = new PNG({width: 2048, height: 2048});
+  const viewer = new PNG({width: 2048, height: 2048});
+  for (let y = 800; y < 880; y++) for (let x = 800; x < 880; x++)
+    image.data[(y * 2048 + x) * 4 + 3] = 255;
+  for (let y = 800; y < 832; y++) for (let x = 1088; x < 1120; x++)
+    viewer.data[(y * 2048 + x) * 4 + 3] = 255;
+  viewer.data[(12 * 2048 + 12) * 4 + 3] = 255;
+  const shots = localPlan({view: 'iso', evidence: {regions: [25*64+34, 0]}}, {}, image, viewer);
+  const [near, far] = shots;
+  const half = 1024 / near.zoom;
+  assert.ok(near.x * 2048 - half < 870 && near.x * 2048 + half >= 1120);
+  assert.equal(near.allowEmpty, false);
+  assert.equal(far.allowEmpty, true);
+  assert.equal(far.nativeInk, 0);
+  assert.ok(far.viewerInk > 0);
+  assert.ok(shots.some(s => !s.allowEmpty && s.nativeInk > 0));
+});
+
+test('IPT 无原生前景且查看器有孤立几何时同步安排原生轮廓复核', () => {
+  const image = new PNG({width:2048,height:2048});
+  const viewer = new PNG({width:2048,height:2048});
+  for(let k=0;k<100;k++){
+    image.data[((1800+k)*2048+1900)*4+3]=255;
+    viewer.data[((10+k)*2048+32)*4+3]=255;
+  }
+  const shots=localPlan({view:'right',evidence:{regions:[1]}}, {}, image, viewer);
+  assert.equal(shots.length, 2);
+  assert.ok(shots[0].allowEmpty && shots[0].viewerInk > 0);
+  assert.ok(shots[1].x > .9 && shots[1].y > .85 && !shots[1].allowEmpty);
+});
+
+test('采集宿主长时间无进度会被隔离，复用前校验进程及原生回执', () => {
+  const file = fileURLToPath(new URL('./inventor/guard.ps1', import.meta.url));
+  const result = spawnSync('pwsh', ['-NoProfile','-Command', `
+    $ErrorActionPreference='Stop'
+    . $env:GUARD_SCRIPT
+    $owner=@{id=101;started=781}
+    $hostInfo=@{processId=101;build=334;edition='kProductEditionInventorRO'}
+    $p=@{Id=101;Path='InvRO.exe';Started=781;Responding=$false}
+    Get-CaptureDecision $p $owner $hostInfo 'InvRO.exe' 15
+    Get-CaptureDecision $p $owner $hostInfo 'InvRO.exe' 200
+    $p.Responding=$true
+    Get-CaptureDecision $p $owner $hostInfo 'InvRO.exe' 200
+    $p.Responding=$false
+    foreach($key in 'Started','Path','Id'){
+      $q=$p.Clone();$q[$key]=0
+      Get-CaptureDecision $q $owner $hostInfo 'InvRO.exe' 200
+    }
+    $hostInfo.processId=102
+    Get-CaptureDecision $p $owner $hostInfo 'InvRO.exe' 200
+  `], {encoding:'utf8',env:{...process.env,GUARD_SCRIPT:file}});
+  assert.equal(result.status,0,result.stderr);
+  assert.deepEqual(result.stdout.trim().split(/\r?\n/),['wait','stalled','wait','foreign','foreign','foreign','foreign']);
+});
+
+test('高清已确认只有查看器多画时，局部背景不能被判成通过或丢失证据', async () => {
+  const {compareModelImages} = await import('./compare.mjs');
+  const ref = new PNG({width: 1024, height: 1024});
+  const extra = new PNG({width: 1024, height: 1024});
+  for(let i=0;i<1024;i++) extra.data[4*i+3]=255;
+  assert.throws(() => compareModelImages(ref, extra), /前景像素过少/);
+  assert.throws(() => compareModelImages(ref, ref, {isolatedExtra:true}), /前景像素过少/);
+  assert.throws(() => compareModelImages(ref, ref, {isolatedExtra:true, planarEdgeOn:true}), /前景像素过少/);
+  const result=compareModelImages(ref, extra, {isolatedExtra:true});
+  assert.equal(result.passed,false);
+  assert.equal(result.metrics.iou,0);
+  assert.ok(result.findings.extra);
+  assert.equal(result.findings.silhouetteCoverage,undefined);
+});

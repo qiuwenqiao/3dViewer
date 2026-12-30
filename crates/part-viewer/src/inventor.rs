@@ -2,10 +2,11 @@
 //Desc:  生成 Inventor 独立草图的线框，恢复不能直接三角化的参数曲面。
 use super::*;
 use cadmpeg_codec_inventor::SketchPreview;
-use cadmpeg_ir::codec::CodecBackend;
+use cadmpeg_ir::codec::{CodecBackend, Decoded};
 use cadmpeg_ir::design::ops::sketch::PlanarCurve;
 use cadmpeg_ir::eval::helix_nurbs::helix_surface_nurbs;
 use cadmpeg_ir::geometry::procedural_surfaces::ProceduralSurfaceDefinition;
+use cadmpeg_ir::geometry::torus_sheet::{Sheet, spindle_sheet_selections};
 use cadmpeg_ir::scalar::PositiveLength;
 use std::f64::consts::TAU;
 
@@ -19,12 +20,165 @@ pub(super) fn read(bytes: &[u8]) -> Result<(DecodeResult, SketchPreview), Decode
     let demand = DecodeDemand::at(DecodeDepth::Geometry).with_native(NativeDemand::None);
     let (ctx, root) = DecodeContext::from_root_bytes_at(bytes, &arena, &policy, demand)?;
     let snapshot = cadmpeg_container::compound::CompoundSnapshot::new(&ctx, root)?;
-    let (decoded, sketch) = InventorCodec::preview(&ctx, snapshot, root)?;
+    let (decoded, sketch) = preview(&ctx, snapshot, root)?;
     let part = DecodeResult::from_decoded_with(
         &ctx, decoded, InventorCodec::FORMAT, &Default::default(), ContentDigest::Omit,
     )?;
     ctx.finish_session()?;
     Ok((part, sketch))
+}
+
+// 本地和范围读取共用解码预算，在进入网格器前统一校正曲面方向。
+pub(super) fn preview<'a>(
+    ctx: &DecodeContext<'a>,
+    snapshot: cadmpeg_container::compound::CompoundSnapshot<'a>,
+    root: cadmpeg_core::decode::View<'a>,
+) -> Result<(Decoded, SketchPreview), cadmpeg_core::CodecError> {
+    let (mut decoded, sketch) = InventorCodec::preview(ctx, snapshot, root)?;
+    orient_spindles(&mut decoded.ir, ctx)?;
+    Ok((decoded, sketch))
+}
+
+// 偏置内壁的多个裁剪环可能只切掉很小的缺口。细分未收敛时，
+// 总面积接近不能证明孔口贯通，优先保留原件给出的裁剪网格。
+pub(super) fn is_offset(ir: &CadIr, surface: &SurfaceGeometry) -> bool {
+    let SurfaceGeometry::Procedural { construction, .. } = surface else { return false };
+    ir.geometry.procedural_surfaces.iter().any(|s| {
+        s.id == *construction && matches!(s.definition(), ProceduralSurfaceDefinition::Offset(_))
+    })
+}
+
+// 圆角或圆柱与孔相交时，跨孔的细长三角形也能满足弦高约束。
+// 对复杂裁剪的长边采样，与同一面原件网格的平面、三条边分别做半空间检查。
+// 允许原件显示网格的离散误差，限制作比较的点数，避免大网格两两遍历。
+fn crosses_trim(mesh: &cadmpeg_tessellate::FaceMesh, stored: &cadmpeg_tessellate::FaceMesh) -> bool {
+    use cadmpeg_ir::math::Point3;
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for p in &stored.positions {
+        for (i, x) in [p.x, p.y, p.z].into_iter().enumerate() {
+            lo[i] = lo[i].min(x);
+            hi[i] = hi[i].max(x);
+        }
+    }
+    // 狭长圆角的离散误差取决于截面宽度，沿轴向长度放大容差会漏掉侧孔。
+    let mut spans = [0, 1, 2].map(|i| hi[i] - lo[i]);
+    spans.sort_by(f64::total_cmp);
+    let span = spans[2];
+    let tol = (span * 0.02).min(spans[1] * 0.08).max(2. * Options::default().chord);
+    let contains = |p: Point3| stored.triangles.iter().any(|t| {
+        let [a, b, c] = t.map(|k| stored.positions[k]);
+        let n = b.vector_from(a).cross(c.vector_from(a));
+        let margin = tol * n.norm();
+        if n.dot(p.vector_from(a)).abs() > margin { return false; }
+        [(a,b), (b,c), (c,a)].into_iter().all(|(u,v)| {
+            let e = v.vector_from(u);
+            n.dot(e.cross(p.vector_from(u))) >= -margin * e.norm()
+        })
+    });
+    let mut remaining = (500_000 / stored.triangles.len()).min(2500);
+    for t in &mesh.triangles {
+        let [a,b,c] = t.map(|k| mesh.positions[k]);
+        for (u,v) in [(a,b), (b,c), (c,a)] {
+            let d = v.vector_from(u);
+            if d.norm() < span * 0.35 { continue; }
+            for k in 1..6 {
+                if remaining == 0 { return false; }
+                remaining -= 1;
+                let s = f64::from(k) / 6.;
+                if !contains(Point3::new(u.x + d.x*s, u.y + d.y*s, u.z + d.z*s)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// 只对无解、未收敛且覆盖异常、或明确越过裁剪域的面采用原件网格。保留精度提示。
+pub(super) fn display_mesh(
+    facets: &cadmpeg_codec_inventor::Facets,
+    old: Option<&cadmpeg_tessellate::FaceMesh>,
+    multi_ring_sphere: bool,
+    multi_ring_offset: bool,
+    complex_trim: bool,
+) -> Option<cadmpeg_tessellate::FaceMesh> {
+    use cadmpeg_ir::math::{Point3, Vector3};
+    use cadmpeg_tessellate::FaceMesh;
+    let positions: Vec<_> = facets.positions.iter().map(|p| {
+        let [x,y,z] = p.map(f64::from);
+        Point3::new(x,y,z)
+    }).collect();
+    let normals: Vec<_> = facets.normals.iter().map(|n| {
+        let [x,y,z] = n.map(f64::from);
+        Vector3::new(x,y,z)
+    }).collect();
+    let mut triangles = Vec::with_capacity(facets.triangles.len());
+    for tri in &facets.triangles {
+        let mut t = tri.map(|k| k as usize);
+        let [a,b,c] = t.map(|k| positions[k]);
+        let n = b.vector_from(a).cross(c.vector_from(a));
+        if n.norm() == 0. { continue; }
+        if t.iter().map(|&i| n.dot(normals[i])).sum::<f64>() < 0. {
+            t.swap(1,2);
+        }
+        triangles.push(t);
+    }
+    if triangles.is_empty() { return None; }
+    let stored = FaceMesh {
+        positions, normals, triangles, coedges: Vec::new(),
+        refinement_exhausted: true, deviation: 0.,
+    };
+    let area = |mesh: &FaceMesh| mesh.triangles.iter().map(|t| {
+        let [a,b,c] = t.map(|k| mesh.positions[k]);
+        b.vector_from(a).cross(c.vector_from(a)).norm()
+    }).sum::<f64>();
+    if let Some(mesh) = old {
+        let ratio = area(mesh) / area(&stored);
+        // 球面跨极点时，多个闭环围成的补域也可能满足弦高。
+        // 仅当球冠越过原件所有显示顶点，且偏差远大于弦高时替换。
+        if multi_ring_sphere {
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            for p in &stored.positions {
+                for (j,x) in [p.x,p.y,p.z].into_iter().enumerate() {
+                    lo[j] = lo[j].min(x);
+                    hi[j] = hi[j].max(x);
+                }
+            }
+            let margin = (0..3).map(|j| hi[j]-lo[j]).fold(0., f64::max) * 0.02 + Options::default().chord;
+            let outside = mesh.positions.iter().any(|p| [p.x,p.y,p.z].into_iter().enumerate()
+                .any(|(j,x)| x > hi[j]+margin || x < lo[j]-margin));
+            if !outside { return None; }
+        } else if !(complex_trim && crosses_trim(mesh, &stored)) {
+            if !mesh.refinement_exhausted && mesh.deviation <= Options::default().chord { return None; }
+            if !multi_ring_offset && (0.9..=1.1).contains(&ratio) { return None; }
+        }
+    }
+    Some(stored)
+}
+
+// 自交环面的内叶上，经线绕轴的有向半径为负，参数法线与 Inventor 的面方向相反。
+// 若沿用原方向，两个纬圈之间的窄带会被解释为跨过两极的补面。
+// 仅在共享此曲面的边界采样都确认位于内叶时翻转，不根据管半径的符号猜测。
+fn orient_spindles(ir: &mut CadIr, ctx: &DecodeContext<'_>) -> Result<(), cadmpeg_core::CodecError> {
+    let inner: HashSet<_> = spindle_sheet_selections(ir, ctx)?
+        .into_iter()
+        .filter(|s| s.sheet == Ok(Sheet::Inner) && s.assumption.is_none())
+        .map(|s| s.surface)
+        .collect();
+    if inner.is_empty() {
+        return Ok(());
+    }
+    for face in &mut ir.geometry.faces {
+        if inner.contains(&face.surface) {
+            face.sense = match face.sense {
+                Sense::Forward => Sense::Reversed,
+                Sense::Reversed => Sense::Forward,
+            };
+        }
+    }
+    Ok(())
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -41,6 +195,9 @@ pub(super) fn restore_surfaces(ir: &mut CadIr, missing: &[usize]) {
     for surface in &mut g.surfaces {
         if !surfaces.contains(&surface.id) {
             continue;
+        }
+        if matches!(surface.geometry, SurfaceGeometry::Solved(SolvedSurfaceGeometry::Nurbs(_))) {
+            restored.insert(&surface.id);
         }
         let SurfaceGeometry::Procedural { construction, cache } = &mut surface.geometry else {
             continue;
@@ -135,4 +292,139 @@ pub(super) fn sketch_mesh(sketch: SketchPreview) -> Result<PartMesh, String> {
         "文件中没有三维实体，仅显示草图线条。"
     }.into();
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cadmpeg_ir::geometry::analytic::{CircleCurve, CylinderSurface, TorusSurface};
+    use cadmpeg_ir::geometry::{Curve, CurveGeometry, SolvedCurveGeometry, Surface};
+    use cadmpeg_ir::ids::{CoedgeId, CurveId, EdgeId, LoopId, PointId, ShellId, SurfaceId, VertexId};
+    use cadmpeg_ir::math::{Point3, Vector3};
+    use cadmpeg_ir::topology::{
+        Coedge, Edge, EdgeCarrier, EdgeEnds, Face, FaceLoops, Loop, LoopBoundary, LoopRing, Point, Vertex,
+    };
+    use cadmpeg_ir::units::FinitePoint3;
+
+    #[test]
+    fn cylinder_wall_keeps_twenty_staggered_holes_across_the_seam() {
+        let bytes = include_bytes!("../../../tests/fixtures/perforated-hub.ipt");
+        let (ir, _, _) = read(bytes).unwrap().0.into_parts();
+        let i = ir.geometry.faces.iter().position(|face| face.loops.stated().count() == 22).unwrap();
+        let mut mesh = PartMesh::default();
+        let missing = append_faces(&ir, false, [i], &mut mesh, &mut 0, &HashMap::new());
+        assert!(missing.is_empty(), "有交错开孔的圆柱壁缺失");
+        assert!(mesh.indices.len() > 600);
+        for p in mesh.positions.chunks_exact(3) {
+            assert!((p[0].hypot(p[1]) - 27.).abs() < 0.01);
+        }
+    }
+
+    // 与滚轮和摇杆轴套相同，两条反向整圆围成一圈侧壁，未提供二维裁剪线。
+    fn circular_band(surface_geometry: SolvedSurfaceGeometry, radius: f64, heights: [f64; 2]) -> PartMesh {
+        let mut ir = CadIr::empty();
+        let g = &mut ir.geometry;
+        let face = FaceId::mint("test:ipt:face#band").unwrap();
+        let surface = SurfaceId::mint("test:ipt:surface#spindle").unwrap();
+        let axis = Vector3::new(0.0, 0.0, 1.0);
+        let reference = Vector3::new(1.0, 0.0, 0.0);
+        g.surfaces.push(Surface {
+            id: surface.clone(),
+            source_object: None,
+            geometry: SurfaceGeometry::Solved(surface_geometry),
+        });
+        let mut loops = Vec::new();
+        for (z, sense) in [(heights[0], Sense::Forward), (heights[1], Sense::Reversed)] {
+            let label = format!("test:ipt:rim#{}", loops.len());
+            let ring = LoopId::mint(&label).unwrap();
+            let curve = CurveId::mint(&label).unwrap();
+            let edge = EdgeId::mint(&label).unwrap();
+            let coedge = CoedgeId::mint(&label).unwrap();
+            let vertex = VertexId::mint(&label).unwrap();
+            let point = PointId::mint(&label).unwrap();
+            g.curves.push(Curve {
+                id: curve.clone(), source_object: None, parameter_range: None,
+                geometry: CurveGeometry::Solved(SolvedCurveGeometry::Circle(
+                    CircleCurve::try_new(Point3::new(0.0, 0.0, z), axis, reference, radius).unwrap(),
+                )),
+            });
+            g.points.push(Point::new(point.clone(),
+                FinitePoint3::new(Point3::new(radius, 0.0, z)).unwrap(), None));
+            g.vertices.push(Vertex { id: vertex.clone(), point, tolerance: None });
+            g.edges.push(Edge {
+                id: edge.clone(), tolerance: None,
+                carrier: EdgeCarrier::new(Some(curve), Some([0.0, TAU])).unwrap(),
+                ends: Some(EdgeEnds::new(vertex.clone(), vertex)),
+            });
+            g.coedges.push(Coedge {
+                id: coedge.clone(), owner_loop: ring.clone(), edge, radial_next: coedge.clone(),
+                sense, pcurves: vec![], use_curve: None,
+            });
+            g.loops.push(Loop {
+                id: ring.clone(), face: face.clone(),
+                boundary: LoopBoundary::Ring(LoopRing::new(vec![coedge], vec![]).unwrap()),
+            });
+            loops.push(ring);
+        }
+        g.faces.push(Face {
+            id: face, shell: ShellId::mint("test:ipt:shell#body").unwrap(), surface,
+            sense: Sense::Forward, loops: FaceLoops::unspecified(loops),
+            name: None, color: None, tolerance: None,
+        });
+        let arena = DecodeArena::new();
+        let ctx = DecodeContext::new(&arena, &DecodePolicy::default(), DecodeDemand::at(DecodeDepth::Geometry));
+        orient_spindles(&mut ir, &ctx).unwrap();
+        mesh_faces(&mut ir, false)
+    }
+
+    #[test]
+    fn cylinder_with_aligned_rims_has_a_complete_wall() {
+        let c = CylinderSurface::try_new(
+            Point3::new(0.0, 0.0, 0.0), Vector3::new(0.0, 0.0, 1.0),
+            Vector3::new(1.0, 0.0, 0.0), 9.4,
+        ).unwrap();
+        let mesh = circular_band(SolvedSurfaceGeometry::Cylinder(c), 9.4, [0.0, 1.845048964534]);
+        assert!(mesh.warning.is_empty(), "{}", mesh.warning);
+        assert_eq!(mesh.indices.len() / 3, 256);
+        assert!(mesh.positions.chunks_exact(3).all(|p| (p[0].hypot(p[1]) - 9.4).abs() < 1e-5));
+    }
+
+    #[test]
+    fn spindle_keeps_the_trimmed_band_and_outward_normals() {
+        for (minor, radius) in [(5.0, 2.0), (-5.0, 2.0), (5.0, 8.0)] {
+            let torus = TorusSurface::try_new(
+                Point3::new(0.0, 0.0, 0.0), Vector3::new(0.0, 0.0, 1.0),
+                Vector3::new(1.0, 0.0, 0.0), 3.0, minor,
+            ).unwrap();
+            // 截面半径 5，距中面 1.4 处的径向分量为 4.8。
+            let mesh = circular_band(SolvedSurfaceGeometry::Torus(torus), f64::from(radius) - 0.2, [-1.4, 1.4]);
+            assert!(!mesh.indices.is_empty());
+            let mut max_radius = 0.0_f32;
+            for (p, n) in mesh.positions.chunks_exact(3).zip(mesh.normals.chunks_exact(3)) {
+                let rho = p[0].hypot(p[1]);
+                assert!(p[2].abs() <= 1.401 && (radius - 0.201..=radius + 0.001).contains(&rho),
+                    "环面越过裁剪圆，顶点 {p:?}，目标半径 {radius}");
+                assert!(p[0] * n[0] + p[1] * n[1] > 0.95 * rho, "侧壁法线反向 {p:?} {n:?}");
+                max_radius = max_radius.max(rho);
+            }
+            assert!((max_radius - radius).abs() < 0.02);
+        }
+    }
+}
+
+// 原件显示网格较粗，仅用总面积排除参数环误选补域或遗漏大片裁剪。
+// 是否达到预览精度由重建时的曲面采样单独判定。
+pub(super) fn similar_area(mesh: &cadmpeg_tessellate::FaceMesh, data: &cadmpeg_codec_inventor::Facets) -> bool {
+    let area: f64 = mesh.triangles.iter().map(|tri| {
+        let [a, b, c] = tri.map(|i| mesh.positions[i]);
+        b.vector_from(a).cross(c.vector_from(a)).norm()
+    }).sum();
+    let reference: f64 = data.triangles.iter().map(|tri| {
+        let [a, b, c] = tri.map(|i| {
+            let [x, y, z] = data.positions[i as usize].map(f64::from);
+            cadmpeg_ir::math::Point3::new(x, y, z)
+        });
+        b.vector_from(a).cross(c.vector_from(a)).norm()
+    }).sum();
+    (0.8..=1.25).contains(&(area / reference))
 }

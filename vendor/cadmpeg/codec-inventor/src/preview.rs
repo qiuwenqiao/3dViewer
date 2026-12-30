@@ -9,6 +9,10 @@ use std::collections::HashMap;
 /// 无模型零件中可供查看器显示的草图。
 #[derive(Default)]
 pub struct SketchPreview {
+    /// 默认库样式的漫反射 RGBA、镜面 RGB 与 Phong 光泽指数。
+    pub library_finish: Option<([f32; 4], [f32; 4])>,
+    /// 仅用于未成功还原的实体面。
+    pub facets: HashMap<cadmpeg_ir::ids::FaceId, crate::Facets>,
     /// 毫米制草图坐标系及该平面上的曲线。
     pub planar: Vec<(FrameValue, PlanarCurve)>,
     /// 世界坐标下的毫米制线段端点。

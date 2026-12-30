@@ -216,18 +216,34 @@ public sealed class SwzCapture : ApplicationAddInServer
         string file = item.GetProperty("file").GetString();
         string dir = item.GetProperty("outDir").GetString();
         string stage = "views";
+        void Progress(string operation, string viewName = null)
+        {
+            File.AppendAllText(Path.Combine(root, "progress.jsonl"), JsonSerializer.Serialize(new {
+                time = DateTime.UtcNow, file, operation, view = viewName, processId = System.Environment.ProcessId
+            }) + "\n");
+        }
         try {
             var shots = CaptureShots(item, job);
             stage = "open";
+            Progress(stage);
             var doc = app.Documents.Open(file, true);
             try {
                 stage = "prepare";
+                Progress(stage);
                 var parts = new List<SurfaceBody>();
                 var scene = new List<PresentationBody>();
                 var transforms = new List<Matrix>();
                 Box box;
                 var ext = Path.GetExtension(file).ToLowerInvariant();
-                if (ext == ".ipt") box = ((PartDocument)doc).ComponentDefinition.PreciseRangeBox;
+                if (ext == ".ipt") {
+                    var part = ((PartDocument)doc).ComponentDefinition;
+                    box = part.PreciseRangeBox;
+                    // 记录当前视图的实体状态，供多画与缺面复核使用。
+                    var bodies = new List<object>();
+                    foreach (SurfaceBody body in part.SurfaceBodies)
+                        bodies.Add(new { body.Name, body.Visible, faces = body.Faces.Count });
+                    File.WriteAllText(Path.Combine(dir, "bodies.json"), JsonSerializer.Serialize(bodies));
+                }
                 else {
                     if (doc.HasReferencesMissing) throw new InvalidOperationException("缺少模型引用");
                     if (ext == ".iam") {
@@ -290,6 +306,7 @@ public sealed class SwzCapture : ApplicationAddInServer
                 foreach (var axes in shots.EnumerateArray()) {
                     string name = axes.GetProperty("view").GetString();
                     try {
+                        Progress("render", name);
                         frames.Add(CaptureView(view, min, max, job, axes, Path.Combine(dir, name + ".png")));
                     } catch (Exception ex) {
                         File.WriteAllText(Path.Combine(dir, name + ".error.txt"), $"{Engine} {file} {name}\n{ex}");
@@ -300,10 +317,14 @@ public sealed class SwzCapture : ApplicationAddInServer
                 File.WriteAllText(Path.Combine(dir, receipt), JsonSerializer.Serialize(new {
                     engine = Engine, build, file, bbox = new { min, max }, frames
                 }));
-                if (ext != ".ipt") ExportMesh(dir, parts, scene, transforms);
+                if (ext != ".ipt") {
+                    Progress("export");
+                    ExportMesh(dir, parts, scene, transforms);
+                }
                 stage = "close";
             } finally {
-                doc.Close(true);
+                try { Progress("close"); }
+                finally { doc.Close(true); }
             }
         } catch (Exception ex) {
             File.WriteAllText(Path.Combine(dir, "error.txt"), $"{Engine} {file} {stage}\n{ex}");

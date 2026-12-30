@@ -2,7 +2,7 @@
 //Desc:  为 Online3DViewer 注册 Inventor 和 SolidWorks 零件导入器。
 
 {
-    const workerUrl = new URL('part-worker.js?v=11', document.currentScript.src);
+    const workerUrl = new URL('part-worker.js?v=12', document.currentScript.src);
 
     class PartImporter extends OV.Engine.ImporterOcct {
         //////////////////////////////////////////////////////////////////////////
@@ -74,6 +74,7 @@
                     last: ranges[i + 1],
                     solid: data.solid,
                     hasTransparentFaces,
+                    specular: data.specular,
                     color: [colors[c], colors[c + 1], colors[c + 2], colors[c + 3]]
                 });
             }
@@ -244,19 +245,22 @@
         GetMaterialIndex (source, colorToMaterial) {
             const [r, g, b, opacity = 1] = source.color;
             const alpha = Math.max(0, Math.min(255, Math.round(opacity * 255)));
-            // SolidWorks 的 COLORREF 已经是 sRGB。Inventor 不透明面沿用原线性颜色转换。
-            if (this.extension === 'ipt' && alpha === 255) {
-                return super.GetMaterialIndex(source, colorToMaterial);
-            }
+            // Inventor 显示色和 SolidWorks COLORREF 均为 sRGB，不经 OCCT 的线性转色。
             const rgb = OV.Engine.RGBColorFromFloatComponents(r, g, b);
             // 纯不透明实体的背面会遮住孔口。透明面仅混合一次，保留其后可见的内壁。
-            const singleSided = source.solid && (alpha < 255 || !source.hasTransparentFaces);
+            const singleSided = source.solid && (alpha < 255 || (this.extension !== 'ipt' && !source.hasTransparentFaces));
             // 同一装配的内嵌显示面和外部实体可有相同的 RGBA，单面材质不能改写双面材质。
             if (singleSided) {
                 colorToMaterial.singleSided ??= new OV.Engine.ColorToMaterialConverter(this.model);
                 colorToMaterial = colorToMaterial.singleSided;
             }
             const index = colorToMaterial.GetMaterialIndex(rgb.r, rgb.g, rgb.b, alpha === 255 ? undefined : alpha);
+            if (this.extension === 'ipt' && source.specular?.length === 4) {
+                const [sr, sg, sb, gloss] = source.specular;
+                const material = this.model.GetMaterial(index);
+                material.specular = OV.Engine.RGBColorFromFloatComponents(sr, sg, sb);
+                material.shininess = gloss / 100;
+            }
             if (singleSided) {
                 this.model.GetMaterial(index).doubleSided = false;
             }

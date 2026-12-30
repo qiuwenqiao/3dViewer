@@ -382,3 +382,23 @@ test('IPT 回读核对相机两轴范围、方向、中心和工作平面污染'
     assert.throws(() => validateFrame({...frame, actual: {...actual, ...change}}, bbox, png), /相机|正交/);
   assert.throws(() => validateFrame(frame, bbox, image(50)), /包围盒投影/);
 });
+
+test('Inventor 局部复核必须绑定原生视角、相机记录及回放图，重拍后重新复核', () => {
+  const id = 'a'.repeat(64), viewer = 'b'.repeat(64), view = 'front-roi1';
+  const evidence = {id, view, engine: ENGINES.INVENTOR, native: 'c'.repeat(64),
+    reference: 'd'.repeat(64), findings: {extra: {peak: 32, regions: 1, x: 420, y: 310}}};
+  const row = {viewer, evidence, category: 'minor-rendering', approved: true,
+    reviewer: 'reviewer', reason: '两侧同一圆弧的采样密度不同'};
+  const index = indexReviews([row]);
+  const frame = {id, viewer, evidence, view, status: 'pending'};
+  assert.equal(decideFrame(frame, index).status, 'reviewed');
+  for (const changed of [{reference: id}, {native: viewer}, {view: 'front-roi2'}]) {
+    assert.equal(decideFrame({...frame, evidence: {...evidence, ...changed}}, index).status, 'pending');
+  }
+  assert.equal(decideFrame({...frame, viewer: id}, index).status, 'pending');
+  for (const changed of [{native: undefined}, {reference: undefined}, {view: 'top-roi0'},
+    {view: 'bad-roi1'}, {engine: ENGINES.EDRAWINGS}]) {
+    assert.throws(() => indexReviews([{...row, evidence: {...evidence, ...changed}}]), /证据/);
+  }
+  assert.throws(() => indexReviews([{...row, viewer: undefined}]), /证据/);
+});

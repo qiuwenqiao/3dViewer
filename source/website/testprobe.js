@@ -151,6 +151,8 @@ export function createViewerTestProbe(website) {
           opacity: typeof mat.opacity === 'number' ? mat.opacity : 1,
           transparent: Boolean(mat.transparent),
           hasDiffuseMap: Boolean(mat.diffuseMap),
+          specular: mat.specular ? [mat.specular.r, mat.specular.g, mat.specular.b] : null,
+          shininess: mat.shininess,
         });
       }
       const warningEl = document.getElementById('part_warning');

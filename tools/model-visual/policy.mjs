@@ -41,6 +41,10 @@ export function indexReviews(rows, previous = []) {
   const index = new Map();
   for (const row of rows) {
     const {evidence: e, category, approved, reason, reviewer, test} = row;
+    // 局部视角编号随选区改变。只允许带有相机记录、原生 PNG 和回放 PNG 三个哈希的逐帧结论。
+    const localView = e?.engine === ENGINES.INVENTOR &&
+      /^(iso|front|right|top)-roi[1-9][0-9]*$/.test(e.view) &&
+      [e.reference, e.native, row.viewer].every(hash => typeof hash === 'string' && SHA256_RE.test(hash));
     if (
       !VALID_CATEGORIES.includes(category) ||
       approved !== (category === 'minor-rendering') ||
@@ -50,7 +54,7 @@ export function indexReviews(rows, previous = []) {
       !reason.trim() ||
       !SHA256_RE.test(e?.id || '') ||
       (row.viewer !== undefined && (typeof row.viewer !== 'string' || !SHA256_RE.test(row.viewer))) ||
-      !DEFAULT_VIEWS.includes(e.view) ||
+      (!DEFAULT_VIEWS.includes(e.view) && !localView) ||
       !VALID_ENGINES.includes(e.engine)
     ) {
       throw new Error(`复核记录缺少有效结论、依据或证据: ${JSON.stringify(row)}`);

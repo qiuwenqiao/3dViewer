@@ -21,7 +21,7 @@ test('未暂存的说明不阻止代码提交，编译和测试输入必须一�
   const staged = ['source/viewer.js'];
   assert.equal(commitScope(staged, ['AGENTS.md', 'docs/a.md']), 'staged');
   for (const path of ['tools/model-visual/inventor/capture.mjs','vendor/cadmpeg/container/Cargo.toml', 'tools/model-visual/compare.mjs',
-    'tools/model-visual/inventor/new.test.mjs', 'tests/fixtures/a.step', 'libs/part/swz_solidworks_bg.wasm.gz']) {
+    'tools/model-visual/inventor/guard.ps1', 'tools/model-visual/inventor/new.test.mjs', 'tests/fixtures/a.step', 'libs/part/swz_solidworks_bg.wasm.gz']) {
     assert.throws(() => commitScope(staged, [path]), error => error.message.includes(path));
   }
 });

@@ -1,0 +1,496 @@
+//! 在参数域按 U 切开单环裁剪面。先恢复裁剪线，再检查每片的弦高与法线。
+use cadmpeg_ir::eval::{
+    admission::EvaluationAdmission::Standard, nurbs_surface_partials, pcurve_point_and_tangent,
+};
+use cadmpeg_ir::geometry::{
+    SolvedSurfaceGeometry, SurfaceGeometry, nurbs::NurbsSurface, pcurve::PcurveGeometry,
+};
+use cadmpeg_ir::index::{ModelIndex, StandardIndex};
+use cadmpeg_ir::math::{Point3, Vector3};
+use cadmpeg_ir::topology::{Face, LoopBoundary, Sense};
+use cadmpeg_tessellate::{FaceMesh, Options};
+
+type Uv = [f64; 2];
+const EPS: f64 = 1e-10;
+struct Patch<'a> {
+    s: &'a NurbsSurface,
+    u: [f64; 2],
+    v: [f64; 2],
+    sign: f64,
+    options: Options,
+}
+
+fn mix(a: Uv, b: Uv, t: f64) -> Uv {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+}
+
+impl Patch<'_> {
+    fn sample(&self, [u, v]: Uv) -> Option<(Point3, Vector3)> {
+        let [a, b] = self.u;
+        let [c, d] = self.v;
+        let u = if self.s.u_periodic() {
+            a + (u - a).rem_euclid(b - a)
+        } else {
+            u
+        };
+        if u < a - EPS || u > b + EPS || v < c - EPS || v > d + EPS {
+            return None;
+        }
+        let p = nurbs_surface_partials(Standard, self.s, u.clamp(a, b), v.clamp(c, d))
+            .ok()?
+            .into_raw();
+        Some((p.point, p.du.cross(p.dv)))
+    }
+
+    // 参数曲线的端点有时落在周期缝的另一侧。保留展开坐标，沿 U
+    // 平移整周期再从实际侧边处分段，避免把末段接回穿过叶片的弦。
+    fn boundary(&self, index: &ModelIndex, face: &Face, early: bool) -> Option<Vec<Vec<Uv>>> {
+        let loops = face.loops.boundary()?;
+        if loops.len() != 1 {
+            return None;
+        }
+        let id = loops.into_iter().next()?;
+        let LoopBoundary::Ring(ring) = &index.loops(id.as_str(), StandardIndex)?.boundary else {
+            return None;
+        };
+        if early && ring.coedges().len() != 4 {
+            return None;
+        }
+        if !(3..=32).contains(&ring.coedges().len()) {
+            return None;
+        }
+        let mut curves = Vec::new();
+        for cid in ring.coedges() {
+            let edge = index.coedges(cid.as_str(), StandardIndex)?;
+            let [p] = edge.pcurves.as_slice() else {
+                return None;
+            };
+            let g = &index.pcurves(p.pcurve.as_str(), StandardIndex)?.geometry;
+            let PcurveGeometry::Nurbs { nurbs, .. } = g else {
+                return None;
+            };
+            let [a, b] = p.parameter_range?.endpoints();
+            let knots = nurbs.knots().as_slice();
+            let eval = |t: f64| {
+                let uv = if (t - knots[knots.len() - 1]).abs() < EPS
+                    && knots[knots.len() - 1 - nurbs.degree() as usize] == knots[knots.len() - 1]
+                {
+                    nurbs.control_points().last()?.get()
+                } else {
+                    pcurve_point_and_tangent(Standard, g, t).point.ok()?.get()
+                };
+                Some([uv.u, uv.v])
+            };
+            let mut line = vec![eval(a)?];
+            let mut ticks = vec![a, b];
+            ticks.extend(
+                knots
+                    .iter()
+                    .copied()
+                    .filter(|t| *t > a.min(b) && *t < a.max(b)),
+            );
+            ticks.sort_by(f64::total_cmp);
+            ticks.dedup();
+            if a > b {
+                ticks.reverse()
+            }
+            for pair in ticks.windows(2) {
+                let mut stack = vec![(pair[0], pair[1], 0)];
+                while let Some((left, right, depth)) = stack.pop() {
+                    let x = *line.last()?;
+                    let y = eval(right)?;
+                    let from = self.sample(x)?.0;
+                    let to = self.sample(y)?.0;
+                    let mut split = false;
+                    for t in [0.25, 0.5, 0.75] {
+                        let m = self.sample(eval(left + (right - left) * t)?)?.0;
+                        let chord = from.translated(to.vector_from(from), t);
+                        if m.distance(chord) > self.options.chord * 0.45
+                            || m.distance(self.sample(mix(x, y, t))?.0) > self.options.chord * 0.45
+                        {
+                            split = true;
+                            break;
+                        }
+                    }
+                    if split {
+                        if depth >= 18 {
+                            return None;
+                        }
+                        let mid = (left + right) * 0.5;
+                        stack.extend([(mid, right, depth + 1), (left, mid, depth + 1)]);
+                    } else {
+                        line.push(y);
+                    }
+                    if line.len() > 4096 {
+                        return None;
+                    }
+                }
+            }
+            curves.push(line);
+        }
+        if self.s.u_periodic()
+            && curves.len() == 4
+            && curves
+                .iter()
+                .any(|c| (c[0][0] - c.last().unwrap()[0]).abs() >= self.u[1] - self.u[0] - EPS)
+        {
+            let period = self.u[1] - self.u[0];
+            let sides: Vec<_> = curves
+                .iter()
+                .filter(|s| s.iter().all(|x| (x[0] - s[0][0]).abs() < EPS))
+                .map(|s| s[0][0])
+                .collect();
+            let [x, y] = sides.as_slice() else {
+                return None;
+            };
+            if ((x - y).abs() - period).abs() > EPS {
+                return None;
+            }
+            let start = x.min(*y);
+            for line in &mut curves {
+                if (line[0][0] - line.last()?[0]).abs() < EPS {
+                    continue;
+                }
+                if line[0][0] > line.last()?[0] {
+                    line.reverse()
+                }
+                if ((line.last()?[0] - line[0][0]) - period).abs() > EPS
+                    || line.windows(2).any(|w| w[0][0] >= w[1][0])
+                {
+                    return None;
+                }
+                let seam = line[0][0] + (start - line[0][0]).rem_euclid(period);
+                let j = line
+                    .partition_point(|p| p[0] < seam)
+                    .clamp(1, line.len() - 1);
+                let v = mix(
+                    line[j - 1],
+                    line[j],
+                    (seam - line[j - 1][0]) / (line[j][0] - line[j - 1][0]),
+                )[1];
+                let mut rotated = vec![[start, v]];
+                for &[u, h] in line.iter().skip(j).chain(line[1..j].iter()) {
+                    let t = (u - seam).rem_euclid(period);
+                    if t > EPS && t < period - EPS {
+                        rotated.push([start + t, h]);
+                    }
+                }
+                rotated.push([start + period, v]);
+                *line = rotated;
+            }
+        } else if early {
+            return None;
+        }
+        // 每条曲线的末端与下条曲线的起点必须在弦高内重合。
+        let mut spans = Vec::new();
+        for k in 0..curves.len() {
+            let line = &curves[k];
+            let next = &curves[(k + 1) % curves.len()];
+            let mut best = (f64::INFINITY, [0., 0.], [0., 0.]);
+            for a in [line[0], *line.last()?] {
+                for b in [next[0], *next.last()?] {
+                    let dist = (a[0] - b[0]).hypot(a[1] - b[1]);
+                    if dist < best.0 {
+                        best = (dist, a, b)
+                    }
+                }
+            }
+            if self.sample(best.1)?.0.distance(self.sample(best.2)?.0) > self.options.chord {
+                return None;
+            }
+            spans.push(vec![best.1, best.2]);
+        }
+        for (k, line) in curves.iter().enumerate() {
+            let start = spans[(k + curves.len() - 1) % curves.len()][1];
+            let end = spans[k][0];
+            if start == end && line[0] != *line.last()? {
+                return None;
+            }
+        }
+        curves.extend(spans);
+        Some(curves)
+    }
+}
+
+impl Patch<'_> {
+    fn build(&self, curves: &[Vec<Uv>]) -> Option<FaceMesh> {
+        let mut cuts: Vec<_> = curves.iter().flatten().map(|p| p[0]).collect();
+        cuts.sort_by(f64::total_cmp);
+        let (a, b) = (*cuts.first()?, *cuts.last()?);
+        let period = self.u[1] - self.u[0];
+        for &k in self.s.u_knots().as_slice() {
+            let u = if self.s.u_periodic() {
+                a + (k - a).rem_euclid(period)
+            } else {
+                k
+            };
+            if a < u && u < b {
+                cuts.push(u)
+            }
+        }
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup_by(|x, y| (*x - *y).abs() < EPS);
+        if cuts.len() > 4096 {
+            return None;
+        }
+        let mut strips = Vec::new();
+        for w in cuts.windows(2) {
+            let mid = (w[0] + w[1]) * 0.5;
+            let mut hits = Vec::new();
+            for line in curves {
+                for seg in line.windows(2) {
+                    let (l, r) = (seg[0][0], seg[1][0]);
+                    if (l > mid) == (r > mid) {
+                        continue;
+                    }
+                    hits.push(
+                        [w[0], w[1]]
+                            .map(|x| mix(seg[0], seg[1], ((x - l) / (r - l)).clamp(0., 1.))[1]),
+                    );
+                }
+            }
+            if hits.is_empty() || hits.len() % 2 != 0 {
+                return None;
+            }
+            hits.sort_by(|l, r| (l[0] + l[1]).total_cmp(&(r[0] + r[1])));
+            // 相邻参数曲线的拟合误差会让同一个接点轻微交错。只允许
+            // 合并空间距离远小于弦高的端点，真实交叉不能按纵坐标交换。
+            for i in 1..hits.len() {
+                for k in 0..2 {
+                    let (a, b) = (hits[i - 1][k], hits[i][k]);
+                    if a > b {
+                        if self
+                            .sample([w[k], a])?
+                            .0
+                            .distance(self.sample([w[k], b])?.0)
+                            > self.options.chord * 0.1
+                        {
+                            return None;
+                        }
+                        hits[i][k] = a;
+                    }
+                }
+            }
+            for pair in hits.chunks_exact(2) {
+                strips.push([
+                    [w[0], pair[0][0], pair[1][0]],
+                    [w[1], pair[0][1], pair[1][1]],
+                ]);
+            }
+        }
+        let mut mesh = FaceMesh {
+            positions: vec![],
+            normals: vec![],
+            triangles: vec![],
+            coedges: vec![],
+            deviation: 0.,
+            refinement_exhausted: false,
+        };
+        let mut rows = 1;
+        let mut budget = self.options.max_vertices.saturating_mul(4);
+        'refine: while rows <= 256 {
+            mesh.positions.clear();
+            mesh.normals.clear();
+            mesh.triangles.clear();
+            let mut stack: Vec<_> = strips.iter().map(|&s| (s, 0)).collect();
+            'strip: while let Some(([left, right], depth)) = stack.pop() {
+                let base = mesh.positions.len();
+                let start = mesh.triangles.len();
+                let size = (rows + 1) * 2;
+                if base + size > self.options.max_vertices {
+                    return None;
+                }
+                budget = budget.checked_sub(size)?;
+                let mut params = Vec::with_capacity(size);
+                for k in 0..=rows {
+                    for [u, l, h] in [left, right] {
+                        let v = l + (h - l) * (k as f64 / rows as f64);
+                        let (p, _) = self.sample([u, v])?;
+                        // 重节点两侧法线可能不连续，取本片内侧的单边导数。
+                        let inner = mix([u, v], [(left[0] + right[0]) * 0.5, (l + h) * 0.5], 1e-7);
+                        let mut normal = self.sample(inner)?.1;
+                        let step = (self.u[1] - self.u[0]) * 1e-6;
+                        let last = self.u[1];
+                        if last - u < step
+                            && self
+                                .sample([last, self.v[0]])?
+                                .0
+                                .distance(self.sample([last, self.v[1]])?.0)
+                                < self.options.chord * 1e-4
+                            && self
+                                .sample([last, v])?
+                                .0
+                                .distance(self.sample([last, self.v[0]])?.0)
+                                < self.options.chord * 1e-4
+                        {
+                            normal = self.sample([last - step, v])?.1;
+                        }
+                        let n = normal.unit()?.scale(self.sign);
+                        mesh.positions.push(p);
+                        mesh.normals.push(n);
+                        params.push([u, v]);
+                    }
+                    if k == 0 {
+                        continue;
+                    }
+                    let i = base + 2 * (k - 1);
+                    let within = |a: usize, b: usize| -> Option<bool> {
+                        if mesh.normals[a].dot(mesh.normals[b]) < self.options.angle.cos() {
+                            return Some(false);
+                        }
+                        let m = self.sample(mix(params[a - base], params[b - base], 0.5))?.0;
+                        Some(
+                            (mesh.positions[a].vector_from(m) + mesh.positions[b].vector_from(m))
+                                .norm()
+                                <= 2. * self.options.chord,
+                        )
+                    };
+                    if !within(i, i + 2)? || !within(i + 1, i + 3)? {
+                        rows *= 2;
+                        continue 'refine;
+                    }
+                    let pair = if within(i + 1, i + 2)? {
+                        [[i, i + 1, i + 2], [i + 1, i + 3, i + 2]]
+                    } else {
+                        [[i, i + 1, i + 3], [i, i + 3, i + 2]]
+                    };
+                    let mut ok = within(i, i + 1)?
+                        && within(i + 2, i + 3)?
+                        && within(pair[0][0], pair[0][2])?;
+                    for mut tri in pair {
+                        let [x, y, z] = tri.map(|a| params[a - base]);
+                        let m = self.sample(mix(mix(x, y, 0.5), z, 1. / 3.))?.0;
+                        let [x, y, z] = tri.map(|a| mesh.positions[a].vector_from(m));
+                        ok &= (x + y + z).norm() <= 3. * self.options.chord;
+                        // 细长片可能因边界曲率使弦的方向翻转，按导数法线统一绕序。
+                        let normal = (y - x).cross(z - x);
+                        if tri
+                            .iter()
+                            .map(|&i| normal.dot(mesh.normals[i]))
+                            .sum::<f64>()
+                            < 0.
+                        {
+                            tri.swap(1, 2)
+                        }
+                        mesh.triangles.push(tri);
+                    }
+                    if !ok {
+                        if depth >= 14 {
+                            return None;
+                        }
+                        mesh.positions.truncate(base);
+                        mesh.normals.truncate(base);
+                        mesh.triangles.truncate(start);
+                        let m = [0, 1, 2].map(|j| (left[j] + right[j]) * 0.5);
+                        stack.extend([([m, right], depth + 1), ([left, m], depth + 1)]);
+                        continue 'strip;
+                    }
+                }
+            }
+            return (!mesh.triangles.is_empty()).then_some(mesh);
+        }
+        None
+    }
+}
+
+pub(super) fn mesh(
+    index: &ModelIndex,
+    face: &Face,
+    options: Options,
+    early: bool,
+    ir: &cadmpeg_ir::CadIr,
+) -> Option<FaceMesh> {
+    let SurfaceGeometry::Procedural {
+        cache: Some(SolvedSurfaceGeometry::Nurbs(s)),
+        ..
+    } = &index
+        .surfaces(face.surface.as_str(), StandardIndex)?
+        .geometry
+    else {
+        return None;
+    };
+    if (early && !s.u_periodic()) || s.v_periodic() || face.loops.boundary()?.len() != 1 {
+        return None;
+    }
+    let uk = s.u_knots().as_slice();
+    let vk = s.v_knots().as_slice();
+    let patch = Patch {
+        s,
+        u: [uk[s.u_degree() as usize], uk[s.u_count()]],
+        v: [vk[s.v_degree() as usize], vk[s.v_count()]],
+        options,
+        sign: if s.normal_reversed() ^ (face.sense == Sense::Reversed) {
+            -1.
+        } else {
+            1.
+        },
+    };
+    if let Some(curves) = patch.boundary(index, face, early)
+        && let Some(m) = patch.build(&curves)
+    {
+        return Some(m);
+    }
+    if early {
+        return None;
+    }
+    // 仅使用细采样的共享边，内部三角形由下方重新生成。
+    let trace = cadmpeg_tessellate::Tessellator::new(
+        ir,
+        Options {
+            max_vertices: 1,
+            chord: options.chord * 0.1,
+            angle: options.angle * 0.2,
+            ..options
+        },
+    )
+    .face(&face.id)
+    .ok()?;
+    let mut lines = Vec::new();
+    if trace.coedges.is_empty() || trace.coedges.len() > 32 {
+        return None;
+    }
+    for c in &trace.coedges {
+        let mut line = c.uv.clone();
+        if line.len() != c.points.len() {
+            return None;
+        }
+        for (uv, p) in line.iter_mut().zip(&c.points) {
+            // 曲线的参数采样可能与三维边不同步。只沿局部切平面反求，
+            // 以原三维边的距离判定收敛，不允许投到参数域外。
+            for _ in 0..8 {
+                let q = nurbs_surface_partials(Standard, s, uv[0], uv[1])
+                    .ok()?
+                    .into_raw();
+                let d = p.vector_from(q.point);
+                if d.norm() <= options.chord * 0.5 {
+                    break;
+                }
+                let n = q.du.cross(q.dv);
+                let det = n.dot(n);
+                if det <= 0. {
+                    return None;
+                }
+                uv[0] = (uv[0] + d.cross(q.dv).dot(n) / det).clamp(patch.u[0], patch.u[1]);
+                uv[1] = (uv[1] + q.du.cross(d).dot(n) / det).clamp(patch.v[0], patch.v[1]);
+            }
+            if patch.sample(*uv)?.0.distance(*p) > options.chord {
+                return None;
+            }
+        }
+        lines.push(line);
+    }
+    for i in 0..lines.len() {
+        let end = *lines[(i + 1) % lines.len()].first()?;
+        let line = &mut lines[i];
+        if patch
+            .sample(*line.last()?)?
+            .0
+            .distance(patch.sample(end)?.0)
+            > options.chord
+        {
+            return None;
+        }
+        line.push(end);
+    }
+    patch.build(&lines)
+}

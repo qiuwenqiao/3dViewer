@@ -31,7 +31,14 @@ compile_error!("请指定零件解析器 solidworks 或 inventor");
 
 #[cfg(feature = "inventor")]
 mod inventor;
+#[cfg(feature = "inventor")]
+mod strips;
+#[cfg(feature = "inventor")]
+mod trimmed;
+#[cfg(feature = "inventor")]
+mod vertex_blend;
 mod preview;
+mod rims;
 #[cfg(feature = "solidworks")]
 mod sldasm;
 #[cfg(feature = "solidworks")]
@@ -112,6 +119,9 @@ pub struct PartMesh {
     pub color_ranges: Vec<u32>,
     /// 与 color_ranges 一一对应的 RGBA 浮点颜色 [r, g, b, a, ...]，分量范围 0.0..=1.0。
     pub color_values: Vec<f32>,
+    /// IPT 统一库样式的镜面 RGB 和光泽指数，没有可靠绑定时为空。
+    #[cfg(feature = "inventor")]
+    pub specular: Vec<f32>,
     /// 每个装饰螺纹面的三角形起止（右开）、首顶点及其在 thread_v 中的偏移。
     pub thread_ranges: Vec<u32>,
     /// 螺纹面逐顶点的轴向距离，以螺距为单位。
@@ -695,14 +705,23 @@ fn normalize_spheres(ir: &mut CadIr) {
 //Params: [IN/OUT] ir 预览模型，IPT 失败面会重新构造参数边界
 //        [IN] solidworks 是否校正 SolidWorks 解析曲面的边界和细分
 //Result: 返回预览网格和缺面提示，所有面均失败时返回空网格。
+#[cfg(any(test, feature = "solidworks"))]
 fn mesh_faces(ir: &mut CadIr, solidworks: bool) -> PartMesh {
+    mesh_with_display(ir, solidworks, #[cfg(feature = "inventor")] &HashMap::new())
+}
+
+fn mesh_with_display(
+    ir: &mut CadIr, solidworks: bool,
+    #[cfg(feature = "inventor")] display: &HashMap<FaceId, cadmpeg_codec_inventor::Facets>,
+) -> PartMesh {
     let mut result = PartMesh::default();
     let mut uncertain = 0;
-    let missing = append_faces(ir, solidworks, 0..ir.geometry.faces.len(), &mut result, &mut uncertain);
+    let missing = append_faces(ir, solidworks, 0..ir.geometry.faces.len(), &mut result, &mut uncertain,
+        #[cfg(feature = "inventor")] display);
     #[cfg(feature = "inventor")]
     let missing = if !solidworks && !missing.is_empty() {
         inventor::restore_surfaces(ir, &missing);
-        append_faces(ir, false, missing, &mut result, &mut uncertain)
+        append_faces(ir, false, missing, &mut result, &mut uncertain, display)
     } else {
         missing
     };
@@ -726,9 +745,13 @@ fn mesh_faces(ir: &mut CadIr, solidworks: bool) -> PartMesh {
 fn append_faces(
     ir: &CadIr, solidworks: bool, faces: impl IntoIterator<Item = usize>,
     result: &mut PartMesh, uncertain: &mut usize,
+    #[cfg(feature = "inventor")] display: &HashMap<FaceId, cadmpeg_codec_inventor::Facets>,
 ) -> Vec<usize> {
     let palette = ColorPalette::from_ir(ir);
     let options = Options::default();
+    let hidden: HashSet<_> = ir.geometry.bodies.iter()
+        .filter(|body| !solidworks && body.visible == Some(false))
+        .map(|body| &body.id).collect();
     let mut builder = Tessellator::new(ir, options);
     #[cfg(not(feature = "solidworks"))]
     debug_assert!(!solidworks);
@@ -736,15 +759,96 @@ fn append_faces(
     if solidworks {
         sldprt::sample_sphere_edges(ir, &mut builder);
     }
-    #[cfg(feature = "solidworks")]
+    #[cfg(feature = "inventor")]
+    let planar = std::cell::OnceCell::new();
     let index = std::cell::OnceCell::new();
     let mut missing = Vec::new();
     for i in faces {
         let face = &ir.geometry.faces[i];
-        let Ok(mut mesh) = builder.face(&face.id) else {
+        if !hidden.is_empty() && palette.face_to_body.get(&face.id).is_some_and(|id| hidden.contains(*id)) {
+            continue;
+        }
+        #[cfg(feature = "inventor")]
+        let built = if solidworks {
+            builder.face(&face.id)
+        } else {
+            let model = index.get_or_init(|| cadmpeg_ir::index::ModelIndex::new_model_only(ir));
+            if let Some(strip) = strips::mesh(model, face, options) {
+                let edges = planar.get_or_init(|| strips::planar_edges(ir, model));
+                Ok(strips::shared_rim(model, face, edges, &strip, &mut builder).unwrap_or(strip))
+            } else if let Some(m) = trimmed::mesh(model, face, options, true, ir) {
+                Ok(m)
+            } else {
+                let original = builder.face(&face.id);
+                strips::repair(ir, model, face, original.as_ref().ok(), options)
+                    .map_or(original, Ok)
+            }
+        };
+        #[cfg(not(feature = "inventor"))]
+        let built = builder.face(&face.id);
+        #[cfg(feature = "inventor")]
+        let built = if !solidworks && let Some(data) = display.get(&face.id) {
+            let surface = index.get().and_then(|m| {
+                m.surfaces(face.surface.as_str(), cadmpeg_ir::index::StandardIndex)
+            }).map(|s| &s.geometry);
+            let multiple = face.loops.stated().count() > 1;
+            let sphere = multiple && matches!(surface,
+                Some(SurfaceGeometry::Solved(SolvedSurfaceGeometry::Sphere(_))));
+            let complex = built.as_ref().is_ok_and(|m| m.coedges.len() >= 8) && match surface {
+                Some(SurfaceGeometry::Procedural { .. } | SurfaceGeometry::Solved(
+                    SolvedSurfaceGeometry::Nurbs(_) | SolvedSurfaceGeometry::Unknown { .. }
+                )) => true,
+                Some(SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(_))) => multiple,
+                _ => false,
+            };
+            let uncertain = built.as_ref().map_or(true, |m| m.refinement_exhausted || m.deviation > options.chord);
+            if complex || sphere || uncertain {
+                let offset = multiple && surface.is_some_and(|s| inventor::is_offset(ir, s));
+                let stored = inventor::display_mesh(data, built.as_ref().ok(), sphere, offset, complex);
+                let model = index.get().unwrap();
+                if stored.is_some()
+                    && let Some(m) = vertex_blend::mesh(ir, model, face, display, options)
+                {
+                    Ok(m)
+                } else if stored.is_some() && complex
+                    && let Some(SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(c))) = surface
+                    && let Ok(old) = &built
+                    && old.deviation <= options.chord
+                    && let Some(m) = strips::perforated_cylinder(model, face, c, options, Some(old))
+                {
+                    Ok(m)
+                } else if (stored.is_some() || uncertain)
+                    && let Some(m) = trimmed::mesh(model, face, options, false, ir)
+                    && inventor::similar_area(&m, data)
+                {
+                    Ok(m)
+                } else {
+                    stored.map_or(built, Ok)
+                }
+            } else {
+                built
+            }
+        } else {
+            built
+        };
+        let Ok(mut mesh) = built else {
             missing.push(i);
             continue;
         };
+        // IPT 的两条同轴圆边有时会在周期缝上反复细分。仅在两圈边界段
+        // 可以逐段反向配对、弦高和法线转角均达标时替换侧壁网格。
+        #[cfg(feature = "inventor")]
+        if !solidworks && mesh.refinement_exhausted && mesh.deviation <= options.chord
+            && face.loops.boundary().is_some_and(|rings| rings.len() == 2)
+        {
+            use cadmpeg_ir::index::{ModelIndex, StandardIndex};
+            let model = index.get_or_init(|| ModelIndex::new_model_only(ir));
+            if let Some(surface) = model.surfaces(face.surface.as_str(), StandardIndex)
+                && matches!(surface.geometry, SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(_)))
+            {
+                rims::mesh_rims(model, &surface.geometry, face.sense, &mut mesh, options);
+            }
+        }
         #[cfg(feature = "solidworks")]
         if solidworks && mesh.refinement_exhausted && mesh.deviation <= options.chord {
             let model = index.get_or_init(|| cadmpeg_ir::index::ModelIndex::new_model_only(ir));
@@ -796,7 +900,8 @@ fn append_faces(
             result.indices.extend(triangle.map(|i| indices[i]));
         }
         let tri_end = (result.indices.len() / 3) as u32;
-        let color = palette.resolve_face(&face.id);
+        let color = if solidworks { None } else { face.color }
+            .or_else(|| palette.resolve_face(&face.id));
         push_color_range(result, tri_start, tri_end - 1, color);
     }
     missing
@@ -1140,7 +1245,14 @@ fn finish_inventor(part: DecodeResult, sketch: cadmpeg_codec_inventor::SketchPre
     }
     if result.indices.is_empty() {
         normalize_spheres(&mut ir);
-        result = mesh_faces(&mut ir, false);
+        result = mesh_with_display(&mut ir, false, &sketch.facets);
+        // 只有完整三角形区间都使用库样式的 RGBA 才传递镜面参数，排除局部改色。
+        if let Some((diffuse, specular)) = sketch.library_finish
+            && result.color_values.as_slice() == diffuse
+            && result.color_ranges.as_slice() == [0, (result.indices.len() / 3).saturating_sub(1) as u32]
+        {
+            result.specular.extend(specular);
+        }
     }
     finish_mesh(result, report.losses.iter().any(|loss| loss.severity >= Severity::Error))
 }
