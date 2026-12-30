@@ -1174,6 +1174,11 @@ pub(super) fn repair(
         }
         return None;
     }
+    if let Some(old) = original.filter(|m| m.deviation > options.chord)
+        && let Some(mesh) = crate::trimmed::orthogonal(index, face, old, options)
+    {
+        return Some(mesh);
+    }
     if let Some(old) = original.filter(|m| m.deviation <= options.chord) {
         if let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Torus(t)) = surface
             && face.loops.stated().count() == 1

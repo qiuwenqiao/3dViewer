@@ -1212,6 +1212,11 @@ mod tests {
     }
 
     #[test]
+    fn orthogonal_taper_follows_the_support_normal_on_both_sides_of_the_knob() {
+        check_orientation(include_bytes!("../../../tests/fixtures/orthogonal-knob.ipt"), [1, 18], false);
+    }
+
+    #[test]
     fn crank_extrusion_preserves_both_trims_along_the_profile() {
         // 两侧分别由多段曲线构成，沿 U 推进，末端有恒定 U 的母线。
         check_orientation(include_bytes!("../../../tests/fixtures/crank-extrusion.ipt"), [79], false);

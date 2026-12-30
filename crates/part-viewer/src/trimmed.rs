@@ -1,9 +1,12 @@
 //! 在参数域按 U 切开裁剪面。先恢复裁剪线，再检查每片的弦高与法线。
 use cadmpeg_ir::eval::{
-    admission::EvaluationAdmission::Standard, nurbs_surface_partials, pcurve_point_and_tangent,
+    admission::EvaluationAdmission::Standard, decode::nurbs_curve_point_at, nurbs_surface_partials,
+    pcurve_point_and_tangent, surface_partials_solved,
 };
 use cadmpeg_ir::geometry::{
-    SolvedSurfaceGeometry, SurfaceGeometry, nurbs::NurbsSurface, pcurve::PcurveGeometry,
+    CurveGeometry, SolvedCurveGeometry, SolvedSurfaceGeometry, SurfaceGeometry,
+    nurbs::{NurbsCurve, NurbsSurface}, pcurve::PcurveGeometry,
+    procedural_surfaces::{ProceduralSurfaceDefinition, TaperSurfaceKind},
 };
 use cadmpeg_ir::index::{ModelIndex, StandardIndex};
 use cadmpeg_ir::math::{Point3, Vector3};
@@ -14,7 +17,91 @@ type Uv = [f64; 2];
 const EPS: f64 = 1e-10;
 const SIMPLE_RING: usize = 32;
 const MAX_CUTS: usize = 4096;
+
+// 正交拔模沿支承面的法线展开。缓存曲面只提供参数范围、母线的
+// 方向与尺度，其低阶拟合可能已偏离原三维边。
+struct OrthogonalTaper<'a> {
+    support: &'a SolvedSurfaceGeometry,
+    reference: &'a NurbsCurve,
+    path: &'a PcurveGeometry,
+    scale: f64,
+}
+
+impl OrthogonalTaper<'_> {
+    fn generator(&self, u: f64) -> Option<(Point3, Vector3)> {
+        let p = pcurve_point_and_tangent(Standard, self.path, u).point.ok()?.get();
+        let q = surface_partials_solved(Standard, self.support, p.u, p.v).ok()?.into_raw();
+        let r = nurbs_curve_point_at(Standard, self.reference, u).ok()?.get();
+        Some((r, q.du.cross(q.dv).unit()?.scale(self.scale)))
+    }
+
+    fn point(&self, [u, v]: Uv) -> Option<Point3> {
+        let (p, n) = self.generator(u)?;
+        Some(p.translated(n, v))
+    }
+}
+
+fn orthogonal_patch<'a>(
+    index: &ModelIndex<'a>,
+    face: &Face,
+    options: Options,
+) -> Option<Patch<'a>> {
+    if face.loops.stated().count() != 1 {
+        return None;
+    }
+    let SurfaceGeometry::Procedural { cache: Some(SolvedSurfaceGeometry::Nurbs(s)), construction } =
+        &index.surfaces(face.surface.as_str(), StandardIndex)?.geometry else { return None };
+    let ProceduralSurfaceDefinition::Taper(spec) =
+        index.procedural_surfaces(construction.as_str(), StandardIndex)?.definition() else { return None };
+    if profile_axis(s) != Some(0) || !matches!(spec.taper(), TaperSurfaceKind::Orthogonal { .. }) {
+        return None;
+    }
+    let SurfaceGeometry::Solved(support) =
+        &index.surfaces(spec.support().as_str(), StandardIndex)?.geometry else { return None };
+    let CurveGeometry::Solved(SolvedCurveGeometry::Nurbs(reference)) =
+        &index.curves(spec.reference().as_str(), StandardIndex)?.geometry else { return None };
+    let mut patch = Patch::new(s, face.sense, options);
+    let mut taper = OrthogonalTaper { support, reference, path: spec.pcurve().as_ref()?, scale: 1. };
+    let u = patch.u[0];
+    let dv = nurbs_surface_partials(Standard, s, u, patch.v[0]).ok()?.into_raw().dv;
+    let (_, dir) = taper.generator(u)?;
+    let alignment = dv.dot(dir);
+    if alignment == 0. {
+        return None;
+    }
+    taper.scale = dv.norm().copysign(alignment);
+    patch.taper = Some(taper);
+    Some(patch)
+}
+
+pub(super) fn orthogonal(
+    index: &ModelIndex,
+    face: &Face,
+    old: &FaceMesh,
+    options: Options,
+) -> Option<FaceMesh> {
+    if old.coedges.len() != 4 {
+        return None;
+    }
+    taper_grid(&orthogonal_patch(index, face, options)?, old)
+}
+
+fn taper_grid(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
+    let (lines, deviation) = projected_ring(patch, &old.coedges)?;
+    let mut coedges = old.coedges.clone();
+    for (edge, mut line) in coedges.iter_mut().zip(lines) {
+        line.pop(); // projected_ring 追加了下一段的起点
+        edge.uv = line;
+    }
+    let boundary = FaceMesh {
+        coedges, deviation, positions: Vec::new(), normals: Vec::new(), triangles: Vec::new(),
+        refinement_exhausted: false,
+    };
+    grid(patch, &boundary).or_else(|| monotone_strip(patch, &boundary, 0, false))
+}
+
 struct Patch<'a> {
+    taper: Option<OrthogonalTaper<'a>>,
     s: &'a NurbsSurface,
     u: [f64; 2],
     v: [f64; 2],
@@ -28,6 +115,48 @@ fn mix(a: Uv, b: Uv, t: f64) -> Uv {
 }
 
 impl Patch<'_> {
+    fn partials(&self, u: f64, v: f64) -> Option<(Point3, Vector3, Vector3)> {
+        if let Some(taper) = &self.taper {
+            // 对含支承面法线的轮廓做中心差分，端点处限制到参数域内。
+            let h = (self.u[1] - self.u[0]) * 1e-6;
+            let a = self.u[0].max(u - h);
+            let b = self.u[1].min(u + h);
+            let du = taper.point([b, v])?.vector_from(taper.point([a, v])?).scale(1. / (b - a));
+            let (r, dv) = taper.generator(u)?;
+            Some((r.translated(dv, v), du, dv))
+        } else {
+            let q = nurbs_surface_partials(Standard, self.s, u, v).ok()?.into_raw();
+            Some((q.point, q.du, q.dv))
+        }
+    }
+
+    fn finish_grid(&self, mut mesh: FaceMesh, uv: &[Uv]) -> Option<FaceMesh> {
+        if !crate::sphere::matches_trim(&mesh) {
+            return None;
+        }
+        // 拔模母线随支承面法线变化，最大的偏差可能不在弦中点。
+        if let Some(taper) = &self.taper {
+            for tri in &mesh.triangles {
+                let [u, v, w] = tri.map(|i| uv[i]);
+                for i in 0..=8 {
+                    for j in 0..=8 - i {
+                        let b = i as f64 / 8.;
+                        let c = j as f64 / 8.;
+                        let a = 1. - b - c;
+                        let p = taper.point(std::array::from_fn(|k| a * u[k] + b * v[k] + c * w[k]))?;
+                        let [x, y, z] = tri.map(|k| crate::sphere::rounded(mesh.positions[k], p));
+                        let gap = (x.scale(a) + y.scale(b) + z.scale(c)).norm();
+                        if gap > self.options.chord {
+                            return None;
+                        }
+                        mesh.deviation = mesh.deviation.max(gap);
+                    }
+                }
+            }
+        }
+        Some(mesh)
+    }
+
     fn sample(&self, [u, v]: Uv) -> Option<(Point3, Vector3)> {
         let [a, b] = self.u;
         let [c, d] = self.v;
@@ -39,10 +168,8 @@ impl Patch<'_> {
         if u < a - EPS || u > b + EPS || v < c - EPS || v > d + EPS {
             return None;
         }
-        let p = nurbs_surface_partials(Standard, self.s, u.clamp(a, b), v.clamp(c, d))
-            .ok()?
-            .into_raw();
-        Some((p.point, p.du.cross(p.dv)))
+        let (point, du, dv) = self.partials(u.clamp(a, b), v.clamp(c, d))?;
+        Some((point, du.cross(dv)))
     }
 
     // 参数曲线的端点有时落在周期缝的另一侧。保留展开坐标，沿 U
@@ -714,6 +841,7 @@ impl<'a> Patch<'a> {
             v: [vk[s.v_degree() as usize], vk[s.v_count()]],
             options,
             wrap_u: s.u_periodic(),
+            taper: None,
             sign: if s.normal_reversed() ^ (sense == Sense::Reversed) {
                 -1.
             } else {
@@ -760,7 +888,18 @@ pub(super) fn sample_ruled(
             continue;
         }
         let Ok(mesh) = trial.face(&face.id) else { continue };
-        if mesh.coedges.len() < 4 || mesh.deviation > options.chord {
+        if mesh.coedges.len() < 4 {
+            continue;
+        }
+        if mesh.deviation > options.chord {
+            if mesh.coedges.len() == 4
+                && let Some(patch) = orthogonal_patch(index, face, options)
+                && taper_grid(&patch, &mesh).is_none()
+                && finer.face(&face.id).is_ok_and(|m| taper_grid(&patch, &m).is_some())
+            {
+                builder.set_options(half);
+                let _ = builder.face(&face.id);
+            }
             continue;
         }
         let patch = Patch::new(s, face.sense, options);
@@ -901,7 +1040,7 @@ fn grid(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
             }
         }
     }
-    crate::sphere::matches_trim(&mesh).then_some(mesh)
+    patch.finish_grid(mesh, &uv)
 }
 
 // 直纹面和双向弯曲的窄面都可能在短端翻面，即使原细分已经满足弦高。
@@ -1169,7 +1308,7 @@ fn monotone_strip(
             mesh.triangles.push(tri);
         }
     }
-    crate::sphere::matches_trim(&mesh).then_some(mesh)
+    patch.finish_grid(mesh, &uv)
 }
 
 fn grid_gap(patch: &Patch, points: &[Point3], uv: &[Uv], a: usize, b: usize) -> Option<f64> {
@@ -1319,6 +1458,8 @@ fn projected_ring(
     edges: &[CoedgeTrace],
 ) -> Option<(Vec<Vec<Uv>>, f64)> {
     let options = patch.options;
+    // 缓存参数用作初值时，需先消除拟合偏移，再判断共边的弦高。
+    let tolerance = options.chord * if patch.taper.is_some() { 0.001 } else { 0.5 };
     let mut lines = Vec::new();
     let mut residual = 0.0_f64;
     for c in edges {
@@ -1330,20 +1471,18 @@ fn projected_ring(
             // 曲线的参数采样可能与三维边不同步。只沿局部切平面反求，
             // 以原三维边的距离判定收敛，不允许投到参数域外。
             for _ in 0..8 {
-                let q = nurbs_surface_partials(Standard, patch.s, uv[0], uv[1])
-                    .ok()?
-                    .into_raw();
-                let d = p.vector_from(q.point);
-                if d.norm() <= options.chord * 0.5 {
+                let (point, du, dv) = patch.partials(uv[0], uv[1])?;
+                let d = p.vector_from(point);
+                if d.norm() <= tolerance {
                     break;
                 }
-                let n = q.du.cross(q.dv);
+                let n = du.cross(dv);
                 let det = n.dot(n);
                 if det <= 0. {
                     return None;
                 }
-                uv[0] = (uv[0] + d.cross(q.dv).dot(n) / det).clamp(patch.u[0], patch.u[1]);
-                uv[1] = (uv[1] + q.du.cross(d).dot(n) / det).clamp(patch.v[0], patch.v[1]);
+                uv[0] = (uv[0] + d.cross(dv).dot(n) / det).clamp(patch.u[0], patch.u[1]);
+                uv[1] = (uv[1] + du.cross(d).dot(n) / det).clamp(patch.v[0], patch.v[1]);
             }
             residual = residual.max(patch.sample(*uv)?.0.distance(*p));
             if residual > options.chord {
