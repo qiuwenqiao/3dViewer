@@ -473,15 +473,479 @@ fn area_matches(mesh: &FaceMesh) -> bool {
     (total - boundary.norm()).abs() <= total * 1e-6
 }
 
-// 对光滑环面上两条平行的整圆逐点配对。两圆相距很近时，展开后的
-// 长对角线可能横跨半圈，沿边二分又会使紧贴裁剪边的三角形翻转。
-fn torus_band(
+// 两端保留原采样。优先选择法线夹角更小的对角线连接不同密度的相邻列。
+fn stitch_sections(
+    prev: &[usize],
+    col: &[usize],
+    normals: &[cadmpeg_ir::math::Vector3],
+    triangles: &mut Vec<[usize; 3]>,
+) {
+    let (mut j, mut k) = (0, 0);
+    while j + 1 < prev.len() || k + 1 < col.len() {
+        let a = prev[j];
+        let b = col[k];
+        if k + 1 == col.len()
+            || j + 1 < prev.len()
+                && normals[prev[j + 1]].dot(normals[b]) >= normals[a].dot(normals[col[k + 1]])
+        {
+            j += 1;
+            if a != b && prev[j] != b {
+                triangles.push([a, b, prev[j]]);
+            }
+        } else {
+            k += 1;
+            if a != b && col[k] != a {
+                triangles.push([a, b, col[k]]);
+            }
+        }
+    }
+}
+
+fn fillet_grid(
     t: &cadmpeg_ir::geometry::analytic::TorusSurface,
     sense: Sense,
     old: &FaceMesh,
     options: Options,
 ) -> Option<FaceMesh> {
+    use cadmpeg_ir::math::Vector3;
+    let origin = t.center().get();
+    let axis = *t.frame().axis().as_raw();
+    let major = t.major_radius().get();
+    let minor = t.minor_radius().get().abs();
+    if major <= minor || old.coedges.len() != 4 {
+        return None;
+    }
+    let sign = if sense == Sense::Forward { 1. } else { -1. };
+    let radial = |v: Vector3| (v - axis.scale(v.dot(axis))).unit();
+    let theta = |p: Point3| {
+        let v = p.vector_from(origin);
+        v.dot(axis).atan2(v.cross(axis).norm() - major)
+    };
+    let wrap = |x: f64| x.sin().atan2(x.cos());
+    // 从恒定纬度的一侧展开，另一侧的拟合边允许有角度偏移。
+    let edge = |k: usize| &old.coedges[k % 4].points;
+    let start = (0..4).find(|&i| {
+        let a = edge(i);
+        a.len() > 1 && a.iter().all(|&p| wrap(theta(p) - theta(a[0])).abs() < EPS)
+    })?;
+    let (a, b, c, d) = (edge(start), edge(start + 1), edge(start + 2), edge(start + 3));
+    if a.len().min(c.len()) < 3 || b.len() < 2 || d.len() < 2 {
+        return None;
+    }
+    // 两条纬边段数不同时，插入半步内列，给端部斜对角线预留弦高。
+    // 相邻列可收束于同一原边界点，不能把共边再分段。
+    let n = if a.len() == c.len() {
+        a.len()
+    } else {
+        2 * (a.len().max(c.len()) - 1) + 1
+    };
+    let v0 = theta(a[0]);
+    let span = wrap(theta(c[0]) - v0);
+    if span.abs() <= EPS {
+        return None;
+    }
+    let rows = ((2. * span.abs() / options.angle).ceil() as usize).max((d.len().max(b.len()) - 1) * 2);
+    if rows
+        .checked_add(1)?
+        .checked_mul(n - 2)?
+        .checked_add(b.len() + d.len())?
+        > options.max_vertices
+    {
+        return None;
+    }
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut triangles = Vec::new();
+    let mut prev = Vec::<usize>::new();
+    for i in 0..n {
+        let index = |len: usize| (i as f64 * (len - 1) as f64 / (n - 1) as f64).round() as usize;
+        let bottom = a[index(a.len())];
+        let dir = |line: &[Point3], k: usize| {
+            let x = k as f64 * (line.len() - 1) as f64 / (n - 1) as f64;
+            let l = (x.floor() as usize).min(line.len() - 2);
+            let f = x - l as f64;
+            radial(line[l].vector_from(origin).scale(1. - f) + line[l + 1].vector_from(origin).scale(f))
+        };
+        let r = dir(a, i)?;
+        let top = c[c.len() - 1 - index(c.len())];
+        let end = dir(c, n - 1 - i)?;
+        let turn = wrap(theta(top) - v0);
+        if turn * span <= 0. || r.dot(end) <= 0. {
+            return None;
+        }
+        let mut col = Vec::new();
+        let mut last = f64::NEG_INFINITY;
+        let m = if i == 0 {
+            d.len() - 1
+        } else if i + 1 == n {
+            b.len() - 1
+        } else {
+            rows
+        };
+        for j in 0..=m {
+            let p = if i == 0 {
+                d[m - j]
+            } else if i + 1 == n {
+                b[j]
+            } else if j == 0 {
+                bottom
+            } else if j == m {
+                top
+            } else {
+                let s = j as f64 / m as f64;
+                let v = v0 + turn * s;
+                let u = (r.scale(1. - s) + end.scale(s)).unit()?;
+                origin
+                    .translated(u, major + minor * v.cos())
+                    .translated(axis, minor * v.sin())
+            };
+            let v = p.vector_from(origin);
+            let u = radial(v)?;
+
+            let f = wrap(theta(p) - v0) / turn;
+            if f <= last {
+                return None;
+            }
+            last = f;
+            if i > 0 && (j == 0 || j == m) {
+                let last = if j == 0 { prev[0] } else { *prev.last()? };
+                if positions[last] == p {
+                    col.push(last);
+                    continue;
+                }
+            }
+            col.push(positions.len());
+            positions.push(p);
+            normals.push((v - u.scale(major)).unit()?.scale(sign));
+        }
+        if i > 0 {
+            stitch_sections(&prev, &col, &normals, &mut triangles);
+        }
+        prev = col;
+    }
+    let mesh = FaceMesh {
+        positions,
+        normals,
+        triangles,
+        coedges: old.coedges.clone(),
+        deviation: old.deviation,
+        refinement_exhausted: false,
+    };
+    verified_torus(t, sense, &mesh, options).then_some(mesh)
+}
+
+// 护圈弯管两端的截面圆可能分为多段，两个接缝也未必对齐。
+// 各自沿有向边闭合一周，固定端点，沿主轴旋转生成中间截面。
+fn torus_bend(
+    t: &cadmpeg_ir::geometry::analytic::TorusSurface,
+    sense: Sense,
+    old: &FaceMesh,
+    options: Options,
+) -> Option<FaceMesh> {
+    use cadmpeg_ir::math::Vector3;
     use std::f64::consts::TAU;
+    let origin = t.center().get();
+    let axis = *t.frame().axis().as_raw();
+    let major = t.major_radius().get();
+    let minor = t.minor_radius().get().abs();
+    if major <= minor {
+        return None;
+    }
+    let sign = if sense == Sense::Forward { 1. } else { -1. };
+    let radial = |v: Vector3| (v - axis.scale(v.dot(axis))).unit();
+    let mut edges = old.coedges.iter();
+    let mut ring = || {
+        let mut line = edges.next()?.points.clone();
+        while line.first() != line.last() {
+            let (p, rest) = edges.next()?.points.split_first()?;
+            if Some(p) != line.last() {
+                return None;
+            }
+            line.extend_from_slice(rest);
+        }
+        line.pop()?;
+        (line.len() >= 4).then_some(line)
+    };
+    let a = ring()?;
+    let mut b = ring()?;
+    if edges.next().is_some() {
+        return None;
+    }
+    let section = |points: &[Point3]| {
+        let r = radial(points[0].vector_from(origin))?;
+        let mut angles = Vec::new();
+        for p in points {
+            let v = p.vector_from(origin);
+            angles.push(v.dot(axis).atan2(v.cross(axis).norm() - major));
+        }
+        let mut turn = 0.;
+        for i in 0..angles.len() {
+            let x = angles[(i + 1) % angles.len()] - angles[i];
+            let delta = x.sin().atan2(x.cos());
+            if delta.abs() > options.angle || delta * turn < 0. {
+                return None;
+            }
+            turn += delta;
+        }
+        ((turn.abs() - TAU).abs() < EPS).then_some((r, angles[0], turn.signum()))
+    };
+    let (r, v, dir) = section(&a)?;
+    let (s, _, other) = section(&b)?;
+    if dir == other {
+        return None;
+    }
+    let mut arc = r.cross(s).dot(axis).atan2(r.dot(s));
+    if (arc.abs() - TAU * 0.5).abs() < EPS {
+        arc = arc.abs().copysign(-sign * dir);
+    }
+    if arc * sign * dir >= 0. {
+        return None;
+    }
+    let step =
+        |radius: f64| (2. * (1. - (options.chord * 0.5 / radius).min(1.)).acos()).min(options.angle * 0.5);
+    let rows = (arc.abs() / step(major + minor)).ceil() as usize;
+    // 护圈和支撑杆相交形成斜切口，截面经度随纬度变化。沿同一纬度
+    // 插值两侧经度，避免任一条跨列连线穿出切口。
+    let wrap = |d: f64| d.sin().atan2(d.cos());
+    let profile = |points: &[Point3], base: Vector3| {
+        let mut line = Vec::new();
+        for p in points {
+            let w = p.vector_from(origin);
+            let theta = w.dot(axis).atan2(w.cross(axis).norm() - major);
+            let u = w.dot(axis.cross(base)).atan2(w.dot(base));
+            line.push(((dir * (theta - v)).rem_euclid(TAU), u));
+        }
+        line.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (x, y) = line[0];
+        line.push((x + TAU, y));
+        line
+    };
+    let a0 = profile(&a, r);
+    let b0 = profile(&b, s);
+    let lookup = |line: &[(f64, f64)], x: f64| {
+        let x = if x < line[0].0 { x + TAU } else { x };
+        let i = line.partition_point(|p| p.0 <= x).clamp(1, line.len() - 1);
+        let (p, l) = line[i - 1];
+        let (q, h) = line[i];
+        l + wrap(h - l) * (x - p) / (q - p)
+    };
+    let n = (TAU / step(minor)).ceil() as usize;
+    if rows
+        .checked_sub(1)?
+        .checked_mul(n)?
+        .checked_add(a.len() + b.len())?
+        > options.max_vertices
+    {
+        return None;
+    }
+    let target = origin
+        .translated(s, major + minor * v.cos())
+        .translated(axis, minor * v.sin());
+    b.reverse();
+    let offset = (0..b.len()).min_by(|&j, &k| b[j].distance(target).total_cmp(&b[k].distance(target)))?;
+    b.rotate_left(offset);
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut triangles = Vec::new();
+    let mut prev = Vec::new();
+    for i in 0..=rows {
+        let start = positions.len();
+        if i == 0 {
+            positions.extend_from_slice(&a);
+        } else if i == rows {
+            positions.extend_from_slice(&b);
+        } else {
+            for j in 0..n {
+                let x = TAU * j as f64 / n as f64;
+                let w = v + dir * x;
+                let left = lookup(&a0, x);
+                let right = arc + lookup(&b0, x);
+                if (right - left) * arc <= 0. {
+                    return None;
+                }
+                let (sin, cos) = (left + (right - left) * i as f64 / rows as f64).sin_cos();
+                let u = r.scale(cos) + axis.cross(r).scale(sin);
+                positions.push(
+                    origin
+                        .translated(u, major + minor * w.cos())
+                        .translated(axis, minor * w.sin()),
+                );
+            }
+        }
+        for p in &positions[start..] {
+            let d = p.vector_from(origin);
+            normals.push((d - radial(d)?.scale(major)).unit()?.scale(sign));
+        }
+        let mut col: Vec<_> = (start..positions.len()).collect();
+        col.push(start);
+        if i > 0 {
+            stitch_sections(&col, &prev, &normals, &mut triangles);
+        }
+        prev = col;
+    }
+    let mesh = FaceMesh {
+        positions,
+        normals,
+        triangles,
+        coedges: old.coedges.clone(),
+        deviation: old.deviation,
+        refinement_exhausted: false,
+    };
+    verified_torus(t, sense, &mesh, options).then_some(mesh)
+}
+
+fn perforated_torus(
+    t: &cadmpeg_ir::geometry::analytic::TorusSurface,
+    sense: Sense,
+    rings: usize,
+    old: &FaceMesh,
+    options: Options,
+) -> Option<FaceMesh> {
+    use cadmpeg_ir::math::Vector3;
+    use std::collections::{HashMap, HashSet, VecDeque};
+    if rings < 3 || old.deviation > options.chord || t.major_radius().get() <= t.minor_radius().get().abs() {
+        return None;
+    }
+    let origin = t.center().get();
+    let axis = *t.frame().axis().as_raw();
+    let major = t.major_radius().get();
+    let minor = t.minor_radius().get().abs();
+    let sign = if sense == Sense::Forward { 1. } else { -1. };
+    let mut ids = HashMap::new();
+    let mut queue = VecDeque::new();
+    let mut positions = Vec::new();
+    for e in &old.coedges {
+        let mut prev = None;
+        for &p in &e.points {
+            let key = crate::sphere::vertex_key(p);
+            let i = *ids.entry(key).or_insert(positions.len());
+            if i == positions.len() {
+                positions.push(p);
+            }
+            if let Some(j) = prev
+                && j != i
+            {
+                queue.push_back(if sign > 0. { (j, i) } else { (i, j) });
+            }
+            prev = Some(i);
+        }
+    }
+    if queue.len() != positions.len() || positions.len() < 3 * rings || positions.len() > options.max_vertices
+    {
+        return None;
+    }
+    let mut normals = Vec::new();
+    let mut dirs = Vec::new();
+    let radial = |v: Vector3| (v - axis.scale(v.dot(axis))).unit();
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for &p in &positions {
+        let v = p.vector_from(origin);
+        let r = radial(v)?;
+        let n = (v - r.scale(major)).unit()?;
+        let a = n.dot(axis).atan2(n.dot(r));
+        lo = lo.min(a);
+        hi = hi.max(a);
+        normals.push(n.scale(sign));
+    }
+    if hi - lo > std::f64::consts::PI {
+        return None;
+    }
+    // 环面经度不切缝，纬度单调展开。反正弦在两条外缘拉开极窄的孔边，
+    // 避免相邻圆边的连线在球面三角化时越过孔口。实际坐标始终取自原环面。
+    let mid = (lo + hi) * 0.5;
+    let half = (hi - lo) * 0.5;
+    if half < EPS {
+        return None;
+    }
+    for (&p, &n) in positions.iter().zip(&normals) {
+        let r = radial(p.vector_from(origin))?;
+        let a = (n.dot(axis) * sign).atan2(n.dot(r) * sign);
+        dirs.push((r + axis.scale(half * ((a - mid) / half).clamp(-1., 1.).asin())).unit()?);
+    }
+    let edges = queue.iter().copied().collect::<HashSet<_>>();
+
+    let mut todo = crate::sphere::triangulate(&dirs, rings, queue, edges.clone())?;
+    let mut triangles = Vec::new();
+    let mut mids = HashMap::new();
+    // 两侧沿同一内部边取同一个参数中点，原始边界不拆分。
+    // 内边预留一半弦高供三角形内部使用，最后逐片核对导出精度。
+    while let Some(t) = todo.pop() {
+        let p = t.map(|i| crate::sphere::rounded(positions[i], origin));
+        let mut pick = None;
+        let mut worst = 0.;
+        for k in 0..3 {
+            let l = (k + 1) % 3;
+            let (i, j) = (t[k], t[l]);
+            let d = (p[k] - p[l]).norm();
+            if edges.contains(&(i, j)) || edges.contains(&(j, i)) {
+                continue;
+            }
+            // 管截面靠近顶点时，经向弦虽贴近环面，却可能越过邻近孔边。
+            // 另限绕主轴的径向收缩，避免窄唇三角形在投影后翻转。
+            let u = radial(p[k])?;
+            let v = radial(p[l])?;
+            let loss = (major + minor) * (1. - (u + v).norm() * 0.5);
+            if loss > options.chord
+                || normals[i].dot(normals[j]) < options.angle.cos()
+                || !torus_within([p[k], p[l], p[k]], axis, major, minor, options.chord * 0.5, 5)
+            {
+                if d > worst {
+                    pick = Some(k);
+                    worst = d;
+                }
+            }
+        }
+        if let Some(k) = pick {
+            let (i, j, w) = (t[k], t[(k + 1) % 3], t[(k + 2) % 3]);
+            let len = positions.len();
+            let m = *mids.entry((i.min(j), i.max(j))).or_insert(len);
+            if m == len {
+                if len >= options.max_vertices {
+                    return None;
+                }
+                let a = radial(positions[i].vector_from(origin))?;
+                let b = radial(positions[j].vector_from(origin))?;
+                let r = (a + b).unit()?;
+                let n = (r.scale(normals[i].dot(a) + normals[j].dot(b))
+                    + axis.scale((normals[i] + normals[j]).dot(axis)))
+                .unit()?;
+                normals.push(n);
+                positions.push(origin.translated(r, major).translated(n, sign * minor));
+            }
+            todo.extend([[i, m, w], [m, j, w]]);
+        } else {
+            triangles.push(if sign > 0. { t } else { [t[1], t[0], t[2]] });
+        }
+    }
+    let mesh = FaceMesh {
+        positions,
+        normals,
+        triangles,
+        coedges: old.coedges.clone(),
+        deviation: old.deviation,
+        refinement_exhausted: false,
+    };
+    verified_torus(t, sense, &mesh, options).then_some(mesh)
+}
+
+// 对光滑环面上两条平行的整圆逐点配对。两圆相距很近时，展开后的
+// 长对角线可能横跨半圈，沿边二分又会使紧贴裁剪边的三角形翻转。
+fn torus_band(
+    t: &cadmpeg_ir::geometry::analytic::TorusSurface,
+    sense: Sense,
+    rings: usize,
+    old: &FaceMesh,
+    options: Options,
+) -> Option<FaceMesh> {
+    use std::f64::consts::TAU;
+    if old.coedges.len() != rings {
+        return match rings {
+            1 => fillet_grid(t, sense, old, options),
+            2 => torus_bend(t, sense, old, options),
+            _ => perforated_torus(t, sense, rings, old, options),
+        };
+    }
     // 链环相切时，除两条整圆外还有一个退化到接触点的环。
     // 它约束网格顶点，但不分割环面。
     let mut rims = old.coedges.iter().filter(|e| {
@@ -645,10 +1109,7 @@ fn close_slot(
     if !exposed.contains(&(mid, end)) {
         return None;
     }
-    let key = |i: usize| {
-        let p = old.positions[i];
-        [p.x, p.y, p.z].map(|x| (x as f32).to_bits())
-    };
+    let key = |i: usize| crate::sphere::vertex_key(old.positions[i]);
     for (j, tri) in old.triangles.iter().enumerate() {
         for k in 0..3 {
             let [a, b, d] = [0, 1, 2].map(|i| tri[(k + i) % 3]);
@@ -954,10 +1415,7 @@ fn split_seam(t: &cadmpeg_ir::geometry::analytic::TorusSurface, mesh: &mut FaceM
     if edges.is_empty() {
         return Some(());
     }
-    let key = |i: usize| {
-        let p = mesh.positions[i];
-        [p.x, p.y, p.z].map(|x| (x as f32).to_bits())
-    };
+    let key = |i: usize| crate::sphere::vertex_key(mesh.positions[i]);
     let mut next = HashMap::new();
     for (j, tri) in mesh.triangles.iter().enumerate() {
         for i in 0..3 {
@@ -1202,13 +1660,13 @@ pub(super) fn repair(
                 return crate::trimmed::repair_strip(s, def.map(|d| d.definition()), face.sense, old, options);
             }
             SurfaceGeometry::Solved(SolvedSurfaceGeometry::Torus(t))
-                if old.coedges.len() >= 2 && face.loops.boundary()?.len() == old.coedges.len()
+                if old.coedges.len() >= 2 && !face.loops.boundary()?.is_empty()
                     && (old.refinement_exhausted || old.triangles.iter().any(|tri| {
                         let [a, b, c] = tri.map(|i| crate::sphere::rounded(old.positions[i], t.center().get()));
                         (b - a).cross(c - a).dot(old.normals[tri[0]]) < 0.
                     })) =>
             {
-                if let Some(band) = torus_band(t, face.sense, old, options) {
+                if let Some(band) = torus_band(t, face.sense, face.loops.boundary()?.len(), old, options) {
                     return Some(band);
                 }
             }
@@ -2112,7 +2570,7 @@ fn inner_spindle_band_keeps_the_wheel_rims_and_inward_normals() {
         refinement_exhausted: true,
         coedges: vec![rim("test:ipt:wheel#a", -0.035, 1.), rim("test:ipt:wheel#b", -0.046, -1.)],
     };
-    let mesh = torus_band(&torus, Sense::Forward, &old, Options::default()).unwrap();
+    let mesh = torus_band(&torus, Sense::Forward, 2, &old, Options::default()).unwrap();
     assert!(!mesh.refinement_exhausted && !mesh.triangles.is_empty());
     assert!(crate::sphere::matches_trim(&mesh));
     for t in &mesh.triangles {
@@ -2168,4 +2626,154 @@ fn short_spherical_rim_segment_does_not_fold_towards_the_pole() {
         }
     }
     assert_eq!(boundary, edges);
+}
+
+#[cfg(test)]
+fn check_torus(major: f64, minor: f64, sense: Sense, rings: usize, edges: Vec<Vec<Point3>>) -> FaceMesh {
+    use cadmpeg_ir::geometry::analytic::TorusSurface;
+    use cadmpeg_ir::ids::CoedgeId;
+    use cadmpeg_ir::math::Vector3;
+    use cadmpeg_tessellate::CoedgeTrace;
+    let torus = TorusSurface::try_new(
+        Point3::new(0., 0., 0.),
+        Vector3::new(0., 0., 1.),
+        Vector3::new(1., 0., 0.),
+        major,
+        minor,
+    )
+    .unwrap();
+
+    let edges = edges
+        .into_iter()
+        .enumerate()
+        .map(|(i, points)| CoedgeTrace {
+            coedge: CoedgeId::mint(&format!("test:ipt:torus#{i}")).unwrap(),
+            points,
+            uv: vec![],
+            from_pcurve: false,
+            derived: None,
+        })
+        .collect();
+    let old = FaceMesh {
+        positions: vec![],
+        normals: vec![],
+        triangles: vec![],
+        coedges: edges,
+        deviation: 0.,
+        refinement_exhausted: true,
+    };
+    let mesh = torus_band(&torus, sense, rings, &old, Options::default()).unwrap();
+    assert!(!mesh.triangles.is_empty() && !mesh.refinement_exhausted && crate::sphere::matches_trim(&mesh));
+    for tri in &mesh.triangles {
+        let [a, b, c] = tri.map(|i| crate::sphere::rounded(mesh.positions[i], torus.center().get()));
+        assert!(
+            tri.iter()
+                .all(|&i| (b - a).cross(c - a).dot(mesh.normals[i]) > 0.)
+        );
+        let q = (a + b + c).scale(1. / 3.);
+        assert!(((q.x.hypot(q.y) - major).hypot(q.z) - minor).abs() <= 0.01);
+        let [x, y, z] = tri.map(|i| mesh.normals[i]);
+        assert!(x.dot(y).min(y.dot(z)).min(z.dot(x)) >= Options::default().angle.cos());
+    }
+    mesh
+}
+
+#[cfg(test)]
+fn torus_points(major: f64, minor: f64) -> impl Fn(f64, f64) -> Point3 {
+    move |u, v| {
+        let r = major + minor * v.cos();
+        Point3::new(r * u.cos(), r * u.sin(), minor * v.sin())
+    }
+}
+
+#[test]
+fn torus_slot_at_the_seam_keeps_both_lips_and_the_opening() {
+    let p = torus_points(10., 2.);
+    let mut edges = Vec::new();
+    for (sign, v) in [(1., -1.55), (-1., -1.04)] {
+        let mut ring: Vec<_> = (0..128)
+            .map(|i| p(sign * std::f64::consts::TAU * i as f64 / 128., v))
+            .collect();
+        ring.push(ring[0]);
+        edges.push(ring);
+    }
+    // 孔跨过周期缝，离第一道圆边仅 0.004 mm。
+    let (lo, hi) = (-1.548, -1.06);
+    let side = |i: usize| lo + (hi - lo) * i as f64 / 6.;
+    edges.push(vec![p(0.06, lo), p(0., lo), p(-0.06, lo)]);
+    edges.push((0..=6).map(|i| p(-0.06, side(i))).collect());
+    edges.push(vec![p(-0.06, hi), p(0., hi), p(0.06, hi)]);
+    edges.push((0..=6).rev().map(|i| p(0.06, side(i))).collect());
+
+    let mesh = check_torus(10., 2., Sense::Forward, 3, edges);
+    for tri in &mesh.triangles {
+        let [a, b, c] = tri.map(|i| crate::sphere::rounded(mesh.positions[i], Point3::new(0., 0., 0.)));
+        let q = (a + b + c).scale(1. / 3.);
+        let r = q.x.hypot(q.y) - 10.;
+        assert!(q.y.atan2(q.x).abs() >= 0.06 || !(lo..hi).contains(&q.z.atan2(r)));
+    }
+}
+#[test]
+fn torus_fillet_keeps_both_ends_and_inward_normals() {
+    use std::f64::consts::FRAC_PI_2;
+    let p = torus_points(0.59535533905925, 0.01);
+    let mut edges = Vec::new();
+    let angle = |i: usize| 0.71185313481247 + (FRAC_PI_2 - 0.71185313481247) * i as f64 / 4.;
+    let side = |i: usize| FRAC_PI_2 * (1. + i as f64 / 8.);
+    edges.push((0..=8).map(|i| p(angle(0), side(i))).collect());
+    edges.push((0..=4).map(|i| p(angle(i), side(8))).collect());
+    edges.push((0..=8).rev().map(|i| p(angle(4), side(i))).collect());
+    edges.push((0..=4).rev().map(|i| p(angle(i), side(0))).collect());
+
+    let mesh = check_torus(0.59535533905925, 0.01, Sense::Reversed, 1, edges);
+    assert!(mesh.normals.iter().all(|n| n.z <= 1e-8));
+}
+
+#[test]
+fn torus_bend_keeps_the_split_ends_on_opposite_seams() {
+    use std::f64::consts::FRAC_PI_2;
+    let p = torus_points(47., 0.55);
+    let mut edges = Vec::new();
+    for (u, dir) in [(0., -1.), (FRAC_PI_2, 1.)] {
+        // 斜切两端的起点相差半圈，每半圈又有不同数量的采样段。
+        let section = |v: f64| {
+            let phi = dir * FRAC_PI_2 * (1. + v);
+            p(u + dir * 0.012 * phi.cos(), phi)
+        };
+        edges.push((0..=22).map(|i| section(i as f64 / 11.)).collect());
+        let mut second: Vec<_> = (0..24).map(|i| section(2. + i as f64 / 12.)).collect();
+        second.push(section(0.));
+        edges.push(second);
+    }
+
+    let mesh = check_torus(47., 0.55, Sense::Forward, 2, edges);
+    for tri in &mesh.triangles {
+        let [a, b, c] = tri.map(|i| crate::sphere::rounded(mesh.positions[i], Point3::new(0., 0., 0.)));
+        let q = (a + b + c).scale(1. / 3.);
+        assert!((-0.01201..=FRAC_PI_2 + 0.01201).contains(&q.y.atan2(q.x)));
+    }
+}
+
+#[test]
+fn torus_cover_keeps_unequal_rims_and_the_curved_end() {
+    use std::f64::consts::FRAC_PI_2;
+    let p = torus_points(123., 2.);
+    let angle = |v: f64| -2.2653 - 0.0059 * (1. - v.cos());
+    // 两侧在 u = 0 相接，负经度乘零得到 -0.0，子午线直接给出 +0.0。
+    let bottom = angle(0.);
+    let top = angle(FRAC_PI_2);
+    let edges = vec![
+        (0..=96).map(|i| p(bottom * (1. - i as f64 / 96.), 0.)).collect(),
+        (0..=8).map(|i| p(0., FRAC_PI_2 * i as f64 / 8.)).collect(),
+        (0..=104).map(|i| p(top * (i as f64 / 104.), FRAC_PI_2)).collect(),
+        (0..=12)
+            .rev()
+            .map(|i| {
+                let v = FRAC_PI_2 * (i as f64 / 12.);
+                p(angle(v), v)
+            })
+            .collect(),
+    ];
+    let mesh = check_torus(123., 2., Sense::Forward, 1, edges);
+    assert!(mesh.positions.iter().all(|p| (0.0..=2.).contains(&p.z)));
 }

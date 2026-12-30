@@ -105,6 +105,15 @@ pub(super) fn whole(index: &ModelIndex, face: &Face, options: Options) -> Option
     })
 }
 
+// 共边按导出坐标匹配。正负零代表同一点，其余 f32 值仍逐位区分。
+#[cfg(feature = "inventor")]
+pub(super) fn vertex_key(p: Point3) -> [u32; 3] {
+    [p.x, p.y, p.z].map(|v| {
+        let x = v as f32;
+        if x == 0. { 0 } else { x.to_bits() }
+    })
+}
+
 pub(super) fn rounded(p: Point3, center: Point3) -> Vector3 {
     Point3::new(p.x as f32 as f64, p.y as f32 as f64, p.z as f32 as f64).vector_from(center)
 }
@@ -425,7 +434,7 @@ type Segments = HashSet<([u32; 3], [u32; 3])>;
 
 #[cfg(feature = "inventor")]
 pub(super) fn boundary_diff(mesh: &FaceMesh) -> Option<(Segments, Segments)> {
-    let key = |p: Point3| [p.x, p.y, p.z].map(|v| (v as f32).to_bits());
+    let key = vertex_key;
     let mut trim = HashSet::new();
     for e in &mesh.coedges {
         for pair in e.points.windows(2) {
@@ -472,7 +481,7 @@ pub(super) fn perforated(
     for trace in &old.coedges {
         let mut last = None;
         for &p in &trace.points {
-            let key = [p.x, p.y, p.z].map(|x| (x as f32).to_bits());
+            let key = vertex_key(p);
             let i = *ids.entry(key).or_insert(positions.len());
             if i == positions.len() {
                 if (rounded(p, origin).norm() - radius).abs() > options.chord {

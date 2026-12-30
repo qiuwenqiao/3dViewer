@@ -1588,7 +1588,7 @@ fn monotone_strip(
         refinement_exhausted: false,
     };
     // 与有向边校验使用同一导出坐标。只合并相邻的零长段，保留原共边轨迹。
-    let key = |p: Point3| [p.x, p.y, p.z].map(|v| (v as f32).to_bits());
+    let key = crate::sphere::vertex_key;
     let mut prev = key(*old.coedges.last()?.points.last()?);
     for e in &old.coedges {
         if e.uv.len() < 2 || e.uv.len() != e.points.len() {

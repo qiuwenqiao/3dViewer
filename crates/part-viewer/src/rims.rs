@@ -562,7 +562,7 @@ fn connect_band(
     for e in &mesh.coedges {
         let mut last = None;
         for &p in &e.points {
-            let key = [p.x, p.y, p.z].map(|v| (v as f32).to_bits());
+            let key = crate::sphere::vertex_key(p);
             let i = *ids.entry(key).or_insert(positions.len());
             if i == positions.len() {
                 let v = p.vector_from(origin).dot(axis);

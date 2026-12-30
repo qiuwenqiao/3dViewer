@@ -563,10 +563,7 @@ fn finish_plane(mesh: &mut cadmpeg_tessellate::FaceMesh) {
     // 必须已覆盖全部有向裁剪段，且余下三条边正好构成这个三角形。
     if edges.len() == 3
         && let Some(i) = mesh.triangles.iter().position(|t| {
-            let p = t.map(|j| {
-                let v = mesh.positions[j];
-                [v.x, v.y, v.z].map(|x| (x as f32).to_bits())
-            });
+            let p = t.map(|j| crate::sphere::vertex_key(mesh.positions[j]));
             (0..3).all(|j| edges.contains(&(p[j], p[(j+1)%3])))
         })
     {
