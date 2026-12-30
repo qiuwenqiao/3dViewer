@@ -389,6 +389,28 @@ mod tests {
     }
 
     #[test]
+    fn narrow_conical_chamfer_has_no_inverted_triangles() {
+        let bytes = include_bytes!("../../../tests/fixtures/profile-piston.ipt");
+        let (part, preview) = read(bytes).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let mut mesh = PartMesh::default();
+        let missing = append_faces(&ir, false, [73], &mut mesh, &mut 0, &preview.facets, false);
+        assert!(missing.is_empty() && !mesh.indices.is_empty());
+        let vector = |data: &[f32], i: u32| {
+            let i = 3 * i as usize;
+            Vector3::new(data[i].into(), data[i + 1].into(), data[i + 2].into())
+        };
+        for tri in mesh.indices.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|k| vector(&mesh.positions, tri[k]));
+            let [u, v, w] = [0, 1, 2].map(|k| vector(&mesh.normals, tri[k]));
+            assert!((b - a).cross(c - a).dot(u + v + w) > 0., "锥面倒角翻转或退化");
+            for p in [(a + b).scale(0.5), (b + c).scale(0.5), (c + a).scale(0.5)] {
+                assert!((p.x.hypot(p.y) + p.z - 39.75).abs() <= 0.01);
+            }
+        }
+    }
+
+    #[test]
     fn solid_face_overrides_keep_the_switch_green_and_opaque() {
         let bytes = include_bytes!("../../../tests/fixtures/green-switch.ipt");
         let (part, preview) = read(bytes).unwrap();

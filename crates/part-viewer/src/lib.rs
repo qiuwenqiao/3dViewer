@@ -867,6 +867,20 @@ fn append_faces(
             && let Some(model) = index.get()
         {
             strips::refine_torus(ir, model, face, mesh, &mut builder, options);
+            // 窄锥带在周期缝附近可能反复细分，也可能在未报错时留下裂缝或反向三角形。
+            // 先按原始两圈圆边的母线配对，否则退回存储网格后就失去了共边。
+            if face.loops.stated().count() == 2 && mesh.deviation <= options.chord
+                && let Some(surface) = model.surfaces(face.surface.as_str(), cadmpeg_ir::index::StandardIndex)
+                && let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cone(c)) = &surface.geometry
+                && (mesh.refinement_exhausted || !sphere::matches_trim(mesh)
+                    || mesh.triangles.iter().any(|t| {
+                        let [a, b, d] = t.map(|i| sphere::rounded(mesh.positions[i], c.origin().get()));
+                        let [x, y, z] = t.map(|i| mesh.normals[i]);
+                        (b - a).cross(d - a).dot(x + y + z) <= 0.
+                    }))
+            {
+                rims::mesh_rims(model, &surface.geometry, face.sense, mesh, options);
+            }
         }
         #[cfg(feature = "inventor")]
         let built = if !solidworks && let Some(data) = display.get(&face.id) {
