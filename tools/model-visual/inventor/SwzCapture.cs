@@ -314,6 +314,22 @@ public sealed class SwzCapture : ApplicationAddInServer
                     settings.Add(name + " " + before + " -> " + cmd.Pressed);
                     File.WriteAllLines(Path.Combine(dir, "settings.txt"), settings);
                 }
+                // 文档的环境照片会覆盖 SaveAsBitmap 的纯色背景。保留环境光本身。
+                var lighting = ext == ".ipt" ? ((PartDocument)doc).ActiveLightingStyle
+                    : ext == ".iam" ? ((AssemblyDocument)doc).ActiveLightingStyle
+                    : ((PresentationDocument)doc).ActiveLightingStyle;
+                if (lighting.LightingStyleType == LightingStyleTypeEnum.kImageBasedLightingStyle &&
+                    lighting.ImageBasedLightingShowImage) {
+                    try { lighting.ImageBasedLightingShowImage = false; }
+                    catch (COMException ex) when (ex.HResult == unchecked((int)0x80004005) &&
+                                                  !lighting.ImageBasedLightingShowImage) {
+                        settings.Add("ImageBasedLightingShowImage 0x80004005, verified off");
+                    }
+                    if (lighting.ImageBasedLightingShowImage)
+                        throw new InvalidOperationException("环境光背景图片未关闭");
+                    settings.Add("ImageBasedLightingShowImage True -> False");
+                    File.WriteAllLines(Path.Combine(dir, "settings.txt"), settings);
+                }
                 view.Update();
                 view.DisplayMode = DisplayModeEnum.kShadedRendering;
                 view.ShowAmbientShadows = false;
