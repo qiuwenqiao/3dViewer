@@ -1824,6 +1824,11 @@ mod tests {
         check_orientation(include_bytes!("../../../tests/fixtures/clear-beak.ipt"), [1], false);
     }
 
+    #[test]
+    fn solved_blend_poles_keep_the_connecting_rod_fillets_outward() {
+        check_orientation(include_bytes!("../../../tests/fixtures/rod-blend.ipt"), [30, 61], false);
+    }
+
     fn check_orientation<const N: usize>(bytes: &[u8], flanks: [usize; N], restore: bool) {
         let (part, preview) = read(bytes).unwrap();
         let (mut ir, _, _) = part.into_parts();

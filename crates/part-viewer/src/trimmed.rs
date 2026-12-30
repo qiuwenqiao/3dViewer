@@ -1032,10 +1032,14 @@ pub(super) fn sample_strips(
         }
         let curved = profile_axis(s).is_none();
         // 构造面的缓存可能偏离实际曲面，不能据此改变共边的采样。
-        if curved && !matches!(
-            index.procedural_surfaces(construction.as_str(), StandardIndex).map(|p| p.definition()),
-            Some(ProceduralSurfaceDefinition::Exact(_))
-        ) {
+        let definition = index.procedural_surfaces(construction.as_str(), StandardIndex).map(|p| p.definition());
+        // SolvedCache 过渡面由求值器直接使用这张 NURBS。仅对收束到极点的网格
+        // 试算加密，保留构造参数求值的滚动球面仍不能用缓存代替。
+        let blend = matches!(definition, Some(ProceduralSurfaceDefinition::Blend(b))
+            if b.native().is_some_and(|n| matches!(n.cache,
+                cadmpeg_ir::geometry::revision_forms::RevisionCacheForm::SolvedCache { .. })))
+            && has_pole(s);
+        if curved && !blend && !matches!(definition, Some(ProceduralSurfaceDefinition::Exact(_))) {
             continue;
         }
         let Ok(mesh) = trial.face(&face.id) else { continue };
@@ -1056,7 +1060,7 @@ pub(super) fn sample_strips(
                 }
             }
         }
-        if mesh.coedges.len() < 4 {
+        if (curved && blend) || mesh.coedges.len() < 4 {
             continue;
         }
         if mesh.deviation > options.chord {
