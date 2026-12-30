@@ -891,6 +891,12 @@ mod tests {
         check_orientation(include_bytes!("../../../tests/fixtures/split-socket-screw.ipt"), [24], false);
     }
 
+    #[test]
+    fn helical_wall_with_axial_end_keeps_both_turns_on_the_cylinder() {
+        // 一段母线的经度完全相等，另一段累加三十余圈后相差一个浮点间距。
+        check_orientation(include_bytes!("../../../tests/fixtures/split-lead-screw.ipt"), [85, 102], false);
+    }
+
     fn check_orientation<const N: usize>(bytes: &[u8], flanks: [usize; N], restore: bool) {
         let (part, preview) = read(bytes).unwrap();
         let (mut ir, _, _) = part.into_parts();

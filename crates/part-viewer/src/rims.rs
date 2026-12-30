@@ -220,9 +220,13 @@ fn helical_strip(rim: &[(usize, f64)]) -> Option<Vec<[usize; 3]>> {
     let at = |i: usize| rim[(start + i) % n];
     let u = |i| at(i).1;
     let end = (1..n).max_by(|&i, &j| u(i).total_cmp(&u(j)))?;
-    if u(end) - u(0) <= std::f64::consts::TAU
-        || (0..end).any(|i| u(i) >= u(i + 1))
-        || (end..n).any(|i| u(i) <= u(i + 1))
+    // 母线两端经度相等，累计多圈后可能相差一个浮点间距。
+    // 只在判断单调性时计入舍入误差，后续仍按实际坐标验证每个三角形。
+    let span = u(end) - u(0);
+    let slack = span * f64::EPSILON;
+    if span <= std::f64::consts::TAU
+        || (0..end).any(|i| u(i) - u(i + 1) > slack)
+        || (end..n).any(|i| u(i + 1) - u(i) > slack)
     {
         return None;
     }
