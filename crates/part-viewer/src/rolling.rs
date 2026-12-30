@@ -241,6 +241,12 @@ fn foot(
         )?;
         return rolling_foot(g, *rad, p, r);
     }
+    if let SurfaceGeometry::Solved(S::Nurbs(n)) = &s.geometry {
+        let (_, q) = cadmpeg_ir::eval::nurbs_surface_parameter_and_point_near_point(
+            Standard, n, p, None,
+        ).ok()??;
+        return ((p.distance(q.get()) - r).abs() <= CONTACT).then_some(q.get());
+    }
     if !matches!(
         s.geometry,
         SurfaceGeometry::Solved(S::Plane(_) | S::Torus(_) | S::Cylinder(_))
@@ -290,7 +296,7 @@ fn recover(
             let curve = idx.curves(e.curve()?.as_str(), StandardIndex)?;
             if !matches!(
                 curve.geometry.solved(),
-                Some(SolvedCurveGeometry::Circle(_))
+                Some(SolvedCurveGeometry::Circle(_) | SolvedCurveGeometry::Nurbs(_))
             ) {
                 return None;
             }

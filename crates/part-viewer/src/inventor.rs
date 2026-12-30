@@ -355,6 +355,40 @@ mod tests {
     use cadmpeg_ir::units::FinitePoint3;
 
     #[test]
+    fn piston_extrusion_and_its_rolling_fillet_keep_the_trim_and_chord() {
+        let bytes = include_bytes!("../../../tests/fixtures/profile-piston.ipt");
+        let (part, preview) = read(bytes).unwrap();
+        let (ir, _, _) = part.into_parts();
+        for face in [7, 31, 74] {
+            let mut mesh = PartMesh::default();
+            let missing = append_faces(&ir, false, [face], &mut mesh, &mut 0, &preview.facets, false);
+            assert!(missing.is_empty() && !mesh.indices.is_empty());
+            // 不能填满宽 120 mm 的未裁剪拉伸面。
+            assert!(mesh.positions.chunks_exact(3).all(|p| p[0].abs() < 28.));
+            for tri in mesh.indices.chunks_exact(3) {
+                for j in 0..3 {
+                    let a = tri[j] as usize * 3;
+                    let b = tri[(j + 1) % 3] as usize * 3;
+                    let [y, z] = [1, 2].map(|k| {
+                        (f64::from(mesh.positions[a + k]) + f64::from(mesh.positions[b + k])) * 0.5
+                    });
+                    let error = if face == 7 {
+                        ((y - 30.8).hypot(z + 24.749733326410936) - 2.).abs()
+                    } else {
+                        // 两侧裙部关于 XZ 平面对称。按原始二次 Bézier 母线反解高度。
+                        let dy = 42.4 - y.abs();
+                        let l = 2. * (42.4 - 35.97490199152527);
+                        let t = 2. * dy / (l + (l * l + 4. * (13.6 - l) * dy).sqrt());
+                        (z + 20.8 * (1. - t).powi(2) + 42.56919985122315 * t * (1. - t)
+                            + 23.2 * t * t).abs()
+                    };
+                    assert!(error <= 0.01, "活塞面 {face} 偏差 {error} mm");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn solid_face_overrides_keep_the_switch_green_and_opaque() {
         let bytes = include_bytes!("../../../tests/fixtures/green-switch.ipt");
         let (part, preview) = read(bytes).unwrap();

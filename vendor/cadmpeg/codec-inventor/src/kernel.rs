@@ -182,6 +182,60 @@ fn rolling_spine(t: &[sab::Token]) -> Option<(cadmpeg_ir::geometry::nurbs::Nurbs
     None
 }
 
+// 部分旧版 ASM 拉伸面只记录精确母线和参数域，不含曲面控制网。
+// 沿拉伸方向作一次张量积。支撑面的反向标志已经合并到 face.sense。
+fn extrusion_patch(t: &[sab::Token]) -> Option<cadmpeg_ir::geometry::nurbs::NurbsSurface> {
+    use cadmpeg_asm::nurbs::{core::curve_cache_resolving_refs, toks::SubtypeTable};
+    use cadmpeg_ir::geometry::nurbs::{NurbsPoleGrid, NurbsSurface, NurbsSurfaceAxis};
+    use sab::Token::*;
+
+    let [Long(_), Ident(curve), sense, SubtypeOpen, Ident(profile) | SubIdent(profile), ..] = t
+    else {
+        return None;
+    };
+    if curve != "intcurve" || profile != "exact_int_cur" {
+        return None;
+    }
+    let end = 3 + t[3..].iter().position(|x| matches!(x, SubtypeClose))?;
+    let [False, False, Vector3(dir), Position(_), Enum(2), True, Double(u0), True, Double(u1),
+        True, Double(v0), True, Double(v1), Enum(0), Enum(0), Enum(0), Enum(0), ..] = &t[end + 1..]
+    else {
+        return None;
+    };
+    let g = curve_cache_resolving_refs(&t[3..=end], &SubtypeTable::from_records(&[]))?;
+    let mut knots = g.knots().as_slice().to_vec();
+    let mut points = g.pole_rows().raw_points();
+    let mut weights = g.pole_rows().weights();
+    match sense {
+        True => {
+            points.reverse();
+            if let Some(w) = &mut weights {
+                w.reverse();
+            }
+            knots.reverse();
+            for k in &mut knots {
+                *k = -*k;
+            }
+        }
+        False => {}
+        _ => return None,
+    }
+    let axis = cadmpeg_ir::math::Vector3::from(*dir);
+    if knots.first()? != u0 || knots.last()? != u1 || v0 >= v1 || axis.unit().is_none() {
+        return None;
+    }
+    let rows = points.into_iter().map(|p| {
+        vec![p.translated(axis, 10. * v0), p.translated(axis, 10. * v1)]
+    }).collect();
+    let weights = weights.map(|w| w.into_iter().map(|a| vec![a, a]).collect());
+    NurbsSurface::new(
+        NurbsSurfaceAxis::new(g.degree(), knots, false),
+        NurbsSurfaceAxis::new(1, vec![*v0, *v0, *v1, *v1], false),
+        NurbsPoleGrid::from_lanes(rows, weights).ok()?,
+        false,
+    ).ok()
+}
+
 // 旧版 ASM 的变半径圆角有时只解出了支撑面，过渡面仍为 Unknown。
 // 按流中的定义次序解析 {ref N}。仅使用过渡面自己携带的双次数控制网，
 // 不能把子作用域内的导线、支撑面或外层的单次数参数曲线当成面。
@@ -215,6 +269,7 @@ fn recover_blend_patches(
         return Ok(());
     }
     let mut definitions = Vec::new();
+    let mut extrusions = HashMap::new();
     let mut rolling = HashMap::new();
     let mut uses = Vec::new();
     for rec in records {
@@ -227,6 +282,9 @@ fn recover_blend_patches(
                         Some(Token::Ident(name) | Token::SubIdent(name)) if name != "ref" => {
                             let index = definitions.len();
                             definitions.push(None);
+                            if preview.is_some() && name == "cyl_spl_sur" {
+                                extrusions.insert(index, &tokens[pos + 2..]);
+                            }
                             if preview.is_some() && name == "rb_blend_spl_sur" {
                                 if let Some(spine) = rolling_spine(&tokens[pos..]) {
                                     rolling.insert(index, spine);
@@ -279,6 +337,15 @@ fn recover_blend_patches(
     }
     let table = SubtypeTable::from_records(&[]);
     for (key, index) in uses {
+        if let Some(tokens) = extrusions.get(&index) {
+            if let Some(geometry) = missing.remove(&key) {
+                if let Some(patch) = extrusion_patch(tokens) {
+                    ctx.charge_entities(patch.u_count() as u64 * 2, "Inventor extrusion poles")?;
+                    *geometry = SurfaceGeometry::Solved(SolvedSurfaceGeometry::Nurbs(patch));
+                }
+            }
+            continue;
+        }
         if let (Some(output), Some(value)) = (preview.as_deref_mut(), rolling.get(&index)) {
             ctx.charge_entities(value.0.pole_rows().count() as u64, "Inventor rolling-ball spine")?;
             output.rolling.insert(key, value.clone());
