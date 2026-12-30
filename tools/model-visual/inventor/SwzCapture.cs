@@ -23,6 +23,7 @@ public sealed class SwzCapture : ApplicationAddInServer
     private string root;
     private string inbox;
     private string staging;
+    private readonly CaptureInbox requests = new CaptureInbox();
     private const string Engine = "Inventor 2027.2 Read-Only";
 
     //////////////////////////////////////////////////////////////////////////
@@ -58,15 +59,8 @@ public sealed class SwzCapture : ApplicationAddInServer
                     app.Quit();
                     return;
                 }
-                var request = Path.Combine(inbox, "request");
-                if (!File.Exists(request)) return;
-                var next = Path.GetFullPath(File.ReadAllText(request));
-                if (!string.Equals(Path.GetDirectoryName(next), staging, StringComparison.OrdinalIgnoreCase) ||
-                    !Path.GetFileName(next).StartsWith("inventor-", StringComparison.Ordinal) ||
-                    !File.Exists(Path.Combine(next, "job.json")))
-                    throw new InvalidOperationException("批次目录无效");
-                File.Move(request, Path.Combine(next, "accepted.txt"));
-                root = next;
+                root = requests.Accept(inbox, staging);
+                if (root == null) return;
             }
             RunJob();
             root = null;

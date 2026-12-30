@@ -1,6 +1,6 @@
 {
   "node": {
-    "tools/model-visual/adaptive.test.mjs": 8,
+    "tools/model-visual/adaptive.test.mjs": 9,
     "tools/model-visual/visual.test.mjs": 17,
     "tests/unit/3mf.test.mjs": 1,
     "tests/unit/build-web.test.mjs": 1,

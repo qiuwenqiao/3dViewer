@@ -52,13 +52,13 @@ try {
                 throw '进程身份变化，拒绝接管'
             }
             # 仅在批次间轮换长驻宿主，插件会等所有文档关闭后再退出。
-            $rotate = $proc -and (!$owner.isolated -or ((Get-Date) - $proc.StartTime).TotalMinutes -ge 60)
-            if ($proc -and ($EndSession -or $rotate)) {
-                if (Test-Path "$session\request") { throw '还有待处理的采集请求' }
+            $rotate = $proc -and (Test-CaptureRotation $session (
+                $EndSession -or !$owner.isolated -or ((Get-Date) - $proc.StartTime).TotalMinutes -ge 60))
+            if ($rotate) {
                 [IO.File]::WriteAllText("$session\stop", 'stop')
                 if (!$proc.WaitForExit(30000)) { throw '只读宿主仍在工作或存在打开的文档，未强制退出' }
             }
-            if (!$proc -or $EndSession -or $rotate) {
+            if (!$proc -or $rotate) {
                 Save-CapturePlugin $owner.first
                 Move-Item -LiteralPath $state -Destination "$($owner.first)\owner.json"
                 foreach ($name in 'stop','request','error.txt') {

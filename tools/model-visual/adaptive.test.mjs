@@ -208,6 +208,50 @@ test('IPT 无原生前景且查看器有孤立几何时同步安排原生轮廓�
   assert.ok(shots[1].x > .9 && shots[1].y > .85 && !shots[1].allowEmpty);
 });
 
+test('Inventor 请求文件共享冲突时先等待再接收一次，持续占用仍须报错', () => {
+  const file = fileURLToPath(new URL('./inventor/CaptureInbox.cs', import.meta.url));
+  const dir = mkdtempSync(join(tmpdir(), 'swz-inbox-'));
+  const result = spawnSync('pwsh', ['-NoProfile', '-Command', `
+    $ErrorActionPreference = 'Stop'
+    Add-Type -Path $env:INBOX_SOURCE
+    . (Join-Path (Split-Path $env:INBOX_SOURCE) 'guard.ps1')
+    $reader = [CaptureInbox]::new()
+    $dir = $env:INBOX_DIR
+    $request = Join-Path $dir 'request'
+    foreach ($share in 'None','Read') {
+      $batch = (New-Item -ItemType Directory -Path "$dir/inventor-$share").FullName
+      [IO.File]::WriteAllText("$batch/job.json", '{}')
+      [IO.File]::WriteAllText($request, $batch)
+      $lock = [IO.File]::Open($request, 'Open', 'Read', $share)
+      try {
+        foreach ($i in 1..4) {
+          if ($reader.Accept($dir, $dir) -or !(Test-Path $request)) { throw '提前接收' }
+        }
+      } finally { $lock.Dispose() }
+      if ($reader.Accept($dir, $dir) -ne $batch -or $reader.Accept($dir, $dir) -or
+          [IO.File]::ReadAllText("$batch/accepted.txt") -ne $batch) { throw '未准确接收一次' }
+    }
+    [IO.File]::WriteAllText($request, $dir)
+    $lock = [IO.File]::Open($request, 'Open', 'Read', 'None')
+    try {
+      foreach ($i in 1..4) { [void]$reader.Accept($dir, $dir) }
+      try { $reader.Accept($dir, $dir); throw '吞掉了持续共享冲突' }
+      catch [IO.IOException] { if (($_.Exception.HResult -band 65535) -ne 32) { throw } }
+    } finally { $lock.Dispose() }
+    try { $reader.Accept($dir, $dir); throw '未拒绝非法批次' }
+    catch [InvalidOperationException] { if ($_.Exception.Message -ne '批次目录无效') { throw } }
+    if (Test-CaptureRotation $dir $false) { throw '正常排队时意外轮换' }
+    try { Test-CaptureRotation $dir $true; throw '丢弃了未处理请求' }
+    catch { if ($_.Exception.Message -ne '还有待处理的采集请求') { throw } }
+    [IO.File]::WriteAllText("$dir/error.txt", '接收失败')
+    if (!(Test-CaptureRotation $dir $false) -or $reader.Accept($dir, $dir) -or
+        !(Test-Path $request)) { throw '错误会话未隔离' }
+    Write-Output 'verified'
+  `], {encoding:'utf8', env:{...process.env, INBOX_SOURCE:file, INBOX_DIR:dir}});
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), 'verified');
+});
+
 test('采集宿主长时间无进度会被隔离，复用前校验进程及原生回执', () => {
   const file = fileURLToPath(new URL('./inventor/guard.ps1', import.meta.url));
   const result = spawnSync('pwsh', ['-NoProfile','-Command', `
