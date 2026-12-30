@@ -425,6 +425,228 @@ fn stored_chord(
     }).take(2).count() == 1
 }
 
+// 薄壁两侧的圆弧若独立二分，弦会在尖端相交，平面三角化即使成功也可能漏掉整段裁剪边。
+// 用有理二次曲线精确表示原圆弧，按相同弧长从共端点划分节点，两侧的相邻面共用新参数化。
+fn align_trim_arcs(ir: &mut CadIr) {
+    use cadmpeg_ir::{
+        geometry::{
+            Curve, CurveGeometry, SolvedCurveGeometry,
+            analytic::CircleCurve,
+            nurbs::{NurbsCurve, NurbsPoles3},
+        },
+        ids::{CurveId, EdgeId},
+        index::StandardIndex,
+        math::Point3,
+        topology::{EdgeCarrier, LoopBoundary},
+    };
+    struct Arc<'a> {
+        edge: &'a EdgeId,
+        circle: &'a CircleCurve,
+        range: [f64; 2],
+        ends: [Point3; 2],
+        length: f64,
+    }
+    fn split(arc: &Arc, spans: usize, step: f64, forward: bool) -> Option<NurbsCurve> {
+        let [a, b] = arc.range;
+        let c = arc.circle;
+        let o = c.center().get();
+        let x = *c.frame().reference().as_raw();
+        let y = c.frame().axis().as_raw().cross(x);
+        let r = c.radius().get();
+        let offset = |i: usize| {
+            if i == spans {
+                arc.length
+            } else {
+                i as f64 * step
+            }
+        };
+        let mut pts = Vec::new();
+        let mut weights = Vec::new();
+        let mut knots = vec![0.];
+        for k in 0..=2 * spans {
+            let j = if forward { k } else { 2 * spans - k };
+            let p = offset(j / 2);
+            let q = offset(j.div_ceil(2));
+            let angle = (p + q) / (2. * r);
+            let (sn, cs) = (if forward { a + angle } else { b - angle }).sin_cos();
+            let w = if k % 2 == 0 {
+                let u = k as f64 / (2 * spans) as f64;
+                knots.extend([u, u]);
+                1.
+            } else {
+                ((q - p) / (2. * r)).cos()
+            };
+            if w <= 0. {
+                return None;
+            }
+            pts.push(o.translated(x.scale(cs) + y.scale(sn), r / w));
+            weights.push(w);
+        }
+        knots.push(1.);
+        NurbsCurve::new(
+            2,
+            knots,
+            NurbsPoles3::from_lanes(pts, Some(weights)).ok()?,
+            false,
+        )
+        .ok()
+    }
+    if !ir.geometry.loops.iter().any(
+        |l| matches!(&l.boundary, LoopBoundary::Ring(r) if (2..=3).contains(&r.coedges().len())),
+    ) {
+        return;
+    }
+    let options = crate::tolerance::sampling(ir, Options::default());
+    let model = cadmpeg_ir::index::ModelIndex::new_model_only(ir);
+    let mut probe = None;
+    let mut edits = HashMap::new();
+    'faces: for face in &ir.geometry.faces {
+        let mut loops = face.loops.stated();
+        let (Some(id), None) = (loops.next(), loops.next()) else {
+            continue;
+        };
+        let Some(LoopBoundary::Ring(ring)) =
+            model.loops(id.as_str(), StandardIndex).map(|l| &l.boundary)
+        else {
+            continue;
+        };
+        if !(2..=3).contains(&ring.coedges().len())
+            || !matches!(
+                model
+                    .surfaces(face.surface.as_str(), StandardIndex)
+                    .map(|s| &s.geometry),
+                Some(SurfaceGeometry::Solved(SolvedSurfaceGeometry::Plane(_)))
+            )
+        {
+            continue;
+        }
+        let mut arcs = Vec::new();
+        for key in ring.coedges() {
+            let Some(co) = model.coedges(key.as_str(), StandardIndex) else {
+                continue 'faces;
+            };
+            let Some(e) = model.edges(co.edge.as_str(), StandardIndex) else {
+                continue 'faces;
+            };
+            let Some(curve) = e
+                .curve()
+                .and_then(|id| model.curves(id.as_str(), StandardIndex))
+                .and_then(|s| s.geometry.solved())
+            else {
+                continue 'faces;
+            };
+            let c = match curve {
+                SolvedCurveGeometry::Circle(c) => c,
+                SolvedCurveGeometry::Line(_) => continue,
+                _ => continue 'faces,
+            };
+            // 带参数线的面必须保留原参数域。
+            if !co.pcurves.is_empty()
+                || co.use_curve.is_some()
+                || model
+                    .coedges(co.radial_next.as_str(), StandardIndex)
+                    .is_none_or(|m| {
+                        m.radial_next != co.id || !m.pcurves.is_empty() || m.use_curve.is_some()
+                    })
+            {
+                continue 'faces;
+            }
+            let Some([a, b]) = e.param_range().map(|t| t.get()) else {
+                continue 'faces;
+            };
+            let Some(ends) = crate::rolling::ends(&model, e) else {
+                continue 'faces;
+            };
+            if b <= a || b - a > TAU || edits.contains_key(&e.id) {
+                continue 'faces;
+            }
+            arcs.push(Arc {
+                edge: &e.id,
+                circle: c,
+                range: [a, b],
+                ends,
+                length: (b - a) * c.radius().get(),
+            });
+        }
+        if arcs.len() < 2 {
+            continue;
+        }
+        let trial = probe.get_or_insert_with(|| Tessellator::new(ir, options));
+        let Ok(mesh) = trial.face(&face.id) else {
+            continue;
+        };
+        if mesh.refinement_exhausted
+            || mesh.deviation > options.chord
+            || crate::sphere::matches_trim(&mesh)
+        {
+            continue;
+        }
+        arcs.sort_by(|a, b| b.length.total_cmp(&a.length));
+        // 每个节点区间至少采样两段。保留原采样密度，并给半圈分成两条弧的另一侧留出中点。
+        let step = arcs
+            .iter()
+            .map(|arc| {
+                let r = arc.circle.radius().get();
+                2. * r * (2. * (1. - options.chord / r).clamp(-1., 1.).acos()).min(options.angle)
+            })
+            .fold(f64::INFINITY, f64::min);
+        let segments = mesh
+            .coedges
+            .iter()
+            .map(|e| e.points.len() / 2)
+            .max()
+            .unwrap_or(0);
+        let n = ((arcs[0].length / step).ceil() as usize)
+            .max(segments)
+            .max(2);
+        if n > options.max_vertices / 2 {
+            continue;
+        }
+        let n = n.next_multiple_of(2);
+        let step = arcs[0].length / n as f64;
+        let mut changes = Vec::new();
+        for arc in &arcs {
+            let (count, stride) = if ring.coedges().len() == 2 {
+                (n, arc.length / n as f64)
+            } else {
+                ((arc.length / step).round() as usize, step)
+            };
+            if count == 0 {
+                continue;
+            }
+            let Some(spline) = split(arc, count, stride, arcs[0].ends.contains(&arc.ends[0]))
+            else {
+                continue 'faces;
+            };
+            changes.push((arc.edge.clone(), spline));
+        }
+        if changes.len() >= 2 {
+            edits.extend(changes)
+        }
+    }
+    if edits.is_empty() {
+        return;
+    }
+    for (i, edge) in ir.geometry.edges.iter_mut().enumerate() {
+        let Some(n) = edits.remove(&edge.id) else {
+            continue;
+        };
+        let Ok(id) = CurveId::mint(format!("inventor:preview:arc#{i}")) else {
+            continue;
+        };
+        let Ok(carrier) = EdgeCarrier::new(Some(id.clone()), Some([0., 1.])) else {
+            continue;
+        };
+        edge.carrier = carrier;
+        ir.geometry.curves.push(Curve {
+            id,
+            source_object: None,
+            parameter_range: None,
+            geometry: CurveGeometry::Solved(SolvedCurveGeometry::Nurbs(n)),
+        });
+    }
+}
+
 // 容差边可能一侧已按原件直连，另一侧仍然在端点处折返。两侧均有
 // 独立拟合曲线时，先用控制多边形和两份存储网格确认，再统一采样。
 pub(super) fn shared_chords(ir: &mut CadIr, display: &HashMap<FaceId, cadmpeg_codec_inventor::Facets>) {
@@ -432,6 +654,7 @@ pub(super) fn shared_chords(ir: &mut CadIr, display: &HashMap<FaceId, cadmpeg_co
     use cadmpeg_ir::ids::CurveId;
     use cadmpeg_ir::index::StandardIndex;
     use cadmpeg_ir::topology::EdgeCarrier;
+    align_trim_arcs(ir);
     if display.is_empty() || !ir.geometry.coedges.iter().any(|c| c.use_curve.is_some()) {
         return;
     }
@@ -2457,6 +2680,130 @@ mod tests {
         let ctx = DecodeContext::new(&arena, &DecodePolicy::default(), DecodeDemand::at(DecodeDepth::Geometry));
         orient_spindles(&mut ir, &ctx).unwrap();
         mesh_faces(&mut ir, false)
+    }
+
+    #[test]
+    fn opposed_semicircles_keep_both_sides_of_a_thin_wall() {
+        use cadmpeg_ir::geometry::analytic::PlaneSurface;
+        let o = Point3::new(0., 0., 0.);
+        let x = Vector3::new(1., 0., 0.);
+        let y = Vector3::new(0., 1., 0.);
+        let z = x.cross(y);
+        let (radius, offset) = (7.62_f64, 0.0194_f64);
+        let h = (radius * radius - offset * offset).sqrt();
+        let mut ir = circular_band_ir(
+            SolvedSurfaceGeometry::Plane(PlaneSurface::try_new(o, z, x).unwrap()),
+            radius,
+            [0., 0.],
+        );
+        let g = &mut ir.geometry;
+        let ring = g.loops[0].id.clone();
+        g.loops.truncate(1);
+        g.faces[0].loops = FaceLoops::unspecified(vec![ring.clone()]);
+        for (i, s) in [1., -1.].into_iter().enumerate() {
+            let p = o.translated(y, -s * h);
+            let center = o.translated(x, s * offset);
+            g.points[i] = Point::new(g.points[i].id.clone(), FinitePoint3::new(p).unwrap(), None);
+            g.curves[i].geometry = CurveGeometry::Solved(SolvedCurveGeometry::Circle(
+                CircleCurve::try_new(
+                    center,
+                    z.scale(s),
+                    p.vector_from(center).unit().unwrap(),
+                    radius,
+                )
+                .unwrap(),
+            ));
+            let angle = std::f64::consts::PI + 2. * s * (offset / radius).asin();
+            g.edges[i].carrier =
+                EdgeCarrier::new(Some(g.curves[i].id.clone()), Some([0., angle])).unwrap();
+            g.edges[i].ends = Some(EdgeEnds::new(
+                g.vertices[i].id.clone(),
+                g.vertices[1 - i].id.clone(),
+            ));
+            g.coedges[i].owner_loop = ring.clone();
+            g.coedges[i].sense = Sense::Forward;
+        }
+        g.loops[0].boundary = LoopBoundary::Ring(
+            LoopRing::new(g.coedges.iter().map(|c| c.id.clone()).collect(), vec![]).unwrap(),
+        );
+        check_thin_plane(ir);
+    }
+
+    #[test]
+    fn tangent_arcs_keep_the_inner_edge_up_to_the_tip() {
+        use cadmpeg_ir::geometry::analytic::{LineCurve, PlaneSurface};
+        let o = Point3::new(0., 0., 0.);
+        let x = Vector3::new(1., 0., 0.);
+        let y = Vector3::new(0., 1., 0.);
+        let z = x.cross(y);
+        let mut ir = spherical_triangle(o, 1., [x, y, z]);
+        let g = &mut ir.geometry;
+        g.surfaces[0].geometry = SurfaceGeometry::Solved(SolvedSurfaceGeometry::Plane(
+            PlaneSurface::try_new(o, z, x).unwrap(),
+        ));
+        g.faces[0].sense = Sense::Forward;
+        let (outer, inner) = (9.74160265, 9.68125);
+        let (a, b) = (1.0220336, 0.9500215);
+        let radial = |u: f64| Vector3::new(u.cos(), u.sin(), 0.);
+        let center = o.translated(x, outer - inner);
+        let points = [
+            o.translated(x, outer),
+            o.translated(radial(a), outer),
+            center.translated(radial(b), inner),
+        ];
+        for (i, p) in points.into_iter().enumerate() {
+            g.points[i] = Point::new(g.points[i].id.clone(), FinitePoint3::new(p).unwrap(), None);
+        }
+        let line = points[2].vector_from(points[1]);
+        let curves = [
+            (
+                SolvedCurveGeometry::Circle(CircleCurve::try_new(o, z, x, outer).unwrap()),
+                a,
+            ),
+            (
+                SolvedCurveGeometry::Line(
+                    LineCurve::try_new(points[1], line.unit().unwrap()).unwrap(),
+                ),
+                line.norm(),
+            ),
+            (
+                SolvedCurveGeometry::Circle(
+                    CircleCurve::try_new(center, z.scale(-1.), radial(b), inner).unwrap(),
+                ),
+                b,
+            ),
+        ];
+        for (i, (curve, span)) in curves.into_iter().enumerate() {
+            g.curves[i].geometry = CurveGeometry::Solved(curve);
+            g.edges[i].carrier =
+                EdgeCarrier::new(Some(g.curves[i].id.clone()), Some([0., span])).unwrap();
+        }
+        check_thin_plane(ir);
+    }
+
+    fn check_thin_plane(mut ir: CadIr) {
+        let mesh = mesh_faces(&mut ir, false);
+        assert!(
+            !mesh.indices.is_empty() && mesh.warning.is_empty(),
+            "{}",
+            mesh.warning
+        );
+        let mut open = open_mesh_edges(&mesh);
+        let mut trial = Tessellator::new(&ir, crate::tolerance::sampling(&ir, Options::default()));
+        let key = |p: Point3| [p.x, p.y, p.z].map(|v| (v as f32).to_bits());
+        for edge in trial.face(&ir.geometry.faces[0].id).unwrap().coedges {
+            for pair in edge.points.windows(2) {
+                assert!(
+                    open.remove(&(key(pair[0]), key(pair[1]))),
+                    "丢失裁剪边 {pair:?}"
+                );
+            }
+        }
+        assert!(open.is_empty());
+        for t in mesh.indices.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|j| &mesh.positions[t[j] as usize * 3..]);
+            assert!((b[0] - a[0]) * (c[1] - a[1]) > (c[0] - a[0]) * (b[1] - a[1]));
+        }
     }
 
     #[test]
