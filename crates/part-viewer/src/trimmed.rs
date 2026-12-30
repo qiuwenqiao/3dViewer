@@ -12,6 +12,8 @@ use cadmpeg_tessellate::{CoedgeTrace, FaceMesh, Options};
 
 type Uv = [f64; 2];
 const EPS: f64 = 1e-10;
+const SIMPLE_RING: usize = 32;
+const MAX_CUTS: usize = 4096;
 struct Patch<'a> {
     s: &'a NurbsSurface,
     u: [f64; 2],
@@ -49,10 +51,11 @@ impl Patch<'_> {
         if early && ring.coedges().len() != 4 {
             return None;
         }
-        if !(3..=32).contains(&ring.coedges().len()) {
+        if ring.coedges().len() < 3 {
             return None;
         }
         let mut curves = Vec::new();
+        let mut segments = 0;
         for cid in ring.coedges() {
             let edge = index.coedges(cid.as_str(), StandardIndex)?;
             let [p] = edge.pcurves.as_slice() else {
@@ -114,10 +117,14 @@ impl Patch<'_> {
                     } else {
                         line.push(y);
                     }
-                    if line.len() > 4096 {
+                    if line.len() > MAX_CUTS {
                         return None;
                     }
                 }
+            }
+            segments += line.len() - 1;
+            if ring.coedges().len() > SIMPLE_RING && segments > MAX_CUTS {
+                return None;
             }
             curves.push(line);
         }
@@ -221,7 +228,7 @@ impl Patch<'_> {
 }
 
 impl Patch<'_> {
-    fn build(&self, curves: &[Vec<Uv>], pierced: bool) -> Option<FaceMesh> {
+    fn build(&self, curves: &[Vec<Uv>], shared_columns: bool) -> Option<FaceMesh> {
         let mut cuts: Vec<_> = curves.iter().flatten().map(|p| p[0]).collect();
         cuts.sort_by(f64::total_cmp);
         let (a, b) = (*cuts.first()?, *cuts.last()?);
@@ -238,7 +245,7 @@ impl Patch<'_> {
         }
         cuts.sort_by(f64::total_cmp);
         cuts.dedup_by(|x, y| (*x - *y).abs() < EPS);
-        if cuts.len() > 4096 {
+        if cuts.len() > MAX_CUTS {
             return None;
         }
         let mut strips = Vec::new();
@@ -294,7 +301,7 @@ impl Patch<'_> {
             deviation: 0.,
             refinement_exhausted: false,
         };
-        if pierced {
+        if shared_columns {
             return self.pierced(&cuts, &strips, mesh);
         }
         let mut rows = 1;
@@ -1081,24 +1088,35 @@ pub(super) fn mesh(
     let mut gap = 0.0_f64;
     let mut trace = None;
     let mut start = 0;
+    let mut long_ring = false;
     for id in loops {
         let LoopBoundary::Ring(ring) = &index.loops(id.as_str(), StandardIndex)?.boundary else {
             return None;
         };
+        // 多段单环也可能在同一截线上反复进出。与孔口一样共用列顶点，
+        // 保留周期面和多环面的原限制，不让长环消耗任意数量的采样。
+        let ids = ring.coedges();
+        long_ring = ids.len() > SIMPLE_RING;
+        if long_ring && (pierced || s.u_periodic() || ids.len() > MAX_CUTS) {
+            return None;
+        }
         let Some((lines, offset)) = patch.ring(index, ring, early) else {
             if early || pierced {
                 return None;
             }
             break;
         };
-        let end = start + ring.coedges().len();
+        let end = start + ids.len();
         // 只反求有偏移的环。外轮廓和每个孔各自闭合，禁止跨环补线。
         if offset > options.chord && !early
-            && let Some(edges) = trace.get_or_insert_with(|| shared_edges(ir, face, options))
+            && let Some(edges) = trace.get_or_insert_with(|| shared_edges(ir, face, options, long_ring))
             && let Some(group) = edges.get(start..end)
-            && group.iter().map(|c| &c.coedge).eq(ring.coedges().iter())
-            && let Some(projected) = projected_ring(&patch, group)
+            // 采样器可将过极点的闭环起点移至正常接点。只接受同向的循环轮换。
+            && let Some(k) = ids.iter().position(|id| id == &group[0].coedge)
+            && group.iter().map(|c| &c.coedge).eq(ids[k..].iter().chain(&ids[..k]))
+            && let Some((projected, residual)) = projected_ring(&patch, group)
         {
+            gap = gap.max(residual);
             curves.extend(projected);
         } else {
             gap = gap.max(offset);
@@ -1106,7 +1124,7 @@ pub(super) fn mesh(
         }
         start = end;
     }
-    if let Some(mut mesh) = patch.build(&curves, pierced) {
+    if let Some(mut mesh) = patch.build(&curves, pierced || long_ring) {
         // 源文件的三维边可能不在支撑面上。保留已闭合的曲面并上报实测偏差，
         // 避免无法反求时整面消失，或将未对齐的边界误判为达标。
         mesh.deviation = mesh.deviation.max(gap);
@@ -1115,14 +1133,18 @@ pub(super) fn mesh(
     if early || pierced || trace.is_some() {
         return None;
     }
-    let edges = shared_edges(ir, face, options)?;
-    patch.build(&projected_ring(&patch, &edges)?, false)
+    let edges = shared_edges(ir, face, options, long_ring)?;
+    let (lines, residual) = projected_ring(&patch, &edges)?;
+    let mut mesh = patch.build(&lines, long_ring)?;
+    mesh.deviation = mesh.deviation.max(residual);
+    Some(mesh)
 }
 
 fn shared_edges(
     ir: &cadmpeg_ir::CadIr,
     face: &Face,
     options: Options,
+    long_ring: bool,
 ) -> Option<Vec<CoedgeTrace>> {
     // 仅使用细采样的共享边，内部三角形由下方重新生成。
     let trace = cadmpeg_tessellate::Tessellator::new(
@@ -1136,7 +1158,9 @@ fn shared_edges(
     )
     .face(&face.id)
     .ok()?;
-    if trace.coedges.is_empty() || trace.coedges.len() > 32 {
+    if trace.coedges.is_empty() || (!long_ring && trace.coedges.len() > SIMPLE_RING)
+        || (long_ring && trace.coedges.iter().map(|c| c.uv.len()).sum::<usize>() > MAX_CUTS)
+    {
         return None;
     }
     Some(trace.coedges)
@@ -1145,9 +1169,10 @@ fn shared_edges(
 fn projected_ring(
     patch: &Patch,
     edges: &[CoedgeTrace],
-) -> Option<Vec<Vec<Uv>>> {
+) -> Option<(Vec<Vec<Uv>>, f64)> {
     let options = patch.options;
     let mut lines = Vec::new();
+    let mut residual = 0.0_f64;
     for c in edges {
         let mut line = c.uv.clone();
         if line.len() != c.points.len() {
@@ -1172,7 +1197,8 @@ fn projected_ring(
                 uv[0] = (uv[0] + d.cross(q.dv).dot(n) / det).clamp(patch.u[0], patch.u[1]);
                 uv[1] = (uv[1] + q.du.cross(d).dot(n) / det).clamp(patch.v[0], patch.v[1]);
             }
-            if patch.sample(*uv)?.0.distance(*p) > options.chord {
+            residual = residual.max(patch.sample(*uv)?.0.distance(*p));
+            if residual > options.chord {
                 return None;
             }
         }
@@ -1191,5 +1217,5 @@ fn projected_ring(
         }
         line.push(end);
     }
-    Some(lines)
+    Some((lines, residual))
 }

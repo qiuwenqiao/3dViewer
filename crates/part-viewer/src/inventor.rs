@@ -915,6 +915,12 @@ mod tests {
         check_orientation(include_bytes!("../../../tests/fixtures/crank-extrusion.ipt"), [63], false);
     }
 
+    #[test]
+    fn crank_long_rings_keep_their_orientation_and_project_from_any_start() {
+        // 39 段闭合参数环、断开的参数环，以及三维采样起点轮换一段的 46 段环。
+        check_orientation(include_bytes!("../../../tests/fixtures/crank-extrusion.ipt"), [70, 89, 99], false);
+    }
+
     fn check_orientation<const N: usize>(bytes: &[u8], flanks: [usize; N], restore: bool) {
         let (part, preview) = read(bytes).unwrap();
         let (mut ir, _, _) = part.into_parts();
