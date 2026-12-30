@@ -1870,6 +1870,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rolling_fillet_on_a_spherical_end_keeps_the_contact_circle() {
+        let (part, preview) = read(include_bytes!("../../../tests/fixtures/resistor-fillet.ipt")).unwrap();
+        let mesh = finish_inventor(part, preview).unwrap();
+        assert_closed_rolling_solid(&mesh);
+        // 两端球面都必须采到与内侧圆角相切的纬圈。
+        for x in [-2.8883682433473057, 2.8883682433473057] {
+            let mut quadrants = HashSet::new();
+            for p in mesh.positions.chunks_exact(3) {
+                if (f64::from(p[0]) - x).abs() < 1e-6
+                    && (f64::from(p[1]).hypot(p[2].into()) - 0.8036708890933).abs() < 1e-6
+                {
+                    quadrants.insert((p[1] > 0., p[2] > 0.));
+                }
+            }
+            assert_eq!(quadrants.len(), 4, "接触圆未覆盖整周，x = {x}");
+        }
+    }
+
     fn check_orientation<const N: usize>(bytes: &[u8], flanks: [usize; N], restore: bool) {
         let (part, preview) = read(bytes).unwrap();
         let (mut ir, _, _) = part.into_parts();

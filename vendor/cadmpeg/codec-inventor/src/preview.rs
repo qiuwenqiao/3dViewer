@@ -9,7 +9,7 @@ use std::collections::HashMap;
 /// 无模型零件中可供查看器显示的草图。
 #[derive(Default)]
 pub struct SketchPreview {
-    /// 无控制网的定半径圆角，按原生曲面记录号保存球心轨迹和半径（毫米）。
+    /// 缺少控制网或接触线的定半径圆角，按原生曲面记录号保存球心轨迹和半径（毫米）。
     pub rolling: HashMap<usize, (cadmpeg_ir::geometry::nurbs::NurbsCurve, f64)>,
     /// 默认库样式的漫反射 RGBA、镜面 RGB 与 Phong 光泽指数。
     pub library_finish: Option<([f32; 4], [f32; 4])>,

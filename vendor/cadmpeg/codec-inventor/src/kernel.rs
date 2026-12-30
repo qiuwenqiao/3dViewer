@@ -142,7 +142,7 @@ fn parse_kernel_header(family: KernelFamily, bytes: &[u8]) -> Result<BinaryHeade
 
 // ASM 的采样参数表不含三维曲面控制网。只读取圆角自己记录的球心轨迹，
 // 不把支撑面的内嵌曲线或 blend_int_cur 上的二维参数线当成三维边界。
-fn rolling_spine(t: &[sab::Token]) -> Option<(cadmpeg_ir::geometry::nurbs::NurbsCurve, f64)> {
+fn rolling_spine(t: &[sab::Token], cached: bool) -> Option<(cadmpeg_ir::geometry::nurbs::NurbsCurve, f64)> {
     use cadmpeg_asm::nurbs::{core::curve_cache_resolving_refs, toks::SubtypeTable};
     use sab::Token::*;
     let mut depth = 0;
@@ -169,7 +169,16 @@ fn rolling_spine(t: &[sab::Token]) -> Option<(cadmpeg_ir::geometry::nurbs::Nurbs
                 // 无额外轨迹裁剪，等半径，截面参数 [0,1]，尾部为采样表。
                 let [False, False, Double(r), Double(end), Enum(-1), True, Double(0.),
                     True, Double(1.), False, False, Long(1), Double(_), Double(_), Long(1),
-                    Enum(1), ..] = &t[k+1..] else { continue };
+                    Enum(mode @ (0 | 1)), ..] = &t[k+1..] else { continue };
+                // 带曲面缓存的分支仅接受圆形支撑边和球面支撑的组合。
+                if cached != (*mode == 0) {
+                    continue;
+                }
+                if cached && !(matches!(t.get(5), Some(Ident(name)) if name == "ellipse")
+                    && matches!(t.get(18), Some(Ident(name)) if name == "sphere"))
+                {
+                    continue;
+                }
                 if r != end || !r.is_finite() || *r == 0. {
                     continue;
                 }
@@ -250,6 +259,24 @@ fn recover_blend_patches(
     use cadmpeg_ir::geometry::{SolvedSurfaceGeometry, SurfaceGeometry};
     use std::collections::HashMap;
 
+    let mut cached = std::collections::HashSet::new();
+    // 旧版带拟合网的定半径圆角也可能缺少与球面相切的空间边。
+    if preview.is_some()
+        && brep.edges.iter().any(|e| matches!(e.carrier, cadmpeg_ir::topology::EdgeCarrier::Endpoints(_)))
+        && brep.surfaces.iter().any(|s| matches!(s.geometry,
+            SurfaceGeometry::Solved(SolvedSurfaceGeometry::Sphere(_))))
+    {
+        use cadmpeg_ir::geometry::procedural_surfaces::ProceduralSurfaceDefinition;
+        for (_, s) in &brep.procedural_surfaces {
+            if let ProceduralSurfaceDefinition::Unknown { record: Some(id), cache: Some(_) } = s.definition() {
+                if let Some(key) = id.as_str().strip_prefix("inventor:brep:spline#")
+                    .and_then(|k| k.parse::<usize>().ok())
+                {
+                    cached.insert(key);
+                }
+            }
+        }
+    }
     let mut missing = HashMap::new();
     for surface in &mut brep.surfaces {
         let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Unknown { record: Some(id) }) =
@@ -265,9 +292,10 @@ fn recover_blend_patches(
             missing.insert(index, &mut surface.geometry);
         }
     }
-    if missing.is_empty() {
+    if missing.is_empty() && cached.is_empty() {
         return Ok(());
     }
+    let target = |key: &usize| missing.contains_key(key) || cached.contains(key);
     let mut definitions = Vec::new();
     let mut extrusions = HashMap::new();
     let mut rolling = HashMap::new();
@@ -286,17 +314,15 @@ fn recover_blend_patches(
                                 extrusions.insert(index, &tokens[pos + 2..]);
                             }
                             if preview.is_some() && name == "rb_blend_spl_sur" {
-                                if let Some(spine) = rolling_spine(&tokens[pos..]) {
-                                    rolling.insert(index, spine);
-                                }
+                                rolling.insert(index, &tokens[pos..]);
                             }
-                            if stack.is_empty() && missing.contains_key(&rec.index) {
+                            if stack.is_empty() && target(&rec.index) {
                                 uses.push((rec.index, index));
                             }
                             (name == "srf_srf_v_bl_spl_sur").then_some(index)
                         }
                         _ => {
-                            if stack.is_empty() && missing.contains_key(&rec.index) {
+                            if stack.is_empty() && target(&rec.index) {
                                 let alias = match &tokens[pos + 1..] {
                                     [Token::Ident(name), Token::Long(n), Token::SubtypeClose, ..]
                                         if name == "ref" =>
@@ -346,9 +372,11 @@ fn recover_blend_patches(
             }
             continue;
         }
-        if let (Some(output), Some(value)) = (preview.as_deref_mut(), rolling.get(&index)) {
-            ctx.charge_entities(value.0.pole_rows().count() as u64, "Inventor rolling-ball spine")?;
-            output.rolling.insert(key, value.clone());
+        if let (Some(output), Some(tokens)) = (preview.as_deref_mut(), rolling.get(&index)) {
+            if let Some(value) = rolling_spine(tokens, cached.contains(&key)) {
+                ctx.charge_entities(value.0.pole_rows().count() as u64, "Inventor rolling-ball spine")?;
+                output.rolling.insert(key, value);
+            }
         }
         let Some(Some(patch)) = definitions.get(index) else {
             continue;
