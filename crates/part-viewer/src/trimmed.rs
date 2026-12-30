@@ -112,6 +112,7 @@ fn taper_grid(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
 
 struct Patch<'a> {
     taper: Option<OrthogonalTaper<'a>>,
+    helix: Option<&'a cadmpeg_ir::geometry::helix::HelixSurfaceConstruction>,
     s: &'a NurbsSurface,
     u: [f64; 2],
     v: [f64; 2],
@@ -126,6 +127,24 @@ fn mix(a: Uv, b: Uv, t: f64) -> Uv {
 
 impl Patch<'_> {
     fn partials(&self, u: f64, v: f64) -> Option<(Point3, Vector3, Vector3)> {
+        if let Some(helix) = self.helix {
+            // 拟合误差与三角形弦高会叠加。等径直线截面直接按原构造求值，
+            // 超差的内部边仍由两侧共用中点，不能单独加密裁剪边。
+            use cadmpeg_ir::geometry::helix::HelixSurfaceProfile;
+            let HelixSurfaceProfile::Line(line) = helix.profile() else { return None };
+            let path = helix.path();
+            let (sin, cos) = v.sin_cos();
+            let major = path.major().get();
+            let minor = path.minor().get();
+            let r = major.scale(cos) + minor.scale(sin);
+            let t = minor.scale(cos) - major.scale(sin);
+            let advance = path.pitch().get().scale(1. / std::f64::consts::TAU);
+            let d = line.direction().get();
+            let du = r.scale(d.x) + t.scale(d.y) + path.axis().get().unit()?.scale(d.z);
+            let dv = t + advance + (t.scale(d.x) - r.scale(d.y)).scale(u);
+            let p = path.center().get().translated(r, 1.).translated(advance, v).translated(du, u);
+            return Some((p, du, dv));
+        }
         if let Some(taper) = &self.taper {
             // 对含支承面法线的轮廓做中心差分，端点处限制到参数域内。
             let h = (self.u[1] - self.u[0]) * 1e-6;
@@ -722,7 +741,7 @@ pub(super) fn round_threads(
                 && let Some(SolvedSurfaceGeometry::Nurbs(s)) = cache
                 && profile_axis(s) == Some(1)
             {
-                threads.push((face, s, Some(helix.path().pitch().get())));
+                threads.push((face, s, Some(helix)));
             }
             continue;
         }
@@ -776,24 +795,26 @@ pub(super) fn round_threads(
     // 直线截面只需试算边界。提前写入共享缓存会阻止后续的共边加密，
     // 即使该面根本没有跨圈，也会改变原本正常的螺纹和邻面。
     let mut probe = None;
-    for (face, s, pitch) in threads {
-        let trace = if pitch.is_some() {
-            probe.get_or_insert_with(|| cadmpeg_tessellate::Tessellator::new(ir, builder.options()))
-                .face(&face.id)
-        } else {
-            builder.face(&face.id)
-        };
-        let Ok(mut trace) = trace else {
-            continue;
-        };
-        if let Some(pitch) = pitch {
-            if trace.deviation > options.chord
-                && let Some(mesh) = line_thread(&Patch::new(s, face.sense, options), trace, pitch)
+    for (face, s, line) in threads {
+        if let Some(helix) = line {
+            let sampler = probe.get_or_insert_with(||
+                cadmpeg_tessellate::Tessellator::new(ir, builder.options())
+            );
+            let mut patch = Patch::new(s, face.sense, options);
+            patch.helix = Some(helix);
+            let boundary = match sampler.face(&face.id) {
+                Ok(m) if m.deviation <= options.chord => continue,
+                Ok(m) => Some(m),
+                Err(_) => thread_boundary(&patch, index, face, helix, sampler),
+            };
+            if let Some(m) = boundary
+                && let Some(mesh) = line_thread(&patch, m, helix.path().pitch().get())
             {
                 result.insert(face.id.clone(), mesh);
             }
             continue;
         }
+        let Ok(mut trace) = builder.face(&face.id) else { continue };
         let [a, b, c, d] = trace.coedges.as_slice() else {
             continue;
         };
@@ -820,6 +841,62 @@ pub(super) fn round_threads(
     result
 }
 
+// 反求跨圈可能使参数环无法闭合，网格器在返回边界之前就会拒绝该面。
+// 从邻面取同一条三维共边。径向直线截面由半径确定 U，极角与轴向高度确定 V。
+fn thread_boundary(
+    patch: &Patch,
+    index: &ModelIndex,
+    face: &Face,
+    helix: &cadmpeg_ir::geometry::helix::HelixSurfaceConstruction,
+    builder: &mut cadmpeg_tessellate::Tessellator,
+) -> Option<FaceMesh> {
+    use cadmpeg_ir::geometry::helix::HelixSurfaceProfile;
+    use std::f64::consts::TAU;
+    let HelixSurfaceProfile::Line(line) = helix.profile() else { return None };
+    let d = line.direction().get();
+    let path = helix.path();
+    let pitch = path.pitch().get();
+    let axis = path.axis().get().unit()?;
+    let major = path.major().get();
+    let minor = path.minor().get();
+    let radius = major.norm();
+    if d.y != 0. || d.x == 0. || pitch.dot(pitch) == 0. || radius == 0. {
+        return None;
+    }
+    let id = face.loops.stated().next()?;
+    let LoopBoundary::Ring(ring) = &index.loops(id.as_str(), StandardIndex)?.boundary else {
+        return None;
+    };
+    let mut coedges = Vec::new();
+    for id in ring.coedges() {
+        let edge = index.coedges(id.as_str(), StandardIndex)?;
+        let next = index.coedges(edge.radial_next.as_str(), StandardIndex)?;
+        if edge.sense == next.sense || edge.use_curve.is_some() || next.use_curve.is_some() {
+            return None;
+        }
+        let other = index.loops(next.owner_loop.as_str(), StandardIndex)?;
+        let neighbor = builder.face(&other.face).ok()?;
+        let mut points = neighbor.coedges.into_iter().find(|e| e.coedge == next.id)?.points;
+        points.reverse();
+        let uv = points.iter().map(|p| {
+            let a = p.vector_from(path.center().get());
+            let r = (a - axis.scale(a.dot(axis))).norm();
+            let u = ((r / radius - 1.) / d.x).clamp(patch.u[0], patch.u[1]);
+            let angle = a.dot(minor).atan2(a.dot(major));
+            let turns = (a - axis.scale(u * d.z)).dot(pitch) / pitch.dot(pitch);
+            let v = angle + (turns - angle / TAU).round() * TAU;
+            [u, v.clamp(patch.v[0], patch.v[1])]
+        }).collect();
+        coedges.push(CoedgeTrace {
+            coedge: id.clone(), points, uv, from_pcurve: false, derived: None,
+        });
+    }
+    Some(FaceMesh {
+        coedges, positions: Vec::new(), normals: Vec::new(), triangles: Vec::new(),
+        deviation: 0., refinement_exhausted: false,
+    })
+}
+
 // 等径直线截面螺旋面每转一圈恰好平移一个导程。最近点反求若落在邻圈，
 // 先按轴向偏差找回圈数，再沿切平面反求，保留原始三维共边。
 fn line_thread(patch: &Patch, mut trace: FaceMesh, pitch: Vector3) -> Option<FaceMesh> {
@@ -839,6 +916,7 @@ fn line_thread(patch: &Patch, mut trace: FaceMesh, pitch: Vector3) -> Option<Fac
     project_boundary(patch, &mut trace)?;
     monotone_strip(patch, &trace, 1, StripOrder::Normal)
         .or_else(|| monotone_strip(patch, &trace, 1, StripOrder::FoldedTip))
+        .or_else(|| monotone_strip(patch, &trace, 1, StripOrder::Helix))
 }
 
 impl<'a> Patch<'a> {
@@ -900,6 +978,7 @@ impl<'a> Patch<'a> {
             options,
             wrap_u: s.u_periodic(),
             taper: None,
+            helix: None,
             sign: if s.normal_reversed() ^ (sense == Sense::Reversed) {
                 -1.
             } else {
@@ -1025,19 +1104,36 @@ pub(super) fn sample_strips(
 }
 
 // 多圈螺纹的参数域狭长，跨越多个螺距的初始三角形在细分后仍可能翻面。
-// 对边采样一一对应时，用四条原始共边做双向插值，只重新计算内部点。
-pub(super) fn paired_grid(
+pub(super) fn repair_strip(
     s: &NurbsSurface,
+    definition: Option<&ProceduralSurfaceDefinition>,
     sense: Sense,
     old: &FaceMesh,
     options: Options,
 ) -> Option<FaceMesh> {
-    let patch = Patch::new(s, sense, options);
-    grid(&patch, old).or_else(|| {
+    use cadmpeg_ir::geometry::helix::HelixSurfaceProfile;
+    let mut patch = Patch::new(s, sense, options);
+    // 参数环已闭合的螺纹也可能在斜切端翻面。所有修复路径均按原构造复核弦高。
+    if let Some(ProceduralSurfaceDefinition::Helix { construction: helix }) = definition
+        && matches!(helix.profile(), HelixSurfaceProfile::Line(_))
+        && helix.path().apex_factor().get() == 0.
+        && profile_axis(s) == Some(1)
+    {
+        patch.helix = Some(helix);
+    }
+    if old.refinement_exhausted && (s.u_count() == 2 || s.v_count() == 2) {
+        // 对边采样一一对应时，用四条原始共边做双向插值，只重新计算内部点。
+        if let Some(mesh) = grid(&patch, old) {
+            return Some(mesh);
+        }
         let along = profile_axis(s)?;
-        monotone_strip(&patch, old, along, StripOrder::Normal)
-            .or_else(|| folded_strip(s, sense, old, options))
-    })
+        if let Some(mesh) = monotone_strip(&patch, old, along, StripOrder::Normal) {
+            return Some(mesh);
+        }
+    } else if s.u_count() <= 2 && s.v_count() <= 2 {
+        return None;
+    }
+    folded_strip(patch, old)
 }
 
 fn grid(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
@@ -1138,18 +1234,17 @@ fn has_fold(old: &FaceMesh) -> bool {
 }
 
 // 直纹面和双向弯曲的窄面都可能在短端翻面，即使原细分已经满足弦高。
-pub(super) fn folded_strip(
-    s: &NurbsSurface,
-    sense: Sense,
-    old: &FaceMesh,
-    options: Options,
-) -> Option<FaceMesh> {
+fn folded_strip(patch: Patch, old: &FaceMesh) -> Option<FaceMesh> {
+    let s = patch.s;
+    let options = patch.options;
     if s.u_periodic() || s.v_periodic() || !has_fold(old) {
         return None;
     }
-    let patch = Patch::new(s, sense, options);
     if let Some(along) = profile_axis(s) {
-        return monotone_strip(&patch, old, along, StripOrder::FoldedTip);
+        return monotone_strip(&patch, old, along, StripOrder::FoldedTip).or_else(|| {
+            patch.helix?;
+            monotone_strip(&patch, old, along, StripOrder::Helix)
+        });
     }
     if let Some(mesh) = monotone_strip(&patch, old, 0, StripOrder::Normal)
         .or_else(|| monotone_strip(&patch, old, 1, StripOrder::Normal))
@@ -1215,9 +1310,9 @@ fn check_folded_ruled_trim<const N: usize>(
         triangles,
         deviation: 0., refinement_exhausted: false,
     };
-    let folded = folded_strip(&s, Sense::Reversed, &old, Options::default());
+    let folded = repair_strip(&s, None, Sense::Reversed, &old, Options::default());
     old.refinement_exhausted = true;
-    let paired = paired_grid(&s, Sense::Reversed, &old, Options::default());
+    let paired = repair_strip(&s, None, Sense::Reversed, &old, Options::default());
     assert!(paired.is_some());
     for mesh in [folded.unwrap(), paired.unwrap()] {
         assert_eq!(mesh.triangles.len(), N - 2);
@@ -1284,7 +1379,7 @@ fn folded_curved_strip_keeps_the_recess_at_either_end() {
             triangles: (2..n).map(|i| [1, i, (i + 1) % n]).collect(),
             deviation: 0., refinement_exhausted: false,
         };
-        let mesh = folded_strip(&s, Sense::Reversed, &old, Options::default())
+        let mesh = repair_strip(&s, None, Sense::Reversed, &old, Options::default())
             .expect("应从窄端接回凹口");
         assert!(crate::sphere::matches_trim(&mesh));
         assert_eq!(mesh.triangles.len(), 5);
@@ -1319,6 +1414,7 @@ enum StripOrder {
     FoldedTip,
     FromLow,
     FromHigh,
+    Helix,
 }
 
 // 按轮廓参数单调的两条裁剪路径拼接，保留每一段原始共边。
@@ -1330,8 +1426,10 @@ fn monotone_strip(
     order: StripOrder,
 ) -> Option<FaceMesh> {
     let folded_tip = matches!(order, StripOrder::FoldedTip);
-    let curved = matches!(order, StripOrder::FromLow | StripOrder::FromHigh);
-    if old.coedges.len() < 4 {
+    let helix = matches!(order, StripOrder::Helix);
+    let directed = matches!(order, StripOrder::FromLow | StripOrder::FromHigh) || helix;
+    let minimum = if helix { 3 } else { 4 };
+    if old.coedges.len() < minimum {
         return None;
     }
     let mut uv = Vec::new();
@@ -1355,7 +1453,7 @@ fn monotone_strip(
             if crate::sphere::rounded(p, on).norm() > patch.options.chord {
                 return None;
             }
-            if curved && key(p) == prev {
+            if directed && key(p) == prev {
                 continue;
             }
             prev = key(p);
@@ -1384,11 +1482,11 @@ fn monotone_strip(
         while i + 1 < a.len() || j + 1 < b.len() {
             let (x, y) = (a[i], b[j]);
             let z = if j + 1 == b.len()
-                || (i + 1 < a.len() && if (folded_tip || curved) && (i + 2 == a.len() || j + 2 == b.len()) {
+                || (i + 1 < a.len() && if (folded_tip || directed) && (i + 2 == a.len() || j + 2 == b.len()) {
                     i + 2 < a.len()
-                } else if curved && (i == 0) != (j == 0) {
+                } else if directed && (i == 0) != (j == 0) {
                     i == 0
-                } else if curved && valid(x, y, a[i + 1]) != valid(x, y, b[j + 1]) {
+                } else if directed && valid(x, y, a[i + 1]) != valid(x, y, b[j + 1]) {
                     valid(x, y, a[i + 1])
                 } else if ruled {
                     uv[x][along] + uv[a[i + 1]][along] < uv[y][along] + uv[b[j + 1]][along]
@@ -1418,7 +1516,9 @@ fn monotone_strip(
         // 起止端均允许一段轮廓参数恒定的母线。
         let n = path.len();
         let v = |k: usize| uv[path[k]][along];
-        if let Some(peak) = (1..n - 2).find(|&k| v(k + 1) <= v(k)) {
+        // 斜切的螺纹端部可沿角度略微折返，甚至只剩三条边。按原环顺序
+        // 逐段选择有向连接，再检查所有三角形与边界，不把短端单独切成扇形。
+        if !helix && let Some(peak) = (1..n - 2).find(|&k| v(k + 1) <= v(k)) {
             if !folded_tip || v(peak + 1) == v(peak) {
                 return None;
             }

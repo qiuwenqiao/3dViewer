@@ -1235,6 +1235,87 @@ mod tests {
     }
 
     #[test]
+    fn trimmed_helix_flanks_preserve_winding_at_oblique_ends() {
+        check_orientation(include_bytes!("../../../tests/fixtures/imperial-thread.ipt"), [0, 4, 6], true);
+    }
+
+    #[test]
+    fn spring_flank_keeps_its_winding_even_without_a_chord_warning() {
+        check_orientation(include_bytes!("../../../tests/fixtures/flat-wire-spring.ipt"), [8], true);
+    }
+
+    #[test]
+    fn interrupted_thread_keeps_triangular_and_folded_ends_on_the_correct_turn() {
+        check_orientation(
+            include_bytes!("../../../tests/fixtures/interrupted-thread.ipt"),
+            [8, 17, 21, 45, 86, 147, 196, 217],
+            true,
+        );
+    }
+
+    #[test]
+    fn interrupted_thread_checks_interior_chords_against_the_original_pitch() {
+        let (part, _) = read(include_bytes!("../../../tests/fixtures/interrupted-thread.ipt")).unwrap();
+        let (mut ir, _, _) = part.into_parts();
+        restore_surfaces(&mut ir, &[17]);
+        let options = Options::default();
+        let index = cadmpeg_ir::index::ModelIndex::new_model_only(&ir);
+        let mut builder = Tessellator::new(&ir, crate::tolerance::sampling(&ir, options));
+        let mut faces = crate::trimmed::round_threads(&ir, &index, &mut builder, options, true);
+        let mesh = faces.remove(&ir.geometry.faces[17].id).unwrap();
+        // 两条螺旋边之间的内部弦。原始半径 8.75 mm，每转升高 1.5 mm，
+        // 牙侧沿径向每收缩 1 mm，轴向下降 0.5 mm。
+        check_thread_chords(&mesh, |u, v| {
+            let drop = u * 20f64.sqrt();
+            let r = 8.75 - 2. * drop;
+            let h = -0.75 + 1.5 * v / std::f64::consts::TAU - drop;
+            Point3::new(r * v.cos(), h, -r * v.sin())
+        });
+    }
+
+    #[test]
+    fn imperial_thread_checks_repaired_chords_against_the_original_pitch() {
+        let (part, _) = read(include_bytes!("../../../tests/fixtures/imperial-thread.ipt")).unwrap();
+        let (mut ir, _, _) = part.into_parts();
+        restore_surfaces(&mut ir, &[0, 4, 6]);
+        let options = Options::default();
+        let index = cadmpeg_ir::index::ModelIndex::new_model_only(&ir);
+        let mut builder = Tessellator::new(&ir, crate::tolerance::sampling(&ir, options));
+        crate::trimmed::round_threads(&ir, &index, &mut builder, options, true);
+        crate::trimmed::sample_strips(&ir, &index, &mut builder, options);
+        let face = &ir.geometry.faces[6];
+        let old = builder.face(&face.id).unwrap();
+        let mesh = crate::strips::repair(&ir, &index, face, Some(&old), options).unwrap();
+        // 32 牙/英寸，导程 0.79375 mm，轴向沿 X。
+        check_thread_chords(&mesh, |u, v| {
+            let r = 11.476620209841313 * (1. + 0.7545996887148128 * u);
+            let x = -0.69453125 + 0.79375 * v / std::f64::consts::TAU + 5. * u;
+            Point3::new(x, r * v.cos(), r * v.sin())
+        });
+    }
+
+    fn check_thread_chords(mesh: &cadmpeg_tessellate::FaceMesh, surface: impl Fn(f64, f64) -> Point3) {
+        let key = |p: Point3| [p.x, p.y, p.z].map(f64::to_bits);
+        let boundary: HashMap<_, _> = mesh.coedges.iter()
+            .flat_map(|e| e.points.iter().zip(&e.uv).map(|(&p, &uv)| (key(p), uv))).collect();
+        let mut checked = 0;
+        for t in &mesh.triangles {
+            for i in 0..3 {
+                let [a, b] = [t[i], t[(i + 1) % 3]].map(|j| mesh.positions[j]);
+                if let (Some(x), Some(y)) = (boundary.get(&key(a)), boundary.get(&key(b))) {
+                    let u = (x[0] + y[0]) * 0.5;
+                    let v = (x[1] + y[1]) * 0.5;
+                    let p = surface(u, v);
+                    let gap = (crate::sphere::rounded(a, p) + crate::sphere::rounded(b, p)).norm() * 0.5;
+                    assert!(gap <= Options::default().chord, "螺旋面弦中点偏差 {gap} mm");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 0);
+    }
+
+    #[test]
     fn split_lead_screw_flanks_keep_their_winding_and_chord() {
         check_orientation(include_bytes!("../../../tests/fixtures/split-lead-screw.ipt"), [8, 36, 80], false);
     }

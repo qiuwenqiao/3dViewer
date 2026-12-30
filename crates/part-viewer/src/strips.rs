@@ -1187,16 +1187,11 @@ pub(super) fn repair(
             return Some(mesh);
         }
         match surface {
-            SurfaceGeometry::Procedural { cache: Some(SolvedSurfaceGeometry::Nurbs(s)), .. }
-                if old.refinement_exhausted && face.loops.stated().count() == 1
-                    && (s.u_count() == 2 || s.v_count() == 2) =>
+            SurfaceGeometry::Procedural { cache: Some(SolvedSurfaceGeometry::Nurbs(s)), construction }
+                if face.loops.stated().count() == 1 =>
             {
-                return crate::trimmed::paired_grid(s, face.sense, old, options);
-            }
-            SurfaceGeometry::Procedural { cache: Some(SolvedSurfaceGeometry::Nurbs(s)), .. }
-                if face.loops.stated().count() == 1 && (s.u_count() > 2 || s.v_count() > 2) =>
-            {
-                return crate::trimmed::folded_strip(s, face.sense, old, options);
+                let def = index.procedural_surfaces(construction.as_str(), StandardIndex);
+                return crate::trimmed::repair_strip(s, def.map(|d| d.definition()), face.sense, old, options);
             }
             SurfaceGeometry::Solved(SolvedSurfaceGeometry::Torus(t))
                 if old.coedges.len() >= 2 && face.loops.boundary()?.len() == old.coedges.len()
