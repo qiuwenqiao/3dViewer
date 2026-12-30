@@ -1,4 +1,5 @@
 /node_modules/
+/deps/occt-7.7.0/
 /target/
 /dist/
 /build/

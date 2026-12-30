@@ -1,6 +1,10 @@
 # 编译独立的 STEP 转换进程。Windows 用 CMAKE_PREFIX_PATH 指向 OCCT 的 Library 目录。
 cmake_minimum_required(VERSION 3.21)
 project(swz-step LANGUAGES CXX)
+if(WIN32)
+    # 本地 SDK 位于项目的 deps 目录，显式指定的 CMake 前缀优先。
+    list(APPEND CMAKE_PREFIX_PATH "${CMAKE_CURRENT_LIST_DIR}/../../deps/occt-7.7.0/Library")
+endif()
 find_path(OCCT_INC STEPCAFControl_Reader.hxx PATH_SUFFIXES opencascade REQUIRED)
 find_library(OCCT_KERNEL TKernel REQUIRED)
 get_filename_component(OCCT_LIB "${OCCT_KERNEL}" DIRECTORY)
