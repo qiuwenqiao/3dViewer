@@ -799,10 +799,10 @@ fn append_faces(
     if !solidworks && ir.geometry.surfaces.iter().any(|s| matches!(
         &s.geometry,
         SurfaceGeometry::Procedural { cache: Some(SolvedSurfaceGeometry::Nurbs(n)), .. }
-            if trimmed::profile_axis(n).is_some()
+            if trimmed::strip_candidate(n)
     )) {
         let model = index.get_or_init(|| cadmpeg_ir::index::ModelIndex::new_model_only(ir));
-        trimmed::sample_ruled(ir, model, &mut builder, options);
+        trimmed::sample_strips(ir, model, &mut builder, options);
     }
     #[cfg(feature = "inventor")]
     if !solidworks && ir.geometry.surfaces.iter().any(|s| {

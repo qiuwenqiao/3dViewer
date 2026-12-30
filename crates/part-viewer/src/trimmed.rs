@@ -100,8 +100,8 @@ fn taper_grid(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
     // 母线可能被切成多段。反求后的短端若有折返，先分出折返段，
     // 与主带一起校验原有向边界和拔模面的弦高。
     grid(patch, &boundary)
-        .or_else(|| monotone_strip(patch, &boundary, 0, false))
-        .or_else(|| monotone_strip(patch, &boundary, 0, true))
+        .or_else(|| monotone_strip(patch, &boundary, 0, StripOrder::Normal))
+        .or_else(|| monotone_strip(patch, &boundary, 0, StripOrder::FoldedTip))
 }
 
 struct Patch<'a> {
@@ -856,7 +856,7 @@ impl<'a> Patch<'a> {
 }
 
 // 直纹面沿一维线性插值，另一维是轮廓的推进方向。
-pub(super) fn profile_axis(s: &NurbsSurface) -> Option<usize> {
+fn profile_axis(s: &NurbsSurface) -> Option<usize> {
     if s.u_periodic() || s.v_periodic() {
         return None;
     }
@@ -867,9 +867,13 @@ pub(super) fn profile_axis(s: &NurbsSurface) -> Option<usize> {
     }
 }
 
+pub(super) fn strip_candidate(s: &NurbsSurface) -> bool {
+    profile_axis(s).is_some() || curved_axis(s).is_some()
+}
+
 // 斜切端可能沿着近似直线，曲线本身满足弦高，两个参数
 // 的中点却已偏离曲面。先检查原共边，再把确实超差的边界加密。
-pub(super) fn sample_ruled(
+pub(super) fn sample_strips(
     ir: &cadmpeg_ir::CadIr,
     index: &ModelIndex,
     builder: &mut cadmpeg_tessellate::Tessellator,
@@ -884,11 +888,19 @@ pub(super) fn sample_ruled(
     let mut finest = None;
     for face in &ir.geometry.faces {
         let Some(SurfaceGeometry::Procedural {
-            cache: Some(SolvedSurfaceGeometry::Nurbs(s)), ..
+            cache: Some(SolvedSurfaceGeometry::Nurbs(s)), construction
         }) = index.surfaces(face.surface.as_str(), StandardIndex).map(|s| &s.geometry) else {
             continue;
         };
-        if profile_axis(s).is_none() || face.loops.stated().count() != 1 {
+        if !strip_candidate(s) || face.loops.stated().count() != 1 {
+            continue;
+        }
+        let curved = profile_axis(s).is_none();
+        // 构造面的缓存可能偏离实际曲面，不能据此改变共边的采样。
+        if curved && !matches!(
+            index.procedural_surfaces(construction.as_str(), StandardIndex).map(|p| p.definition()),
+            Some(ProceduralSurfaceDefinition::Exact(_))
+        ) {
             continue;
         }
         let Ok(mesh) = trial.face(&face.id) else { continue };
@@ -924,6 +936,23 @@ pub(super) fn sample_ruled(
             complete.then_some(true)
         };
         if within(&mesh) == Some(false) {
+            // 双向弯曲时，只有加密后确实能沿两侧共边拼成完整窄带才改变共享采样。
+            if curved {
+                if finer.face(&face.id).is_ok_and(|m| m.deviation <= options.chord
+                    && curved_strip(&patch, &m).is_some())
+                {
+                    // 参数中点偏离不等于网格折叠。复现原始翻面后才改动相邻面的共边。
+                    trial.set_options(saved);
+                    let folded = trial.face(&face.id).is_ok_and(|m| has_fold(&m));
+                    trial.set_options(probe);
+                    if !folded {
+                        continue;
+                    }
+                    builder.set_options(half);
+                    let _ = builder.face(&face.id);
+                }
+                continue;
+            }
             // 继续加密若仍不能让共边贴合曲面，只会改变后续三角化的
             // 分段位置，可能在斜切端引入翻面。复测达标才采用第二次加密。
             let sampling = if finer.face(&face.id).is_ok_and(|m| within(&m) == Some(false))
@@ -952,7 +981,7 @@ pub(super) fn paired_grid(
     let patch = Patch::new(s, sense, options);
     grid(&patch, old).or_else(|| {
         let along = profile_axis(s)?;
-        monotone_strip(&patch, old, along, false)
+        monotone_strip(&patch, old, along, StripOrder::Normal)
             .or_else(|| folded_strip(s, sense, old, options))
     })
 }
@@ -1046,6 +1075,14 @@ fn grid(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
     patch.finish_grid(mesh, &uv)
 }
 
+fn has_fold(old: &FaceMesh) -> bool {
+    old.triangles.iter().any(|tri| {
+        let [a, b, c] = tri.map(|i| old.positions[i]);
+        let [x, y, z] = tri.map(|i| old.normals[i]);
+        b.vector_from(a).cross(c.vector_from(a)).dot(x + y + z) < 0.
+    })
+}
+
 // 直纹面和双向弯曲的窄面都可能在短端翻面，即使原细分已经满足弦高。
 pub(super) fn folded_strip(
     s: &NurbsSurface,
@@ -1053,19 +1090,16 @@ pub(super) fn folded_strip(
     old: &FaceMesh,
     options: Options,
 ) -> Option<FaceMesh> {
-    if s.u_periodic() || s.v_periodic() || !old.triangles.iter().any(|tri| {
-        let [a, b, c] = tri.map(|i| old.positions[i]);
-        let [x, y, z] = tri.map(|i| old.normals[i]);
-        b.vector_from(a).cross(c.vector_from(a)).dot(x + y + z) < 0.
-    }) {
+    if s.u_periodic() || s.v_periodic() || !has_fold(old) {
         return None;
     }
     let patch = Patch::new(s, sense, options);
     if let Some(along) = profile_axis(s) {
-        return monotone_strip(&patch, old, along, true);
+        return monotone_strip(&patch, old, along, StripOrder::FoldedTip);
     }
-    if let Some(mesh) = monotone_strip(&patch, old, 0, false)
-        .or_else(|| monotone_strip(&patch, old, 1, false))
+    if let Some(mesh) = monotone_strip(&patch, old, 0, StripOrder::Normal)
+        .or_else(|| monotone_strip(&patch, old, 1, StripOrder::Normal))
+        .or_else(|| curved_strip(&patch, old))
     {
         return Some(mesh);
     }
@@ -1165,14 +1199,84 @@ fn folded_ruled_side_keeps_the_recess_below_the_return() {
     );
 }
 
+#[test]
+fn folded_curved_strip_keeps_the_recess_at_either_end() {
+    use cadmpeg_ir::geometry::nurbs::{NurbsPoleGrid, NurbsSurfaceAxis};
+    use cadmpeg_ir::ids::CoedgeId;
+    let point = |[x, y]: Uv| Point3::new(x, y, 0.01 * x * y);
+    let rows = [0., 0.5, 1.].map(|x| [0., 0.25, 0.75, 1.].map(|y| point([x, y])).to_vec());
+    let s = NurbsSurface::new(
+        NurbsSurfaceAxis::new(2, vec![0., 0., 0., 1., 1., 1.], false),
+        NurbsSurfaceAxis::new(2, vec![0., 0., 0., 0.5, 1., 1., 1.], false),
+        NurbsPoleGrid::Polynomial { rows: rows.to_vec() }, false,
+    ).unwrap();
+    // 从宽端推进会提前耗尽右侧短边。分段点也可能在导出时与前一点重合。
+    for split in [false, true] {
+        let mut uv = vec![[0.8, 0.], [0., 0.2], [0.3, 0.4], [0.3, 0.8],
+                          [0.2, 1.], [0.5, 0.7], [1., 0.3]];
+        if split {
+            uv.insert(3, [0.3, 0.400000001]);
+        }
+        let n = uv.len();
+        let positions: Vec<_> = uv.iter().copied().map(point).collect();
+        let old = FaceMesh {
+            coedges: (0..n).map(|i| CoedgeTrace {
+                coedge: CoedgeId::mint(&format!("test:strip:edge#{i}")).unwrap(),
+                points: vec![positions[i], positions[(i + 1) % n]],
+                uv: vec![uv[i], uv[(i + 1) % n]],
+                from_pcurve: false, derived: None,
+            }).collect(),
+            positions, normals: vec![Vector3::new(0., 0., -1.); n],
+            triangles: (2..n).map(|i| [1, i, (i + 1) % n]).collect(),
+            deviation: 0., refinement_exhausted: false,
+        };
+        let mesh = folded_strip(&s, Sense::Reversed, &old, Options::default())
+            .expect("应从窄端接回凹口");
+        assert!(crate::sphere::matches_trim(&mesh));
+        assert_eq!(mesh.triangles.len(), 5);
+        for tri in &mesh.triangles {
+            let [a, b, c] = tri.map(|i| crate::sphere::rounded(mesh.positions[i], old.positions[0]));
+            assert!((b - a).cross(c - a).z < 0.);
+        }
+    }
+}
+
+// 窄带横向只有一段，沿含内节点的方向推进。凹口可能出现在任一端，
+// 从一端先连最短弦无法覆盖另一端时，反向拼接并重做全部校验。
+fn curved_axis(s: &NurbsSurface) -> Option<usize> {
+    if s.u_periodic() || s.v_periodic() || s.u_count() <= 2 || s.v_count() <= 2 {
+        return None;
+    }
+    match (s.u_count() > s.u_degree() as usize + 1, s.v_count() > s.v_degree() as usize + 1) {
+        (false, true) => Some(1),
+        (true, false) => Some(0),
+        _ => None,
+    }
+}
+
+fn curved_strip(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
+    let along = curved_axis(patch.s)?;
+    monotone_strip(patch, old, along, StripOrder::FromLow)
+        .or_else(|| monotone_strip(patch, old, along, StripOrder::FromHigh))
+}
+
+enum StripOrder {
+    Normal,
+    FoldedTip,
+    FromLow,
+    FromHigh,
+}
+
 // 按轮廓参数单调的两条裁剪路径拼接，保留每一段原始共边。
 // 直纹面翻面时，两侧均推进到末段才接终点，避免把短边自身的相邻两段连成一片。
 fn monotone_strip(
     patch: &Patch,
     old: &FaceMesh,
     along: usize,
-    folded_tip: bool,
+    order: StripOrder,
 ) -> Option<FaceMesh> {
+    let folded_tip = matches!(order, StripOrder::FoldedTip);
+    let curved = matches!(order, StripOrder::FromLow | StripOrder::FromHigh);
     if old.coedges.len() < 4 {
         return None;
     }
@@ -1185,6 +1289,9 @@ fn monotone_strip(
         deviation: old.deviation,
         refinement_exhausted: false,
     };
+    // 与有向边校验使用同一导出坐标。只合并相邻的零长段，保留原共边轨迹。
+    let key = |p: Point3| [p.x, p.y, p.z].map(|v| (v as f32).to_bits());
+    let mut prev = key(*old.coedges.last()?.points.last()?);
     for e in &old.coedges {
         if e.uv.len() < 2 || e.uv.len() != e.points.len() {
             return None;
@@ -1194,13 +1301,17 @@ fn monotone_strip(
             if crate::sphere::rounded(p, on).norm() > patch.options.chord {
                 return None;
             }
+            if curved && key(p) == prev {
+                continue;
+            }
+            prev = key(p);
             uv.push(param);
             mesh.positions.push(p);
             mesh.normals.push(n.unit()?.scale(patch.sign));
         }
     }
     let len = uv.len();
-    if len > patch.options.max_vertices {
+    if len < 3 || len > patch.options.max_vertices {
         return None;
     }
     let lo = (0..len).min_by(|&i, &j| uv[i][along].total_cmp(&uv[j][along]))?;
@@ -1209,13 +1320,22 @@ fn monotone_strip(
     // 可能连续多段近似恒参，选较短的横向连线，避免沿同一侧连成扇形。
     let ruled = profile_axis(patch.s).is_some();
     let mut pending = Vec::new();
+    let valid = |i: usize, j: usize, k: usize| {
+        let [a, b, c] = [i, j, k].map(|l| uv[l]);
+        // 候选片的边 z → x 或 y → z 与原有向边相反，翻到面法线后必须一致。
+        ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) * patch.sign < 0.
+    };
     let mut connect = |a: &[usize], b: &[usize]| {
         let (mut i, mut j) = (0, 0);
         while i + 1 < a.len() || j + 1 < b.len() {
             let (x, y) = (a[i], b[j]);
             let z = if j + 1 == b.len()
-                || (i + 1 < a.len() && if folded_tip && (i + 2 == a.len() || j + 2 == b.len()) {
+                || (i + 1 < a.len() && if (folded_tip || curved) && (i + 2 == a.len() || j + 2 == b.len()) {
                     i + 2 < a.len()
+                } else if curved && (i == 0) != (j == 0) {
+                    i == 0
+                } else if curved && valid(x, y, a[i + 1]) != valid(x, y, b[j + 1]) {
+                    valid(x, y, a[i + 1])
                 } else if ruled {
                     uv[x][along] + uv[a[i + 1]][along] < uv[y][along] + uv[b[j + 1]][along]
                 } else {
@@ -1266,9 +1386,15 @@ fn monotone_strip(
         }
         Some(path)
     };
-    let a = side(1)?;
-    let b = side(len - 1)?;
-    connect(&a, &b);
+    let mut a = side(1)?;
+    let mut b = side(len - 1)?;
+    if matches!(order, StripOrder::FromHigh) {
+        a.reverse();
+        b.reverse();
+        connect(&b, &a);
+    } else {
+        connect(&a, &b);
+    }
     // 斜切牙面横向连线也可能超弦高。优先对分误差最大的边，两侧
     // 必须复用同一个中点。原共边只能在三角化前统一采样。
     let mut mids = std::collections::HashMap::new();
