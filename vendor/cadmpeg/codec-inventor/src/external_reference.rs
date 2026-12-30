@@ -570,8 +570,13 @@ fn parse_occurrences<'a>(
     let count = cursor.count32("occurrence count", 1_000_000)?;
     let mut occurrences = Vec::new();
     let table_state = cursor.u32("occurrence table reserved value")?;
-    // Schema 12 的第 21 版实例表也使用状态 1，记录仍遵循旧版布局。
-    let legacy_linked = schema == 12 && section_version == 21 && count != 0 && table_state == 1;
+    // 状态 1 的旧实例表中，第 21 版沿用普通记录，第 28 版在导出段保存链接名。
+    let legacy_linked = count != 0
+        && table_state == 1
+        && save_year < 2026
+        && ((schema == 12 && section_version == 21)
+            || (schema == 15 && section_version == 28 && save_year >= 2022));
+    let named_link = legacy_linked && section_version == 28;
     if !legacy_linked && (save_year < 2026 || table_state > 1) {
         require_u32(table_state, 0, "occurrence table reserved value")?;
     }
@@ -580,7 +585,9 @@ fn parse_occurrences<'a>(
     while index < count {
         let checkpoint = cursor.view;
         let start = cursor.position();
-        match parse_occurrence_record(ctx, source, cursor, section_version, save_year, schema) {
+        match parse_occurrence_record(
+            ctx, source, cursor, section_version, save_year, schema, named_link,
+        ) {
             Ok(occurrence) => {
                 index += 1 + usize::from(occurrence.header_name.is_some());
                 if index > count {
@@ -674,6 +681,7 @@ fn parse_occurrence_record<'a>(
     section_version: u16,
     save_year: u16,
     schema: u16,
+    named_link: bool,
 ) -> Result<UfrxOccurrence<'a>, CodecError> {
     let start = cursor.position();
     let reference_id = cursor.u32("occurrence reference id")?;
@@ -757,7 +765,7 @@ fn parse_occurrence_record<'a>(
     parse_occurrence_section(ctx, cursor, Some(&mut join))?;
     parse_occurrence_section(ctx, cursor, None)?;
     parse_occurrence_settings(ctx, cursor)?;
-    parse_occurrence_export(ctx, cursor, save_year, schema, reference_id)?;
+    parse_occurrence_export(ctx, cursor, save_year, schema, reference_id, named_link)?;
     let record = source
         .child(source.start() + start, source.start() + cursor.position())
         .ok_or_else(|| CodecError::Malformed("UFRxDoc occurrence range is invalid".into()))?;
@@ -819,6 +827,7 @@ fn parse_occurrence_export(
     save_year: u16,
     schema: u16,
     reference_id: u32,
+    named_link: bool,
 ) -> Result<(), CodecError> {
     cursor.take(10, "occurrence export state")?;
     if (2015..2022).contains(&save_year) {
@@ -862,6 +871,18 @@ fn parse_occurrence_export(
     }
     if save_year >= 2022 {
         cursor.u8("occurrence export padding")?;
+        if named_link {
+            let name = cursor.utf16(ctx, "occurrence export linked name", 65_536)?;
+            if !name.is_empty() {
+                cursor.take(16, "occurrence export document id")?;
+                require_u32(
+                    cursor.u32("occurrence export document state")?,
+                    0,
+                    "occurrence export document state",
+                )?;
+            }
+            return Ok(());
+        }
         cursor.u32("occurrence export trailer")?;
         if save_year >= 2026 && reference_id == 0 {
             cursor.take(16, "occurrence export document id")?;

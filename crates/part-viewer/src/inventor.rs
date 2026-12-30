@@ -946,6 +946,22 @@ mod tests {
     }
 
     #[test]
+    fn named_link_keeps_the_following_occurrence_aligned() {
+        let bytes = include_bytes!("../../../tests/fixtures/named-link.ipt");
+        let (part, preview) = read(bytes).unwrap();
+        let mesh = finish_inventor(part, preview).unwrap();
+        assert_eq!(mesh.indices.len(), 12 * 3);
+        assert!(mesh.warning.is_empty(), "{}", mesh.warning);
+
+        // 第一条记录有 8 个 UTF-16 字符的链接名，长度损坏时不能越过第二条记录。
+        let mut damaged = bytes.to_vec();
+        assert_eq!(&damaged[67514..67518], &8_u32.to_le_bytes());
+        damaged[67514..67518].copy_from_slice(&u32::MAX.to_le_bytes());
+        let (part, preview) = read(&damaged).unwrap();
+        assert!(finish_inventor(part, preview).unwrap().warning.contains("部分数据无法解析"));
+    }
+
+    #[test]
     fn legacy_linked_part_reads_both_occurrences_and_rejects_invalid_table_state() {
         let bytes = include_bytes!("../../../tests/fixtures/linked-part.ipt");
         let (part, preview) = read(bytes).unwrap();
