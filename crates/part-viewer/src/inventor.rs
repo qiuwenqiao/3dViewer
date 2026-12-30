@@ -459,6 +459,10 @@ mod tests {
         // 模拟轮圈的拟合边相对锥面内缩 0.0035 mm。
         *c = ConeSurface::new(c.origin(), *c.frame(),
             NonNegativeLength::new(c.radius().get() + 0.0035).unwrap(), c.ratio(), c.half_angle());
+        // 只保留该锥面，避免由不相关的环面或球面触发预采样。
+        let face = face.clone();
+        ir.geometry.faces.retain(|f| f.id == face.id);
+        ir.geometry.surfaces.retain(|s| s.id == face.surface);
         let options = Options::default();
         let index = cadmpeg_ir::index::ModelIndex::new_model_only(&ir);
         let mut builder = Tessellator::new(&ir, crate::tolerance::sampling(&ir, options));
@@ -474,6 +478,23 @@ mod tests {
                 assert!(gap <= options.chord, "锥面共享边中点偏差 {gap} mm");
             }
         }
+        let mut output = PartMesh::default();
+        let mut uncertain = 0;
+        let missing = append_faces(&ir, false, [0], &mut output, &mut uncertain, &HashMap::new(), false);
+        assert!(missing.is_empty() && !output.indices.is_empty());
+        for tri in output.indices.chunks_exact(3) {
+            for j in 0..3 {
+                let a = tri[j] as usize * 3;
+                let b = tri[(j + 1) % 3] as usize * 3;
+                let [x, y, z] = [0, 1, 2].map(|k| {
+                    (f64::from(output.positions[a + k]) + f64::from(output.positions[b + k])) * 0.5
+                });
+                let r = 8.291848476371775 + (z + 3.924224224191101) * 10_f64.to_radians().tan();
+                let gap = (x.hypot(y) - r).abs() * 10_f64.to_radians().cos();
+                assert!(gap <= options.chord, "独立锥面偏差 {gap} mm");
+            }
+        }
+        assert_eq!(uncertain, 0);
     }
 
     #[test]
@@ -553,7 +574,7 @@ mod tests {
             edge.points.reverse();
             edge.uv.reverse();
         }
-        crate::rims::trimmed_cone(c, cadmpeg_ir::topology::Sense::Reversed, &mut original, options).unwrap();
+        crate::rims::trimmed_cone(c, cadmpeg_ir::topology::Sense::Reversed, 2, &mut original, options).unwrap();
         assert!(crate::sphere::matches_trim(&original));
         for (p, n) in original.positions.iter().zip(&original.normals) {
             assert!(p.x * n.x + p.y * n.y < 0. && n.z > 0.);

@@ -387,9 +387,13 @@ fn torus_band(
     let axis = *t.frame().axis().as_raw();
     let major = t.major_radius().get();
     let minor = t.minor_radius().get().abs();
-    if n < 4 || n + 1 != b.points.len() || major <= minor {
+    if n < 4 || n + 1 != b.points.len() || major == minor {
         return None;
     }
+    // 纺锤环面内叶的管圆心位于实际径向的反侧，截面满足 (ρ + R)² + z² = r²。
+    // 此时最大纬圈半径是 r - R。原边界仍须逐点吻合，并且不能越过轴上极点。
+    let inner = major < minor;
+    let major = if inner { -major } else { major };
     let x = *t.frame().reference().as_raw();
     let y = axis.cross(x);
     let angles = |p: Point3| {
@@ -406,10 +410,16 @@ fn torus_band(
     // 纬圈绕主轴，截面圆绕管轴。两个方向均按第一圈的有向边排序。
     let along = usize::from(wrap(next[1] - start[1]).abs() > wrap(next[0] - start[0]).abs());
     let across = 1 - along;
+    if inner && (along != 0 || !contacts.is_empty() || [start, end].iter().any(|uv| {
+        major + minor * uv[1].cos() <= EPS
+    })) {
+        return None;
+    }
     let step = TAU / n as f64 * wrap(next[along] - start[along]).signum();
     let shift = (wrap(end[along] - start[along]) / step).round() as isize;
     let mut span = wrap(end[across] - start[across]);
-    let sign = if sense == Sense::Forward { 1. } else { -1. };
+    // 内叶的有符号纬圈半径为负，原参数法线与这里按实际径向计算的法线相反。
+    let sign = if (sense == Sense::Forward) != inner { 1. } else { -1. };
     let direction = step * sign * if along == 0 { 1. } else { -1. };
     // 对径截面相差半圈，atan2 在 ±π 两侧的舍入不能决定保留哪一半。
     if (span.abs() - TAU / 2.).abs() < 1e-12 {
@@ -429,7 +439,7 @@ fn torus_band(
     // 远离原点的弯管，分段后的剩余弦高可能小于坐标转 f32 的误差。
     // 先按包围盒各分量的半个间距预留，再沿用下方逐点实际误差检查。
     let rounding = [origin.x, origin.y, origin.z].map(|v| {
-        let extent = (v.abs() + major + minor) as f32;
+        let extent = (v.abs() + major.abs() + minor) as f32;
         f64::from(extent.next_up() - extent) * 0.5
     });
     let reserve = rounding[0].hypot(rounding[1]).hypot(rounding[2]);
@@ -1666,6 +1676,46 @@ fn spherical_cap(
         deviation: old.deviation,
         refinement_exhausted: false,
     })
+}
+
+#[test]
+fn inner_spindle_band_keeps_the_wheel_rims_and_inward_normals() {
+    use cadmpeg_ir::geometry::analytic::TorusSurface;
+    use cadmpeg_ir::ids::CoedgeId;
+    use cadmpeg_ir::math::Vector3;
+    use cadmpeg_tessellate::CoedgeTrace;
+    let center = Point3::new(0., 0., 0.);
+    let torus = TorusSurface::try_new(
+        center, Vector3::new(0., 0., 1.), Vector3::new(1., 0., 0.), 271.5, 296.,
+    ).unwrap();
+    let rim = |id: &str, v: f64, direction: f64| {
+        let mut points: Vec<_> = (0..128).map(|i| {
+            let u = direction * std::f64::consts::TAU * i as f64 / 128.;
+            let r = 296. * v.cos() - 271.5;
+            Point3::new(r * u.cos(), r * u.sin(), 296. * v.sin())
+        }).collect();
+        points.push(points[0]);
+        CoedgeTrace {
+            coedge: CoedgeId::mint(id).unwrap(), points, uv: vec![], from_pcurve: false, derived: None,
+        }
+    };
+    let old = FaceMesh {
+        positions: vec![], normals: vec![], triangles: vec![], deviation: 0.,
+        refinement_exhausted: true,
+        coedges: vec![rim("test:ipt:wheel#a", -0.035, 1.), rim("test:ipt:wheel#b", -0.046, -1.)],
+    };
+    let mesh = torus_band(&torus, Sense::Forward, &old, Options::default()).unwrap();
+    assert!(!mesh.refinement_exhausted && !mesh.triangles.is_empty());
+    assert!(crate::sphere::matches_trim(&mesh));
+    for t in &mesh.triangles {
+        let [a, b, c] = t.map(|i| crate::sphere::rounded(mesh.positions[i], center));
+        let n = (b - a).cross(c - a);
+        assert!(n.dot(a) < 0. && n.dot(mesh.normals[t[0]]) > 0.);
+        for p in [a, (a + b).scale(0.5), (b + c).scale(0.5), (a + c).scale(0.5)] {
+            let gap = ((p.x.hypot(p.y) + 271.5).hypot(p.z) - 296.).abs();
+            assert!(gap <= 0.01, "纺锤环面内叶弦高 {gap} mm");
+        }
+    }
 }
 
 #[test]

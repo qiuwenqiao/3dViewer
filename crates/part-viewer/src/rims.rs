@@ -215,6 +215,7 @@ pub(super) fn mesh_rims(
 pub(super) fn trimmed_cone(
     c: &cadmpeg_ir::geometry::analytic::ConeSurface,
     sense: Sense,
+    rings: usize,
     mesh: &mut FaceMesh,
     options: Options,
 ) -> Option<()> {
@@ -259,15 +260,15 @@ pub(super) fn trimmed_cone(
             last = Some(i);
         }
     }
-    // 只处理绕轴方向相反的两个闭环。螺纹在局部可以回折或跨越多个周期。
+    // 单环螺纹可跨越多周，但首尾总转角为零。双环必须各绕轴一周且方向相反。
     if next.len() != positions.len()
         || positions.len() < 6
         || positions.len() > options.max_vertices
     {
         return None;
     }
-    let mut turns = 0;
-    for _ in 0..2 {
+    let mut total = 0.;
+    for _ in 0..rings {
         let mut i = *next.keys().next()?;
         let start = i;
         let mut turn = 0.;
@@ -281,16 +282,16 @@ pub(super) fn trimmed_cone(
                 break;
             }
         }
-        if (turn.abs() - std::f64::consts::TAU).abs() > 1e-8 {
+        if rings == 2 && (turn.abs() - std::f64::consts::TAU).abs() > 1e-8 {
             return None;
         }
-        turns += if turn > 0. { 1 } else { -1 };
+        total += turn;
     }
-    if turns != 0 || !next.is_empty() {
+    if total.abs() > 1e-8 || !next.is_empty() {
         return None;
     }
     // 经度保持不变，高度单调映射为球面纬度。借用球面三角化连接
-    // 两个环，不切周期缝，也不移动边界点。实际顶点和法线仍由圆锥给出。
+    // 裁剪边，不切周期缝，也不移动边界点。实际顶点和法线仍由圆锥给出。
     let mid = (min + max) * 0.5;
     let scale = (radius + mid * slope) * h.cos();
     if scale <= 0. {
@@ -305,7 +306,7 @@ pub(super) fn trimmed_cone(
         normals.push((r - axis.scale(slope)).unit()?.scale(sign));
     }
     let edges = queue.iter().copied().collect::<HashSet<_>>();
-    let mut todo = crate::sphere::triangulate(&dirs, 2, queue, edges)?;
+    let mut todo = crate::sphere::triangulate(&dirs, rings, queue, edges)?;
     let mut tris = Vec::new();
     let mut mids = HashMap::new();
     // 各顶点在径向的投影最多可偏离理论半径 chord / cos(h)。

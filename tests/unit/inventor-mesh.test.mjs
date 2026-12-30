@@ -124,10 +124,10 @@ test('IPT 多环自交圆角不能把整片外叶画到头部', () => {
   assert.doesNotMatch(warning, /无法显示/);
 });
 
-test('IPT 龙头多环球面保留开口且不缺面', () => {
+test('IPT 龙头多环球面保留开口且单环锥螺纹精度达标', () => {
   const {positions, warning} = part('spout');
   assert.ok(positions.every((v, i) => i % 3 !== 1 || v < 33.5), '球冠穿出手柄上端');
-  assert.doesNotMatch(warning, /无法显示/);
+  assert.doesNotMatch(warning, /无法显示|预览精度未确认/);
   for (let i = 0; i < positions.length; i += 3) assert.ok(Math.abs(positions[i]) < 50);
 });
 

@@ -789,7 +789,7 @@ fn append_faces(
     #[cfg(feature = "inventor")]
     if !solidworks && ir.geometry.surfaces.iter().any(|s| {
         matches!(s.geometry, SurfaceGeometry::Solved(
-            SolvedSurfaceGeometry::Sphere(_) | SolvedSurfaceGeometry::Torus(_)))
+            SolvedSurfaceGeometry::Sphere(_) | SolvedSurfaceGeometry::Torus(_) | SolvedSurfaceGeometry::Cone(_)))
     }) {
         let model = index.get_or_init(|| cadmpeg_ir::index::ModelIndex::new_model_only(ir));
         tolerance::sample_trim(ir, model, &mut builder, options);
@@ -863,10 +863,12 @@ fn append_faces(
         let built = ball.map_or_else(|| builder.face(&face.id), Ok);
         #[cfg(feature = "inventor")]
         if !solidworks && let Ok(mesh) = &mut built
-            && (mesh.refinement_exhausted || face.loops.stated().count() == 2)
             && let Some(model) = index.get()
         {
-            strips::refine_torus(ir, model, face, mesh, &mut builder, options);
+            let rings = face.loops.stated().count();
+            if mesh.refinement_exhausted || rings == 2 {
+                strips::refine_torus(ir, model, face, mesh, &mut builder, options);
+            }
             // 圆柱也必须在读取存储网格之前重建。存储网格没有可配对的共边。
             if mesh.refinement_exhausted && mesh.deviation <= options.chord
                 && face.loops.boundary().is_some_and(|rings| rings.len() == 2)
@@ -876,8 +878,8 @@ fn append_faces(
                 rims::mesh_rims(model, &surface.geometry, face.sense, mesh, options);
             }
             // 窄锥带在周期缝附近可能反复细分，也可能在未报错时留下裂缝或反向三角形。
-            // 先按原始两圈圆边的母线配对，否则退回存储网格后就失去了共边。
-            if face.loops.stated().count() == 2 && mesh.deviation <= options.chord
+            // 双环先按母线配对，单环螺纹和回折边界保留原始有向裁剪段。
+            if (1..=2).contains(&rings) && mesh.deviation <= options.chord
                 && let Some(surface) = model.surfaces(face.surface.as_str(), cadmpeg_ir::index::StandardIndex)
                 && let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cone(c)) = &surface.geometry
                 && (mesh.refinement_exhausted || !sphere::matches_trim(mesh)
@@ -887,8 +889,8 @@ fn append_faces(
                         (b - a).cross(d - a).dot(x + y + z) <= 0.
                     }))
             {
-                if rims::mesh_rims(model, &surface.geometry, face.sense, mesh, options).is_none() {
-                    rims::trimmed_cone(c, face.sense, mesh, options);
+                if rings == 1 || rims::mesh_rims(model, &surface.geometry, face.sense, mesh, options).is_none() {
+                    rims::trimmed_cone(c, face.sense, rings, mesh, options);
                 }
             }
         }
