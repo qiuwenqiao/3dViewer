@@ -731,6 +731,41 @@ mod tests {
     }
 
     #[test]
+    fn periodic_ball_path_preserves_the_bearing_fillet_normals() {
+        check_rolling_normals(include_bytes!("../../../tests/fixtures/bearing-fillet.ipt"),
+            [0, 3, 10, 12, 15, 21, 25, 26]);
+    }
+
+    #[test]
+    fn open_ball_path_preserves_the_shaft_fillet_normals() {
+        check_rolling_normals(include_bytes!("../../../tests/fixtures/shaft-fillet.ipt"),
+            [0, 4, 16, 23, 26, 29, 30, 31]);
+    }
+
+    fn check_rolling_normals(bytes: &[u8], faces: [usize; 8]) {
+        let (part, preview) = read(bytes).unwrap();
+        let (ir, _, _) = part.into_parts();
+        for i in faces {
+            let mut mesh = PartMesh::default();
+            let mut uncertain = 0;
+            let missing = append_faces(&ir, false, [i], &mut mesh, &mut uncertain, &preview.facets, false);
+            assert!(missing.is_empty() && !mesh.indices.is_empty());
+            assert_eq!(uncertain, 0, "圆角面 {i} 未收敛");
+            let vector = |data: &[f32], k: u32| {
+                let k = 3 * k as usize;
+                Vector3::new(data[k].into(), data[k + 1].into(), data[k + 2].into())
+            };
+            for tri in mesh.indices.chunks_exact(3) {
+                let [a, b, c] = [0, 1, 2].map(|k| vector(&mesh.positions, tri[k]));
+                let [u, v, w] = [0, 1, 2].map(|k| vector(&mesh.normals, tri[k]));
+                assert!((b - a).cross(c - a).dot(u + v + w) > 0., "圆角面 {i} 翻转");
+                let cos = u.dot(v).min(v.dot(w)).min(w.dot(u));
+                assert!(cos >= Options::default().angle.cos() - 1e-6, "圆角面 {i} 的法线突变");
+            }
+        }
+    }
+
+    #[test]
     fn wrist_support_collapses_both_poles_without_reversed_slivers() {
         check_orientation(include_bytes!("../../../tests/fixtures/wrist-support.ipt"), [0], false);
     }

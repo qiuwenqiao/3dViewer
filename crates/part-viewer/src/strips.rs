@@ -80,7 +80,7 @@ pub(super) fn mesh(index: &ModelIndex, face: &Face, options: Options) -> Option<
     }
     let SurfaceGeometry::Procedural {
         cache: Some(SolvedSurfaceGeometry::Nurbs(s)),
-        ..
+        construction,
     } = &index
         .surfaces(face.surface.as_str(), StandardIndex)?
         .geometry
@@ -250,15 +250,62 @@ pub(super) fn mesh(index: &ModelIndex, face: &Face, options: Options) -> Option<
     })?;
     // 每列的 V 取值被两条裁剪曲线重新映射，原节点区间的弦高不能
     // 代表裁剪后的边。检查实际行、列及连接对角线，在整行或整列插点。
-    let section = |u, v| {
+    let mapped = |u, v| {
         let (a, b) = (at(&bottom, u), at(&top, u));
         if a < v0 - EPS || b > v1 + EPS || a >= b {
             return None;
         }
-        sample(u, a + (b - a) * (v - v0) / (v1 - v0))
+        Some(a + (b - a) * (v - v0) / (v1 - v0))
     };
+    let section = |u, v| sample(u, mapped(u, v)?);
     let reverse = s.normal_reversed() ^ (face.sense == Sense::Reversed);
     let cosine = options.angle.cos();
+    // 定半径圆角在接触端的两条偏导可能近乎平行，拟合面的叉积
+    // 会偏离原生滚动球法线。用裁剪后的 V 参数定位球心。
+    let radial = (|| {
+        use cadmpeg_ir::geometry::{
+            CurveGeometry, SolvedCurveGeometry,
+            blends::{BlendCrossSection, BlendRadiusLaw},
+            procedural_surfaces::ProceduralSurfaceDefinition,
+        };
+        let definition = index.procedural_surfaces(construction.as_str(), StandardIndex)?.definition();
+        let ProceduralSurfaceDefinition::Blend(blend) = definition else { return None };
+        let (BlendRadiusLaw::Constant { signed_radius }, BlendCrossSection::Circular) =
+            (blend.radius(), blend.cross_section()) else { return None };
+        let curve = index.curves(blend.spine().as_ref()?.as_str(), StandardIndex)?;
+        let CurveGeometry::Solved(SolvedCurveGeometry::Nurbs(g)) = &curve.geometry else { return None };
+        let radius = signed_radius.get().abs();
+        let knots = g.knots().as_slice();
+        let (lo, hi) = (knots[0], *knots.last()?);
+        let center = move |u, v| {
+            let t = mapped(u, v)?;
+            let t = if g.periodic() { lo + (t - lo).rem_euclid(hi - lo) } else { t };
+            cadmpeg_ir::eval::decode::nurbs_curve_point_at(Standard, g, t).ok().map(|p| p.get())
+        };
+        let direction = move |u, v, p: Point3| {
+            let d = p.vector_from(center(u, v)?);
+            if (d.norm() - radius).abs() > options.chord {
+                return None;
+            }
+            d.unit()
+        };
+        let (um, vm) = ((origin + end) * 0.5, (v0 + v1) * 0.5);
+        let q = section(um, vm)?;
+        let dot = direction(um, vm, q.point)?.dot(q.du.cross(q.dv).unit()?);
+        if dot.abs() < cosine {
+            return None;
+        }
+        let normal = move |u, v, p| Some(direction(u, v, p)?.scale(dot.signum()));
+        let mut inconsistent = false;
+        for u in [origin, end] {
+            for v in [v0, v1] {
+                let q = section(u, v)?;
+                let n = normal(u, v, q.point)?;
+                inconsistent |= q.du.cross(q.dv).unit().is_none_or(|a| a.dot(n) < cosine);
+            }
+        }
+        inconsistent.then_some(normal)
+    })();
     let mut positions = Vec::new();
     let mut normals = Vec::new();
     let mut deviation;
@@ -284,12 +331,16 @@ pub(super) fn mesh(index: &ModelIndex, face: &Face, options: Options) -> Option<
         for &u in &us {
             for &v in &vs {
                 let q = section(u, v)?;
-                let mut normal = q.du.cross(q.dv);
-                if normal.norm() < 1e-10 {
-                    let q = section(u + (origin + period * 0.5 - u) * 1e-6, v)?;
-                    normal = q.du.cross(q.dv);
-                }
-                let n = normal.unit()?;
+                let n = if let Some(direction) = &radial {
+                    direction(u, v, q.point)?
+                } else {
+                    let mut normal = q.du.cross(q.dv);
+                    if normal.norm() < 1e-10 {
+                        let q = section(u + (origin + period * 0.5 - u) * 1e-6, v)?;
+                        normal = q.du.cross(q.dv);
+                    }
+                    normal.unit()?
+                };
                 // 极点只取一个位置，避免各列舍入后在轴线两侧形成反向碎片。
                 positions.push(poles.iter().find(|p| p.0 == u).map_or(q.point, |p| p.1));
                 normals.push(if reverse { n.scale(-1.) } else { n });
