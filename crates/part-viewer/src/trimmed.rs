@@ -787,7 +787,7 @@ pub(super) fn paired_grid(
     options: Options,
 ) -> Option<FaceMesh> {
     let patch = Patch::new(s, sense, options);
-    grid(&patch, old).or_else(|| ruled_strip(&patch, old))
+    grid(&patch, old).or_else(|| monotone_strip(&patch, old, profile_axis(s)?))
 }
 
 fn grid(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
@@ -879,9 +879,26 @@ fn grid(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
     crate::sphere::matches_trim(&mesh).then_some(mesh)
 }
 
-// 按轮廓参数单调的两条裁剪路径拼接直纹面，保留每一段原始共边。
-fn ruled_strip(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
-    let along = profile_axis(patch.s)?;
+// 双向弯曲的窄面也可能在短端翻面，即使原细分已经满足弦高。
+pub(super) fn folded_strip(
+    s: &NurbsSurface,
+    sense: Sense,
+    old: &FaceMesh,
+    options: Options,
+) -> Option<FaceMesh> {
+    if s.u_periodic() || s.v_periodic() || !old.triangles.iter().any(|tri| {
+        let [a, b, c] = tri.map(|i| old.positions[i]);
+        let [x, y, z] = tri.map(|i| old.normals[i]);
+        b.vector_from(a).cross(c.vector_from(a)).dot(x + y + z) < 0.
+    }) {
+        return None;
+    }
+    let patch = Patch::new(s, sense, options);
+    monotone_strip(&patch, old, 0).or_else(|| monotone_strip(&patch, old, 1))
+}
+
+// 按轮廓参数单调的两条裁剪路径拼接，保留每一段原始共边。
+fn monotone_strip(patch: &Patch, old: &FaceMesh, along: usize) -> Option<FaceMesh> {
     if old.coedges.len() < 4 {
         return None;
     }
@@ -930,13 +947,20 @@ fn ruled_strip(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
     };
     let a = side(1)?;
     let b = side(len - 1)?;
-    // 两侧共边可在螺纹中间拆段。按参数中点推进，不跨越相邻螺距。
+    // 直纹面按参数中点推进，避免跨越相邻螺距。双向弯曲时短端
+    // 可能连续多段近似恒参，选较短的横向连线，避免沿同一侧连成扇形。
+    let ruled = profile_axis(patch.s).is_some();
     let (mut i, mut j) = (0, 0);
     let mut pending = Vec::new();
     while i + 1 < a.len() || j + 1 < b.len() {
         let (x, y) = (a[i], b[j]);
         let z = if j + 1 == b.len()
-            || (i + 1 < a.len() && uv[x][along] + uv[a[i + 1]][along] < uv[y][along] + uv[b[j + 1]][along])
+            || (i + 1 < a.len() && if ruled {
+                uv[x][along] + uv[a[i + 1]][along] < uv[y][along] + uv[b[j + 1]][along]
+            } else {
+                mesh.positions[y].distance(mesh.positions[a[i + 1]])
+                    < mesh.positions[x].distance(mesh.positions[b[j + 1]])
+            })
         {
             i += 1;
             a[i]

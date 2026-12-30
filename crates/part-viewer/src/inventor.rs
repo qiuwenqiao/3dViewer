@@ -909,6 +909,12 @@ mod tests {
         check_orientation(include_bytes!("../../../tests/fixtures/d-sub-screw.ipt"), [5], false);
     }
 
+    #[test]
+    fn crank_curved_strip_keeps_the_short_end_facing_outward() {
+        // 双向弯曲的窄面，短端的四段采样点几乎沿同一条参数线。
+        check_orientation(include_bytes!("../../../tests/fixtures/crank-extrusion.ipt"), [63], false);
+    }
+
     fn check_orientation<const N: usize>(bytes: &[u8], flanks: [usize; N], restore: bool) {
         let (part, preview) = read(bytes).unwrap();
         let (mut ir, _, _) = part.into_parts();

@@ -1188,6 +1188,11 @@ pub(super) fn repair(
             {
                 return crate::trimmed::paired_grid(s, face.sense, old, options);
             }
+            SurfaceGeometry::Procedural { cache: Some(SolvedSurfaceGeometry::Nurbs(s)), .. }
+                if s.u_count() > 2 && s.v_count() > 2 && face.loops.stated().count() == 1 =>
+            {
+                return crate::trimmed::folded_strip(s, face.sense, old, options);
+            }
             SurfaceGeometry::Solved(SolvedSurfaceGeometry::Torus(t))
                 if old.coedges.len() >= 2 && face.loops.boundary()?.len() == old.coedges.len()
                     && (old.refinement_exhausted || old.triangles.iter().any(|tri| {
