@@ -14,7 +14,7 @@ solidworks = ["dep:cadmpeg-codec-sldprt", "dep:miniz_oxide"]
 inventor = ["dep:cadmpeg-codec-inventor"]
 
 [dependencies]
-file-io = { package = "phoenix-io", path = "../../../phoenix-io", features = ["web"] }
+file-io = { package = "phoenix-io", path = "../../../phoenix-io", features = ["web", "cad-zstd"] }
 cadmpeg-container = "=0.7.10"
 cadmpeg-core = "=0.7.10"
 cadmpeg-ir = "=0.7.10"

@@ -21,7 +21,7 @@ export class Exporter3dm extends ExporterBase
 	{
 		if (this.rhino === null) {
 			LoadExternalLibrary ('rhino3dm').then (() => {
-                rhino3dm ({ locateFile : (path, prefix) => prefix + path + '?v=9.3.0-beta.0-2' }).then ((rhino) => {
+                rhino3dm ({ locateFile : (path, prefix) => prefix + path + '?v=9.3.0-beta.0-3' }).then ((rhino) => {
                     this.rhino = rhino;
                     this.ExportRhinoContent (exporterModel, files, onFinish);
                 });

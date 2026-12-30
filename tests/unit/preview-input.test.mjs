@@ -89,6 +89,28 @@ test('伴随文件与转换 GLB 分别申请授权，拒绝后释放临时密钥
     assert.deepEqual(paths, [base + '/files/f7', base + '/glb']);
     assert.equal(freed, 2);
 });
+test('压缩模型和派生 GLB 按原件大小校验，授权时沿用整文件压缩协议', async t => {
+    const data = new Uint8Array(64 + 512 + 100);
+    data.set(new TextEncoder().encode('SWZPHX03'));
+    const view = new DataView(data.buffer);
+    view.setUint32(8, 300000, true);
+    const requests = [];
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        requests.push([url.split('/').at(-1), options.headers['X-SWZ-CAD-Compression']]);
+        return new Response(new Uint8Array(72));
+    });
+    class Key {
+        public_key() { return new Uint8Array(32); }
+        free() {}
+    }
+    for (const id of [7, 0xffffffff]) {
+        view.setUint32(28, id, true);
+        await requestGrant(data, Key);
+    }
+    await assert.rejects(requestGrant(data.subarray(0, 64 + 512), Key), /长度/);
+    assert.deepEqual(requests, [['f7', 'zstd-frame-v1'], ['glb', 'zstd-frame-v1']]);
+});
+
 test('受控导入失败保留授权原因，拒绝后不调用模型解析器', async () => {
     const loader = new Importer();
     const file = {name: 'test.glb', extension: 'glb', content: new ArrayBuffer(8)};

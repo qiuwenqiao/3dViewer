@@ -57,7 +57,7 @@ export class Importer3dm extends ImporterBase
             if (this.rhino === null) {
                 await LoadExternalLibrary ('rhino3dm');
                 this.rhino = await rhino3dm ({
-                    locateFile : (path, prefix) => prefix + path + '?v=9.3.0-beta.0-2'
+                    locateFile : (path, prefix) => prefix + path + '?v=9.3.0-beta.0-3'
                 });
             }
             const source = await openKernelSource (fileContent, this.rhino);

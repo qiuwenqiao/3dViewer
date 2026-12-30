@@ -1,6 +1,6 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  在同一工作线程打开文件、准备几何和恢复样式，原件只交给文件层。
-importScripts ('occt-import-js.js?v=8.0.2-4');
+importScripts ('occt-import-js.js?v=8.0.2-5');
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  按格式装入所需的预处理逻辑。
@@ -8,7 +8,7 @@ importScripts ('occt-import-js.js?v=8.0.2-4');
 //Result: 文件入口及本次导入使用的格式处理器。
 async function loadReader (format)
 {
-    const {openKernelSource} = await import ('../../website/phoenix.js?v=11');
+    const {openKernelSource} = await import ('../../website/phoenix.js?v=12');
     const step = format === 'step' ? await import ('../../build/website_dev/step-worker.js?v=2') : null;
     const iges = format === 'iges' ? await import ('../../build/website_dev/iges-worker.js?v=2') : null;
     return {openKernelSource, step, iges};
@@ -23,7 +23,7 @@ onmessage = async function (ev)
     try {
         const {format, buffer, params} = ev.data;
         const [occt, {openKernelSource, step, iges}] = await Promise.all ([
-            occtimportjs ({locateFile: path => path + '?v=8.0.2-4'}), loadReader (format)
+            occtimportjs ({locateFile: path => path + '?v=8.0.2-5'}), loadReader (format)
         ]);
         source = await openKernelSource (buffer, occt);
         const prepared = step?.PrepareStepGeometry (source, params);

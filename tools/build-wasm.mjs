@@ -48,7 +48,7 @@ if (selected.has('phoenix')) {
   // 两个工作区的编译选项不同，复用同一输出目录会覆盖零件解析器链接的 libphoenix_io.rlib。
   const modelTarget = join(target, 'model-input');
   execFileSync('cargo', ['build', '--locked', '--release', '--target', 'wasm32-unknown-unknown',
-      '--features', 'model', '--manifest-path', input, '--target-dir', modelTarget], {stdio: 'inherit', env});
+      '--features', 'model,cad-zstd', '--manifest-path', input, '--target-dir', modelTarget], {stdio: 'inherit', env});
   execFileSync('wasm-bindgen', ['--target', 'web', '--no-typescript', '--remove-name-section',
       '--out-dir', model, join(modelTarget, 'wasm32-unknown-unknown/release/phoenix_io.wasm')], {stdio: 'inherit', env});
   copyFileSync(resolve(root, '../phoenix-io/preview-key.js'), join(model, 'preview-key.js'));

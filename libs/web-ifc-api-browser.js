@@ -4655,7 +4655,7 @@ var WebIFC = (() => {
           var UTF8ToString = (ptr, maxBytesToRead, ignoreNul) => {
             assert(typeof ptr === "number", `UTF8ToString expects a number (got ${typeof ptr})`);
             ptr >>>= 0;
-            var useCache = maxBytesToRead == null && ptr >= 1024 && ptr < 267132;
+            var useCache = maxBytesToRead == null && ptr >= 1024 && ptr < 282188;
             if (useCache) {
               var rtn = UTF8ToString_cache[ptr];
               if (rtn != null) return rtn;
@@ -6199,7 +6199,7 @@ var WebIFC = (() => {
           var AsciiToString = (ptr) => {
             ptr >>>= 0;
             var origPtr = ptr;
-            var useCache = ptr >= 1024 && ptr < 267132;
+            var useCache = ptr >= 1024 && ptr < 282188;
             if (useCache) {
               var rtn = AsciiToString_cache[origPtr];
               if (rtn != null) return rtn;

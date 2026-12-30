@@ -46,7 +46,7 @@ def source(name, repo, version, digest, dest=None):
 # 库与胶水文件共用一个版本，链接时必须同步更新，不能只替换浏览器脚本。
 execute('cargo', 'rustc', '--manifest-path', io / 'Cargo.toml', '--locked', '--release',
         '--target', 'wasm32-unknown-emscripten', '--target-dir', io / 'target',
-        '--lib', '--crate-type', 'staticlib', '--no-default-features', '--features', 'kernel')
+        '--lib', '--crate-type', 'staticlib', '--no-default-features', '--features', 'kernel,cad-zstd')
 archive = io / 'target/wasm32-unknown-emscripten/release/libphoenix_io.a'
 bindings = io / 'kernel.js'
 library = io / 'kernel-library.js'

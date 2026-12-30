@@ -1,7 +1,7 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  按需加载零件解码模块，将可渲染的网格交给查看器主线程。
 
-import {readFile, checkOptionalFile, FileOpenError} from '../libs/phoenix/preview-key.js?v=11';
+import {readFile, checkOptionalFile, FileOpenError} from '../libs/phoenix/preview-key.js?v=12';
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  由解析零件的实例接管范围读取器，普通文件直接借用字节。
@@ -113,8 +113,8 @@ self.onmessage = async ({data}) => {
     try {
         // Worker 只加载当前主文件需要的解码器，授权密钥也由同一实例创建和消费。
         const name = data.extension === 'ipt' ? 'swz_inventor' : 'swz_solidworks';
-        const parser = await import('../libs/part/' + name + '.js?v=10');
-        const response = await fetch(new URL('../libs/part/' + name + '_bg.wasm.gz?v=10', import.meta.url));
+        const parser = await import('../libs/part/' + name + '.js?v=11');
+        const response = await fetch(new URL('../libs/part/' + name + '_bg.wasm.gz?v=11', import.meta.url));
         if (!response.ok) {
             throw new Error('零件解析器加载失败，HTTP ' + response.status);
         }

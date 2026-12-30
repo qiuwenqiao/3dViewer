@@ -6,7 +6,8 @@
 //Params: [IN] bytes 模型或图纸输入
 //Result: 有版本化的 SWZ 封装标记时为真。
 export function requiresSource(bytes) {
-  return bytes.length >= 8 && String.fromCharCode(...bytes.subarray(0, 8)) === 'SWZPHX01';
+  return bytes.length >= 8 && String.fromCharCode(...bytes.subarray(0, 7)) === 'SWZPHX0'
+    && (bytes[7] === 0x31 || bytes[7] === 0x32 || bytes[7] === 0x33);
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -17,6 +18,17 @@ export function logicalSize(bytes, total = bytes.length) {
   if (!requiresSource(bytes)) return total;
   if (bytes.length < 64 || total < 576) throw new Error('预览模型或图纸头部不完整');
   const n = new DataView(bytes.buffer, bytes.byteOffset).getUint32(8, true);
+  if (bytes[7] === 0x33) {
+    if (!n || n > 500 * 1024 * 1024 || total <= 576 || total > 64 + 16 * 1024 * 1024 + n + Math.floor(n / 128) + 1024)
+      throw new Error('压缩图纸长度不符');
+    return n;
+  }
+  if (bytes[7] === 0x32) {
+    const count = Math.ceil(n / (256 * 1024));
+    if (!n || n > 500 * 1024 * 1024 || total < 576 + count * 5 || total > 64 + 16 * 1024 * 1024 + n + count * 4)
+      throw new Error('压缩图纸长度不符');
+    return n;
+  }
   if (!n || n > total - 576 || (total - 64 - n) % 512 !== 0 || total - 64 - n > 16 * 1024 * 1024)
     throw new Error('预览模型或图纸长度不符');
   return n;
@@ -51,7 +63,11 @@ export async function requestGrant(bytes, Key) {
   try {
     const response = await fetch('/api/preview-sessions/' + sid + (id === 0xffffffff ? '/glb' : '/files/f' + id), {
       cache: 'no-store', redirect: 'error', credentials: 'same-origin',
-      headers: { 'X-SWZ-CAD-Key': hex(key.public_key()) },
+      headers: {
+        'X-SWZ-CAD-Key': hex(key.public_key()),
+        ...(bytes[7] === 0x32 ? { 'X-SWZ-CAD-Compression': 'zstd-block-v1' } : {}),
+        ...(bytes[7] === 0x33 ? { 'X-SWZ-CAD-Compression': 'zstd-frame-v1' } : {}),
+      },
     });
     if (response.status !== 200) throw new Error('模型或图纸预览授权已失效或没有权限，请重新打开');
     const grant = new Uint8Array(await response.arrayBuffer());
