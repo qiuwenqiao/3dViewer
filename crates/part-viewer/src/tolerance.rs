@@ -48,6 +48,7 @@ pub(super) fn sample_trim(
         };
         let (origin, radius, tube) = match surface {
             Surface::Sphere(s) => (s.center().get(), s.radius().get(), None),
+            Surface::Cone(c) if c.ratio().get() == 1. => (c.origin().get(), c.radius().get(), None),
             Surface::Torus(t) if t.major_radius().get() > t.minor_radius().get().abs() => (
                 t.center().get(),
                 t.major_radius().get(),
@@ -67,7 +68,15 @@ pub(super) fn sample_trim(
             for pair in e.points.windows(2) {
                 let p = rounded(pair[0], origin);
                 let q = rounded(pair[1], origin);
-                if let Some((axis, r)) = tube {
+                if let Surface::Cone(c) = surface {
+                    let axis = *c.frame().axis().as_raw();
+                    let (sin, cos) = c.half_angle().get().sin_cos();
+                    let gap = |v: cadmpeg_ir::math::Vector3| {
+                        ((v.cross(axis).norm() - radius) * cos - v.dot(axis) * sin).abs()
+                    };
+                    offset = offset.max(gap(p)).max(gap(q));
+                    over |= gap((p + q).scale(0.5)) > limits.chord;
+                } else if let Some((axis, r)) = tube {
                     let gap = |v: cadmpeg_ir::math::Vector3| {
                         ((v.cross(axis).norm() - radius).hypot(v.dot(axis)) - r).abs()
                     };

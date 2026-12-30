@@ -411,6 +411,72 @@ mod tests {
     }
 
     #[test]
+    fn pulley_chamfer_retains_both_rims_when_their_sampling_differs() {
+        let bytes = include_bytes!("../../../tests/fixtures/profile-pulley.ipt");
+        let (part, preview) = read(bytes).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let mut mesh = PartMesh::default();
+        let mut uncertain = 0;
+        let missing = append_faces(&ir, false, [18], &mut mesh, &mut uncertain, &preview.facets, false);
+        assert!(missing.is_empty() && !mesh.indices.is_empty());
+        assert_eq!(uncertain, 0, "两圈分段数不同的锥形倒角仍未收敛");
+        let mut boundary = HashSet::new();
+        for tri in mesh.indices.chunks_exact(3) {
+            for j in 0..3 {
+                let (a, b) = (tri[j], tri[(j + 1) % 3]);
+                if !boundary.remove(&(b, a)) {
+                    assert!(boundary.insert((a, b)));
+                }
+                let [x, y, z] = [0, 1, 2].map(|k| {
+                    (f64::from(mesh.positions[a as usize * 3 + k])
+                        + f64::from(mesh.positions[b as usize * 3 + k])) * 0.5
+                });
+                let r = 8.288348476371775 + (z + 3.924224224191101) * 10_f64.to_radians().tan();
+                assert!((x.hypot(y) - r).abs() <= 0.01);
+            }
+        }
+        let mut rings = [0; 2];
+        for (a, b) in boundary {
+            let z = mesh.positions[a as usize * 3 + 2];
+            assert_eq!(z, mesh.positions[b as usize * 3 + 2]);
+            rings[usize::from(z > -4.)] += 1;
+        }
+        assert_eq!(rings, [64, 128]);
+    }
+
+    #[test]
+    fn cone_trim_reserves_chord_for_curve_offset() {
+        use cadmpeg_ir::geometry::analytic::ConeSurface;
+        use cadmpeg_ir::scalar::NonNegativeLength;
+        let bytes = include_bytes!("../../../tests/fixtures/profile-pulley.ipt");
+        let (part, _) = read(bytes).unwrap();
+        let (mut ir, _, _) = part.into_parts();
+        let face = &ir.geometry.faces[18];
+        let surface = ir.geometry.surfaces.iter_mut().find(|s| s.id == face.surface).unwrap();
+        let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cone(c)) = &mut surface.geometry else {
+            panic!("预期为圆锥侧面");
+        };
+        // 模拟轮圈的拟合边相对锥面内缩 0.0035 mm。
+        *c = ConeSurface::new(c.origin(), *c.frame(),
+            NonNegativeLength::new(c.radius().get() + 0.0035).unwrap(), c.ratio(), c.half_angle());
+        let options = Options::default();
+        let index = cadmpeg_ir::index::ModelIndex::new_model_only(&ir);
+        let mut builder = Tessellator::new(&ir, crate::tolerance::sampling(&ir, options));
+        crate::tolerance::sample_trim(&ir, &index, &mut builder, options);
+        let mesh = builder.face(&face.id).unwrap();
+        assert_eq!(mesh.coedges.len(), 2);
+        for edge in &mesh.coedges {
+            assert!(edge.points.len() > 2);
+            for pair in edge.points.windows(2) {
+                let p = pair[0].translated(pair[1].vector_from(pair[0]), 0.5);
+                let r = 8.291848476371775 + (p.z + 3.924224224191101) * 10_f64.to_radians().tan();
+                let gap = (p.x.hypot(p.y) - r).abs() * 10_f64.to_radians().cos();
+                assert!(gap <= options.chord, "锥面共享边中点偏差 {gap} mm");
+            }
+        }
+    }
+
+    #[test]
     fn solid_face_overrides_keep_the_switch_green_and_opaque() {
         let bytes = include_bytes!("../../../tests/fixtures/green-switch.ipt");
         let (part, preview) = read(bytes).unwrap();
