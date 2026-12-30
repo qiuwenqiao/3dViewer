@@ -241,9 +241,71 @@ pub(super) fn join_corner(
     }
 }
 
+// 容差端点偏离曲线时，细分会把偏移量挤到末段，转角无法收敛。
+// 用控制多边形约束整段曲线，包含共边两侧各自的三维曲线。
+// 同一半角锥内的正向控制边限制转角，凸包到导出线段的距离限制弦高。
+fn chord_error(
+    model: &cadmpeg_ir::index::ModelIndex,
+    edge: &cadmpeg_ir::topology::Edge,
+    co: &cadmpeg_ir::topology::Coedge,
+    options: Options,
+) -> Option<f64> {
+    use cadmpeg_ir::geometry::{CurveGeometry, SolvedCurveGeometry};
+    use cadmpeg_ir::geometry::procedural_curves::ProceduralCurveDefinition;
+    use cadmpeg_ir::index::StandardIndex;
+    use cadmpeg_ir::topology::EdgeCarrier;
+    let EdgeCarrier::Bounded(id, range) = &edge.carrier else { return None };
+    let ends = edge.ends.as_ref()?;
+    let [a, b] = crate::rolling::ends(model, edge)?;
+    let dir = b.vector_from(a).unit()?;
+    let length = a.distance(b);
+    let [l, h]: [f64; 2] = (*range).into();
+    let point = |t| cadmpeg_ir::eval::model_curve_point_by_id(
+        cadmpeg_ir::eval::admission::EvaluationAdmission::Standard, model, id, t,
+    ).ok().map(|p| p.get());
+    let (p, q) = (point(l)?, point(h)?);
+    let mut error = p.distance(a).max(q.distance(b));
+    for (gap, vertex) in [(p.distance(a), &ends.start), (q.distance(b), &ends.end)] {
+        let tol = model.vertices(vertex.as_str(), StandardIndex)?.tolerance.map_or(0., |t| t.get());
+        if gap > tol + 1e-7 { return None; }
+    }
+    let other = model.coedges(co.radial_next.as_str(), StandardIndex)?;
+    let local = [&co.use_curve, &other.use_curve].into_iter().flatten().map(|c| &c.curve);
+    for cid in std::iter::once(id).chain(local) {
+        let mut poles: Vec<_> = match &model.curves(cid.as_str(), StandardIndex)?.geometry {
+            CurveGeometry::Solved(SolvedCurveGeometry::Line(_)) if cid == id => vec![p, q],
+            CurveGeometry::Procedural { construction, cache: Some(SolvedCurveGeometry::Nurbs(n)) }
+                if matches!(model.procedural_curves(construction.as_str(), StandardIndex)?.definition(),
+                    ProceduralCurveDefinition::SurfaceCurve { .. }) =>
+                n.control_points().into_iter().map(|p| p.get()).collect(),
+            CurveGeometry::Solved(SolvedCurveGeometry::Nurbs(n)) if cid != id =>
+                n.control_points().into_iter().map(|p| p.get()).collect(),
+            _ => return None,
+        };
+        if poles.first()?.distance(a) > poles.last()?.distance(a) { poles.reverse(); }
+        if !poles.windows(2).all(|w| w[1].vector_from(w[0]).unit()
+            .is_some_and(|v| v.dot(dir) >= (options.angle * 0.5).cos())) { return None; }
+        for p in poles {
+            let t = (p.vector_from(a).dot(dir) / length).clamp(0., 1.);
+            let x = crate::sphere::rounded(a, p);
+            let y = crate::sphere::rounded(b, p);
+            error = error.max((x + (y - x).scale(t)).norm());
+        }
+    }
+    (error <= options.chord).then_some(error)
+}
+
+// 每个零件只在需要修整平面时复制一次。记录改过的边，下一面仍从原始几何开始。
+#[derive(Default)]
+pub(super) struct PlaneRepair {
+    part: Option<CadIr>,
+    changed: Vec<usize>,
+}
+
 // 容差顶点可偏离支撑直线。反复向支撑直线细分会在端点折返。
 // 仅当原件两侧都沿两个拓扑端点直连时，按该线段重新三角化平面。
 pub(super) fn straighten(
+    repair: &mut PlaneRepair,
     ir: &CadIr,
     face: &cadmpeg_ir::topology::Face,
     model: &cadmpeg_ir::index::ModelIndex,
@@ -263,26 +325,38 @@ pub(super) fn straighten(
     }
     let chord = options.chord;
     let mut lines = HashMap::new();
+    let mut residual = 0f64;
+    let mut uncertain = false;
     for trace in &mesh.coedges {
         if trace.points.len() < 3 {
             continue;
         }
         let Some(co) = model.coedges(trace.coedge.as_str(), StandardIndex) else { continue };
         let Some(edge) = model.edges(co.edge.as_str(), StandardIndex) else { continue };
-        let Some(CurveGeometry::Solved(SolvedCurveGeometry::Line(line))) = edge.curve()
-            .and_then(|id| model.curves(id.as_str(), StandardIndex)).map(|c| &c.geometry)
-        else { continue };
+        let Some(cid) = edge.curve() else { continue };
+        let Some(curve) = model.curves(cid.as_str(), StandardIndex) else { continue };
         let Some([a, b]) = crate::rolling::ends(model, edge) else { continue };
         let Some(ends) = &edge.ends else { continue };
-        let tolerant = [(a, &ends.start), (b, &ends.end)].into_iter().any(|(p, id)| {
-            let off = p.vector_from(line.origin().get()).cross(*line.direction().as_raw()).norm();
-            off > chord && model.vertices(id.as_str(), StandardIndex)
-                .and_then(|v| v.tolerance).is_some_and(|t| off <= t.get() + 1e-7)
-        });
         let Some(dir) = b.vector_from(a).unit() else { continue };
-        if !tolerant || !trace.points.iter().any(|p| p.vector_from(a).cross(dir).norm() > chord) {
-            continue;
-        }
+        let tolerance = |id: &cadmpeg_ir::ids::VertexId| {
+            model.vertices(id.as_str(), StandardIndex).and_then(|v| v.tolerance).map_or(0., |t| t.get())
+        };
+        let outside = if let CurveGeometry::Solved(SolvedCurveGeometry::Line(line)) = &curve.geometry {
+            [(a, &ends.start), (b, &ends.end)].into_iter().any(|(p, id)| {
+                let off = p.vector_from(line.origin().get()).cross(*line.direction().as_raw()).norm();
+                off > chord && off <= tolerance(id) + 1e-7
+            }) && trace.points.iter().any(|p| p.vector_from(a).cross(dir).norm() > chord)
+        } else { false };
+        let gap = if outside {
+            None
+        } else {
+            if trace.from_pcurve || !trace.points.windows(3).any(|w| {
+                w[1].vector_from(w[0]).unit().zip(w[2].vector_from(w[1]).unit())
+                    .is_some_and(|(u, v)| u.dot(v) < options.angle.cos())
+            }) { continue; }
+            let Some(error) = chord_error(model, edge, co, options) else { continue };
+            Some(error)
+        };
         let Some(other) = model.coedges(co.radial_next.as_str(), StandardIndex)
             .filter(|c| c.radial_next == co.id && c.owner_loop != co.owner_loop)
             .and_then(|c| model.loops(c.owner_loop.as_str(), StandardIndex))
@@ -303,14 +377,24 @@ pub(super) fn straighten(
             }).take(2).count() == 1
         };
         if !std::ptr::eq(data, other) && boundary(data) && boundary(other) {
+            if let Some(error) = gap {
+                residual = residual.max(error);
+            } else {
+                uncertain = true;
+            }
             lines.insert(edge.id.clone(), (a, dir));
         }
     }
     if lines.is_empty() { return None; }
-    let mut part = ir.clone();
+    let part = repair.part.get_or_insert_with(|| ir.clone());
+    for i in repair.changed.drain(..) {
+        part.geometry.edges[i].carrier = ir.geometry.edges[i].carrier.clone();
+    }
+    part.geometry.curves.truncate(ir.geometry.curves.len());
     for (i, edge) in part.geometry.edges.iter_mut().enumerate() {
         let Some(&(a, dir)) = lines.get(&edge.id) else { continue };
         let id = CurveId::mint(format!("inventor:preview:line#{i}")).ok()?;
+        repair.changed.push(i);
         edge.carrier = EdgeCarrier::Curve(id.clone());
         part.geometry.curves.push(Curve {
             id, source_object: None, parameter_range: None,
@@ -321,7 +405,7 @@ pub(super) fn straighten(
     let mut fixed = std::iter::once(options).chain(crate::strips::finer_planes(options))
         .find_map(|limits| {
             let sampling = crate::tolerance::sampling(ir, limits);
-            let m = Tessellator::new(&part, sampling).face(&face.id).ok()?;
+            let m = Tessellator::new(part, sampling).face(&face.id).ok()?;
             let preserved = m.coedges.len() == mesh.coedges.len()
                 && m.coedges.iter().zip(&mesh.coedges).all(|(new, old)| {
                     new.coedge == old.coedge && (new.points == old.points ||
@@ -330,7 +414,12 @@ pub(super) fn straighten(
                 });
             (preserved && !m.triangles.is_empty()).then_some(m)
         })?;
-    finish_plane(&mut fixed);
+    if uncertain {
+        finish_plane(&mut fixed);
+    } else {
+        fixed.deviation = fixed.deviation.max(residual);
+        if fixed.refinement_exhausted || fixed.deviation > chord || !crate::sphere::matches_trim(&fixed) { return None; }
+    }
     join_corner(model, corners, &mut fixed, options);
     // 原始曲边也可能绕过容差顶点。不得因拉直相邻边而撕开已有的闭环。
     if fixed.triangles.is_empty() || crate::sphere::matches_trim(mesh) && !crate::sphere::matches_trim(&fixed) {
@@ -1378,6 +1467,12 @@ mod tests {
     #[test]
     fn cable_shoe_three_edge_poles_keep_the_curved_corners() {
         check_orientation(include_bytes!("../../../tests/fixtures/cable-shoe.ipt"), [31, 42], false);
+    }
+
+    #[test]
+    fn connector_tolerant_endpoints_do_not_fold_or_exhaust_plane_edges() {
+        // 11 号面的两条直线和 72 号面的拟合曲线都偏离容差顶点。
+        check_orientation(include_bytes!("../../../tests/fixtures/connector-edge.ipt"), [11, 72], false);
     }
 
     #[test]

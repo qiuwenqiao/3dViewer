@@ -821,6 +821,8 @@ fn append_faces(
     #[cfg(feature = "inventor")]
     let planar = std::cell::OnceCell::new();
     #[cfg(feature = "inventor")]
+    let mut plane_repair = inventor::PlaneRepair::default();
+    #[cfg(feature = "inventor")]
     let corners = if !solidworks && ir.geometry.vertices.iter()
         .any(|v| v.tolerance.is_some_and(|t| t.get() > options.chord))
     {
@@ -950,7 +952,9 @@ fn append_faces(
                 if stored.is_none()
                     && matches!(surface, Some(SurfaceGeometry::Solved(SolvedSurfaceGeometry::Plane(_))))
                     && let Some(old) = existing
-                    && let Some(m) = inventor::straighten(ir, face, model, &corners, old, data, display, options)
+                    && let Some(m) = inventor::straighten(
+                        &mut plane_repair, ir, face, model, &corners, old, data, display, options,
+                    )
                 {
                     Ok(m)
                 } else if stored.is_some()
