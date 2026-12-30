@@ -727,17 +727,28 @@ mod tests {
     #[test]
     fn helical_flanks_have_no_inverted_triangles() {
         let bytes = include_bytes!("../../../tests/fixtures/helical-bores.ipt");
+        check_flanks(bytes, [4, 10, 13, 19, 21, 34, 40, 45], true);
+    }
+
+    #[test]
+    fn oblique_thread_end_keeps_the_inner_turn_facing_outward() {
+        // 斜切端的两条长边分别有 616 和 560 段，原剖分在内侧翻折。
+        check_flanks(include_bytes!("../../../tests/fixtures/oblique-thread.ipt"), [46], false);
+    }
+
+    fn check_flanks<const N: usize>(bytes: &[u8], flanks: [usize; N], restore: bool) {
         let (part, preview) = read(bytes).unwrap();
         let (mut ir, _, _) = part.into_parts();
         let vector = |data: &[f32], i: u32| {
             let i = 3 * i as usize;
             Vector3::new(data[i].into(), data[i + 1].into(), data[i + 2].into())
         };
-        let flanks = [4, 10, 13, 19, 21, 34, 40, 45];
-        restore_surfaces(&mut ir, &flanks);
+        if restore {
+            restore_surfaces(&mut ir, &flanks);
+        }
         let mut mesh = PartMesh::default();
         let mut uncertain = 0;
-        let missing = append_faces(&ir, false, flanks, &mut mesh, &mut uncertain, &preview.facets, true);
+        let missing = append_faces(&ir, false, flanks, &mut mesh, &mut uncertain, &preview.facets, restore);
         assert!(missing.is_empty() && !mesh.indices.is_empty());
         for tri in mesh.indices.chunks_exact(3) {
             let [a, b, c] = [0, 1, 2].map(|k| vector(&mesh.positions, tri[k]));

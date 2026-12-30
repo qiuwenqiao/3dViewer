@@ -581,7 +581,8 @@ pub(super) fn paired_grid(
     old: &FaceMesh,
     options: Options,
 ) -> Option<FaceMesh> {
-    grid(&Patch::new(s, sense, options), old)
+    let patch = Patch::new(s, sense, options);
+    grid(&patch, old).or_else(|| ruled_strip(&patch, old))
 }
 
 fn grid(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
@@ -643,11 +644,7 @@ fn grid(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
     }
     // 两种对角线可能分别顺着和横跨螺牙。选弦高小的一条，并用导出精度
     // 复核所有边、三角形重心及绕序，不能逐片翻转来隐藏网格折叠。
-    let gap = |a: usize, b: usize| {
-        let m = patch.sample(mix(uv[a], uv[b], 0.5))?.0;
-        let [x, y] = [a, b].map(|i| crate::sphere::rounded(mesh.positions[i], m));
-        Some((x + y).norm() * 0.5)
-    };
+    let gap = |a, b| grid_gap(patch, &mesh.positions, &uv, a, b);
     let mut reversed = None;
     for j in 1..rows {
         for i in 1..cols {
@@ -669,29 +666,155 @@ fn grid(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
                 [[x, y, z], [y, w, z]]
             };
             for mut tri in pair {
-                let [a, b, c] = tri.map(|i| uv[i]);
-                let det = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
-                let reverse = det * patch.sign < 0.;
-                if det == 0. || *reversed.get_or_insert(reverse) != reverse {
-                    return None;
-                }
-                if reverse {
-                    tri.swap(1, 2);
-                }
-                let m = patch.sample(mix(mix(a, b, 0.5), c, 1. / 3.))?.0;
-                let [a, b, c] = tri.map(|i| crate::sphere::rounded(mesh.positions[i], m));
-                let [u, v, w] = tri.map(|i| mesh.normals[i]);
-                if (a + b + c).norm() > 3. * options.chord
-                    || (b - a).cross(c - a).dot(u + v + w) <= 0.
-                    || u.dot(v).min(v.dot(w)).min(w.dot(u)) < options.angle.cos()
-                {
-                    return None;
-                }
+                check_grid_triangle(patch, &mesh, &uv, &mut tri, &mut reversed)?;
                 mesh.triangles.push(tri);
             }
         }
     }
     crate::sphere::matches_trim(&mesh).then_some(mesh)
+}
+
+// 斜切螺牙的两端不同宽，对边也没有相同数量的采样点。沿 V 单调的
+// 两条原边界之间插入直纹面的中线，只在两侧都有完整采样段后起分带。
+fn ruled_strip(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
+    if patch.s.u_count() != 2 || patch.s.u_periodic() || patch.s.v_periodic()
+        || old.coedges.len() != 4
+    {
+        return None;
+    }
+    let mut uv = Vec::new();
+    let mut mesh = FaceMesh {
+        positions: Vec::new(),
+        normals: Vec::new(),
+        triangles: Vec::new(),
+        coedges: old.coedges.clone(),
+        deviation: old.deviation,
+        refinement_exhausted: false,
+    };
+    for e in &old.coedges {
+        if e.uv.len() < 2 || e.uv.len() != e.points.len() {
+            return None;
+        }
+        for (&param, &p) in e.uv.iter().zip(&e.points).skip(1) {
+            let (on, n) = patch.sample(param)?;
+            if crate::sphere::rounded(p, on).norm() > patch.options.chord {
+                return None;
+            }
+            uv.push(param);
+            mesh.positions.push(p);
+            mesh.normals.push(n.unit()?.scale(patch.sign));
+        }
+    }
+    let len = uv.len();
+    let lo = (0..len).min_by(|&i, &j| uv[i][1].total_cmp(&uv[j][1]))?;
+    let hi = (0..len).max_by(|&i, &j| uv[i][1].total_cmp(&uv[j][1]))?;
+    let side = |step: usize| {
+        let mut path = vec![lo];
+        let mut i = lo;
+        while i != hi {
+            let j = (i + step) % len;
+            if uv[j][1] <= uv[i][1] {
+                return None;
+            }
+            path.push(j);
+            i = j;
+        }
+        Some(path)
+    };
+    let mut a = side(1)?;
+    let mut b = side(len - 1)?;
+    let straight = |path: &[usize]| path.iter().all(|&i| (uv[i][0] - uv[lo][0]).abs() < EPS);
+    if !straight(&a) {
+        std::mem::swap(&mut a, &mut b);
+    }
+    if !straight(&a) || a.len() < 3 || b.len() < 3 || len + a.len() > patch.options.max_vertices {
+        return None;
+    }
+    // 尖端保留第一条斜边，直接在尖点与首个边界样本之间插点可能使窄三角形反向。
+    let mut mid = vec![lo, b[1]];
+    let mut j = 1;
+    for &i in &a[1..a.len() - 1] {
+        let v = uv[i][1];
+        if v <= uv[b[1]][1] {
+            continue;
+        }
+        while uv[b[j + 1]][1] < v {
+            j += 1;
+        }
+        let (p, q) = (uv[b[j]], uv[b[j + 1]]);
+        let other = mix(p, q, (v - p[1]) / (q[1] - p[1]));
+        let param = mix(uv[i], other, 0.5);
+        let (point, n) = patch.sample(param)?;
+        mid.push(uv.len());
+        uv.push(param);
+        mesh.positions.push(point);
+        mesh.normals.push(n.unit()?.scale(patch.sign));
+    }
+    mid.push(hi);
+    // 依次推进 V 中点较小的边，使横向连线不跨圈。
+    let mut reversed = None;
+    for (left, right) in [(&a[..], &mid[..]), (&mid[1..], &b[1..])] {
+        let (mut i, mut j) = (0, 0);
+        while i + 1 < left.len() || j + 1 < right.len() {
+            let (x, y) = (left[i], right[j]);
+            let z = if j + 1 == right.len()
+                || (i + 1 < left.len()
+                    && uv[x][1] + uv[left[i + 1]][1] < uv[y][1] + uv[right[j + 1]][1])
+            {
+                i += 1;
+                left[i]
+            } else {
+                j += 1;
+                right[j]
+            };
+            if x != y && z != x && z != y {
+                let mut tri = [x, y, z];
+                for (i, j) in [(x, y), (y, z), (z, x)] {
+                    if grid_gap(patch, &mesh.positions, &uv, i, j)? > patch.options.chord {
+                        return None;
+                    }
+                }
+                check_grid_triangle(patch, &mesh, &uv, &mut tri, &mut reversed)?;
+                mesh.triangles.push(tri);
+            }
+        }
+    }
+    crate::sphere::matches_trim(&mesh).then_some(mesh)
+}
+
+fn grid_gap(patch: &Patch, points: &[Point3], uv: &[Uv], a: usize, b: usize) -> Option<f64> {
+    let m = patch.sample(mix(uv[a], uv[b], 0.5))?.0;
+    let [x, y] = [a, b].map(|i| crate::sphere::rounded(points[i], m));
+    Some((x + y).norm() * 0.5)
+}
+
+fn check_grid_triangle(
+    patch: &Patch,
+    mesh: &FaceMesh,
+    uv: &[Uv],
+    tri: &mut [usize; 3],
+    reversed: &mut Option<bool>,
+) -> Option<()> {
+    let options = patch.options;
+    let [a, b, c] = tri.map(|i| uv[i]);
+    let det = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    let reverse = det * patch.sign < 0.;
+    if det == 0. || *reversed.get_or_insert(reverse) != reverse {
+        return None;
+    }
+    if reverse {
+        tri.swap(1, 2);
+    }
+    let m = patch.sample(mix(mix(a, b, 0.5), c, 1. / 3.))?.0;
+    let [a, b, c] = tri.map(|i| crate::sphere::rounded(mesh.positions[i], m));
+    let [u, v, w] = tri.map(|i| mesh.normals[i]);
+    if (a + b + c).norm() > 3. * options.chord
+        || (b - a).cross(c - a).dot(u + v + w) <= 0.
+        || u.dot(v).min(v.dot(w)).min(w.dot(u)) < options.angle.cos()
+    {
+        return None;
+    }
+    Some(())
 }
 pub(super) fn mesh(
     index: &ModelIndex,
