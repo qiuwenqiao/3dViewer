@@ -1238,6 +1238,32 @@ mod tests {
     }
 
     #[test]
+    fn thin_triangles_face_outward_in_viewer_coordinates() {
+        // 分别覆盖裁剪条带和通用三角化输出。
+        for (bytes, face) in [
+            (include_bytes!("../../../tests/fixtures/thin-sponson.ipt").as_slice(), 3),
+            (include_bytes!("../../../tests/fixtures/coin-tray.ipt").as_slice(), 25),
+        ] {
+            let (part, preview) = read(bytes).unwrap();
+            let (ir, _, _) = part.into_parts();
+            let mut mesh = PartMesh::default();
+            let mut uncertain = 0;
+            let missing = append_faces(&ir, false, [face], &mut mesh, &mut uncertain, &preview.facets, false);
+            assert!(missing.is_empty() && !mesh.indices.is_empty());
+            assert_eq!(uncertain, 0);
+            let vector = |data: &[f32], k: u32| {
+                let k = 3 * k as usize;
+                Vector3::new(data[k].into(), data[k + 1].into(), data[k + 2].into())
+            };
+            for tri in mesh.indices.chunks_exact(3) {
+                let [a, b, c] = [0, 1, 2].map(|k| vector(&mesh.positions, tri[k]));
+                let [u, v, w] = [0, 1, 2].map(|k| vector(&mesh.normals, tri[k]));
+                assert!((b - a).cross(c - a).dot(u + v + w) > 0., "{face} 号面单精度导出后窄三角片反向");
+            }
+        }
+    }
+
+    #[test]
     fn periodic_loft_checks_shared_vertices_at_the_actual_seam() {
         let (part, preview) = read(include_bytes!("../../../tests/fixtures/perforated-hub.ipt")).unwrap();
         let (ir, _, _) = part.into_parts();

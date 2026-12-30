@@ -990,15 +990,28 @@ fn append_faces(
         // 三角化会剔除退化片却保留其采样点，密集细分时单个面可遗留数十万个点。
         // 以实际输出的单精度坐标判定零面积，不丢弃仍有面积的小三角形。
         let mut indices = vec![u32::MAX; mesh.positions.len()];
-        mesh.triangles.retain(|&tri| {
+        mesh.triangles.retain_mut(|tri| {
             let [a, b, c] = tri.map(|i| {
                 let p = mesh.positions[i];
                 cadmpeg_ir::math::Point3::new(p.x as f32 as f64, p.y as f32 as f64, p.z as f32 as f64)
             });
-            if b.vector_from(a).cross(c.vector_from(a)).norm() == 0.0 {
+            let normal = b.vector_from(a).cross(c.vector_from(a));
+            if normal.norm() == 0.0 {
                 return false;
             }
-            for i in tri {
+            // 极窄片在坐标舍入后可能翻转。仅纠正原本与曲面法线同向的片，
+            // 不改变三角化阶段已经反向的片，便于继续定位源曲面的错误。
+            let [u, v, w] = tri.map(|i| mesh.normals[i]);
+            let rounded = |n: cadmpeg_ir::math::Vector3| {
+                cadmpeg_ir::math::Vector3::new(n.x as f32 as f64, n.y as f32 as f64, n.z as f32 as f64)
+            };
+            if normal.dot(rounded(u) + rounded(v) + rounded(w)) < 0. {
+                let [x, y, z] = tri.map(|i| mesh.positions[i]);
+                if y.vector_from(x).cross(z.vector_from(x)).dot(u + v + w) > 0. {
+                    tri.swap(1, 2);
+                }
+            }
+            for &i in tri.iter() {
                 indices[i] = 0;
             }
             true
