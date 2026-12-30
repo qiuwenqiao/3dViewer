@@ -1196,6 +1196,35 @@ mod tests {
     }
 
     #[test]
+    fn long_lead_screw_flanks_stay_on_the_same_turn_at_both_ends() {
+        check_orientation(include_bytes!("../../../tests/fixtures/long-lead-screw.ipt"), [9, 11], true);
+    }
+
+    #[test]
+    fn long_lead_screw_root_keeps_both_rims_and_the_cylindrical_wall() {
+        let (part, _) = read(include_bytes!("../../../tests/fixtures/long-lead-screw.ipt")).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let options = Options::default();
+        let face = &ir.geometry.faces[1];
+        let surface = ir.geometry.surfaces.iter().find(|s| s.id == face.surface).unwrap();
+        let mut builder = Tessellator::new(&ir, Options {
+            max_vertices: 0, ..crate::tolerance::sampling(&ir, options)
+        });
+        let mut wall = builder.face(&face.id).unwrap();
+        let rings = face.loops.stated().count();
+        assert_eq!(rings, 2);
+        crate::rims::trimmed_band(&surface.geometry, face.sense, rings, &mut wall, options).unwrap();
+        assert!(crate::sphere::matches_trim(&wall));
+        assert!(!wall.triangles.is_empty());
+        for t in &wall.triangles {
+            let [a, b, c] = t.map(|i| crate::sphere::rounded(wall.positions[i], Point3::new(0., 0., 0.)));
+            let mid = (a + b + c).scale(1. / 3.);
+            assert!((mid.x.hypot(mid.z) - 4.).abs() <= options.chord);
+            assert!((b - a).cross(c - a).dot(Vector3::new(mid.x, 0., mid.z)) > 0.);
+        }
+    }
+
+    #[test]
     fn split_lead_screw_flanks_keep_their_winding_and_chord() {
         check_orientation(include_bytes!("../../../tests/fixtures/split-lead-screw.ipt"), [8, 36, 80], false);
     }

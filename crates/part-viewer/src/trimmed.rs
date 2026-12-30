@@ -86,17 +86,23 @@ pub(super) fn orthogonal(
     taper_grid(&orthogonal_patch(index, face, options)?, old)
 }
 
-fn taper_grid(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
-    let (lines, deviation) = projected_ring(patch, &old.coedges)?;
-    let mut coedges = old.coedges.clone();
-    for (edge, mut line) in coedges.iter_mut().zip(lines) {
+fn project_boundary(patch: &Patch, mesh: &mut FaceMesh) -> Option<()> {
+    let (lines, deviation) = projected_ring(patch, &mesh.coedges)?;
+    mesh.deviation = deviation;
+    for (edge, mut line) in mesh.coedges.iter_mut().zip(lines) {
         line.pop(); // projected_ring 追加了下一段的起点
         edge.uv = line;
     }
-    let boundary = FaceMesh {
-        coedges, deviation, positions: Vec::new(), normals: Vec::new(), triangles: Vec::new(),
+    Some(())
+}
+
+fn taper_grid(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
+    let mut boundary = FaceMesh {
+        coedges: old.coedges.clone(), deviation: old.deviation,
+        positions: Vec::new(), normals: Vec::new(), triangles: Vec::new(),
         refinement_exhausted: false,
     };
+    project_boundary(patch, &mut boundary)?;
     // 母线可能被切成多段。反求后的短端若有折返，先分出折返段，
     // 与主带一起校验原有向边界和拔模面的弦高。
     grid(patch, &boundary)
@@ -710,6 +716,16 @@ pub(super) fn round_threads(
         else {
             continue;
         };
+        if matches!(helix.profile(), HelixSurfaceProfile::Line(_)) {
+            if retried && helix.path().apex_factor().get() == 0.
+                && face.loops.stated().count() == 1
+                && let Some(SolvedSurfaceGeometry::Nurbs(s)) = cache
+                && profile_axis(s) == Some(1)
+            {
+                threads.push((face, s, Some(helix.path().pitch().get())));
+            }
+            continue;
+        }
         if !matches!(helix.profile(), HelixSurfaceProfile::Circle(_)) {
             continue;
         }
@@ -750,17 +766,25 @@ pub(super) fn round_threads(
             }
         }
         if retried && let Some(SolvedSurfaceGeometry::Nurbs(s)) = cache {
-            threads.push((face, s));
+            threads.push((face, s, None));
         }
     }
     builder.set_options(Options {
         max_vertices: 0,
         ..saved
     });
-    for (face, s) in threads {
+    for (face, s, pitch) in threads {
         let Ok(mut trace) = builder.face(&face.id) else {
             continue;
         };
+        if let Some(pitch) = pitch {
+            if trace.deviation > options.chord
+                && let Some(mesh) = line_thread(&Patch::new(s, face.sense, options), trace, pitch)
+            {
+                result.insert(face.id.clone(), mesh);
+            }
+            continue;
+        }
         let [a, b, c, d] = trace.coedges.as_slice() else {
             continue;
         };
@@ -785,6 +809,27 @@ pub(super) fn round_threads(
     }
     builder.set_options(saved);
     result
+}
+
+// 等径直线截面螺旋面每转一圈恰好平移一个导程。最近点反求若落在邻圈，
+// 先按轴向偏差找回圈数，再沿切平面反求，保留原始三维共边。
+fn line_thread(patch: &Patch, mut trace: FaceMesh, pitch: Vector3) -> Option<FaceMesh> {
+    let length2 = pitch.dot(pitch);
+    if length2 == 0. {
+        return None;
+    }
+    for edge in &mut trace.coedges {
+        for (uv, p) in edge.uv.iter_mut().zip(&edge.points) {
+            let delta = p.vector_from(patch.sample(*uv)?.0);
+            if delta.norm() > patch.options.chord {
+                let turns = (delta.dot(pitch) / length2).round();
+                uv[1] += turns * std::f64::consts::TAU;
+            }
+        }
+    }
+    project_boundary(patch, &mut trace)?;
+    monotone_strip(patch, &trace, 1, StripOrder::Normal)
+        .or_else(|| monotone_strip(patch, &trace, 1, StripOrder::FoldedTip))
 }
 
 impl<'a> Patch<'a> {

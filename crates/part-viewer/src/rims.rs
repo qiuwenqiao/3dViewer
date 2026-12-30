@@ -259,6 +259,43 @@ fn helical_strip(rim: &[(usize, f64)]) -> Option<Vec<[usize; 3]>> {
     Some(triangles)
 }
 
+// 牙底延伸到整圆端面时有两个环。沿螺旋折返点和端环的相邻经度切开，
+// 让同一条缝在展开带两端方向相反，仍用原来的顶点闭合。
+#[cfg(feature = "inventor")]
+fn helical_rims(
+    mut paths: [Vec<usize>; 2],
+    angle: impl Fn(usize, usize) -> f64,
+) -> Option<Vec<[usize; 3]>> {
+    use std::f64::consts::TAU;
+    // paths 按正、负绕向排列。只有回折超过整圈的环才是螺纹。
+    for (side, sign) in [(0, 1.), (1, -1.)] {
+        let thread = &paths[1 - side];
+        let n = thread.len();
+        let step = |k: usize| sign * angle(thread[k], thread[(k + 1) % n]);
+        if (0..n).map(step).filter(|&d| d > 0.).sum::<f64>() <= TAU {
+            continue;
+        }
+        let k = (0..n).find(|&k| step((k + n - 1) % n) < 0. && step(k) > 0.)?;
+        let seam = |v| (sign * angle(v, thread[k])).rem_euclid(TAU);
+        let m = paths[side].iter().enumerate()
+            .min_by(|(_, a), (_, b)| seam(**a).total_cmp(&seam(**b)))?.0;
+        paths[side].rotate_left(m);
+        paths[1 - side].rotate_left(k);
+        let mut rim = Vec::new();
+        let mut prev = paths[side][0];
+        let mut u = 0.;
+        for path in [&paths[side], &paths[1 - side]] {
+            for &v in path.iter().chain(path.first()) {
+                u += sign * angle(prev, v);
+                rim.push((v, u));
+                prev = v;
+            }
+        }
+        return helical_strip(&rim);
+    }
+    None
+}
+
 #[cfg(all(test, feature = "inventor"))]
 #[test]
 fn helical_strip_keeps_the_last_arc_on_the_cylinder_wall() {
@@ -342,18 +379,25 @@ pub(super) fn trimmed_band(
     }
     let mut total = 0.;
     let mut rim = Vec::new();
+    let mut paths = [Vec::new(), Vec::new()];
+    let angle = |i: usize, j: usize| {
+        let a = radial(positions[i].vector_from(origin));
+        let b = radial(positions[j].vector_from(origin));
+        a.cross(b).dot(axis).atan2(a.dot(b))
+    };
     for _ in 0..rings {
+        let mut path = Vec::new();
         let mut i = if rings == 1 { 0 } else { *next.keys().next()? };
         let start = i;
         let mut turn = 0.;
         loop {
             if rings == 1 {
                 rim.push((i, turn));
+            } else {
+                path.push(i);
             }
             let j = next.remove(&i)?;
-            let a = radial(positions[i].vector_from(origin));
-            let b = radial(positions[j].vector_from(origin));
-            turn += a.cross(b).dot(axis).atan2(a.dot(b));
+            turn += angle(i, j);
             i = j;
             if i == start {
                 break;
@@ -362,6 +406,9 @@ pub(super) fn trimmed_band(
         if rings == 2 && (turn.abs() - std::f64::consts::TAU).abs() > 1e-8 {
             return None;
         }
+        if rings == 2 {
+            paths[usize::from(turn < 0.)] = path;
+        }
         total += turn;
     }
     if total.abs() > 1e-8 || !next.is_empty() {
@@ -369,7 +416,11 @@ pub(super) fn trimmed_band(
     }
     // 单环普通圆柱仍由原来的圆柱修剪流程处理。锥面回折或有两环时，
     // 可保留经度并将高度单调映射到球面纬度，借用球面三角化连接裁剪边。
-    let helical = helical_strip(&rim);
+    let helical = if rings == 2 {
+        helical_rims(paths, angle)
+    } else {
+        helical_strip(&rim)
+    };
     if rings == 1 && helical.is_none()
         && matches!(surface, SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(_)))
     {
