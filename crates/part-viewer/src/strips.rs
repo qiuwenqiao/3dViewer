@@ -1269,12 +1269,14 @@ fn torus_band(
         [p, q] if p == q => Some(*p),
         _ => None,
     }).collect::<Vec<_>>();
+    let (a, b) = if a.points.len() < b.points.len() { (b, a) } else { (a, b) };
     let n = a.points.len().checked_sub(1)?;
+    let last_count = b.points.len().checked_sub(1)?;
     let origin = t.center().get();
     let axis = *t.frame().axis().as_raw();
     let major = t.major_radius().get();
     let minor = t.minor_radius().get().abs();
-    if n < 4 || n + 1 != b.points.len() || major == minor {
+    if last_count < 4 || (n != last_count && !(major < minor && n == 2 * last_count)) || major == minor {
         return None;
     }
     // 纺锤环面内叶的管圆心位于实际径向的反侧，截面满足 (ρ + R)² + z² = r²。
@@ -1345,7 +1347,14 @@ fn torus_band(
     let mut normals = Vec::new();
     let mut triangles = Vec::new();
     for j in 0..=rows {
-        for i in 0..n {
+        let coarse = j == rows && last_count != n;
+        let count = if coarse { last_count } else { n };
+        for col in 0..count {
+            let i = if coarse {
+                (shift + 2 * col as isize).rem_euclid(n as isize) as usize
+            } else {
+                col
+            };
             let mut uv = start;
             uv[along] += step * i as f64;
             uv[across] += span * j as f64 / rows as f64;
@@ -1356,6 +1365,8 @@ fn torus_band(
             let ideal = radial.scale(major) + normal.scale(minor);
             let p = if j == 0 {
                 a.points[i]
+            } else if coarse {
+                b.points[(last_count - col) % last_count]
             } else if j == rows {
                 b.points[(shift - i as isize).rem_euclid(n as isize) as usize]
             } else {
@@ -1368,7 +1379,13 @@ fn torus_band(
             }
             positions.push(p);
             normals.push(normal.scale(sign));
-            if j > 0 {
+            if coarse {
+                // 末圈少一级二分。两段密边与一段稀边组成三个三角形，
+                // 在共边上保留邻面的原始采样，首尾使用同一顶点。
+                let [u, v, w] = [0, 1, 2].map(|d| (j - 1) * n + (i + d) % n);
+                let (a, b) = (j * n + col, j * n + (col + 1) % last_count);
+                triangles.extend([[u, v, a], [v, b, a], [v, w, b]]);
+            } else if j > 0 {
                 let a = (j - 1) * n + i;
                 let b = (j - 1) * n + (i + 1) % n;
                 triangles.extend([[a, b, b + n], [a, b + n, a + n]]);
@@ -1399,6 +1416,10 @@ fn torus_band(
         deviation: old.deviation,
         refinement_exhausted: false,
     };
+    if n != last_count {
+        let inner_sense = if sense == Sense::Forward { Sense::Reversed } else { Sense::Forward };
+        return verified_torus(t, inner_sense, &m, options).then_some(m);
+    }
     crate::sphere::matches_trim(&m).then_some(m)
 }
 
@@ -1695,8 +1716,26 @@ fn verified_torus(
     let cos = options.angle.cos();
     let origin = t.center().get();
     let sign = if sense == Sense::Forward { 1. } else { -1. };
-    major > minor
-        && !mesh.coedges.is_empty()
+    // 对纺锤面先排除另一叶，再用带符号的主半径逐片验证。
+    // 极点同时属于两叶，只能由专门的极冠网格处理。
+    let major = if major < minor {
+        let separate = |a: f64| mesh.positions.iter().all(|&p| {
+            let v = crate::sphere::rounded(p, origin);
+            ((v.cross(axis).norm() + a).hypot(v.dot(axis)) - minor).abs() > options.chord
+        });
+        if separate(major) {
+            major
+        } else if separate(-major) {
+            -major
+        } else {
+            return false;
+        }
+    } else if major == minor {
+        return false;
+    } else {
+        major
+    };
+    !mesh.coedges.is_empty()
         && !mesh.triangles.is_empty()
         && mesh.deviation <= options.chord
         && mesh.triangles.iter().all(|tri| {
@@ -1858,6 +1897,50 @@ fn move_seam(
     None
 }
 
+// 内叶截面的三角形即使边中点和重心达标，片内仍可能超差。
+// 保留整圈共边，在相同展开方向内重分，只有整片界和边界都验证后才替换。
+fn refine_inner(
+    t: &cadmpeg_ir::geometry::analytic::TorusSurface,
+    face: &Face,
+    mesh: &mut FaceMesh,
+    builder: &mut cadmpeg_tessellate::Tessellator<'_>,
+    options: Options,
+) {
+    let axis = *t.frame().axis().as_raw();
+    let major = t.major_radius().get();
+    let minor = t.minor_radius().get().abs();
+    if major >= minor || mesh.refinement_exhausted || mesh.coedges.is_empty()
+        || !mesh.positions.iter().all(|&p| {
+            let v = crate::sphere::rounded(p, t.center().get());
+            ((v.cross(axis).norm() + major).hypot(v.dot(axis)) - minor).abs() <= options.chord
+        })
+        || verified_torus(t, face.sense, mesh, options)
+    {
+        return;
+    }
+    if mesh.coedges.len() == 2 && face.loops.stated().count() == 2 {
+        // 两条整纬圈之间的内叶沿负半径展开，实际径向与参数径向相反。
+        // 周期缝两侧独立细分时可能留下悬点，改用首尾共顶点的环带。
+        let sense = if face.sense == Sense::Forward { Sense::Reversed } else { Sense::Forward };
+        if !verified_torus(t, sense, mesh, options)
+            && let Some(band) = torus_band(t, face.sense, 2, mesh, options)
+        {
+            *mesh = band;
+        }
+        return;
+    }
+    let saved = builder.options();
+    builder.set_options(Options { chord: saved.chord * 0.75, ..saved });
+    let next = builder.face(&face.id);
+    builder.set_options(saved);
+    if let Ok(mut m) = next && m.coedges == mesh.coedges
+        && verified_torus(t, face.sense, &m, options)
+    {
+        m.refinement_exhausted = false;
+        *mesh = m;
+    }
+}
+
 // 裁剪边已固定时，跨窄缺口的长边可能无法继续二分。沿用共享边，
 // 以三角形重心弦高相对边弦高的 4/3 比例收紧面内采样，并对最终
 // 网格独立检查。
@@ -1879,10 +1962,16 @@ pub(super) fn refine_torus(
         return;
     };
     if t.major_radius().get() <= t.minor_radius().get().abs() {
+        if mesh.refinement_exhausted && verified_torus(t, face.sense, mesh, options) {
+            mesh.refinement_exhausted = false;
+            return;
+        }
         if face.loops.stated().count() == 2
             && let Some(cap) = spindle_cap(t, mesh, options)
         {
             *mesh = cap;
+        } else {
+            refine_inner(t, face, mesh, builder, options);
         }
         return;
     }
@@ -2090,7 +2179,13 @@ pub(super) fn repair(
         Sense::Forward
     };
     let sampling = crate::tolerance::sampling(ir, options);
-    let mesh = match Tessellator::new(&alternate, sampling).face(&face.id) {
+    let mut trial = Tessellator::new(&alternate, sampling);
+    if torus.is_some() {
+        // 反向展开用的是独立缓存，也必须沿用原面与邻面的共边精度。
+        let model = ModelIndex::new_model_only(&alternate);
+        crate::tolerance::sample_trim(&alternate, &model, &mut trial, options);
+    }
+    let mut mesh = match trial.face(&face.id) {
         Ok(mesh) => mesh,
         Err(_) => {
             let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Sphere(s)) = surface else {
@@ -2139,6 +2234,7 @@ pub(super) fn repair(
         if !mesh.positions.iter().all(inner) || original?.positions.iter().all(inner) {
             return None;
         }
+        refine_inner(t, face, &mut mesh, &mut trial, options);
     }
     (!mesh.triangles.is_empty()).then_some(mesh)
 }

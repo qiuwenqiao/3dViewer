@@ -2879,6 +2879,137 @@ mod tests {
     }
 
     #[test]
+    fn spindle_cover_reserves_chord_for_the_fitted_outer_edge() {
+        check_spindle_trim(
+            include_bytes!("../../../tests/fixtures/pole-cover.ipt"),
+            261,
+            1.,
+        );
+    }
+
+    #[test]
+    fn spindle_inner_band_checks_the_inside_of_each_triangle() {
+        check_spindle_trim(
+            include_bytes!("../../../tests/fixtures/inner-tube.ipt"),
+            181,
+            -1.,
+        );
+    }
+
+    #[test]
+    fn spindle_inner_muffler_keeps_fine_hole_edges_on_the_complement() {
+        check_spindle_trim(
+            include_bytes!("../../../tests/fixtures/muffler-tip.ipt"),
+            7,
+            -1.,
+        );
+    }
+
+    #[test]
+    fn spindle_plate_holes_share_their_trim_without_folds() {
+        check_spindle_trim(
+            include_bytes!("../../../tests/fixtures/pierced-plate.ipt"),
+            9,
+            1.,
+        );
+    }
+
+    #[test]
+    fn spindle_rim_confirms_all_sixteen_loops() {
+        check_spindle_trim(
+            include_bytes!("../../../tests/fixtures/multi-hole-rim.ipt"),
+            26,
+            1.,
+        );
+    }
+
+    fn check_spindle_trim(bytes: &[u8], i: usize, sheet: f64) {
+        let (part, preview) = read(bytes).unwrap();
+        let (mut ir, _, _) = part.into_parts();
+        shared_chords(&mut ir, &preview.facets);
+        let face = &ir.geometry.faces[i];
+        let surface = ir
+            .geometry
+            .surfaces
+            .iter()
+            .find(|s| s.id == face.surface)
+            .unwrap();
+        let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Torus(t)) = &surface.geometry else {
+            panic!("预期为纺锤环面")
+        };
+        let axis = *t.frame().axis().as_raw();
+        let origin = t.center().get();
+        let mut mesh = PartMesh::default();
+        let mut uncertain = 0;
+        let missing = append_faces(
+            &ir,
+            false,
+            [i],
+            &mut mesh,
+            &mut uncertain,
+            &preview.facets,
+            false,
+        );
+        assert!(missing.is_empty() && !mesh.indices.is_empty());
+        let point = |j: u32| {
+            let j = j as usize * 3;
+            Point3::new(
+                mesh.positions[j].into(),
+                mesh.positions[j + 1].into(),
+                mesh.positions[j + 2].into(),
+            )
+            .vector_from(origin)
+        };
+        for tri in mesh.indices.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|k| point(tri[k]));
+            // 最远点可能在三角形内部，边中点与重心均可达标。
+            for p in (0..=16).flat_map(|j| (0..=16 - j).map(move |k| {
+                let u = j as f64 / 16.;
+                let v = k as f64 / 16.;
+                a.scale(1. - u - v) + b.scale(u) + c.scale(v)
+            })) {
+                let gap = ((p.cross(axis).norm() - sheet * t.major_radius().get())
+                    .hypot(p.dot(axis))
+                    - t.minor_radius().get().abs())
+                .abs();
+                assert!(gap <= 0.01, "{i} 号环面超差 {gap} mm");
+            }
+        }
+        assert_eq!(uncertain, 0, "{i} 号环面仍未确认");
+        let mut open = open_mesh_edges(&mesh);
+        let limits = Options::default();
+        let model = cadmpeg_ir::index::ModelIndex::new_model_only(&ir);
+        let mut builder = Tessellator::new(&ir, crate::tolerance::sampling(&ir, limits));
+        crate::tolerance::sample_trim(&ir, &model, &mut builder, limits);
+        let key = |p: Point3| [p.x, p.y, p.z].map(|x| (x as f32).to_bits());
+        for edge in builder.face(&face.id).unwrap().coedges {
+            for pair in edge.points.windows(2) {
+                let (a, b) = (key(pair[0]), key(pair[1]));
+                assert!(a == b || open.remove(&(a, b)), "{i} 号环面丢失共边");
+            }
+        }
+        assert!(open.is_empty(), "{i} 号环面内部仍有开口");
+    }
+
+    #[test]
+    fn spindle_inner_latitudes_join_across_the_seam() {
+        check_spindle_trim(
+            include_bytes!("../../../tests/fixtures/cup-rim.ipt"),
+            17,
+            -1.,
+        );
+    }
+
+    #[test]
+    fn spindle_inner_band_joins_unequal_rims_without_splitting_the_edges() {
+        check_spindle_trim(
+            include_bytes!("../../../tests/fixtures/muffler-tip.ipt"),
+            2,
+            -1.,
+        );
+    }
+
+    #[test]
     fn tolerant_arc_does_not_double_back_across_the_sector_endpoint() {
         use cadmpeg_ir::geometry::analytic::{LineCurve, PlaneSurface};
         let origin = Point3::new(0., 0., 0.);
