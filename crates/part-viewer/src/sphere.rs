@@ -542,8 +542,12 @@ pub(super) fn perforated(
                 a.cross(b).dot(pole).atan2(a.dot(b) - a.dot(pole) * b.dot(pole))
             }).sum::<f64>() > PI
         {
-            positions.push(origin.translated(pole, radius));
-            dirs.push(pole);
+            // 退化环可能已经给出极点。面积向量有舍入误差，重复加入
+            // 同一方向会使三角化按两个不同顶点计算所需的三角形数。
+            if dirs.iter().all(|&d| (d - pole).norm() > 64. * f64::EPSILON) {
+                positions.push(origin.translated(pole, radius));
+                dirs.push(pole);
+            }
         }
     }
     if rings > 1 {

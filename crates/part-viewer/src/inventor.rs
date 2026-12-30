@@ -2532,6 +2532,51 @@ mod tests {
     }
 
     #[test]
+    fn hemisphere_has_no_internal_open_seams() {
+        let radius = 2.;
+        let center = Point3::new(0., 0., 0.);
+        let sphere = SphereSurface::try_new(
+            center, Vector3::new(0., 0., 1.), Vector3::new(0., 1., 0.), radius,
+        ).unwrap();
+        let mut ir = circular_band_ir(SolvedSurfaceGeometry::Sphere(sphere), radius, [0., 0.]);
+        ir.geometry.faces[0].loops = FaceLoops::unspecified(vec![ir.geometry.loops[0].id.clone()]);
+        ir.geometry.faces[0].sense = Sense::Reversed;
+        let mesh = mesh_faces(&mut ir, false);
+        assert!(!mesh.indices.is_empty() && mesh.warning.is_empty(), "{}", mesh.warning);
+        assert!(mesh.positions.chunks_exact(3).all(|p| p[2] <= 1e-6));
+        let edges = open_mesh_edges(&mesh);
+        assert!(!edges.is_empty());
+        assert!(edges.iter().all(|(u, v)| f32::from_bits(u[2]) == 0. && f32::from_bits(v[2]) == 0.), "半球内部存在未配对的边");
+    }
+
+    #[test]
+    fn spherical_cap_uses_the_pole_from_a_collapsed_loop() {
+        use cadmpeg_tessellate::{CoedgeTrace, FaceMesh};
+        let sphere = SphereSurface::try_new(
+            Point3::new(0., 0., 0.), Vector3::new(0., 0., 1.), Vector3::new(1., 0., 0.), 1.25,
+        ).unwrap();
+        let pole = Point3::new(1e-16, 0., 1.25);
+        let mut rim: Vec<_> = (0..32).map(|i| {
+            let (s, c) = (TAU * i as f64 / 32.).sin_cos();
+            Point3::new(c, s, -0.75)
+        }).collect();
+        rim.push(rim[0]);
+        let coedges = [vec![pole, pole], rim].into_iter().enumerate().map(|(i, points)| CoedgeTrace {
+            coedge: CoedgeId::mint(format!("test:ipt:cap#{i}")).unwrap(),
+            uv: vec![], points, from_pcurve: false, derived: None,
+        }).collect();
+        let old = FaceMesh {
+            positions: vec![], normals: vec![], triangles: vec![], coedges,
+            deviation: 0., refinement_exhausted: false,
+        };
+        let mesh = crate::sphere::perforated(&sphere, Sense::Forward, &old, Options::default())
+            .expect("退化环处的球冠必须可封闭");
+        assert!(crate::sphere::matches_trim(&mesh));
+        assert!(mesh.triangles.iter().flatten().any(|&i| mesh.positions[i] == pole));
+        assert!(mesh.positions.iter().all(|p| p.z >= -0.750001));
+    }
+
+    #[test]
     fn cap_crossing_equator_keeps_the_long_side() {
         // 两个大于半球的球冠。一个未报告精度告警却发生翻转，
         // 另一个重复覆盖，表面积偏大约三分之一。

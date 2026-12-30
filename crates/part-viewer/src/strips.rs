@@ -1673,10 +1673,14 @@ pub(super) fn repair(
             SurfaceGeometry::Solved(SolvedSurfaceGeometry::Sphere(s))
                 if face.loops.boundary()?.len() == 1 =>
             {
-                if !old.refinement_exhausted && old.triangles.iter().all(|t| {
-                    let [a,b,c] = t.map(|i| crate::sphere::rounded(old.positions[i],s.center().get()));
-                    (b-a).cross(c-a).dot(old.normals[t[0]]) >= 0.
-                }) {
+                // 单环球面在极点或周期缝两侧也可能细分不一致。
+                // 弦高和朝向都合格时，仍需确认内部边已全部配对。
+                if !old.refinement_exhausted && crate::sphere::matches_trim(old)
+                    && old.triangles.iter().all(|t| {
+                        let [a,b,c] = t.map(|i| crate::sphere::rounded(old.positions[i],s.center().get()));
+                        (b-a).cross(c-a).dot(old.normals[t[0]]) >= 0.
+                    })
+                {
                     return None;
                 }
                 return spherical_cap(s, face.sense, old, crate::tolerance::sampling(ir, options))
@@ -2534,14 +2538,21 @@ fn spherical_cap(
             triangles.extend(cell(j, a, active[(i + 1) % active.len()]));
         }
     }
-    Some(FaceMesh {
+    // 射线在内圈合并时，先剔除舍入后顶点重合的片。
+    // 使后续弦高复核与最终输出检查同一份网格。
+    triangles.retain(|t| {
+        let [a, b, c] = t.map(point);
+        a != b && b != c && c != a
+    });
+    let mesh = FaceMesh {
         positions,
         normals,
         triangles,
-        coedges: Vec::new(),
+        coedges: old.coedges.clone(),
         deviation: old.deviation,
         refinement_exhausted: false,
-    })
+    };
+    crate::sphere::matches_trim(&mesh).then_some(mesh)
 }
 
 #[test]
