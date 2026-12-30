@@ -727,16 +727,82 @@ mod tests {
     #[test]
     fn helical_flanks_have_no_inverted_triangles() {
         let bytes = include_bytes!("../../../tests/fixtures/helical-bores.ipt");
-        check_flanks(bytes, [4, 10, 13, 19, 21, 34, 40, 45], true);
+        check_orientation(bytes, [4, 10, 13, 19, 21, 34, 40, 45], true);
+    }
+
+    #[test]
+    fn wrist_support_collapses_both_poles_without_reversed_slivers() {
+        check_orientation(include_bytes!("../../../tests/fixtures/wrist-support.ipt"), [0], false);
+    }
+
+    #[test]
+    fn connector_fillet_keeps_trim_endpoints_without_folded_columns() {
+        check_orientation(include_bytes!("../../../tests/fixtures/connector-fillet.ipt"), [8, 32], false);
+    }
+
+    #[test]
+    fn skewed_socket_screw_thread_keeps_both_triangles_facing_outward() {
+        check_orientation(include_bytes!("../../../tests/fixtures/socket-thread.ipt"), [19], false);
+    }
+
+    #[test]
+    fn coil_keeps_the_precise_winding_within_the_vertex_budget() {
+        let (part, preview) = read(include_bytes!("../../../tests/fixtures/coil-strip.ipt")).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let mut mesh = PartMesh::default();
+        let mut uncertain = 0;
+        let missing = append_faces(&ir, false, [5], &mut mesh, &mut uncertain, &preview.facets, false);
+        assert!(missing.is_empty() && !mesh.indices.is_empty());
+        assert_eq!(uncertain, 0, "不应退回原存的粗网格");
+        assert!(mesh.positions.len() / 3 <= Options::default().max_vertices);
+        for tri in mesh.indices.chunks_exact(3) {
+            let point = |j: usize| {
+                let k = 3 * tri[j] as usize;
+                Vector3::new(mesh.positions[k].into(), mesh.positions[k + 1].into(), mesh.positions[k + 2].into())
+            };
+            let (a, b, c) = (point(0), point(1), point(2));
+            assert!((b - a).cross(c - a).norm() > 0., "线圈有退化三角形");
+        }
+    }
+
+    #[test]
+    fn trimmed_nut_thread_respects_chord_and_corner_angles() {
+        let (part, preview) = read(include_bytes!("../../../tests/fixtures/threaded-hex-nut.ipt")).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let vector = |data: &[f32], i: u32| {
+            let i = 3 * i as usize;
+            Vector3::new(data[i].into(), data[i + 1].into(), data[i + 2].into())
+        };
+        for i in [4, 9, 10, 13, 15, 17, 19] {
+            let mut mesh = PartMesh::default();
+            let mut uncertain = 0;
+            let missing = append_faces(&ir, false, [i], &mut mesh, &mut uncertain, &preview.facets, false);
+            assert!(missing.is_empty() && !mesh.indices.is_empty());
+            for tri in mesh.indices.chunks_exact(3) {
+                let [a, b, c] = [0, 1, 2].map(|j| vector(&mesh.positions, tri[j]));
+                let [u, v, w] = [0, 1, 2].map(|j| vector(&mesh.normals, tri[j]));
+                if i == 4 {
+                    // 牙顶在半径 2.512861 mm 的圆柱上，末段原来切入内孔 0.033 mm。
+                    for p in [(a + b).scale(0.5), (b + c).scale(0.5), (a + c).scale(0.5)] {
+                        let r = p.x.hypot(p.y);
+                        assert!((r - 2.512861).abs() <= Options::default().chord, "牙顶弦中点半径 {r}");
+                    }
+                }
+                assert!((b - a).cross(c - a).dot(u + v + w) > 0., "面 {i} 翻转或退化");
+                let cos = u.dot(v).min(v.dot(w)).min(w.dot(u));
+                assert!(cos >= Options::default().angle.cos() - 1e-6, "面 {i} 法线夹角 {}", cos.acos());
+            }
+            assert_eq!(uncertain, 0);
+        }
     }
 
     #[test]
     fn oblique_thread_end_keeps_the_inner_turn_facing_outward() {
         // 斜切端的两条长边分别有 616 和 560 段，原剖分在内侧翻折。
-        check_flanks(include_bytes!("../../../tests/fixtures/oblique-thread.ipt"), [46], false);
+        check_orientation(include_bytes!("../../../tests/fixtures/oblique-thread.ipt"), [46], false);
     }
 
-    fn check_flanks<const N: usize>(bytes: &[u8], flanks: [usize; N], restore: bool) {
+    fn check_orientation<const N: usize>(bytes: &[u8], flanks: [usize; N], restore: bool) {
         let (part, preview) = read(bytes).unwrap();
         let (mut ir, _, _) = part.into_parts();
         let vector = |data: &[f32], i: u32| {
@@ -753,7 +819,7 @@ mod tests {
         for tri in mesh.indices.chunks_exact(3) {
             let [a, b, c] = [0, 1, 2].map(|k| vector(&mesh.positions, tri[k]));
             let [u, v, w] = [0, 1, 2].map(|k| vector(&mesh.normals, tri[k]));
-            assert!((b - a).cross(c - a).dot(u + v + w) > 0., "螺纹侧面翻转或退化");
+            assert!((b - a).cross(c - a).dot(u + v + w) > 0., "三角形翻转或退化");
         }
         assert_eq!(uncertain, 0);
     }

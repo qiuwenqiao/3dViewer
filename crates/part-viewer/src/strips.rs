@@ -199,12 +199,14 @@ pub(super) fn mesh(index: &ModelIndex, face: &Face, options: Options) -> Option<
                 .into_raw(),
         )
     };
+    let mut poles = Vec::new();
     // 缺少的侧边必须收敛到一点，例如半椭球的南北极。
     for u in [origin, end] {
         if let Some(i) = sides.iter().position(|x| (x.0 - u).abs() < EPS) {
             sides.remove(i);
         } else {
             let pole = sample(u, v0)?.point;
+            poles.push((u, pole));
             for k in 1..=8 {
                 if sample(u, v0 + (v1 - v0) * k as f64 / 8.)?
                     .point
@@ -234,95 +236,151 @@ pub(super) fn mesh(index: &ModelIndex, face: &Face, options: Options) -> Option<
     // 端口截线的采样点用于求各列起止位置，不必将每个采样点沿整条管线延拓。
     for span in bottom.windows(2).chain(top.windows(2)) {
         if span[1][0] - span[0][0] > period / 16. {
-            us.extend(span.iter().map(|p| p[0].clamp(origin, end)));
+            // profile 已把容差内的端点认作同一侧边，避免再次插入极薄的一列。
+            us.extend(span.iter().map(|p| p[0]).filter(|&u| u > origin + EPS && u < end - EPS));
         }
     }
-    let us = refine(us, options.chord, |u, t| {
+    let mut initial_columns = Some(us.clone());
+    let mut us = refine(us, options.chord, |u, t| {
         let (a, b) = (at(&bottom, u), at(&top, u));
         Some(sample(u, a + (b - a) * t)?.point)
     })?;
     let mut vs = refine(vk.to_vec(), options.chord * 1.6, |v, t| {
         Some(sample(origin + (end - origin) * t, v)?.point)
     })?;
-    // 直纹面的母线没有弦高，但相邻母线可能扭转。只有一排面片时，
-    // 用实际连接的对角线检查曲面中点，沿母线加密且各列共享分割位置。
-    let mut deviation = 0.0_f64;
-    if vs.len() == 2 {
-        let section = |u, v| {
-            let (a, b) = (at(&bottom, u), at(&top, u));
-            sample(u, a + (b - a) * (v - v0) / (v1 - v0))
-        };
-        let cosine = options.angle.cos();
-        let normal = |u, v| {
-            let q = section(u, v)?;
-            q.du.cross(q.dv).unit()
-        };
-        loop {
-            if us.len() * vs.len() > options.max_vertices || vs.len() > 257 {
-                return None;
-            }
-            let mut next = vec![v0];
-            deviation = 0.;
-            for v in vs.windows(2) {
-                for u in us.windows(2) {
-                    let m = section((u[0] + u[1]) * 0.5, (v[0] + v[1]) * 0.5)?.point;
-                    let a = section(u[0], v[0])?;
-                    let b = section(u[1], v[1])?;
-                    let d = (a.point.vector_from(m) + b.point.vector_from(m)).norm() * 0.5;
-                    // 同一截面上的转角无法通过插入截面来减小，避免在极点反复二分。
-                    let twist = match (a.du.cross(a.dv).unit(), b.du.cross(b.dv).unit()) {
-                        (Some(x), Some(y)) if x.dot(y) < cosine => {
-                            normal(u[1], v[0]).is_some_and(|n| x.dot(n) >= cosine)
-                                && normal(u[0], v[1]).is_some_and(|n| y.dot(n) >= cosine)
-                        }
-                        _ => false,
-                    };
-                    if d > options.chord || twist {
-                        next.push((v[0] + v[1]) * 0.5);
-                        break;
-                    }
-                    deviation = deviation.max(d);
-                }
-                next.push(v[1]);
-            }
-            if next.len() == vs.len() {
-                break;
-            }
-            vs = next;
-        }
-    }
-    if us.len() * vs.len() > options.max_vertices {
-        return None;
-    }
-    let reverse = s.normal_reversed() ^ (face.sense == Sense::Reversed);
-    let mut positions = Vec::new();
-    let mut normals = Vec::new();
-    let mut triangles = Vec::new();
-    for (i, &u) in us.iter().enumerate() {
+    // 每列的 V 取值被两条裁剪曲线重新映射，原节点区间的弦高不能
+    // 代表裁剪后的边。检查实际行、列及连接对角线，在整行或整列插点。
+    let section = |u, v| {
         let (a, b) = (at(&bottom, u), at(&top, u));
         if a < v0 - EPS || b > v1 + EPS || a >= b {
             return None;
         }
-        for (j, &v) in vs.iter().enumerate() {
-            let v = a + (b - a) * (v - v0) / (v1 - v0);
-            let q = sample(u, v)?;
-            let mut normal = q.du.cross(q.dv);
-            if normal.norm() < 1e-10 {
-                let q = sample(u + (origin + period * 0.5 - u) * 1e-6, v)?;
-                normal = q.du.cross(q.dv);
-            }
-            let n = normal.unit()?;
-            let d = positions.len();
-            positions.push(q.point);
-            normals.push(if reverse { n.scale(-1.) } else { n });
-            if i > 0 && j > 0 {
-                let c = d - vs.len();
-                for mut tri in [[c - 1, d - 1, d], [c - 1, d, c]] {
-                    if reverse {
-                        tri.swap(1, 2);
-                    }
-                    triangles.push(tri);
+        sample(u, a + (b - a) * (v - v0) / (v1 - v0))
+    };
+    let reverse = s.normal_reversed() ^ (face.sense == Sense::Reversed);
+    let cosine = options.angle.cos();
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut deviation;
+    let mut rounds = 0;
+    let mut alternate = Vec::new();
+    loop {
+        if us.len() * vs.len() > options.max_vertices {
+            // 长扫掠面在少数对角线上超差时，预分配的细列可能挤占预算。
+            // 从原节点重新分配列，保留所有行并再次逐边检查。
+            us = initial_columns.take()?;
+            us.sort_by(f64::total_cmp);
+            us.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
+            rounds = 0;
+            continue;
+        }
+        if rounds > 14 {
+            return None;
+        }
+        alternate.clear();
+        alternate.resize(us.len() * vs.len(), false);
+        positions.clear();
+        normals.clear();
+        for &u in &us {
+            for &v in &vs {
+                let q = section(u, v)?;
+                let mut normal = q.du.cross(q.dv);
+                if normal.norm() < 1e-10 {
+                    let q = section(u + (origin + period * 0.5 - u) * 1e-6, v)?;
+                    normal = q.du.cross(q.dv);
                 }
+                let n = normal.unit()?;
+                // 极点只取一个位置，避免各列舍入后在轴线两侧形成反向碎片。
+                positions.push(poles.iter().find(|p| p.0 == u).map_or(q.point, |p| p.1));
+                normals.push(if reverse { n.scale(-1.) } else { n });
+            }
+        }
+        let mut split_u = vec![false; us.len()];
+        let mut split_v = vec![false; vs.len()];
+        deviation = 0.0_f64;
+        let fits = |a: usize, b: usize, m: Point3, deviation: &mut f64| {
+            let chord = (positions[a].vector_from(m) + positions[b].vector_from(m)).norm() * 0.5;
+            let shown = (crate::sphere::rounded(positions[a], m)
+                + crate::sphere::rounded(positions[b], m)).norm() * 0.5;
+            let d = chord.max(shown);
+            if d > options.chord || normals[a].dot(normals[b]) < cosine {
+                return false;
+            }
+            *deviation = deviation.max(d);
+            true
+        };
+        let forward = |a: usize, b: usize, c: usize| {
+            let [x, y, z] = [a, b, c].map(|i| crate::sphere::rounded(positions[i], positions[a]));
+            let n = (y - x).cross(z - x);
+            // 极点处两个顶点重合，零面积片由 append_faces 统一剔除。
+            let dot = n.dot(normals[a] + normals[b] + normals[c]);
+            if reverse { dot <= 0. } else { dot >= 0. }
+        };
+        let stride = vs.len();
+        for (i, &u) in us.iter().enumerate() {
+            for (j, &v) in vs.iter().enumerate() {
+                let d = i * stride + j;
+                let um = (u + us[i.saturating_sub(1)]) * 0.5;
+                let vm = (v + vs[j.saturating_sub(1)]) * 0.5;
+                if i > 0 && !split_u[i] {
+                    split_u[i] = !fits(d - stride, d, section(um, v)?.point, &mut deviation);
+                }
+                if j > 0 && !split_v[j] {
+                    split_v[j] = !fits(d - 1, d, section(u, vm)?.point, &mut deviation);
+                }
+                if i == 0 || j == 0 || split_u[i] || split_v[j] {
+                    continue;
+                }
+                let (a, b, c) = (d - stride - 1, d - 1, d - stride);
+                let m = section(um, vm)?.point;
+                // 螺旋带的两条参数线在三维中可能接近平行。长对角线即使
+                // 弦高合格也可能翻折，需在实际输出精度下检查两片的朝向。
+                if forward(a, b, d) && forward(a, d, c) && fits(a, d, m, &mut deviation) {
+                    continue;
+                }
+                if forward(a, b, c) && forward(c, b, d) && fits(b, c, m, &mut deviation) {
+                    alternate[d] = true;
+                    continue;
+                }
+                if normals[d].dot(normals[c]) < normals[d].dot(normals[b]) {
+                    split_u[i] = true;
+                } else {
+                    split_v[j] = true;
+                }
+            }
+        }
+        if !split_u.contains(&true) && !split_v.contains(&true) {
+            break;
+        }
+        let split = |axis: &[f64], marks: &[bool]| {
+            let mut next = vec![axis[0]];
+            for i in 1..axis.len() {
+                if marks[i] {
+                    next.push((axis[i - 1] + axis[i]) * 0.5);
+                }
+                next.push(axis[i]);
+            }
+            next
+        };
+        us = split(&us, &split_u);
+        vs = split(&vs, &split_v);
+        rounds += 1;
+    }
+    let mut triangles = Vec::new();
+    for i in 1..us.len() {
+        for j in 1..vs.len() {
+            let d = i * vs.len() + j;
+            let c = d - vs.len();
+            let pair = if alternate[d] {
+                [[c - 1, d - 1, c], [c, d - 1, d]]
+            } else {
+                [[c - 1, d - 1, d], [c - 1, d, c]]
+            };
+            for mut tri in pair {
+                if reverse {
+                    tri.swap(1, 2);
+                }
+                triangles.push(tri);
             }
         }
     }
