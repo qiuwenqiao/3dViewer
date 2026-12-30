@@ -1156,7 +1156,186 @@ pub(super) fn repair_strip(
     } else if s.u_count() <= 2 && s.v_count() <= 2 {
         return None;
     }
+    if s.u_periodic() && !s.v_periodic() && matches!(definition, Some(ProceduralSurfaceDefinition::Loft(_)))
+        && (old.refinement_exhausted || has_fold(old))
+    {
+        return periodic_pole(&patch, old);
+    }
     folded_strip(patch, old)
+}
+
+// 同一条周期缝在环中去、回各一次，顶端整排控制点收为一点。
+// 这两段是面内分界。只把剩下的真实共边作为底圈，保留原来的有向弦段。
+fn periodic_pole(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
+    let s = patch.s;
+    if old.coedges.len() < 3 {
+        return None;
+    }
+    let top = s.v_count() - 1;
+    let pole = s.pole(0, top)?.get();
+    if (1..s.u_count()).any(|i| s.pole(i, top).is_none_or(|p| p.get().distance(pole) > EPS)) {
+        return None;
+    }
+    let n = old.coedges.len();
+    let seam = (0..n).find(|&i| {
+        old.coedges[i]
+            .points
+            .iter()
+            .eq(old.coedges[(i + 1) % n].points.iter().rev())
+    })?;
+    let side = &old.coedges[seam].points;
+    if side.len() < 2 || side.last()?.distance(pole) > patch.options.chord {
+        return None;
+    }
+    let period = patch.u[1] - patch.u[0];
+    let mut edges = vec![];
+    let mut rim: Vec<Uv> = vec![];
+    let mut points: Vec<Point3> = vec![];
+    for j in 2..n {
+        let mut e = old.coedges[(seam + j) % n].clone();
+        if e.uv.len() < 2 || e.uv.len() != e.points.len() {
+            return None;
+        }
+        // 短边的参数线可能与三维点序相反。只改变参数方向，每个点仍须在弦高内。
+        if patch.sample(e.uv[0])?.0.distance(e.points[0])
+            > patch.sample(*e.uv.last()?)?.0.distance(e.points[0])
+        {
+            e.uv.reverse()
+        }
+        if points.last().is_some_and(|p| *p != e.points[0]) {
+            return None;
+        }
+        for (&[u, v], &p) in e.uv.iter().zip(&e.points) {
+            let mut x = u;
+            if let Some(q) = rim.last() {
+                x += ((q[0] - x) / period).round() * period;
+            }
+            if v >= patch.v[1]
+                || crate::sphere::rounded(p, patch.sample([x, v])?.0).norm() > patch.options.chord
+            {
+                return None;
+            }
+            if points.last() == Some(&p) {
+                continue;
+            }
+            rim.push([x, v]);
+            points.push(p);
+        }
+        edges.push(e);
+    }
+    let end = rim.last()?;
+    let dir = end[0] - rim[0][0];
+    if points.first() != points.last()
+        || (dir.abs() - period).abs() > EPS
+        || rim.windows(2).any(|w| (w[1][0] - w[0][0]) * dir <= 0.)
+    {
+        return None;
+    }
+    let options = patch.options;
+    let mut rows = (side.len() - 1).next_power_of_two();
+    while rows < options.max_vertices / rim.len() {
+        for divisions in [1, 2, 4, 8] {
+            let cols = (rim.len() - 1) * divisions + 1;
+            if rows > (options.max_vertices - rim.len()) / cols {
+                break;
+            }
+            if let Some(mut mesh) = loft_grid(patch, &points, &rim, pole, rows, divisions) {
+                mesh.coedges = edges;
+                mesh.deviation = mesh.deviation.max(old.deviation);
+                return crate::sphere::matches_trim(&mesh).then_some(mesh);
+            }
+        }
+        rows *= 2;
+    }
+    None
+}
+
+fn loft_grid(
+    patch: &Patch,
+    points: &[Point3],
+    rim: &[Uv],
+    pole: Point3,
+    rows: usize,
+    divisions: usize,
+) -> Option<FaceMesh> {
+    let cols = (rim.len() - 1) * divisions + 1;
+    let mut mesh = FaceMesh {
+        positions: points.to_vec(),
+        normals: vec![],
+        triangles: vec![],
+        coedges: vec![],
+        deviation: 0.,
+        refinement_exhausted: false,
+    };
+    let mut uv = rim.to_vec();
+    let mut reversed = None;
+    for &q in rim {
+        mesh.normals
+            .push(patch.sample(q)?.1.unit()?.scale(patch.sign));
+    }
+    for j in 1..=rows {
+        let start = uv.len();
+        let t = j as f64 / rows as f64;
+        for i in 0..cols {
+            let l = (i / divisions).min(rim.len() - 2);
+            let [u, v] = mix(
+                rim[l],
+                rim[l + 1],
+                (i - l * divisions) as f64 / divisions as f64,
+            );
+            let q = [u, v + (patch.v[1] - v) * t];
+            // 极点保留每一列的单侧法线，最后一列与第一列使用完全一致的空间坐标。
+            let (p, n) = if j == rows {
+                (
+                    pole,
+                    patch.sample([u, patch.v[1] - (patch.v[1] - v) * 1e-7])?.1,
+                )
+            } else {
+                patch.sample(q)?
+            };
+            mesh.positions.push(if i + 1 == cols {
+                mesh.positions[start]
+            } else {
+                p
+            });
+            mesh.normals.push(n.unit()?.scale(patch.sign));
+            uv.push(q);
+        }
+        let gap = |a, b| grid_gap(patch, &mesh.positions, &uv, a, b);
+        let prev = if j == 1 { 0 } else { start - cols };
+        let w = if j == 1 { divisions } else { 1 };
+        for i in 0..(cols - 1) / w {
+            let a = prev + i;
+            let b = a + 1;
+            let l = start + i * w;
+            let r = l + w;
+            // 底圈不能随内部网格加密。把底边连到下一排中弦高最小的点，
+            // 其余各段分别接回两个端点。等宽两排时即为选择对角线。
+            let (mut k, mut best) = (l, f64::INFINITY);
+            for x in l..=r {
+                let g = gap(a, x)?.max(gap(b, x)?);
+                if g < best {
+                    best = g;
+                    k = x
+                }
+            }
+            for mut tri in std::iter::once([a, b, k]).chain(
+                (l..r)
+                    .filter(|_| j < rows)
+                    .map(|h| [if h < k { a } else { b }, h + 1, h]),
+            ) {
+                let [f, g, h] = tri;
+                let deviation = gap(f, g)?.max(gap(g, h)?).max(gap(h, f)?);
+                if deviation > patch.options.chord {
+                    return None;
+                }
+                mesh.deviation = mesh.deviation.max(deviation);
+                check_grid_triangle(patch, &mesh, &uv, &mut tri, &mut reversed)?;
+                mesh.triangles.push(tri);
+            }
+        }
+    }
+    Some(mesh)
 }
 
 fn grid(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {

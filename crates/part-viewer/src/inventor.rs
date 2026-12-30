@@ -2526,6 +2526,78 @@ mod tests {
     }
 
     #[test]
+    fn periodic_loft_keeps_the_blade_root_and_collapses_the_tip() {
+        check_loft_rim(
+            include_bytes!("../../../tests/fixtures/wind-propeller.ipt"),
+            &[4, 9, 15],
+        );
+    }
+
+    #[test]
+    fn periodic_loft_unwraps_a_single_closed_rim() {
+        check_loft_rim(
+            include_bytes!("../../../tests/fixtures/loft-tip.ipt"),
+            &[17],
+        );
+    }
+
+    fn check_loft_rim(bytes: &[u8], faces: &[usize]) {
+        let (part, preview) = read(bytes).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let mut builder = Tessellator::new(
+            &ir,
+            Options {
+                max_vertices: 0,
+                ..crate::tolerance::sampling(&ir, Options::default())
+            },
+        );
+        for &i in faces {
+            let mut mesh = PartMesh::default();
+            let mut uncertain = 0;
+            let missing = append_faces(
+                &ir,
+                false,
+                [i],
+                &mut mesh,
+                &mut uncertain,
+                &preview.facets,
+                false,
+            );
+            assert!(missing.is_empty() && !mesh.indices.is_empty());
+            assert_eq!(uncertain, 0, "放样面 {i} 未通过精度检查");
+            let vector = |a: &[f32], k: u32| {
+                let j = k as usize * 3;
+                Vector3::new(a[j].into(), a[j + 1].into(), a[j + 2].into())
+            };
+            for tri in mesh.indices.chunks_exact(3) {
+                let [a, b, c] = [0, 1, 2].map(|k| vector(&mesh.positions, tri[k]));
+                let [u, v, w] = [0, 1, 2].map(|k| vector(&mesh.normals, tri[k]));
+                assert!(
+                    (b - a).cross(c - a).dot(u + v + w) > 0.,
+                    "放样面 {i} 翻转或退化"
+                );
+            }
+            let mut open = open_mesh_edges(&mesh);
+            let key = |p: Point3| [p.x, p.y, p.z].map(|v| (v as f32).to_bits());
+            let trace = builder.face(&ir.geometry.faces[i].id).unwrap();
+            let mut boundary = std::collections::HashSet::new();
+            for e in trace.coedges {
+                for pair in e.points.windows(2) {
+                    let (a, b) = (key(pair[0]), key(pair[1]));
+                    if !boundary.remove(&(b, a)) {
+                        assert!(boundary.insert((a, b)));
+                    }
+                }
+            }
+            assert!(!boundary.is_empty());
+            for edge in boundary {
+                assert!(open.remove(&edge), "放样面 {i} 丢失共边")
+            }
+            assert!(open.is_empty(), "放样面 {i} 在周期缝或极点仍有开口");
+        }
+    }
+
+    #[test]
     fn periodic_loft_checks_shared_vertices_at_the_actual_seam() {
         let (part, preview) = read(include_bytes!("../../../tests/fixtures/perforated-hub.ipt")).unwrap();
         let (ir, _, _) = part.into_parts();
