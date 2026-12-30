@@ -679,6 +679,15 @@ fn verified_cylinder(
     mesh: &FaceMesh,
     options: Options,
 ) -> bool {
+    cylinder_triangles(c, sense, mesh, options) && crate::sphere::matches_trim(mesh)
+}
+
+fn cylinder_triangles(
+    c: &cadmpeg_ir::geometry::analytic::CylinderSurface,
+    sense: Sense,
+    mesh: &FaceMesh,
+    options: Options,
+) -> bool {
     use crate::sphere::{edge_ok, rounded};
     let origin = c.origin().get();
     let axis = *c.frame().axis().as_raw();
@@ -704,7 +713,6 @@ fn verified_cylinder(
                     }
             })
         })
-        && crate::sphere::matches_trim(mesh)
 }
 
 // 圆环面到母圆的距离为 hypot(ρ-R,h)，其中 ρ 为到轴线的距离。
@@ -1528,7 +1536,7 @@ fn spindle(
 }
 
 // 圆柱的每一条母线都可能穿孔。沿圆周分段，在相邻角度之间按奇偶规则
-// 连接有材料的高度区间。两条整圆之外只接受各自独立、闭合的单边孔。
+// 连接有材料的高度区间。两条整圆之外，孔口须沿有向共边独立闭合。
 pub(super) fn perforated_cylinder(
     index: &ModelIndex,
     face: &Face,
@@ -1546,6 +1554,7 @@ pub(super) fn perforated_cylinder(
     let y = axis.cross(x);
     let radius = c.radius().get();
     let mut levels = Vec::new();
+    let mut multiple = false;
     let mut segments = Vec::new();
     let mut cuts = Vec::new();
     let count = (TAU
@@ -1580,71 +1589,84 @@ pub(super) fn perforated_cylinder(
             }
         }
     } else {
-        for id in face.loops.boundary()? {
+        'rings: for id in face.loops.boundary()? {
             let LoopBoundary::Ring(ring) = &index.loops(id.as_str(), StandardIndex)?.boundary
             else {
                 return None;
             };
-            let [cid] = ring.coedges() else {
-                return None;
-            };
-            let coedge = index.coedges(cid.as_str(), StandardIndex)?;
-            let edge = index.edges(coedge.edge.as_str(), StandardIndex)?;
-            let EdgeCarrier::Bounded(id, range) = &edge.carrier else {
-                return None;
-            };
-            let [a, b]: [f64; 2] = (*range).into();
-            let curve = &index.curves(id.as_str(), StandardIndex)?.geometry;
-            if let CurveGeometry::Solved(SolvedCurveGeometry::Circle(circle)) = curve
-                && (b - a - TAU).abs() < EPS
-                && (circle.radius().get() - radius).abs() < EPS
-                && axis.cross(*circle.frame().axis().as_raw()).norm() < EPS
-            {
-                let delta = circle.center().get().vector_from(origin);
-                if axis.cross(delta).norm() > EPS {
+            multiple |= ring.coedges().len() > 1;
+            let mut samples = Vec::new();
+            let mut first = None;
+            let mut last = None;
+            for cid in ring.coedges() {
+                let coedge = index.coedges(cid.as_str(), StandardIndex)?;
+                let edge = index.edges(coedge.edge.as_str(), StandardIndex)?;
+                let EdgeCarrier::Bounded(id, range) = &edge.carrier else {
+                    return None;
+                };
+                let [mut a, mut b]: [f64; 2] = (*range).into();
+                let curve = &index.curves(id.as_str(), StandardIndex)?.geometry;
+                if ring.coedges().len() == 1
+                    && let CurveGeometry::Solved(SolvedCurveGeometry::Circle(circle)) = curve
+                    && (b - a - TAU).abs() < EPS
+                    && (circle.radius().get() - radius).abs() < EPS
+                    && axis.cross(*circle.frame().axis().as_raw()).norm() < EPS
+                {
+                    let delta = circle.center().get().vector_from(origin);
+                    if axis.cross(delta).norm() > EPS {
+                        return None;
+                    }
+                    levels.push(axis.dot(delta));
+                    continue 'rings;
+                }
+                if ring.coedges().len() > 1 && coedge.use_curve.is_some() {
                     return None;
                 }
-                levels.push(axis.dot(delta));
-                continue;
-            }
-            let point = |t| Some(model_curve_point_by_id(Standard, index, id, t).ok()?.get());
-            let mut samples = Vec::new();
-            let mut prev = point(a)?;
-            let first = prev;
-            let mut stack = Vec::new();
-            for k in 0..16 {
-                let mut left = a + (b - a) * k as f64 / 16.;
-                let end = if k == 15 {
-                    b
-                } else {
-                    a + (b - a) * (k + 1) as f64 / 16.
-                };
-                stack.push((end, point(end)?));
-                while let Some((right, p)) = stack.pop() {
-                    let mid = (left + right) * 0.5;
-                    let m = point(mid)?;
-                    if (prev.vector_from(m) + p.vector_from(m)).norm() > options.chord {
-                        if stack.len() > 16 {
+                if ring.coedges().len() > 1 && coedge.sense == Sense::Reversed {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                let point = |t| Some(model_curve_point_by_id(Standard, index, id, t).ok()?.get());
+                let mut prev = point(a)?;
+                if last.is_some_and(|p: Point3| p.distance(prev) > options.chord) {
+                    return None;
+                }
+                first.get_or_insert(prev);
+                let mut stack = Vec::new();
+                for k in 0..16 {
+                    let mut left = a + (b - a) * k as f64 / 16.;
+                    let end = if k == 15 {
+                        b
+                    } else {
+                        a + (b - a) * (k + 1) as f64 / 16.
+                    };
+                    stack.push((end, point(end)?));
+                    while let Some((right, p)) = stack.pop() {
+                        let mid = (left + right) * 0.5;
+                        let m = point(mid)?;
+                        if (prev.vector_from(m) + p.vector_from(m)).norm() > options.chord {
+                            if stack.len() > 16 {
+                                return None;
+                            }
+                            stack.extend([(right, p), (mid, m)]);
+                            continue;
+                        }
+                        let d = prev.vector_from(origin);
+                        if (d.cross(axis).norm() - radius).abs() > options.chord {
                             return None;
                         }
-                        stack.extend([(right, p), (mid, m)]);
-                        continue;
+                        let u = d.dot(y).atan2(d.dot(x)).rem_euclid(TAU);
+                        cuts.push(u);
+                        samples.push([u, axis.dot(d)]);
+                        if cuts.len() > 8192 {
+                            return None;
+                        }
+                        left = right;
+                        prev = p;
                     }
-                    let d = prev.vector_from(origin);
-                    if (d.cross(axis).norm() - radius).abs() > options.chord {
-                        return None;
-                    }
-                    let u = d.dot(y).atan2(d.dot(x)).rem_euclid(TAU);
-                    cuts.push(u);
-                    samples.push([u, axis.dot(d)]);
-                    if cuts.len() > 8192 {
-                        return None;
-                    }
-                    left = right;
-                    prev = p;
                 }
+                last = Some(prev);
             }
-            if prev.distance(first) > options.chord {
+            if last?.distance(first?) > options.chord {
                 return None;
             }
             samples.push(samples[0]);
@@ -1671,7 +1693,9 @@ pub(super) fn perforated_cylinder(
         return None;
     }
     cuts.sort_by(f64::total_cmp);
-    cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-10);
+    // 多段孔口的不同共边会在几乎相同的角度取样，导出 f32 后两列可能重合。
+    let step = if multiple { (f32::EPSILON as f64).min(options.chord / radius) } else { 1e-10 };
+    cuts.dedup_by(|a, b| (*a - *b).abs() < step);
     let mut mesh = FaceMesh {
         positions: Vec::new(),
         normals: Vec::new(),
@@ -1738,6 +1762,9 @@ pub(super) fn perforated_cylinder(
                 mesh.triangles.push(t);
             }
         }
+    }
+    if multiple && !cylinder_triangles(c, face.sense, &mesh, options) {
+        return None;
     }
     Some(mesh)
 }
@@ -1889,6 +1916,14 @@ pub(super) fn shared_rim(
         let [a,b,c] = t.map(|k| m.positions[k]);
         b.vector_from(a).cross(c.vector_from(a)).norm()
     }).sum::<f64>();
+    // 贴近平面的细分网格可能只在狭长的短端翻面，面积比不足以检出。
+    if mesh.triangles.iter().any(|tri| {
+        let [a, b, c] = tri.map(|i| crate::sphere::rounded(mesh.positions[i], Point3::new(0., 0., 0.)));
+        let [x, y, z] = tri.map(|i| mesh.normals[i]);
+        (b - a).cross(c - a).dot(x + y + z) <= 0.
+    }) {
+        return None;
+    }
     ((area(&mesh) / area(strip) - 1.).abs() <= 0.01).then_some(mesh)
 }
 

@@ -1919,6 +1919,64 @@ mod tests {
     }
 
     #[test]
+    fn spring_fillet_does_not_replace_a_valid_strip_with_folded_triangles() {
+        check_orientation(include_bytes!("../../../tests/fixtures/flat-wire-spring.ipt"), [5], false);
+    }
+
+    #[test]
+    fn spring_cylinder_keeps_every_turn_of_the_multi_edge_slot() {
+        let bytes = include_bytes!("../../../tests/fixtures/flat-wire-spring.ipt");
+        let (ir, _, _) = read(bytes).unwrap().0.into_parts();
+        for (i, radius) in [(1, 4.), (2, 2.75)] {
+            let mut mesh = PartMesh::default();
+            let mut uncertain = 0;
+            let missing = append_faces(&ir, false, [i], &mut mesh, &mut uncertain, &HashMap::new(), false);
+            assert!(missing.is_empty() && uncertain == 0, "螺旋槽侧壁 {i} 未重建");
+            // 正 Y 半平面截取中间九圈，每隔 2 mm 有一段厚 0.4 mm 的实体。
+            let mut cuts = Vec::new();
+            for tri in mesh.indices.chunks_exact(3) {
+                let p = [0, 1, 2].map(|k| {
+                    let j = tri[k] as usize * 3;
+                    let [x, y, z] = [0, 1, 2].map(|d| f64::from(mesh.positions[j + d]));
+                    assert!((x.hypot(y) - radius).abs() < 0.01);
+                    [x, y, z]
+                });
+                if p[0][1] <= 0. { continue; }
+                let mut heights = Vec::new();
+                for k in 0..3 {
+                    let [x, _, z] = p[k];
+                    let [u, _, h] = p[(k + 1) % 3];
+                    if (x > 0.) != (u > 0.) {
+                        heights.push(z - x * (h - z) / (u - x));
+                    }
+                }
+                if let [a, b] = heights.as_slice() {
+                    cuts.push([a.min(*b), a.max(*b)]);
+                }
+            }
+            cuts.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            let mut spans: Vec<[f64; 2]> = Vec::new();
+            for [a, b] in cuts {
+                if let Some([_, end]) = spans.last_mut() && (a - *end).abs() < 1e-5 {
+                    *end = b;
+                } else {
+                    spans.push([a, b]);
+                }
+            }
+            assert_eq!(spans.len(), 11);
+            for (k, &[a, b]) in spans[1..10].iter().enumerate() {
+                let z = 2.5 + k as f64 * 2.;
+                assert!((a - z + 0.2).abs() < 0.01 && (b - z - 0.2).abs() < 0.01);
+            }
+        }
+    }
+
+    #[test]
+    fn fan_cylinder_keeps_distinct_columns_after_f32_export() {
+        check_orientation(include_bytes!("../../../tests/fixtures/slotted-fan.ipt"), [5], true);
+    }
+
+    #[test]
     fn cylinder_wall_keeps_twenty_staggered_holes_across_the_seam() {
         let bytes = include_bytes!("../../../tests/fixtures/perforated-hub.ipt");
         let (ir, _, _) = read(bytes).unwrap().0.into_parts();
