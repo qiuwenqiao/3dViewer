@@ -62,7 +62,7 @@ struct Record {
     config: String,
     file: String,
     matrix: Vec<f64>,
-    override_color: Option<Color>,
+    override_color: Option<sldprt::Finish>,
     cache: Option<u64>,
     inline_source: Option<usize>,
 }
@@ -351,7 +351,7 @@ fn record(
                 .is_some_and(|t| (0x8001..=0xfffe).contains(&t))
         })
         .and_then(|tail| sldprt::visual(&tail[2..]))
-        .map(|v| v.color);
+        .map(|v| v.finish);
 
     // 配置名与文档名之间有三个整数。组件外观会使这一组字段的位置后移。
     let mut state = ComponentState::Active;
@@ -469,7 +469,7 @@ fn component<'a>(ir: &'a CadIr, record: &Record) -> (bool, Option<&'a ProductDef
 fn separate(
     records: &mut [Record],
     streams: &HashMap<String, Vec<u8>>,
-    colors: &[Option<Color>],
+    colors: &[Option<sldprt::Finish>],
     stubs: &HashMap<usize, Vec<sldprt::StubFace>>,
     document: &sldprt::Display,
     meshes: &mut [PartMesh],
@@ -742,14 +742,14 @@ pub(super) fn assemble(
             .map(|m| groups.get(&m.id).copied().ok_or("装配面归属不明确"))
             .collect::<Result<Vec<_>, _>>()?;
     }
-    let default_color = sldprt::document_color(data);
+    let default_color = sldprt::document_finish(data);
     let colors: Vec<_> = tails
         .into_iter()
         .enumerate()
         .map(|(i, start)| {
             let end = records.get(i + 1).map_or(data.len(), |r| r.offset);
             let state = display.component_state(&data[records[i].offset..end]);
-            sldprt::component_color(data.get(start..end)?, state).or(default_color)
+            sldprt::component_finish(data.get(start..end)?, state).or(default_color)
         })
         .collect();
     let mut inline_parts = HashMap::new();
@@ -822,10 +822,11 @@ pub(super) fn assemble(
             if records[source].override_color == r.override_color {
                 return source;
             }
-            let rgba = r.override_color.map(|c| {
-                [c.r, c.g, c.b, c.a].map(|v| v.get().to_bits())
+            let finish_key = r.override_color.map(|finish| {
+                let c = finish.color;
+                ([c.r, c.g, c.b, c.a].map(|v| v.get().to_bits()), finish.lighting.map(f32::to_bits))
             });
-            *variants.entry((source, rgba)).or_insert_with(|| {
+            *variants.entry((source, finish_key)).or_insert_with(|| {
                 meshes[i] = meshes[source].clone();
                 i
             })
@@ -849,7 +850,8 @@ pub(super) fn assemble(
             let last = (mesh.indices.len() / 3 - 1) as u32;
             mesh.color_ranges.clear();
             mesh.color_values.clear();
-            push_color_range(mesh, 0, last, Some(color));
+            mesh.specular.clear();
+            push_surface_range(mesh, 0, last, Some(color.color), color.lighting);
         }
     }
     // 顶层显示列表中的可见曲线已经位于装配坐标系，不能随共享零件重复变换。
@@ -915,7 +917,7 @@ mod tests {
                     .into_iter().flat_map(u32::to_le_bytes));
                 push_utf16(&mut header, "");
                 let state = sldprt::Display::default().component_state(&header);
-                let color = sldprt::component_color(&attrs, state).unwrap();
+                let color = sldprt::component_finish(&attrs, state).unwrap().color;
                 assert_eq!(color, Color::from_rgba8(rgb[0], rgb[1], rgb[2], 255));
             }
         }
@@ -1556,7 +1558,7 @@ mod tests {
                 display.data = dl;
                 let faces = sldprt::stub_face_visuals(&display);
                 let wing = faces.iter().max_by_key(|(offset, _)| *offset).unwrap().1;
-                reused.push(wing[1].visual.as_ref().map(|v| v.color) == Some(Color::from_rgba8(255, 0, 0, 255)));
+                reused.push(wing[1].visual.as_ref().map(|v| v.finish.color) == Some(Color::from_rgba8(255, 0, 0, 255)));
             } else {
                 let asm = decode_assembly(&wrap_native(&[("Contents/DisplayLists", &dl)])).unwrap();
                 let wing = asm.instances.iter().find(|i| i.name.contains("wing-1")).unwrap();
@@ -1604,7 +1606,7 @@ mod tests {
             let group = faces.get(&offset).expect("不能丢失空件之后的占位面");
             assert_eq!(group.len(), count);
             for face in group {
-                assert_eq!(face.visual.as_ref().unwrap().color, Color::from_rgba8(26, 26, 26, 255));
+                assert_eq!(face.visual.as_ref().unwrap().finish.color, Color::from_rgba8(26, 26, 26, 255));
             }
         }
     }

@@ -1170,6 +1170,9 @@ export class ThreeMaterialHandler
 					});
 				}
 				threeMaterial.shininess = material.shininess * 100.0;
+				if (material.solidWorksLighting) {
+					ApplySolidWorksLighting (threeMaterial, material.solidWorksLighting);
+				}
 				// Three.js 的 Blinn-Phong 高光峰值为镜面色乘 (光泽度 / 2 + 1) / 4。
 				// 在默认环境光和方向光下为白面留出高光空间，按同一比例压低各通道，
 				// 不改写模型材质和导出值。深色表面可使用更大的镜面反射范围。
@@ -1825,6 +1828,61 @@ function CenterDistantVertices (vertices)
 		vertices[i + 2] -= center.z;
 	}
 	return center;
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  SolidWorks 在顶点上计算镜面反射并插值，不能用逐片元、能量归一化的 Phong 高光代替。
+function ApplySolidWorksLighting (material, lighting)
+{
+	AddOnBeforeCompileHook (material, 'swz-solidworks-lighting', (shader) => {
+		shader.uniforms.swzLighting = {value : lighting};
+		shader.vertexShader = shader.vertexShader.replace ('#include <common>', `
+			#include <common>
+			#include <lights_pars_begin>
+			uniform vec3 swzLighting;
+			varying vec3 swzReflection;
+
+			void addReflection (IncidentLight light, vec3 n, vec3 eye) {
+				if (dot (n, light.direction) > 0.0) {
+					vec3 h = normalize (light.direction + eye);
+					// 光泽度 0 到 1 对应指数 4 到 120。直接光强已在建灯时乘过 π。
+					float exponent = mix (4.0, 120.0, swzLighting.z);
+					swzReflection += light.color * RECIPROCAL_PI * swzLighting.y * pow (saturate (dot (n, h)), exponent);
+				}
+			}
+		`).replace ('#include <project_vertex>', `
+			#include <project_vertex>
+			swzReflection = vec3 (0.0);
+			vec3 eye = isOrthographic ? vec3 (0.0, 0.0, 1.0) : normalize (-mvPosition.xyz);
+			vec3 n = normalize (transformedNormal);
+			IncidentLight light;
+			#if NUM_DIR_LIGHTS > 0
+				for (int i = 0; i < NUM_DIR_LIGHTS; i++) {
+					getDirectionalLightInfo (directionalLights[i], light);
+					addReflection (light, n, eye);
+				}
+			#endif
+			#if NUM_POINT_LIGHTS > 0
+				for (int i = 0; i < NUM_POINT_LIGHTS; i++) {
+					getPointLightInfo (pointLights[i], mvPosition.xyz, light);
+					addReflection (light, n, eye);
+				}
+			#endif
+			#if NUM_SPOT_LIGHTS > 0
+				for (int i = 0; i < NUM_SPOT_LIGHTS; i++) {
+					getSpotLightInfo (spotLights[i], mvPosition.xyz, light);
+					addReflection (light, n, eye);
+				}
+			#endif
+		`);
+		shader.fragmentShader = 'uniform vec3 swzLighting; varying vec3 swzReflection;\n' + shader.fragmentShader.replace (
+			'#include <lights_fragment_end>',
+			`#include <lights_fragment_end>
+				reflectedLight.directDiffuse *= swzLighting.x;
+				reflectedLight.indirectDiffuse *= swzLighting.x;
+				reflectedLight.directSpecular = swzReflection;`
+		);
+	});
 }
 
 //////////////////////////////////////////////////////////////////////////

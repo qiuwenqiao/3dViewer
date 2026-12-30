@@ -953,10 +953,17 @@ impl ImageMapping {
     }
 }
 
+// 外观随面、实体和组件一起继承。颜色相同的两个面也可能具有不同的光泽。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Finish {
+    pub(super) color: Color,
+    pub(super) lighting: [f32; 3],
+}
+
 #[derive(Clone)]
 pub(super) struct Visual {
     image: Option<ImageMapping>,
-    pub(super) color: Color,
+    pub(super) finish: Finish,
     pub(super) thread: bool,
     texture: bool,
     thread_scale: Option<f64>,
@@ -980,7 +987,7 @@ pub(super) enum FaceTexture {
 }
 
 pub(super) enum SurfaceTexture {
-    Color(Color),
+    Color(Finish),
     Thread(Vec<f32>),
 }
 
@@ -989,7 +996,7 @@ pub(super) enum SurfaceTexture {
 #[derive(Clone)]
 pub(super) struct StubFace {
     pub(super) visual: Option<Visual>,
-    pub(super) body_color: Option<Color>,
+    pub(super) body_color: Option<Finish>,
     pub(super) hidden: bool,
 }
 
@@ -997,10 +1004,10 @@ pub(super) struct StubFace {
 //Desc:  提取首个面类之前声明的文档外观，作为未指定颜色时的默认值。
 //Params: [IN] bytes 文档显示列表
 //Result: 解析出的默认颜色，未声明外观时为空
-pub(super) fn document_color(bytes: &[u8]) -> Option<Color> {
+pub(super) fn document_finish(bytes: &[u8]) -> Option<Finish> {
     let marker = bytes.windows(FACE.len()).position(|w| w == FACE)?;
     let at = bytes[..marker].windows(VISUAL.len()).position(|w| w == VISUAL)?;
-    Some(visual(&bytes[at + VISUAL.len()..])?.color)
+    Some(visual(&bytes[at + VISUAL.len()..])?.finish)
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -1008,7 +1015,7 @@ pub(super) fn document_color(bytes: &[u8]) -> Option<Color> {
 //Params: [IN] data 当前组件的外观数据，不含相邻实例
 //        [IN] state 选中的显示状态，未知时双状态必须一致
 //Result: 当前组件的默认颜色，缺少可确定的外观时为空
-pub(super) fn component_color(data: &[u8], state: Option<usize>) -> Option<Color> {
+pub(super) fn component_finish(data: &[u8], state: Option<usize>) -> Option<Finish> {
     data.windows(8).enumerate().rev().find_map(|(i, fields)| {
         // 渲染外观末尾可能在 -1 和第二个状态号之间保留零字段。
         // 从双状态表头读取两个内联外观，不能仅按紧邻状态号的尾标推断颜色。
@@ -1018,7 +1025,7 @@ pub(super) fn component_color(data: &[u8], state: Option<usize>) -> Option<Color
         {
             let mut next = 1;
             if let Appearance::Explicit(v) = state_appearance(&data[i..], state, &mut next, &mut HashMap::new()) {
-                return Some(v.color);
+                return Some(v.finish);
             }
         }
         // -1 后紧跟 2 也可能只是第二项的开头。逆向读取时必须继续找到双状态表头。
@@ -1029,7 +1036,7 @@ pub(super) fn component_color(data: &[u8], state: Option<usize>) -> Option<Color
         if !matches!(tag(tail), Some(0x8001..=0xfffe)) {
             return None;
         }
-        Some(visual(&tail[2..])?.color)
+        Some(visual(&tail[2..])?.finish)
     })
 }
 
@@ -1107,12 +1114,23 @@ pub(super) fn visual(bytes: &[u8]) -> Option<Visual> {
         [r, g, b]
     };
     let image = if texture && transparency == 0. { fields.get(48..).and_then(image_mapping) } else { None };
+    let diffuse = f64::from_le_bytes(fields.get(8..16)?.try_into().ok()?);
+    let strength = f64::from_le_bytes(fields.get(16..24)?.try_into().ok()?);
+    let gloss = f64::from_le_bytes(fields.get(24..32)?.try_into().ok()?);
+    let lighting = if [diffuse, strength, gloss].iter().all(|v| (0.0..=1.0).contains(v)) {
+        [diffuse as f32, strength as f32, if strength > 0. { gloss as f32 } else { 0. }]
+    } else {
+        crate::DEFAULT_LIGHTING
+    };
     Some(Visual {
         image,
         thread,
         texture,
         thread_scale,
-        color: Color::from_rgba8(r, g, b, ((1.0 - transparency) * 255.0).round() as u8),
+        finish: Finish {
+            color: Color::from_rgba8(r, g, b, ((1.0 - transparency) * 255.0).round() as u8),
+            lighting,
+        },
     })
 }
 
@@ -1341,13 +1359,16 @@ fn state_appearance(
         // 多配置文档无法单凭 VisualStates 确定状态时，若两个状态完全一致则结果无歧义。
         _ => match (a, b) {
             (Appearance::Inherit, Appearance::Inherit) => Appearance::Inherit,
-            (Appearance::Explicit(va), Appearance::Explicit(vb))
-                if va.color == vb.color
+            (Appearance::Explicit(mut va), Appearance::Explicit(vb))
+                if va.finish.color == vb.finish.color
                     && va.image == vb.image
                     && va.texture == vb.texture
                     && va.thread == vb.thread
                     && va.thread_scale == vb.thread_scale =>
             {
+                if va.finish.lighting != vb.finish.lighting {
+                    va.finish.lighting = crate::DEFAULT_LIGHTING;
+                }
                 Appearance::Explicit(va)
             }
             _ => Appearance::Unknown,
@@ -1744,7 +1765,7 @@ pub(super) fn face_texture(
         if count == 0 && let Some(mapping) = &visual.image {
             return Some(FaceTexture::Image(mapping.clone()));
         }
-        return Some(FaceTexture::Split(split?, SurfaceTexture::Color(visual.color)));
+        return Some(FaceTexture::Split(split?, SurfaceTexture::Color(visual.finish)));
     }
     // 显式 UV 的周期以米计，eDrawings 的条带间距乘以缩放值约为 4.2313 毫米。
     let pitch = visual.thread_scale.map(|s| (0.004_231_3 / s) as f32).or(pitch).filter(|p| p.is_finite() && *p > 0.)?;
@@ -2068,7 +2089,7 @@ pub(super) fn face_colors<'a>(
     textures: &mut HashMap<&'a TessellationId, FaceTexture>,
     hidden: &mut HashSet<&'a TessellationId>,
     inline_parts: &mut HashMap<usize, usize>,
-) -> HashMap<&'a TessellationId, Color> {
+) -> HashMap<&'a TessellationId, Finish> {
     let bytes = &display.data;
     let mut state = display.state;
     let mut colors = HashMap::new();
@@ -2076,7 +2097,7 @@ pub(super) fn face_colors<'a>(
         return colors;
     };
     let use_part = part_mesh.is_some();
-    let part = if use_part { document_color(bytes) } else { None };
+    let part = if use_part { document_finish(bytes) } else { None };
     let spans = face_spans(bytes, marker, meshes);
     let Some(&(first, _, _)) = spans.first() else {
         return colors;
@@ -2202,7 +2223,7 @@ pub(super) fn face_colors<'a>(
                     // 拆分面未覆盖的部分继承实体或零件色，即使另一组指定了普通纹理。
                     inherited.push(&mesh.id);
                 } else {
-                    colors.insert(&mesh.id, c.color);
+                    colors.insert(&mesh.id, c.finish);
                 }
             }
             (Some(mesh), Appearance::Inherit) => inherited.push(&mesh.id),
@@ -2224,7 +2245,7 @@ pub(super) fn face_colors<'a>(
             }
             next += 1;
             match appearance(&meta[p..], &mut next, &mut objects) {
-                Appearance::Explicit(c) => Some(c.color),
+                Appearance::Explicit(c) => Some(c.finish),
                 Appearance::Inherit => {
                     if use_part {
                         part_faces.append(&mut inherited);
@@ -2240,7 +2261,7 @@ pub(super) fn face_colors<'a>(
             let body = body.and_then(|fields| fields.get(object_reference(fields)?.1 + 16..))
                 .filter(|fields| matches!(tag(fields), Some(0x8001..=0xfffe)))
                 .and_then(|fields| visual(&fields[2..]));
-            body.map(|v| v.color).or(part)
+            body.map(|v| v.finish).or(part)
         };
         if let Some(c) = color {
             for id in &inherited {
@@ -2259,17 +2280,17 @@ pub(super) fn face_colors<'a>(
                 && let Some(fields) = attrs.get(24 + used..)
                 && let Appearance::Explicit(v) = state_appearance(fields, state, &mut next, &mut objects)
             {
-                part_state = Some(v.color);
+                part_state = Some(v.finish);
             }
             // 独立零件在最后一个实体之后保存当前显示状态。与文档外观一致的
             // 透明度同样作用于单独着色的面。仅有默认材质时不能覆盖面外观。
-            if let Some(default) = part.filter(|c| c.a.get() < 1.)
+            if let Some(default) = part.filter(|c| c.color.a.get() < 1.)
                 && let Some((_, p)) = property
-                && let Some(state) = component_color(&meta[p..], state)
-                && state.a == default.a
+                && let Some(state) = component_finish(&meta[p..], state)
+                && state.color.a == default.color.a
                 && let Some(mesh) = part_mesh
             {
-                mesh.display_opacity = Some(state.a.get() as f32);
+                mesh.display_opacity = Some(state.color.a.get() as f32);
             }
             break;
         }
@@ -2543,7 +2564,7 @@ pub(super) fn stub_face_visuals(display: &Display) -> HashMap<usize, Vec<StubFac
                 for sf in &mut comp_faces[body_start..] {
                     sf.hidden = hidden;
                     if let Appearance::Explicit(bc) = &color {
-                        sf.body_color = Some(bc.color);
+                        sf.body_color = Some(bc.finish);
                     }
                 }
                 cur = (po + object_reference(&sl[po..]).map_or(2, |r| r.1)).min(sl.len());
@@ -3272,12 +3293,12 @@ pub(crate) mod tests {
         reference.extend(39842u32.to_le_bytes());
         let pink = Color::from_rgba8(255, 128, 128, 255);
         let color = appearance(&reference, &mut next, &mut objects);
-        assert!(matches!(color, Appearance::Explicit(v) if v.color == pink));
+        assert!(matches!(color, Appearance::Explicit(v) if v.finish.color == pink));
         let mut pair = vec![2, 0, 0, 0, 1, 0, 0, 0];
         pair.extend(reference);
         pair.extend([2, 0, 0, 0, 0, 0]);
         let color = state_appearance(&pair, Some(1), &mut next, &mut objects);
-        assert!(matches!(color, Appearance::Explicit(v) if v.color == pink));
+        assert!(matches!(color, Appearance::Explicit(v) if v.finish.color == pink));
     }
 
     //////////////////////////////////////////////////////////////////////////
@@ -3297,13 +3318,13 @@ pub(crate) mod tests {
             let mut next = 41;
             let pink = Color::from_rgba8(255, 128, 128, 255);
             let a = face_appearance(&data, Some(2), &mut next, &mut objects);
-            assert!(matches!(a, Appearance::Explicit(v) if v.color == pink));
+            assert!(matches!(a, Appearance::Explicit(v) if v.finish.color == pink));
             let mut shared = data[..200].to_vec();
             shared.extend(41u16.to_le_bytes());
             shared.extend(2u32.to_le_bytes());
             shared.extend(41u16.to_le_bytes());
             let b = face_appearance(&shared, Some(1), &mut next, &mut objects);
-            assert!(matches!(b, Appearance::Explicit(v) if v.color == pink));
+            assert!(matches!(b, Appearance::Explicit(v) if v.finish.color == pink));
         }
     }
 
@@ -3311,7 +3332,7 @@ pub(crate) mod tests {
     //Desc:  多配置装配的双状态编号可从 3 或 18 开始，组件和面都使用文件中的实际编号。
     #[test]
     fn numbered_component_and_face_appearances() {
-        use super::{Appearance, Color, component_color, face_appearance};
+        use super::{Appearance, Color, component_finish, face_appearance};
         let teal = [0, 150, 150];
         let red = [255, 0, 0];
         for (id, other) in [(3u32, teal), (18, red)] {
@@ -3322,19 +3343,19 @@ pub(crate) mod tests {
             pair.extend(0x8034u16.to_le_bytes());
             pair.extend(make_visual(other, "", "", 0., None));
             let color = Color::from_rgba8(other[0], other[1], other[2], 255);
-            assert_eq!(component_color(&pair, Some(id as usize + 1)), Some(color));
-            assert_eq!(component_color(&pair, None), (other == teal).then_some(color));
+            assert_eq!(component_finish(&pair, Some(id as usize + 1)).map(|f| f.color), Some(color));
+            assert_eq!(component_finish(&pair, None).map(|f| f.color), (other == teal).then_some(color));
             let mut objects = std::collections::HashMap::new();
             let mut next = 70;
             let face = face_appearance(&[vec![0; 192], pair.clone()].concat(), Some(id as usize + 1), &mut next, &mut objects);
-            assert!(matches!(face, Appearance::Explicit(v) if v.color == color));
+            assert!(matches!(face, Appearance::Explicit(v) if v.finish.color == color));
             // 下一张面直接复用上面的两个对象，状态号仍然是文档中的编号。
             let mut refs = pair[..8].to_vec();
             refs.extend(70u16.to_le_bytes());
             refs.extend((id + 1).to_le_bytes());
             refs.extend(71u16.to_le_bytes());
             let reused = face_appearance(&[vec![0; 192], refs].concat(), Some(id as usize), &mut next, &mut objects);
-            assert!(matches!(reused, Appearance::Explicit(v) if v.color == Color::from_rgba8(0, 150, 150, 255)));
+            assert!(matches!(reused, Appearance::Explicit(v) if v.finish.color == Color::from_rgba8(0, 150, 150, 255)));
         }
     }
 
@@ -3353,9 +3374,9 @@ pub(crate) mod tests {
         let mut next = 94;
         let gold = Color::from_rgba8(252, 188, 72, 255);
         let first = state_appearance(&pair, Some(1), &mut next, &mut objects);
-        assert!(matches!(first, Appearance::Explicit(v) if v.color == gold));
+        assert!(matches!(first, Appearance::Explicit(v) if v.finish.color == gold));
         let reused = appearance(&[94, 0], &mut next, &mut objects);
-        assert!(matches!(reused, Appearance::Explicit(v) if v.color == gold));
+        assert!(matches!(reused, Appearance::Explicit(v) if v.finish.color == gold));
         let second = state_appearance(&pair, Some(2), &mut next, &mut objects);
         assert!(matches!(second, Appearance::Inherit));
     }
@@ -3764,7 +3785,7 @@ pub(crate) mod tests {
             push_utf16(&mut data, name);
             let [r, g, b] = rgb;
             data.extend([tag, r, g, b, 0]);
-            assert_eq!(super::visual(&data).unwrap().color, super::Color::from_rgba8(r, g, b, 255));
+            assert_eq!(super::visual(&data).unwrap().finish.color, super::Color::from_rgba8(r, g, b, 255));
         }
     }
 
@@ -3785,7 +3806,7 @@ pub(crate) mod tests {
             push_utf16(&mut data, "chromiumplate");
             data.extend([3, 0, 255, 255, 0]);
             let [r, g, b, a] = expected;
-            assert_eq!(super::visual(&data).unwrap().color, super::Color::from_rgba8(r, g, b, a));
+            assert_eq!(super::visual(&data).unwrap().finish.color, super::Color::from_rgba8(r, g, b, a));
         }
     }
 
@@ -3798,7 +3819,7 @@ pub(crate) mod tests {
         data.extend([255, 254, 255, 0, 1, 0, 0, 0, 1, 0, 0, 0, 44, 0, 0, 0, 0, 0, 0, 0]);
         push_utf16(&mut data, "satinfinishaluminum");
         data.extend([6, 76, 151, 123, 0]);
-        assert_eq!(super::visual(&data).unwrap().color, super::Color::from_rgba8(76, 151, 123, 255));
+        assert_eq!(super::visual(&data).unwrap().finish.color, super::Color::from_rgba8(76, 151, 123, 255));
     }
 
     //////////////////////////////////////////////////////////////////////////

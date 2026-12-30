@@ -127,8 +127,8 @@ pub struct PartMesh {
     pub color_ranges: Vec<u32>,
     /// 与 color_ranges 一一对应的 RGBA 浮点颜色 [r, g, b, a, ...]，分量范围 0.0..=1.0。
     pub color_values: Vec<f32>,
-    /// IPT 统一库样式的镜面 RGB 和光泽指数，没有可靠绑定时为空。
-    #[cfg(feature = "inventor")]
+    #[cfg_attr(feature = "inventor", doc = "IPT 统一库样式的镜面 RGB 和光泽指数，没有可靠绑定时为空。")]
+    #[cfg_attr(feature = "solidworks", doc = "SolidWorks 按颜色区间存储漫反射系数、镜面强度和光泽度。")]
     pub specular: Vec<f32>,
     /// 每个装饰螺纹面的三角形起止（右开）、首顶点及其在 thread_v 中的偏移。
     pub thread_ranges: Vec<u32>,
@@ -341,9 +341,15 @@ impl<'a> ColorPalette<'a> {
     }
 }
 
+const DEFAULT_LIGHTING: [f32; 3] = [1., 0., 0.];
+
 //////////////////////////////////////////////////////////////////////////
 //Desc:  记录一段连续三角形的颜色，自动合并相邻且完全同色的区间以减少材质查找和传输量。
 fn push_color_range(result: &mut PartMesh, first: u32, last: u32, color: Option<Color>) {
+    push_surface_range(result, first, last, color, DEFAULT_LIGHTING);
+}
+
+fn push_surface_range(result: &mut PartMesh, first: u32, last: u32, color: Option<Color>, lighting: [f32; 3]) {
     let Some(color) = color else {
         return;
     };
@@ -359,10 +365,20 @@ fn push_color_range(result: &mut PartMesh, first: u32, last: u32, color: Option<
     if let (Some(prev_last), true) = (result.color_ranges.last_mut(), result.color_values.len() >= 4)
     {
         let tail = &result.color_values[result.color_values.len() - 4..];
-        if *prev_last + 1 == first && tail == rgba {
+        let previous = result.specular.last_chunk::<3>().copied().unwrap_or(DEFAULT_LIGHTING);
+        if *prev_last + 1 == first && tail == rgba && previous == lighting {
             *prev_last = last;
             return;
         }
+    }
+    if lighting != DEFAULT_LIGHTING || !result.specular.is_empty() {
+        // 首次出现非默认参数时才为之前的颜色区间补齐，纯色网格不分配额外数组。
+        if result.specular.is_empty() {
+            for _ in 0..result.color_ranges.len() / 2 {
+                result.specular.extend(DEFAULT_LIGHTING);
+            }
+        }
+        result.specular.extend(lighting);
     }
     result.color_ranges.push(first);
     result.color_ranges.push(last);
@@ -428,7 +444,7 @@ fn display_groups(
     ir: &CadIr,
     display: &sldprt::Display,
     groups: &[usize],
-    colors: &[Option<Color>],
+    colors: &[Option<sldprt::Finish>],
     stub_faces: Option<&[sldprt::StubFace]>,
     results: &mut [PartMesh],
     inline_parts: &mut HashMap<usize, usize>,
@@ -466,7 +482,7 @@ fn display_groups(
                         face_colors.insert(&mesh.id, bc);
                     }
                 } else {
-                    face_colors.insert(&mesh.id, vis.color);
+                    face_colors.insert(&mesh.id, vis.finish);
                 }
             } else if let Some(bc) = stub.body_color {
                 face_colors.insert(&mesh.id, bc);
@@ -492,12 +508,13 @@ fn display_groups(
         // 组件的默认透明度也作用于独立面色。装配的实例覆盖要等共享网格解析完后再应用。
         let surface_color = |mut face: Color| {
             if face.a.get() == 1. && let Some(color) = component {
-                face.a = color.a;
+                face.a = color.color.a;
             }
             face
         };
-        let fallback_color = face_colors.get(&mesh.id).copied().map(surface_color)
-            .or(component)
+        let finish = face_colors.get(&mesh.id).copied().or(component);
+        let lighting = finish.map(|f| f.lighting).unwrap_or(DEFAULT_LIGHTING);
+        let fallback_color = finish.map(|f| surface_color(f.color))
             .or_else(|| palette.resolve_mesh(mesh));
         let face_texture = textures.remove(&mesh.id);
         if let Some(sldprt::FaceTexture::Split(split, texture)) = face_texture {
@@ -511,7 +528,7 @@ fn display_groups(
                     .extend(split.plain_indices.iter().map(|&idx| base + idx));
                 let tri_end = (result.indices.len() / 3) as u32;
                 if tri_end > tri_start {
-                    push_color_range(result, tri_start, tri_end - 1, fallback_color);
+                    push_surface_range(result, tri_start, tri_end - 1, fallback_color, lighting);
                 }
             }
             if !split.textured_indices.is_empty() {
@@ -523,10 +540,10 @@ fn display_groups(
                 if tri_end > tri_start {
                     match texture {
                         sldprt::SurfaceTexture::Color(c) => {
-                            push_color_range(result, tri_start, tri_end - 1, Some(surface_color(c)));
+                            push_surface_range(result, tri_start, tri_end - 1, Some(surface_color(c.color)), c.lighting);
                         }
                         sldprt::SurfaceTexture::Thread(turns) => {
-                            push_color_range(result, tri_start, tri_end - 1, fallback_color);
+                            push_surface_range(result, tri_start, tri_end - 1, fallback_color, lighting);
                             result.thread_ranges.extend([
                                 tri_start, tri_end, base, result.thread_v.len() as u32,
                             ]);
@@ -539,7 +556,7 @@ fn display_groups(
         }
         let base = (result.positions.len() / 3) as u32;
         let tri_start = (result.indices.len() / 3) as u32;
-        append_mesh(result, mesh, &palette, fallback_color);
+        append_mesh(result, mesh, &palette, fallback_color, lighting);
         if let Some(sldprt::FaceTexture::Image(mapping)) = face_texture {
             mapping.append(display, result, tri_start, base);
         } else if let Some(sldprt::FaceTexture::Full(turns)) = face_texture {
@@ -572,6 +589,7 @@ fn append_mesh(
     mesh: &Tessellation,
     palette: &ColorPalette<'_>,
     fallback_color: Option<Color>,
+    lighting: [f32; 3],
 ) {
     let base = (result.positions.len() / 3) as u32;
     let tri_start = (result.indices.len() / 3) as u32;
@@ -595,7 +613,7 @@ fn append_mesh(
                 }
             }
             .or(fallback_color);
-            push_color_range(result, global_tri, global_tri, color);
+            push_surface_range(result, global_tri, global_tri, color, lighting);
         }
     } else if !mesh.triangle_groups().is_empty() {
         let triangles = mesh.triangles();
@@ -614,7 +632,7 @@ fn append_mesh(
                     .and_then(|sid| palette.group_colors.get(&(&mesh.id, sid)).copied())
                     .or_else(|| group.face.as_ref().and_then(|f| palette.resolve_face(f)))
                     .or(fallback_color);
-                push_color_range(result, group_start, group_end - 1, group_color);
+                push_surface_range(result, group_start, group_end - 1, group_color, lighting);
             }
         }
     } else {
@@ -623,7 +641,7 @@ fn append_mesh(
         }
         let tri_end = (result.indices.len() / 3) as u32;
         if tri_end > tri_start {
-            push_color_range(result, tri_start, tri_end - 1, fallback_color);
+            push_surface_range(result, tri_start, tri_end - 1, fallback_color, lighting);
         }
     }
 }
@@ -1358,7 +1376,7 @@ fn finish_inventor(part: DecodeResult, sketch: cadmpeg_codec_inventor::SketchPre
     let palette = ColorPalette::from_ir(&ir);
     for mesh in &ir.model.tessellations {
         if mesh.state.is_none() && mesh.triangle_count() != 0 {
-            append_mesh(&mut result, mesh, &palette, palette.resolve_mesh(mesh));
+            append_mesh(&mut result, mesh, &palette, palette.resolve_mesh(mesh), DEFAULT_LIGHTING);
         }
     }
     if result.indices.is_empty() {

@@ -757,19 +757,20 @@ function assemblyFile(storage, exploded = false) {
   return Buffer.concat([words(1, 0x4000000), block('Contents/DisplayLists', Buffer.concat(entries)), ...chunks]);
 }
 
+function light(type, ambient, diffuse, color, direction, disabled = 0) {
+  const doubles = (...values) => Buffer.from(new Float64Array(values).buffer);
+  return Buffer.concat([
+    Buffer.from([255, 255, 1, 0, type.length, 0]), Buffer.from(type),
+    doubles(ambient, diffuse, 0), words(color, disabled, 1, 0, 1), utf16('Saved'), utf16('Light'),
+    words(0, 0, 0), doubles(1), words(1), doubles(16), words(0, 12),
+    direction ? Buffer.concat([doubles(...direction), Buffer.alloc(8)]) : Buffer.alloc(0),
+  ]);
+}
+
 // 读取实际进入场景的灯光，同时验证切换文档时不残留前一份文件的照明。
 async function checkSavedLights(page, extension, original) {
   const start = 8 + 26 + 'Contents/DisplayLists'.length;
   const end = start + original.readUInt32LE(8 + 14);
-  const doubles = (...values) => Buffer.from(new Float64Array(values).buffer);
-  function light(type, ambient, diffuse, color, direction, disabled = 0) {
-    return Buffer.concat([
-      Buffer.from([255, 255, 1, 0, type.length, 0]), Buffer.from(type),
-      doubles(ambient, diffuse, 0), words(color, disabled, 1, 0, 1), utf16('Saved'), utf16('Light'),
-      words(0, 0, 0), doubles(1), words(1), doubles(16), words(0, 12),
-      direction ? Buffer.concat([doubles(...direction), Buffer.alloc(8)]) : Buffer.alloc(0),
-    ]);
-  }
   const table = Buffer.concat([words(1, 1), Buffer.from([2, 0]),
     light('moAmbientLight_c', .25, 0, 0x0000ff),
     light('moDirectionLight_c', .125, .5, 0x00ff00, [0, 2, 0])]);
@@ -807,6 +808,53 @@ async function checkSavedLights(page, extension, original) {
 
 test('SLDASM 使用保存的环境光和方向光，切换无灯光装配时恢复查看器照明', async ({page}) => {
   await checkSavedLights(page, 'sldasm', assemblyFile('inline'));
+});
+
+test('SLDPRT 同色相邻面按各自光泽度显示方向光高光，关闭照明保留本色', async ({page}) => {
+  const face = (x, gloss, diffuse = 1) => {
+    const material = visualRecord([20, 20, 20]);
+    // 材质名称之后依次为环境、漫反射、镜面反射、光泽、透明和自发光系数。
+    material.writeDoubleLE(diffuse, material.length - 44);
+    material.writeDoubleLE(.8, material.length - 36);
+    material.writeDoubleLE(gloss, material.length - 28);
+    return Buffer.concat([triFaceTable([x, 0, 0, x + .01, 0, 0, x, .01, 0]),
+      Buffer.alloc(196), words(1, 0xffffffff), Buffer.from([1, 128]), material]);
+  };
+  const data = Buffer.concat([
+    words(1, 1), Buffer.from([1, 0]), light('moDirectionLight_c', 0, .9, 0xffffff, [.6, 0, .8]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('moVisualProperties_c'), visualRecord([192, 192, 192]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempBodyTessData_c'), Buffer.from([3, 0]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempFaceTessData_c'),
+    face(0, .1), Buffer.from([5, 128]), face(.01, .4), Buffer.from([5, 128]), face(.02, .4, .7),
+    Buffer.from([255, 255, 1, 0, 16, 0]), Buffer.from('uoBodyPropInfo_c'), Buffer.from([0, 0]), words(1, 6),
+  ]);
+  const file = Buffer.concat([words(1, 0x4000000), block('Contents/DisplayLists', data)]);
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => Boolean(window.modelViewerTest));
+  const pixels = await page.evaluate(async bytes => {
+    await window.modelViewer.openFile(new File([new Uint8Array(bytes)], 'finish.sldprt'));
+    const gl = document.getElementById('viewer').getContext('webgl2');
+    return [false, true].map(unlit => {
+      window.modelViewerTest.setOrthographicView({
+        center: [12, 2, 0], up: [0, 1, 0], right: [1, 0, 0], size: [128, 128],
+        unit: .2, background: [0, 0, 0, 0], unlit,
+      });
+      return [14, 64, 114].map(x => {
+        const rgba = new Uint8Array(4);
+        gl.readPixels(x, 64, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+        return [...rgba];
+      });
+    });
+  }, [...file]);
+  expect(pixels[1]).toEqual([[20, 20, 20, 255], [20, 20, 20, 255], [20, 20, 20, 255]]);
+  expect(pixels[0][0][0]).toBeGreaterThan(85);
+  expect(pixels[0][0][0]).toBeLessThan(110);
+  expect(pixels[0][1][0]).toBeGreaterThan(20);
+  expect(pixels[0][1][0]).toBeLessThan(35);
+  // 后两面仅漫反射系数相差 0.3，镜面项不应跟着缩放。
+  const falloff = pixels[0][1][0] - pixels[0][2][0];
+  expect(falloff).toBeGreaterThanOrEqual(4);
+  expect(falloff).toBeLessThanOrEqual(5);
 });
 
 test('SLDPRT 独立零件使用保存的有色光源，残缺灯表恢复默认照明', async ({page}) => {

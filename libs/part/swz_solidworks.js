@@ -824,6 +824,16 @@ export class PartMesh {
         return ret !== 0;
     }
     /**
+     * SolidWorks 按颜色区间存储漫反射系数、镜面强度和光泽度。
+     * @returns {Float32Array}
+     */
+    get specular() {
+        const ret = wasm.__wbg_get_partmesh_specular(this.__wbg_ptr);
+        var v1 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
+    }
+    /**
      * 每个装饰螺纹面的三角形起止（右开）、首顶点及其在 thread_v 中的偏移。
      * @returns {Uint32Array}
      */
@@ -982,6 +992,15 @@ export class PartMesh {
      */
     set solid(arg0) {
         wasm.__wbg_set_partmesh_solid(this.__wbg_ptr, arg0);
+    }
+    /**
+     * SolidWorks 按颜色区间存储漫反射系数、镜面强度和光泽度。
+     * @param {Float32Array} arg0
+     */
+    set specular(arg0) {
+        const ptr0 = passArrayF32ToWasm0(arg0, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.__wbg_set_partmesh_specular(this.__wbg_ptr, ptr0, len0);
     }
     /**
      * 每个装饰螺纹面的三角形起止（右开）、首顶点及其在 thread_v 中的偏移。

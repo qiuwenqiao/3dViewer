@@ -2,7 +2,7 @@
 //Desc:  为 Online3DViewer 注册 Inventor 和 SolidWorks 零件导入器。
 
 {
-    const workerUrl = new URL('part-worker.js?v=16', document.currentScript.src);
+    const workerUrl = new URL('part-worker.js?v=18', document.currentScript.src);
 
     class PartImporter extends OV.Engine.ImporterOcct {
         //////////////////////////////////////////////////////////////////////////
@@ -75,7 +75,7 @@
                     last: ranges[i + 1],
                     solid: data.solid,
                     hasTransparentFaces,
-                    specular: data.specular,
+                    specular: this.extension === 'ipt' ? data.specular : data.specular?.subarray(i / 2 * 3, i / 2 * 3 + 3),
                     color: [colors[c], colors[c + 1], colors[c + 2], colors[c + 3]]
                 });
             }
@@ -255,8 +255,20 @@
                 colorToMaterial.singleSided ??= new OV.Engine.ColorToMaterialConverter(this.model);
                 colorToMaterial = colorToMaterial.singleSided;
             }
+            // 分开缓存同色、不同反射系数的面。只在文档自带光源时使用原始反射参数。
+            const lighting = this.extension !== 'ipt' && this.model.assemblyLights && source.specular?.length === 3;
+            if (lighting) {
+                const key = source.specular.join(',');
+                colorToMaterial.finishes ??= new Map();
+                if (!colorToMaterial.finishes.has(key)) {
+                    colorToMaterial.finishes.set(key, new OV.Engine.ColorToMaterialConverter(this.model));
+                }
+                colorToMaterial = colorToMaterial.finishes.get(key);
+            }
             const index = colorToMaterial.GetMaterialIndex(rgb.r, rgb.g, rgb.b, alpha === 255 ? undefined : alpha);
-            if (this.extension === 'ipt' && source.specular?.length === 4) {
+            if (lighting) {
+                this.model.GetMaterial(index).solidWorksLighting = source.specular;
+            } else if (this.extension === 'ipt' && source.specular?.length === 4) {
                 const [sr, sg, sb, gloss] = source.specular;
                 const material = this.model.GetMaterial(index);
                 material.specular = OV.Engine.RGBColorFromFloatComponents(sr, sg, sb);
