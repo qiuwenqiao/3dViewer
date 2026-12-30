@@ -444,6 +444,7 @@ pub(crate) fn preview_colors(
     inventory: &PresentationInventory<'_>,
     ir: &mut cadmpeg_ir::CadIr,
     keys: &std::collections::HashMap<FaceId, u64>,
+    face_colors: &std::collections::HashMap<FaceId, Color>,
     visible_surfaces: bool,
 ) -> Result<(), CodecError> {
     const GROUP: [u8; 16] = [
@@ -589,9 +590,13 @@ pub(crate) fn preview_colors(
         };
         if counts.get(key) == Some(&1) {
             if let Some(&Some((local, group, has_face_style))) = mapped.get(key) {
-                // 导入实体改过外观后，ASM 面仍可能保留旧色。没有独立样式
-                // 的显示面继承所在组的当前颜色，缺少组色时才使用几何面色。
-                let color = if has_face_style { face.color } else { group.or(face.color) };
+                // ASM 面可能保留导入时的旧色。预览优先使用当前面绑定，
+                // 无独立样式才继承组色。未解析的面样式保留原几何色。
+                let color = if has_face_style {
+                    face_colors.get(&face.id).copied().or(face.color)
+                } else {
+                    group.or(face.color)
+                };
                 // 显式玻璃表面处理使用玻璃材质的不透明度，透过前镜片可以看到后镜片。
                 // 普通面着色和实体组仍按原有的不透明度规则合成。
                 face.color = match local {

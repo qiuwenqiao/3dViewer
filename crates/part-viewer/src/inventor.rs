@@ -1402,6 +1402,16 @@ mod tests {
     }
 
     #[test]
+    fn explicit_face_finish_overrides_imported_roller_color() {
+        let (part, preview) = read(include_bytes!("../../../tests/fixtures/roller-finish.ipt")).unwrap();
+        let mesh = finish_inventor(part, preview).unwrap();
+        assert!(!mesh.indices.is_empty());
+        assert_eq!(mesh.color_ranges, [0, (mesh.indices.len() / 3 - 1) as u32]);
+        let rgba: Vec<_> = mesh.color_values.iter().map(|v| (v * 255.).round() as u8).collect();
+        assert_eq!(rgba, [82, 82, 82, 255]);
+    }
+
+    #[test]
     fn cached_group_preserves_current_material_rgb_and_opacity() {
         for (bytes, expected) in [
             (include_bytes!("../../../tests/fixtures/clear-beak.ipt").as_slice(), [204, 204, 204, 117]),
