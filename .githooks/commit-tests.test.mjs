@@ -224,6 +224,7 @@ test('零件单格式修改只调用本格式 Rust、网格和浏览器，公共
   for (const [,owner,name] of modules) {
     const path = 'crates/part-viewer/src/'+name+'.rs';
     const plan = inputs.testPlan([path]);
+    assert.equal(inputs.partOwner(path),owner,path);
     assert.deepEqual(plan.partFeatures,[owner],path);
     assert.deepEqual(gate.rustTarget('part',plan.partFeatures),
       ['-p','swz-part-viewer','--no-default-features','--features',owner]);

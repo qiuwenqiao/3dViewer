@@ -20,7 +20,7 @@ const countsFile = '.githooks/test-counts.json';
 
 // 和 lib.rs 的 cfg(feature) 对齐，未指定特性的模块由两种格式共享。
 export function partOwner(path) {
-  if (/^(?:crates\/part-viewer\/src\/(?:inventor|strips|trimmed|vertex_blend)[./]|vendor\/cadmpeg\/codec-inventor\/|libs\/part\/swz_inventor[._])/.test(path)) return 'inventor';
+  if (/^(?:crates\/part-viewer\/src\/(?:inventor|rolling|strips|trimmed|vertex_blend)[./]|vendor\/cadmpeg\/codec-inventor\/|libs\/part\/swz_inventor[._])/.test(path)) return 'inventor';
   if (/^(?:crates\/part-viewer\/src\/sld(?:prt|asm)[./]|vendor\/cadmpeg\/codec-sldprt\/|libs\/part\/swz_solidworks[._])/.test(path)) return 'solidworks';
 }
 
