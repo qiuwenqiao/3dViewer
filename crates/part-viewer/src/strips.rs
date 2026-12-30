@@ -1048,7 +1048,8 @@ pub(super) fn repair(
                 return crate::sphere::perforated(s, face.sense, old, options);
             }
             SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(c))
-                if old.refinement_exhausted && old.coedges.len() > 2 =>
+                if old.coedges.len() > 2 && (old.refinement_exhausted
+                    || (face.loops.stated().count() == 2 && !crate::sphere::matches_trim(old))) =>
             {
                 if verified_cylinder(c, face.sense, old, options) {
                     return Some(FaceMesh {
@@ -1056,18 +1057,23 @@ pub(super) fn repair(
                         ..old.clone()
                     });
                 }
-                if face.loops.stated().count() == 1 {
+                // 双环展开缝也可能斜穿槽口。保留原有向裁剪段重新连接，
+                // 即使面内细分没有耗尽，也必须核对完整边界。
+                let rings = face.loops.stated().count();
+                if (1..=2).contains(&rings) {
                     let mut mesh = FaceMesh {
                         positions: Vec::new(), normals: Vec::new(), triangles: Vec::new(),
                         coedges: old.coedges.clone(), deviation: old.deviation, refinement_exhausted: true,
                     };
-                    if crate::rims::trimmed_band(surface, face.sense, 1, &mut mesh, options).is_some()
+                    if crate::rims::trimmed_band(surface, face.sense, rings, &mut mesh, options).is_some()
                         && verified_cylinder(c, face.sense, &mesh, options)
                     {
                         return Some(mesh);
                     }
                 }
-                return perforated_cylinder(index, face, c, options, Some(old));
+                return old.refinement_exhausted
+                    .then(|| perforated_cylinder(index, face, c, options, Some(old)))
+                    .flatten();
             }
             _ => {}
         }

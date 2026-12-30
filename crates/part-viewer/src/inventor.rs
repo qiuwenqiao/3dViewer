@@ -498,6 +498,32 @@ mod tests {
     }
 
     #[test]
+    fn cylinder_seam_does_not_span_the_roller_slot() {
+        let bytes = include_bytes!("../../../tests/fixtures/slotted-roller.ipt");
+        let (part, preview) = read(bytes).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let mut mesh = PartMesh::default();
+        let mut uncertain = 0;
+        let missing = append_faces(&ir, false, [2, 11], &mut mesh, &mut uncertain, &preview.facets, false);
+        assert!(missing.is_empty() && !mesh.indices.is_empty());
+        // 侧视图中槽宽 0.2 mm，槽底位于 z=2.5。检查三角形三边与
+        // 槽内横截面的交点，顶点都在槽外时仍可能跨过槽口。
+        for tri in mesh.indices.chunks_exact(3) {
+            for j in 0..3 {
+                let a = 3 * tri[j] as usize;
+                let b = 3 * tri[(j + 1) % 3] as usize;
+                let (z0, z1) = (mesh.positions[a + 2], mesh.positions[b + 2]);
+                if z0 <= 2. && z1 > 2. || z1 <= 2. && z0 > 2. {
+                    let t = (2. - z0) / (z1 - z0);
+                    let y = mesh.positions[a + 1] * (1. - t) + mesh.positions[b + 1] * t;
+                    assert!(y.abs() >= 0.099999, "圆柱面跨过槽口 y={y} mm");
+                }
+            }
+        }
+        assert_eq!(uncertain, 0);
+    }
+
+    #[test]
     fn horn_torus_uses_the_limiting_normal_for_each_sector() {
         for (bytes, i) in [
             (include_bytes!("../../../tests/fixtures/switch-contact.ipt").as_slice(), 9),

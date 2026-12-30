@@ -363,10 +363,12 @@ pub(super) fn trimmed_band(
     if total.abs() > 1e-8 || !next.is_empty() {
         return None;
     }
-    // 普通圆柱仍由原来的圆柱修剪流程处理。锥面回折或有两环时，
+    // 单环普通圆柱仍由原来的圆柱修剪流程处理。锥面回折或有两环时，
     // 可保留经度并将高度单调映射到球面纬度，借用球面三角化连接裁剪边。
     let helical = helical_strip(&rim);
-    if helical.is_none() && matches!(surface, SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(_))) {
+    if rings == 1 && helical.is_none()
+        && matches!(surface, SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(_)))
+    {
         return None;
     }
     let mid = (min + max) * 0.5;
