@@ -469,7 +469,21 @@ impl Patch<'_> {
                         let (p, n) = self.sample([u, v])?;
                         uv.push([u, v]);
                         mesh.positions.push(p);
-                        mesh.normals.push(n.unit()?.scale(self.sign));
+                        // 整列收束到极点时切向量为零。保留极点坐标，用同一 V
+                        // 沿 U 从面内逼近，避免把不同扇区的极限法线平均掉。
+                        let normal = n.unit().or_else(|| {
+                            let [a, b] = self.u;
+                            if (u - a).abs().min((u - b).abs()) > EPS {
+                                return None;
+                            }
+                            for t in self.v {
+                                if self.sample([u, t])?.0.distance(p) > self.options.chord {
+                                    return None;
+                                }
+                            }
+                            self.sample([u + (a + b - 2. * u) * 1e-6, v])?.1.unit()
+                        })?;
+                        mesh.normals.push(normal.scale(self.sign));
                     }
                 }
                 // 每次接到 V 跨度较小的下一点，左右两列的点数可以不同。
@@ -901,7 +915,40 @@ pub(super) fn folded_strip(
         return None;
     }
     let patch = Patch::new(s, sense, options);
-    monotone_strip(&patch, old, 0).or_else(|| monotone_strip(&patch, old, 1))
+    if let Some(mesh) = monotone_strip(&patch, old, 0).or_else(|| monotone_strip(&patch, old, 1)) {
+        return Some(mesh);
+    }
+
+    // 极点两侧的共边可能在同一个三维接点横跨参数域的两端。
+    // 保留两侧各自的参数，补齐收束的截线，不能直接跨过极点连弦。
+    let edges = &old.coedges;
+    if edges.is_empty() || edges.iter().map(|e| e.uv.len()).sum::<usize>() > MAX_CUTS {
+        return None;
+    }
+    let (lines, mut gap) = projected_ring(&patch, edges)?;
+    if !lines.iter().any(|line| {
+        let [.., a, b] = line.as_slice() else { return false };
+        (a[1] - b[1]).abs() > (patch.v[1] - patch.v[0]) * 0.5
+    }) {
+        return None;
+    }
+    // 投影后的折线（包括极点处补的末段）仍须贴合原三维共边。
+    for (edge, line) in edges.iter().zip(&lines) {
+        for (i, span) in line.windows(2).enumerate() {
+            let a = edge.points[i];
+            let b = edge.points.get(i + 1).copied().unwrap_or(a);
+            for t in [0.25, 0.5, 0.75] {
+                let p = patch.sample(mix(span[0], span[1], t))?.0;
+                gap = gap.max(p.distance(a.translated(b.vector_from(a), t)));
+                if gap > options.chord {
+                    return None;
+                }
+            }
+        }
+    }
+    let mut mesh = patch.build(&lines, true)?;
+    mesh.deviation = gap;
+    Some(mesh)
 }
 
 // 按轮廓参数单调的两条裁剪路径拼接，保留每一段原始共边。

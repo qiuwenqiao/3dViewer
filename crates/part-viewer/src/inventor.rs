@@ -921,6 +921,17 @@ mod tests {
         check_orientation(include_bytes!("../../../tests/fixtures/crank-extrusion.ipt"), [70, 89, 99], false);
     }
 
+    #[test]
+    fn crank_poles_keep_sector_normals_and_outward_triangles() {
+        // 一个接点在参数域覆盖整个端列，另一端的两侧还能有微小的拟合偏差。
+        check_orientation(include_bytes!("../../../tests/fixtures/crank-pole.ipt"), [26, 35], false);
+    }
+
+    #[test]
+    fn cable_shoe_three_edge_poles_keep_the_curved_corners() {
+        check_orientation(include_bytes!("../../../tests/fixtures/cable-shoe.ipt"), [31, 42], false);
+    }
+
     fn check_orientation<const N: usize>(bytes: &[u8], flanks: [usize; N], restore: bool) {
         let (part, preview) = read(bytes).unwrap();
         let (mut ir, _, _) = part.into_parts();
