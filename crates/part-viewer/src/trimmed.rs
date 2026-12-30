@@ -1001,7 +1001,7 @@ fn profile_axis(s: &NurbsSurface) -> Option<usize> {
 }
 
 pub(super) fn strip_candidate(s: &NurbsSurface) -> bool {
-    profile_axis(s).is_some() || curved_axis(s).is_some()
+    profile_axis(s).is_some() || curved_axis(s).is_some() || has_pole(s)
 }
 
 // 斜切端可能沿着近似直线，曲线本身满足弦高，两个参数
@@ -1019,6 +1019,8 @@ pub(super) fn sample_strips(
     let mut finer = cadmpeg_tessellate::Tessellator::new(ir, half);
     let quarter = Options { chord: half.chord * 0.5, ..probe };
     let mut finest = None;
+    let finer_angle = Options { angle: saved.angle * 0.5, chord: quarter.chord, ..probe };
+    let mut angular = None;
     for face in &ir.geometry.faces {
         let Some(SurfaceGeometry::Procedural {
             cache: Some(SolvedSurfaceGeometry::Nurbs(s)), construction
@@ -1037,6 +1039,23 @@ pub(super) fn sample_strips(
             continue;
         }
         let Ok(mesh) = trial.face(&face.id) else { continue };
+        if curved && has_pole(s) && mesh.deviation <= options.chord {
+            let patch = Patch::new(s, face.sense, options);
+            if pole_grid(&patch, &mesh).is_none()
+                && angular.get_or_insert_with(|| cadmpeg_tessellate::Tessellator::new(ir, finer_angle))
+                    .face(&face.id).is_ok_and(|m| m.deviation <= options.chord
+                        && pole_grid(&patch, &m).is_some())
+            {
+                trial.set_options(saved);
+                let folded = trial.face(&face.id).is_ok_and(|m| has_fold(&m));
+                trial.set_options(probe);
+                if folded {
+                    builder.set_options(finer_angle);
+                    let _ = builder.face(&face.id);
+                    continue;
+                }
+            }
+        }
         if mesh.coedges.len() < 4 {
             continue;
         }
@@ -1137,23 +1156,76 @@ pub(super) fn repair_strip(
 }
 
 fn grid(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
-    let s = patch.s;
-    let options = patch.options;
     let [a, b, c, d] = old.coedges.as_slice() else {
         return None;
     };
-    let (cols, rows) = (a.uv.len(), b.uv.len());
+    grid_sides(patch, old, a, b, Some(c), d)
+}
+
+// 在极点，参数域的一整条边收束到同一个空间点。
+fn has_pole(s: &NurbsSurface) -> bool {
+    if s.u_periodic() || s.v_periodic() || s.u_count() <= 2 || s.v_count() <= 2 {
+        return false;
+    }
+    let (u, v) = (s.u_count() - 1, s.v_count() - 1);
+    let same = |i, j, k, l| s.pole(i, j).zip(s.pole(k, l))
+        .is_some_and(|(a, b)| a.get().distance(b.get()) <= EPS);
+    [0, v].into_iter().any(|j| same(0, j, u, j))
+        || [0, u].into_iter().any(|i| same(i, 0, i, v))
+}
+
+// 以极点两边的参数跳变为分界，找到对边，按原顺序拼接被截断的两侧。
+// 极点一行保留各列自己的参数和单侧法线，所有列使用同一个三维顶点。
+fn pole_grid(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
+    let edges = &old.coedges;
+    let n = edges.len();
+    if n < 3 || edges.iter().any(|e| e.uv.len() < 2 || e.uv.len() != e.points.len()) {
+        return None;
+    }
+    let (seam, axis) = (0..n).find_map(|i| {
+        let a = *edges[i].uv.last()?;
+        let b = edges[(i + 1) % n].uv[0];
+        [patch.u, patch.v].into_iter().enumerate().find_map(|(k, [lo, hi])| {
+            ((a[k] - b[k]).abs() > 0.5 * (hi - lo)).then_some((i, k))
+        })
+    })?;
+    let edge = |k: usize| &edges[(seam + 1 + k) % n];
+    let span = |k| {
+        let line = &edge(k).uv;
+        (line[line.len() - 1][axis] - line[0][axis]).abs()
+    };
+    let base = (1..n - 1).max_by(|&i, &j| span(i).total_cmp(&span(j)))?;
+    let side = |start, end| {
+        let mut curve = edge(start).clone();
+        for k in start + 1..end {
+            curve.uv.extend_from_slice(&edge(k).uv[1..]);
+            curve.points.extend_from_slice(&edge(k).points[1..]);
+        }
+        curve
+    };
+    grid_sides(patch, old, edge(base), &side(base + 1, n), None, &side(0, base))
+}
+
+fn grid_sides(
+    patch: &Patch, old: &FaceMesh, a: &CoedgeTrace, b: &CoedgeTrace,
+    c: Option<&CoedgeTrace>, d: &CoedgeTrace,
+) -> Option<FaceMesh> {
+    let s = patch.s;
+    let options = patch.options;
+    let (cols, rows) = (a.uv.len(), b.uv.len().max(d.uv.len()));
     if s.u_periodic()
         || s.v_periodic()
         || cols < 2
         || rows < 2
-        || cols != c.uv.len()
-        || rows != d.uv.len()
+        || c.is_some_and(|c| cols != c.uv.len() || b.uv.len() != d.uv.len())
         || cols.checked_mul(rows)? > options.max_vertices
         || old.coedges.iter().any(|e| e.points.len() != e.uv.len())
     {
         return None;
     }
+    let at = |j: usize, side: &CoedgeTrace| {
+        (j * (side.uv.len() - 1) + (rows - 1) / 2) / (rows - 1)
+    };
     let mut mesh = FaceMesh {
         positions: Vec::with_capacity(rows * cols),
         normals: Vec::with_capacity(rows * cols),
@@ -1166,21 +1238,26 @@ fn grid(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
     for j in 0..rows {
         for i in 0..cols {
             let x = cols - 1 - i;
-            let y = rows - 1 - j;
+            let y = at(rows - 1 - j, d);
+            let r = at(j, b);
+            let u = i as f64 / (cols - 1) as f64;
+            let end = |x, u| match c {
+                Some(e) => e.uv[x],
+                None => mix(d.uv[0], b.uv[b.uv.len() - 1], u),
+            };
             let (param, point) = if j == 0 {
                 (a.uv[i], Some(a.points[i]))
             } else if x == 0 {
-                (b.uv[j], Some(b.points[j]))
-            } else if y == 0 {
-                (c.uv[x], Some(c.points[x]))
+                (b.uv[r], Some(b.points[r]))
+            } else if j + 1 == rows {
+                (end(x, u), Some(c.map_or(d.points[0], |e| e.points[x])))
             } else if i == 0 {
                 (d.uv[y], Some(d.points[y]))
             } else {
-                let u = i as f64 / (cols - 1) as f64;
                 let v = j as f64 / (rows - 1) as f64;
-                let p = mix(a.uv[i], c.uv[x], v);
-                let q = mix(d.uv[y], b.uv[j], u);
-                let r = mix(mix(a.uv[0], b.uv[0], u), mix(d.uv[0], c.uv[0], u), v);
+                let p = mix(a.uv[i], end(x, u), v);
+                let q = mix(d.uv[y], b.uv[r], u);
+                let r = mix(mix(a.uv[0], b.uv[0], u), mix(d.uv[0], end(0, 1.), u), v);
                 ([p[0] + q[0] - r[0], p[1] + q[1] - r[1]], None)
             };
             let (on, normal) = patch.sample(param)?;
@@ -1189,6 +1266,11 @@ fn grid(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
                 return None;
             }
             mesh.positions.push(p);
+            let normal = if c.is_none() && j + 1 == rows {
+                patch.sample(mix(param, uv[(j - 1) * cols + i], 0.001))?.1
+            } else {
+                normal
+            };
             mesh.normals.push(normal.unit()?.scale(patch.sign));
             uv.push(param);
         }
@@ -1217,6 +1299,16 @@ fn grid(patch: &Patch, old: &FaceMesh) -> Option<FaceMesh> {
                 [[x, y, z], [y, w, z]]
             };
             for mut tri in pair {
+                if c.is_none() {
+                    // 两侧点数不等时，较短一侧的同一点可能对应相邻两行。
+                    let repeated = |a, b| tri.contains(&a) && tri.contains(&b);
+                    if (j + 1 == rows && repeated(z, w))
+                        || (i == 1 && at(rows - j, d) == at(rows - 1 - j, d) && repeated(x, z))
+                        || (i + 1 == cols && at(j - 1, b) == at(j, b) && repeated(y, w))
+                    {
+                        continue;
+                    }
+                }
                 check_grid_triangle(patch, &mesh, &uv, &mut tri, &mut reversed)?;
                 mesh.triangles.push(tri);
             }
@@ -1245,6 +1337,9 @@ fn folded_strip(patch: Patch, old: &FaceMesh) -> Option<FaceMesh> {
             patch.helix?;
             monotone_strip(&patch, old, along, StripOrder::Helix)
         });
+    }
+    if has_pole(s) && let Some(mesh) = pole_grid(&patch, old) {
+        return Some(mesh);
     }
     if let Some(mesh) = monotone_strip(&patch, old, 0, StripOrder::Normal)
         .or_else(|| monotone_strip(&patch, old, 1, StripOrder::Normal))
@@ -1388,6 +1483,44 @@ fn folded_curved_strip_keeps_the_recess_at_either_end() {
             assert!((b - a).cross(c - a).z < 0.);
         }
     }
+}
+
+#[test]
+fn folded_pole_keeps_both_sides_and_emits_a_single_fan() {
+    use cadmpeg_ir::geometry::nurbs::{NurbsPoleGrid, NurbsSurfaceAxis};
+    use cadmpeg_ir::ids::CoedgeId;
+    // 整条 v=1 收束到一个顶点。两条侧边从不同 U 抵达，分段数也不同。
+    let point = |[u, v]: Uv| Point3::new(u * (1. - v), v, 0.);
+    let rows = [0., 0.5, 1.].map(|u| [0., 0.5, 1.].map(|v| point([u, v])).to_vec());
+    let axis = || NurbsSurfaceAxis::new(2, vec![0., 0., 0., 1., 1., 1.], false);
+    let s = NurbsSurface::new(
+        axis(), axis(), NurbsPoleGrid::Polynomial { rows: rows.to_vec() }, false,
+    ).unwrap();
+    let coedges = [
+        (0..=8).map(|i| [i as f64 / 8., 0.]).collect::<Vec<_>>(),
+        (0..=9).map(|i| [1., i as f64 / 9.]).collect(),
+        (0..=8).rev().map(|i| [0., i as f64 / 8.]).collect(),
+    ].into_iter().enumerate().map(|(i, uv)| CoedgeTrace {
+        coedge: CoedgeId::mint(&format!("test:pole:edge#{i}")).unwrap(),
+        points: uv.iter().copied().map(point).collect(),
+        uv, from_pcurve: false, derived: None,
+    }).collect();
+    let old = FaceMesh {
+        coedges, positions: [[0., 0.], [0., 1.], [1., 0.]].map(point).to_vec(),
+        normals: vec![Vector3::new(0., 0., 1.); 3],
+        triangles: vec![[0, 1, 2]], deviation: 0., refinement_exhausted: false,
+    };
+    let mesh = repair_strip(&s, None, Sense::Forward, &old, Options::default())
+        .expect("极点两侧不能直接跨参数域连弦");
+    assert!(crate::sphere::matches_trim(&mesh));
+    let mut area = 0.;
+    for tri in &mesh.triangles {
+        let [a, b, c] = tri.map(|i| crate::sphere::rounded(mesh.positions[i], old.positions[0]));
+        let cross = (b - a).cross(c - a).z;
+        assert!(cross > 0.);
+        area += cross * 0.5;
+    }
+    assert!((area - 0.5).abs() < 1e-7);
 }
 
 // 窄带横向只有一段，沿含内节点的方向推进。凹口可能出现在任一端，

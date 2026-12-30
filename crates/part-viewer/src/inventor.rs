@@ -1482,6 +1482,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn folded_pole_on_knob_preserves_winding_without_a_chord_warning() {
+        check_orientation(include_bytes!("../../../tests/fixtures/orthogonal-knob.ipt"), [16], false);
+    }
+
+    #[test]
+    fn folded_poles_on_cover_keep_both_fillet_tips_after_shared_sampling() {
+        check_orientation(include_bytes!("../../../tests/fixtures/pole-cover.ipt"), [144, 200], false);
+    }
+
     fn check_orientation<const N: usize>(bytes: &[u8], flanks: [usize; N], restore: bool) {
         let (part, preview) = read(bytes).unwrap();
         let (mut ir, _, _) = part.into_parts();
