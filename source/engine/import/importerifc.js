@@ -77,7 +77,7 @@ export class ImporterIfc extends ImporterBase
                 await LoadExternalLibrary ('webifc');
                 const api = new WebIFC.IfcAPI ();
                 // 网站随包发布单线程 WASM，跨域隔离页面也使用同一份内核。
-                await api.Init (path => new URL ('../libs/' + path + '?v=0.0.81-4', document.baseURI).href, true);
+                await api.Init (path => new URL ('../libs/' + path + '?v=0.0.81-5', document.baseURI).href, true);
                 this.ifc = api;
             }
             const source = await openKernelSource (fileContent, this.ifc.wasmModule);

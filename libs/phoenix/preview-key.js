@@ -6,8 +6,9 @@
 //Params: [IN] bytes 模型或图纸输入
 //Result: 有版本化的 SWZ 封装标记时为真。
 export function requiresSource(bytes) {
-  return bytes.length >= 8 && String.fromCharCode(...bytes.subarray(0, 7)) === 'SWZPHX0'
-    && (bytes[7] === 0x31 || bytes[7] === 0x32 || bytes[7] === 0x33);
+  if (bytes.length < 8) return false;
+  const magic = String.fromCharCode(...bytes.subarray(0, 8));
+  return /^SWZPHX0[123]$/.test(magic) || magic === 'SWZ3DS01' || magic === 'SWZ3DP01';
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -16,6 +17,14 @@ export function requiresSource(bytes) {
 //Result: 原图字节数，封装不完整时拒绝。
 export function logicalSize(bytes, total = bytes.length) {
   if (!requiresSource(bytes)) return total;
+  if (bytes[3] === 0x33) {
+    if (bytes[5] !== 0x53 || bytes.length < 64) throw new Error('缺少模型会话信息');
+    const size = new DataView(bytes.buffer, bytes.byteOffset).getUint32(8, true);
+    const count = Math.ceil(size / 65536);
+    if (!size || size > 256 * 1024 * 1024 || total < 128 + count * 25 || total > 128 + size + count * 24)
+      throw new Error('模型分块长度不符');
+    return size;
+  }
   if (bytes.length < 64 || total < 576) throw new Error('预览模型或图纸头部不完整');
   const n = new DataView(bytes.buffer, bytes.byteOffset).getUint32(8, true);
   if (bytes[7] === 0x33) {
@@ -61,7 +70,28 @@ export async function requestGrant(bytes, Key) {
   const id = new DataView(bytes.buffer, bytes.byteOffset).getUint32(28, true);
   const key = new Key();
   try {
-    const response = await fetch('/api/preview-sessions/' + sid + (id === 0xffffffff ? '/glb' : '/files/f' + id), {
+    const path = '/api/preview-sessions/' + sid + (id === 0xffffffff ? '/glb' : '/files/f' + id);
+    if (bytes[3] === 0x33) {
+      const csrf = hex(bytes.subarray(32, 48)).replace(/^(........)(....)(....)(....)(............)$/, '$1-$2-$3-$4-$5');
+      const response = await fetch(path + '/grant', {
+        method: 'POST', cache: 'no-store', redirect: 'error', credentials: 'same-origin',
+        headers: {
+          'X-SWZ-Model-Format': 'SWZ3DP01', 'X-SWZ-Model-Pack': hex(bytes.subarray(72, 88)),
+          'X-SWZ-CAD-Key': hex(key.public_key()),
+          ...(bytes[52] ? {'X-CSRF-Token': csrf} : {}),
+        },
+      });
+      if (response.status !== 200) throw new Error('模型授权已失效或没有权限，请重新打开');
+      const sealed = new Uint8Array(await response.arrayBuffer());
+      const expires = Number(response.headers.get('X-SWZ-Expires'));
+      if (sealed.length !== 80 || !Number.isSafeInteger(expires) || expires <= Date.now() / 1000)
+        throw new Error('模型授权格式或有效期无效');
+      const grant = new Uint8Array(88);
+      new DataView(grant.buffer).setBigUint64(0, BigInt(expires), true);
+      grant.set(sealed, 8);
+      return {key, grant};
+    }
+    const response = await fetch(path, {
       cache: 'no-store', redirect: 'error', credentials: 'same-origin',
       headers: {
         'X-SWZ-CAD-Key': hex(key.public_key()),

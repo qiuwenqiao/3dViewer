@@ -114,7 +114,7 @@ function attachViewer(website) {
     //Result: 返回读取和释放接口，零件从原始输入直接交给工作线程。
     importer.openInput = async (parser, files, kernelBuffer) => {
         if (parser instanceof window.PartImporter) return null;
-        const {openInput} = await import('./phoenix.js?v=12');
+        const {openInput} = await import('./phoenix.js?v=13');
         return openInput(files, kernelBuffer);
     };
     let currentIncomplete = false;

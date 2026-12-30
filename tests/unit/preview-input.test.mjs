@@ -6,7 +6,7 @@ import {Importer, ImportErrorCode} from '../../source/engine/import/importer.js'
 import {ImporterGltf} from '../../source/engine/import/importergltf.js';
 import {RGBColor} from '../../source/engine/model/color.js';
 import {openInput} from '../../website/phoenix.js';
-import {requestGrant} from '../../libs/phoenix/preview-key.js';
+import {logicalSize, requestGrant} from '../../libs/phoenix/preview-key.js';
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  生成含前后填充的三角形缓冲，顶点只占中间 36 字节。
@@ -121,4 +121,47 @@ test('受控导入失败保留授权原因，拒绝后不调用模型解析器',
     });
     assert.equal(failure.code, ImportErrorCode.ImportFailed);
     assert.equal(failure.message, '授权已失效');
+});
+
+test('分块包只接受本次会话前缀，按文件和派生 GLB 分别向 grant 申请 80 字节信封', async t => {
+    const bytes = new Uint8Array(64 + 64 + 25);
+    const view = new DataView(bytes.buffer);
+    bytes.set(new TextEncoder().encode('SWZ3DS01'));
+    bytes[8] = 1;
+    bytes.set(new TextEncoder().encode('SWZ3DP01'), 64);
+    bytes.fill(0x35, 72, 88);
+    view.setUint32(88, 1, true);
+    view.setUint32(96, 65536, true);
+    view.setUint32(100, 1, true);
+    view.setUint32(132, 1, true);
+    assert.equal(logicalSize(bytes), 1);
+    assert.throws(() => logicalSize(bytes.subarray(64)), /会话/);
+    assert.throws(() => logicalSize(bytes.subarray(0, -1)), /长度/);
+    let freed = 0;
+    class Key {
+        public_key() { return new Uint8Array(32); }
+        free() { freed++; }
+    }
+    const paths = [];
+    const expires = Math.floor(Date.now() / 1000) + 60;
+    t.mock.method(globalThis, 'fetch', async (path, options) => {
+        paths.push(path);
+        assert.equal(options.method, 'POST');
+        assert.equal(options.headers['X-SWZ-Model-Pack'], '35'.repeat(16));
+        assert.equal(options.headers['X-SWZ-Model-Format'], 'SWZ3DP01');
+        assert.equal(options.headers['X-SWZ-CAD-Compression'], undefined);
+        assert.equal(options.headers['X-CSRF-Token'], bytes[52] ? '00000000-0000-0000-0000-000000000000' : undefined);
+        return new Response(new Uint8Array(paths.length === 3 ? 72 : 80), {headers: {'X-SWZ-Expires': String(expires)}});
+    });
+    for (const id of [7, 0xffffffff]) {
+        view.setUint32(28, id, true);
+        bytes[52] = Number(id === 7);
+        const result = await requestGrant(bytes, Key);
+        assert.equal(result.grant.length, 88);
+        assert.equal(new DataView(result.grant.buffer).getBigUint64(0, true), BigInt(expires));
+    }
+    const base = '/api/preview-sessions/' + '0'.repeat(32);
+    assert.deepEqual(paths, [base + '/files/f7/grant', base + '/glb/grant']);
+    await assert.rejects(requestGrant(bytes, Key), /授权格式/);
+    assert.equal(freed, 1);
 });

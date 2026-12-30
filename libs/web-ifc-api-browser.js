@@ -4325,7 +4325,7 @@ var WebIFC = (() => {
           Module["openKernelFile"] = async function(bytes, request) {
             if (request && bytes.length < 64 || bytes.length > 4294967295) throw Error("\u6A21\u578B\u957F\u5EA6\u65E0\u6548");
             const id = ++phoenixNextId;
-            const scratch = request ? _malloc(72) : 0;
+            const scratch = request ? _malloc(88) : 0;
             if (request && !scratch) throw Error("\u5185\u5B58\u4E0D\u8DB3");
             let pending = 0;
             let handle = 0;
@@ -4345,17 +4345,17 @@ var WebIFC = (() => {
                   }
                 }
                 const { grant } = await request(bytes, Key);
-                if (!pending || grant.length !== 72) throw Error("\u6388\u6743\u54CD\u5E94\u65E0\u6548");
+                if (!pending || ![72, 88].includes(grant.length)) throw Error("\u6388\u6743\u54CD\u5E94\u65E0\u6548");
                 HEAPU8.set(grant, scratch >>> 0);
-                handle = _phoenix_open(pending, id, bytes.length, scratch);
+                handle = _phoenix_open(pending, id, bytes.length, scratch, grant.length);
                 pending = 0;
-              } else handle = _phoenix_open(0, id, bytes.length, 0);
+              } else handle = _phoenix_open(0, id, bytes.length, 0, 0);
               if (!handle) throw Error("\u6587\u4EF6\u6388\u6743\u65E0\u6548\u6216\u5BC6\u6587\u635F\u574F");
             } finally {
               if (pending) _phoenix_cancel(pending);
               if (!handle) phoenixBuffers.delete(id);
               if (scratch) {
-                HEAPU8.fill(0, scratch, scratch + 72);
+                HEAPU8.fill(0, scratch, scratch + 88);
                 _free(scratch);
               }
             }
@@ -4655,7 +4655,7 @@ var WebIFC = (() => {
           var UTF8ToString = (ptr, maxBytesToRead, ignoreNul) => {
             assert(typeof ptr === "number", `UTF8ToString expects a number (got ${typeof ptr})`);
             ptr >>>= 0;
-            var useCache = maxBytesToRead == null && ptr >= 1024 && ptr < 282188;
+            var useCache = maxBytesToRead == null && ptr >= 1024 && ptr < 282828;
             if (useCache) {
               var rtn = UTF8ToString_cache[ptr];
               if (rtn != null) return rtn;
@@ -6199,7 +6199,7 @@ var WebIFC = (() => {
           var AsciiToString = (ptr) => {
             ptr >>>= 0;
             var origPtr = ptr;
-            var useCache = ptr >= 1024 && ptr < 282188;
+            var useCache = ptr >= 1024 && ptr < 282828;
             if (useCache) {
               var rtn = AsciiToString_cache[origPtr];
               if (rtn != null) return rtn;
@@ -7877,7 +7877,7 @@ Originally allocated`);
             _phoenix_begin = Module["_phoenix_begin"] = createExportWrapper("phoenix_begin", wasmExports2["phoenix_begin"], 1);
             _phoenix_cancel = Module["_phoenix_cancel"] = createExportWrapper("phoenix_cancel", wasmExports2["phoenix_cancel"], 1);
             _phoenix_close = Module["_phoenix_close"] = createExportWrapper("phoenix_close", wasmExports2["phoenix_close"], 1);
-            _phoenix_open = Module["_phoenix_open"] = createExportWrapper("phoenix_open", wasmExports2["phoenix_open"], 4);
+            _phoenix_open = Module["_phoenix_open"] = createExportWrapper("phoenix_open", wasmExports2["phoenix_open"], 5);
             _phoenix_pread = Module["_phoenix_pread"] = createExportWrapper("phoenix_pread", wasmExports2["phoenix_pread"], 4);
             ___getTypeName = createExportWrapper("__getTypeName", wasmExports2["__getTypeName"], 1);
             _malloc = Module["_malloc"] = createExportWrapper("malloc", wasmExports2["malloc"], 1);
@@ -8690,6 +8690,10 @@ Originally allocated`);
             if (!data || start + length > data.length || ptr + length > HEAPU8.length) return 0;
             HEAPU8.set(data.subarray(start, start + length), ptr >>> 0);
             return 1;
+          }, phoenix_heap_limit: function() {
+            const heap = globalThis.performance?.memory;
+            if (!heap || !(heap.jsHeapSizeLimit > 0 && heap.usedJSHeapSize >= 0)) return -1;
+            return Math.max(0, (heap.jsHeapSizeLimit - heap.usedJSHeapSize) / 8);
           }, proc_exit: _proc_exit, random_get: function(buffer, size) {
             buffer >>>= 0;
             size >>>= 0;
