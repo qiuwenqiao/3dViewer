@@ -1329,8 +1329,21 @@ fn has_fold(old: &FaceMesh) -> bool {
 fn folded_strip(patch: Patch, old: &FaceMesh) -> Option<FaceMesh> {
     let s = patch.s;
     let options = patch.options;
-    if s.u_periodic() || s.v_periodic() || !has_fold(old) {
+    if s.u_periodic() || s.v_periodic() {
         return None;
+    }
+    if !has_fold(old) {
+        // 极点附近的窄片可能只在导出时翻转。单独翻片会让两片沿同一方向经过共边。
+        // 按最终坐标和法线判断，仍由极点网格逐段核对原有边界和弦高。
+        let rounded_fold = has_pole(s) && old.triangles.iter().any(|tri| {
+            let [a, b, c] = tri.map(|i| crate::sphere::rounded(old.positions[i], Point3::new(0., 0., 0.)));
+            let [u, v, w] = tri.map(|i| {
+                let n = old.normals[i];
+                Vector3::new(n.x as f32 as f64, n.y as f32 as f64, n.z as f32 as f64)
+            });
+            (b - a).cross(c - a).dot(u + v + w) <= 0.
+        });
+        return if rounded_fold { pole_grid(&patch, old) } else { None };
     }
     if let Some(along) = profile_axis(s) {
         return monotone_strip(&patch, old, along, StripOrder::FoldedTip).or_else(|| {

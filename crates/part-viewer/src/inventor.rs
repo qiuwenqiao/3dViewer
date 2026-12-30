@@ -1679,6 +1679,26 @@ mod tests {
         check_orientation(fan, [3, 6, 18, 26], false);
     }
 
+    #[test]
+    fn crank_pole_keeps_consistent_edges_after_f32_rounding() {
+        let bytes = include_bytes!("../../../tests/fixtures/valve-crank.ipt");
+        let (part, preview) = read(bytes).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let mut mesh = PartMesh::default();
+        let mut uncertain = 0;
+        let missing = append_faces(&ir, false, [17, 19], &mut mesh, &mut uncertain, &preview.facets, false);
+        assert!(missing.is_empty() && !mesh.indices.is_empty());
+        let point = |i: u32| std::array::from_fn::<_, 3, _>(|k| mesh.positions[i as usize * 3 + k].to_bits());
+        let mut edges = std::collections::HashSet::new();
+        for tri in mesh.indices.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|k| point(tri[k]));
+            for edge in [(a, b), (b, c), (c, a)] {
+                assert!(edges.insert(edge), "相邻三角形重复使用同向边");
+            }
+        }
+        assert_eq!(uncertain, 0);
+    }
+
     fn check_orientation<const N: usize>(bytes: &[u8], flanks: [usize; N], restore: bool) {
         let (part, preview) = read(bytes).unwrap();
         let (mut ir, _, _) = part.into_parts();
