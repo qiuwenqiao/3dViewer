@@ -201,6 +201,8 @@ pub(crate) fn preview_bodies(
     use cadmpeg_ir::topology::BodyKind;
 
     let mut entries = BTreeMap::new();
+    let mut solid_ids = std::collections::BTreeSet::new();
+    let mut solids_hidden = true;
     let mut sheet_entries = BTreeMap::new();
     let mut sheet_ids = std::collections::BTreeSet::new();
     let mut unique_ids = true;
@@ -238,8 +240,20 @@ pub(crate) fn preview_bodies(
                 }
                 // 未编号实体的编号槽为零，名称和隐藏位仍有效。
                 // 曲面整组配对依赖唯一编号，不套用实体的名称规则。
-                (4, 0) if matches!(cursor.u32("browser solid id"), Ok(0)) => &mut entries,
-                (4, 1) => &mut entries,
+                (4, 0) if matches!(cursor.u32("browser solid id"), Ok(0)) => {
+                    solids_hidden = false;
+                    &mut entries
+                }
+                (4, 1) => {
+                    solids_hidden &= *flags == 4 && !name.is_empty()
+                        && cursor.u32("browser solid id")
+                            .is_ok_and(|id| id != 0 && solid_ids.insert(id));
+                    &mut entries
+                }
+                (4, _) => {
+                    solids_hidden = false;
+                    continue;
+                }
                 _ => continue,
             };
             if matches!(*flags, 0 | 4) && !name.is_empty() {
@@ -274,6 +288,12 @@ pub(crate) fn preview_bodies(
         && !sheet_ids.is_empty()
         && sheet_ids.len()
             == ir.geometry.bodies.iter().filter(|b| is_surface(b)).count();
+    // 改名后浏览器可能仍保存旧名。仅当编号完整唯一、数量吻合且全部隐藏时，
+    // 才能脱离名称判断整组实体的状态。具有实体拓扑的曲面不参与配对。
+    let hide_solids = solids_hidden && !solid_ids.is_empty()
+        && solid_ids.len() == entries.len()
+        && solid_ids.len() == ir.geometry.bodies.iter()
+            .filter(|b| b.kind == BodyKind::Solid && !is_surface(b)).count();
     let fallback = library_style(inventory).and_then(rendering_diffuse);
     for body in &mut ir.geometry.bodies {
         let sheet = is_surface(body);
@@ -284,7 +304,8 @@ pub(crate) fn preview_bodies(
         let hidden = if sheet {
             unique_ids && (hide_sheets || named_hidden)
         } else {
-            named_hidden
+            named_hidden || hide_solids && body.kind == BodyKind::Solid
+                && body.name.as_ref().is_some_and(|name| counts.get(name) == Some(&1))
         };
         if hidden {
             body.visible = Some(false);
@@ -355,11 +376,9 @@ fn hide_construction_bodies(
     }
 }
 
-// 库样式可只有材料标识而无内嵌 Protein 资产。扩展之后依次为环境、
-// 漫反射、镜面和自发光四组 RGBA。只采纳完整、规范的色组。
-fn library_style<'a>(
+fn default_style<'a>(
     inventory: &'a PresentationInventory<'_>,
-) -> Option<&'a PmAppRenderingStyle<'a>> {
+) -> Option<(&'a RecordIdentity, &'a PmAppRenderingStyle<'a>)> {
     let [default] = inventory.default_styles.as_slice() else {
         return None;
     };
@@ -372,9 +391,14 @@ fn library_style<'a>(
             && style.identity.record_ordinal == ordinal
     });
     let style = styles.next()?;
-    if styles.next().is_some() {
-        return None;
-    }
+    styles.next().is_none().then_some((&default.identity, style))
+}
+
+// 库样式可只有材料标识而无内嵌 Protein 资产。
+fn library_style<'a>(
+    inventory: &'a PresentationInventory<'_>,
+) -> Option<&'a PmAppRenderingStyle<'a>> {
+    let (_, style) = default_style(inventory)?;
     if style.segment_version_major > 16 {
         let extension = style.extension.as_ref()?;
         if !extension.asset_guid.is_empty() || extension.material_id.is_empty() {
@@ -441,6 +465,7 @@ pub(crate) fn preview_colors(
     inventory: &PresentationInventory<'_>,
     ir: &mut cadmpeg_ir::CadIr,
     keys: &std::collections::HashMap<FaceId, u64>,
+    face_colors: &std::collections::HashMap<FaceId, Color>,
     visible_surfaces: bool,
 ) -> Result<(), CodecError> {
     const GROUP: [u8; 16] = [
@@ -459,14 +484,43 @@ pub(crate) fn preview_colors(
         let binding = ir.model.appearance_bindings.iter().find(|binding| {
             matches!(binding.target.entity, AppearanceTarget::Body(_))
         })?;
-        ir.model.appearances.iter().find(|a| a.id == binding.appearance)?.base_color
+        let appearance = ir.model.appearances.iter_mut().find(|a| a.id == binding.appearance)?;
+        // 匹配到文档默认资产但缺少本色时，取绑定该资产的显示样式的漫反射色。
+        if appearance.base_color.is_none() {
+            appearance.base_color = default_style(inventory).and_then(|(_, s)| rendering_diffuse(s));
+        }
+        appearance.base_color
     }).is_some();
     let mut styles = BTreeMap::new();
     for style in &inventory.rendering_styles {
-        styles
-            .entry(style.name.as_str())
-            .and_modify(|v| *v = None)
-            .or_insert(rendering_diffuse(style));
+        // 表面处理保存内部样式名，显示名可能已随文档语言本地化。
+        // 两个名字指向同一条记录时只登记一次，不猜测重名样式。
+        let internal = style.extension.as_ref()
+            .and_then(|ext| ext.style_label.strip_prefix("1:")?.strip_suffix('\n'))
+            .filter(|name| !name.is_empty() && *name != style.name);
+        let glazing = style.extension.as_ref()
+            .is_some_and(|ext| ext.material_id.starts_with("Glazing-"));
+        let finish = rendering_diffuse(style).map(|color| (color, glazing));
+        for name in std::iter::once(style.name.as_str()).chain(internal) {
+            styles.entry(name)
+                .and_modify(|v| *v = None)
+                .or_insert(finish);
+        }
+    }
+    // 表面处理可以只引用 InventorMaterialLibrary 的内部名，文档没有
+    // 对应的渲染样式。仅补齐已核实的库色，保留文档定义和重名冲突。
+    const INVENTOR_LIBRARY: &str = "AFEFC330-5E61-4E24-814F-AE810148B79D";
+    let mut libraries = inventory.rendering_styles.iter()
+        .filter_map(|style| style.extension.as_ref())
+        .map(|ext| ext.asset_library_id.as_str())
+        .filter(|id| !id.is_empty());
+    if libraries.next() == Some(INVENTOR_LIBRARY) && libraries.all(|id| id == INVENTOR_LIBRARY) {
+        for (name, color) in [
+            ("Red", Color::new(0.7, 0.0, 0.0, 1.0)), // Paint-046
+            ("Yellow", Color::new(0.867, 0.867, 0.05, 1.0)), // Paint-079
+        ] {
+            styles.entry(name).or_insert(color.map(|c| (c, false)));
+        }
     }
     let mut counts = BTreeMap::new();
     for key in keys.values() {
@@ -503,7 +557,8 @@ pub(crate) fn preview_colors(
                     }
                 }
                 OVERRIDES if data.starts_with(&[1, 0, 0, 0, 0]) => {
-                    match style_names(ctx, record.payload) {
+                    let version = segment.registry.map(|join| join.version_major);
+                    match style_names(ctx, record.payload, version) {
                         Ok(pairs) => {
                             for (key, name) in pairs {
                                 if let Some(&Some(c)) = styles.get(name.as_str()) {
@@ -547,7 +602,7 @@ pub(crate) fn preview_colors(
             mapped
                 .entry(u64::from(face.key))
                 .and_modify(|v| *v = None)
-                .or_insert(Some((local, group)));
+                .or_insert(Some((local, group, face.styles.index() != 0)));
         }
     }
     for face in &mut ir.geometry.faces {
@@ -555,8 +610,20 @@ pub(crate) fn preview_colors(
             continue;
         };
         if counts.get(key) == Some(&1) {
-            if let Some(&Some((local, group))) = mapped.get(key) {
-                face.color = preview_color(local, face.color, group, visible_surfaces);
+            if let Some(&Some((local, group, has_face_style))) = mapped.get(key) {
+                // ASM 面可能保留导入时的旧色。预览优先使用当前面绑定，
+                // 无独立样式才继承组色。未解析的面样式保留原几何色。
+                let color = if has_face_style {
+                    face_colors.get(&face.id).copied().or(face.color)
+                } else {
+                    group.or(face.color)
+                };
+                // 显式玻璃表面处理使用玻璃材质的不透明度，透过前镜片可以看到后镜片。
+                // 普通面着色和实体组仍按原有的不透明度规则合成。
+                face.color = match local {
+                    Some((glass, true)) => Some(glass),
+                    _ => preview_color(local.map(|(c, _)| c), color, group, visible_surfaces),
+                };
             }
         }
     }
@@ -564,9 +631,9 @@ pub(crate) fn preview_colors(
 }
 
 fn group_color(data: &[u8], has_default: bool) -> Option<Color> {
-    // 头值为 2 的组色可能保留切换材质前的缓存。让查看器解析
-    // 文档绑定，才能同时应用独立存放的透明度属性。
-    if has_default && data.starts_with(&2_u32.to_le_bytes()) {
+    // 头值为 2、3 的组色都可能缓存切换材质前的颜色。有文档外观时
+    // 由查看器解析当前颜色和独立存放的透明度，否则保留组色。
+    if has_default && matches!(data, [2 | 3, 0, 0, 0, ..]) {
         return None;
     }
     diffuse(data.get(20..)?)
@@ -593,6 +660,7 @@ fn preview_color(
 fn style_names(
     ctx: &DecodeContext<'_>,
     payload: View<'_>,
+    version: Option<u8>,
 ) -> Result<Vec<(u32, String)>, CodecError> {
     let mut cursor = Cursor::new(payload);
     cursor.skip(9, "override header")?;
@@ -605,7 +673,13 @@ fn style_names(
         let name = cursor.utf16(ctx, "override style name")?;
         pairs.push((key, name));
     }
-    cursor.zeroes(4, "override footer")?;
+    // PmGraphics 28 的列表在最后一个名字结束，29 多一个状态字节。
+    let footer = match version {
+        Some(28) => 0,
+        Some(29) => 5,
+        _ => 4,
+    };
+    cursor.zeroes(footer, "override footer")?;
     if !cursor.remainder()?.window().is_empty() {
         return Err(CodecError::malformed("trailing face override bytes"));
     }
@@ -618,39 +692,13 @@ fn project_default_bindings(
     appearances: &[Appearance],
     bodies: &[BodyId],
 ) -> Result<PresentationProjection, CodecError> {
-    let [default] = inventory.default_styles.as_slice() else {
+    let Some((identity, style)) = default_style(inventory) else {
         return Ok(PresentationProjection {
             appearances: Vec::new(),
             bindings: Vec::new(),
             assumed_diffuse_bindings: 0,
             additional_style_bindings: 0,
             unresolved_defaults: usize::from(!inventory.default_styles.is_empty()),
-            unresolved_face_overrides: BTreeMap::new(),
-        });
-    };
-    let selected = inventory
-        .reference_targets
-        .resolve(
-            default.identity.segment_token.as_str(),
-            default.rendering_style_reference,
-        )
-        .map_or_else(Vec::new, |ordinal| {
-            inventory
-                .rendering_styles
-                .iter()
-                .filter(|style| {
-                    style.identity.segment_token == default.identity.segment_token
-                        && style.identity.record_ordinal == ordinal
-                })
-                .collect::<Vec<_>>()
-        });
-    let [style] = selected.as_slice() else {
-        return Ok(PresentationProjection {
-            appearances: Vec::new(),
-            bindings: Vec::new(),
-            assumed_diffuse_bindings: 0,
-            additional_style_bindings: 0,
-            unresolved_defaults: 1,
             unresolved_face_overrides: BTreeMap::new(),
         });
     };
@@ -714,7 +762,7 @@ fn project_default_bindings(
             source_entity_id: None,
             visible: None,
             channels: BTreeMap::default(),
-            native_ref: native_record_id(default_style_id(&default.identity)),
+            native_ref: native_record_id(default_style_id(identity)),
         });
     }
     Ok(PresentationProjection {
@@ -1591,6 +1639,24 @@ mod tests {
                 ).unwrap();
                 assert_eq!(ir.geometry.bodies[0].visible, (flags == 4).then_some(false));
                 assert_eq!(ir.geometry.bodies[1].visible, None);
+
+                // 浏览器保留旧名，实体已改名，另一片体不应受到实体隐藏位影响。
+                ir.geometry.bodies[0].name = Some("Srf2".into());
+                ir.geometry.bodies[0].visible = None;
+                super::preview_bodies(
+                    &ctx, &container.rse, &styles, &mut ir, &[], &Default::default(),
+                ).unwrap();
+                assert_eq!(ir.geometry.bodies[0].visible, (flags == 4 && id != 0).then_some(false));
+                assert_eq!(ir.geometry.bodies[1].visible, None);
+
+                // 只有一条记录却有两个实体时，不能推定整组隐藏。
+                ir.geometry.bodies[0].visible = None;
+                ir.geometry.bodies[1].kind = BodyKind::Solid;
+                ir.geometry.bodies[1].name = Some("Srf3".into());
+                super::preview_bodies(
+                    &ctx, &container.rse, &styles, &mut ir, &[], &Default::default(),
+                ).unwrap();
+                assert!(ir.geometry.bodies.iter().all(|body| body.visible.is_none()));
             }
             if kind == 2 && sheets == 1 {
                 // 浏览器唯一命名的闭合曲面也是实体拓扑。另一实体不能随之隐藏。
@@ -1690,13 +1756,15 @@ mod tests {
     #[test]
     fn cached_group_red_does_not_replace_clear_document_material() {
         let mut bytes = vec![0; 89];
-        bytes[..4].copy_from_slice(&2_u32.to_le_bytes());
         bytes[36..40].copy_from_slice(&0.8_f32.to_le_bytes());
         bytes[48..52].copy_from_slice(&1.0_f32.to_le_bytes());
         let clear = Color::from_rgba8(255, 255, 255, 106);
         let red = Color::new(f64::from(0.8_f32), 0.0, 0.0, 1.0).unwrap();
-        assert_eq!(super::group_color(&bytes, true).or(Some(clear)), Some(clear));
-        assert_eq!(super::group_color(&bytes, false), Some(red));
+        for header in [2, 3] {
+            bytes[0] = header;
+            assert_eq!(super::group_color(&bytes, true).or(Some(clear)), Some(clear));
+            assert_eq!(super::group_color(&bytes, false), Some(red));
+        }
         bytes[0] = 1;
         assert_eq!(super::group_color(&bytes, true), Some(red));
     }

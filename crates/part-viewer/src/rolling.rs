@@ -1,4 +1,4 @@
-//! 缺少曲面控制网的定半径圆角。仅在预览中使用，保留原始 ASM 记录。
+//! 缺少曲面控制网或接触线的定半径圆角。仅在预览中使用，保留原始 ASM 记录。
 use cadmpeg_ir::{
     CadIr,
     eval::{
@@ -175,11 +175,14 @@ pub(super) fn tip(
     Some(m)
 }
 
-fn support<'a>(idx: &ModelIndex<'a>, co: &Coedge) -> Option<&'a Surface> {
+fn adjacent<'a>(idx: &ModelIndex<'a>, co: &Coedge) -> Option<&'a Face> {
     let mate = idx.coedges(co.radial_next.as_str(), StandardIndex)?;
     let lp = idx.loops(mate.owner_loop.as_str(), StandardIndex)?;
-    let f = idx.faces(lp.face.as_str(), StandardIndex)?;
-    idx.surfaces(f.surface.as_str(), StandardIndex)
+    idx.faces(lp.face.as_str(), StandardIndex)
+}
+
+fn support<'a>(idx: &ModelIndex<'a>, co: &Coedge) -> Option<&'a Surface> {
+    idx.surfaces(adjacent(idx, co)?.surface.as_str(), StandardIndex)
 }
 
 // 先粗定位，再在相邻区间内缩小球心到点的距离。调用方另验球半径和拓扑端点。
@@ -260,7 +263,7 @@ fn foot(
     ((p.distance(q) - r).abs() <= CONTACT).then_some(q)
 }
 
-fn ends(idx: &ModelIndex, e: &Edge) -> Option<[Point3; 2]> {
+pub(super) fn ends(idx: &ModelIndex, e: &Edge) -> Option<[Point3; 2]> {
     let ends = e.ends.as_ref()?;
     let point = |v: &cadmpeg_ir::ids::VertexId| {
         let v = idx.vertices(v.as_str(), StandardIndex)?;
@@ -456,6 +459,152 @@ fn recover(
     Some((surf, curves))
 }
 
+// 支撑圆与球面同轴，滚动球心沿圆周运动。用截面圆和支撑圆还原
+// 内侧圆角，接触纬圈由两球外切决定。两条共边必须一起恢复。
+fn spherical_fillet(
+    idx: &ModelIndex,
+    f: &Face,
+    (spine, radius): &Spine,
+) -> Option<(S, Vec<(EdgeId, Curve, EdgeCarrier)>)> {
+    use cadmpeg_ir::geometry::analytic::{CircleCurve, TorusSurface};
+    use std::f64::consts::TAU;
+    if f.loops.stated().count() != 1 {
+        return None;
+    }
+    let id = f.loops.stated().next()?;
+    let LoopBoundary::Ring(ring) = &idx.loops(id.as_str(), StandardIndex)?.boundary else {
+        return None;
+    };
+    let mut seam = None;
+    let mut base = None;
+    let mut rails = Vec::new();
+    for id in ring.coedges() {
+        let co = idx.coedges(id.as_str(), StandardIndex)?;
+        let e = idx.edges(co.edge.as_str(), StandardIndex)?;
+        let peer = adjacent(idx, co)?;
+        let mate = idx.surfaces(peer.surface.as_str(), StandardIndex)?;
+        if matches!(e.carrier, EdgeCarrier::Endpoints(_)) {
+            let SurfaceGeometry::Solved(S::Sphere(s)) = &mate.geometry else {
+                return None;
+            };
+            // 仅处理球面外侧，球面一侧没有参数线的共边。
+            let other = idx.coedges(co.radial_next.as_str(), StandardIndex)?;
+            if peer.sense != Sense::Forward || !other.pcurves.is_empty() || other.sense == co.sense
+            {
+                return None;
+            }
+            rails.push((co, e, s));
+        } else {
+            let c = idx.curves(e.curve()?.as_str(), StandardIndex)?;
+            let SolvedCurveGeometry::Circle(c) = c.geometry.solved()? else {
+                if matches!(mate.geometry, SurfaceGeometry::Solved(S::Cylinder(_)))
+                    && matches!(c.geometry.solved()?, SolvedCurveGeometry::Nurbs(_))
+                {
+                    continue;
+                }
+                return None;
+            };
+            let slot = if mate.id == f.surface {
+                &mut seam
+            } else {
+                &mut base
+            };
+            if slot.replace(c).is_some_and(|prev| prev != c) {
+                return None;
+            }
+        }
+    }
+    let [(a, _, s), (b, _, other)] = rails.as_slice() else {
+        return None;
+    };
+    if s != other || a.sense != b.sense || a.edge == b.edge {
+        return None;
+    }
+    let (seam, base) = (seam?, base?);
+    let p = s.center().get();
+    let axis = p.vector_from(base.center().get()).unit()?;
+    let v = seam.center().get().vector_from(p);
+    let center = p.translated(axis, v.dot(axis));
+    let major = seam.center().get().distance(center);
+    let minor = seam.radius().get();
+    let reference = seam.center().get().vector_from(center).unit()?;
+    let d = center.distance(base.center().get());
+    if reference.dot(axis).abs() > 1e-8
+        || axis
+            .cross(reference)
+            .cross(*seam.frame().axis().as_raw())
+            .norm()
+            > 1e-8
+        || major <= minor
+        || (*radius - minor).abs() > FIT
+        || axis.cross(*base.frame().axis().as_raw()).norm() > 1e-8
+        || (d.hypot(major - base.radius().get()) - minor).abs() > FIT
+        || (v.norm() - minor - s.radius().get()).abs() > FIT
+    {
+        return None;
+    }
+    // 轨迹是近似 B 样条。核实每段的球心都在上述圆周上。
+    for span in spine.knots().as_slice().windows(2).filter(|w| w[1] > w[0]) {
+        for i in 0..=8 {
+            let t = span[0] + (span[1] - span[0]) * (i as f64 / 8.);
+            let q = nurbs_curve_point_at(Standard, spine, t)
+                .ok()?
+                .get()
+                .vector_from(center);
+            if q.dot(axis).hypot(q.cross(axis).norm() - major) > FIT {
+                return None;
+            }
+        }
+    }
+    let scale = s.radius().get() / v.norm();
+    let origin = p.translated(axis, v.dot(axis) * scale);
+    let r = major * scale;
+    let mut curves = Vec::new();
+    let mut total = 0.;
+    for (co, e, _) in rails {
+        let [start, end] = ends(idx, e)?;
+        let z = if co.sense == Sense::Forward {
+            axis.scale(-1.)
+        } else {
+            axis
+        };
+        let x = start.vector_from(origin).unit()?;
+        let y = end.vector_from(origin);
+        let h = y.dot(z.cross(x)).atan2(y.dot(x)).rem_euclid(TAU);
+        if h == 0.
+            || [start, end].iter().any(|p| {
+                let u = p.vector_from(origin);
+                u.dot(axis).hypot(u.cross(axis).norm() - r) > 1e-7
+            })
+        {
+            return None;
+        }
+        total += h;
+        let circle = CircleCurve::try_new(origin, z, x, r).ok()?;
+        let id = CurveId::mint(format!(
+            "inventor:preview:rail#{}",
+            e.id.as_str().strip_prefix("inventor:brep:entity#")?
+        ))
+        .ok()?;
+        let carrier = EdgeCarrier::new(Some(id.clone()), Some([0., h])).ok()?;
+        curves.push((
+            e.id.clone(),
+            Curve {
+                id,
+                source_object: None,
+                parameter_range: None,
+                geometry: CurveGeometry::Solved(SolvedCurveGeometry::Circle(circle)),
+            },
+            carrier,
+        ));
+    }
+    if (total - TAU).abs() > 1e-8 {
+        return None;
+    }
+    let t = TorusSurface::try_new(center, axis, reference, major, minor).ok()?;
+    Some((S::Torus(t), curves))
+}
+
 pub(super) fn build(ir: &mut CadIr, spines: &HashMap<usize, Spine>) {
     if spines.is_empty() {
         return;
@@ -463,12 +612,27 @@ pub(super) fn build(ir: &mut CadIr, spines: &HashMap<usize, Spine>) {
     let idx = ModelIndex::new_model_only(ir);
     let mut edges = HashMap::new();
     let mut surfaces = HashMap::new();
+    let mut replaced = std::collections::HashSet::new();
+    let mut converted = std::collections::HashSet::new();
     for f in &ir.geometry.faces {
         let Some(s) = idx.surfaces(f.surface.as_str(), StandardIndex) else {
             continue;
         };
-        let SurfaceGeometry::Solved(S::Unknown { record: Some(id) }) = &s.geometry else {
-            continue;
+        let id = match &s.geometry {
+            SurfaceGeometry::Solved(S::Unknown { record: Some(id) }) => id,
+            SurfaceGeometry::Procedural { construction, .. } => {
+                use cadmpeg_ir::geometry::procedural_surfaces::ProceduralSurfaceDefinition;
+                let Some(ProceduralSurfaceDefinition::Unknown {
+                    record: Some(id), ..
+                }) = idx
+                    .procedural_surfaces(construction.as_str(), StandardIndex)
+                    .map(|s| s.definition())
+                else {
+                    continue;
+                };
+                id
+            }
+            _ => continue,
         };
         let Some(spine) = id
             .as_str()
@@ -478,10 +642,45 @@ pub(super) fn build(ir: &mut CadIr, spines: &HashMap<usize, Spine>) {
         else {
             continue;
         };
-        if let Some((surf, curves)) = recover(&idx, f, spine, spines) {
+        let patch = if matches!(s.geometry, SurfaceGeometry::Procedural { .. }) {
+            // 替换参数域时不能使另一张面仍引用旧参数线。
+            if ir
+                .geometry
+                .faces
+                .iter()
+                .any(|g| g.surface == f.surface && g.id != f.id)
+            {
+                continue;
+            }
+            spherical_fillet(&idx, f, spine)
+        } else {
+            recover(&idx, f, spine, spines).map(|(n, c)| (S::Nurbs(n), c))
+        };
+        if let Some((surf, curves)) = patch {
+            if let SurfaceGeometry::Procedural { construction, .. } = &s.geometry {
+                replaced.insert(construction.clone());
+                converted.extend(f.loops.stated().cloned());
+            }
             surfaces.insert(s.id.clone(), surf);
             for (e, c, b) in curves {
                 edges.insert(e, (c, b));
+            }
+        }
+    }
+    // 原拟合面的参数线不能在新环面上求值。保留空间边方向，
+    // 圆角靠近轴线的一侧与支撑球外法向一致，取反向环面。
+    if !replaced.is_empty() {
+        ir.geometry
+            .procedural_surfaces
+            .retain(|s| !replaced.contains(&s.id));
+        for c in &mut ir.geometry.coedges {
+            if converted.contains(&c.owner_loop) {
+                c.pcurves.clear();
+            }
+        }
+        for f in &mut ir.geometry.faces {
+            if f.loops.stated().any(|id| converted.contains(id)) {
+                f.sense = Sense::Reversed;
             }
         }
     }
@@ -493,7 +692,7 @@ pub(super) fn build(ir: &mut CadIr, spines: &HashMap<usize, Spine>) {
     }
     for s in &mut ir.geometry.surfaces {
         if let Some(n) = surfaces.remove(&s.id) {
-            s.geometry = SurfaceGeometry::Solved(S::Nurbs(n))
+            s.geometry = SurfaceGeometry::Solved(n)
         }
     }
 }

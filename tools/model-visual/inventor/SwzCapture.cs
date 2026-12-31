@@ -13,11 +13,17 @@ using Timer = System.Windows.Forms.Timer;
 [ComVisible(true), Guid("C9391897-F391-4DB0-97B5-C2F2E16BB2D9"), ClassInterface(ClassInterfaceType.None)]
 public sealed class SwzCapture : ApplicationAddInServer
 {
+    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] private static extern IntPtr GetThreadDesktop(uint thread);
+    [DllImport("user32.dll", EntryPoint = "GetUserObjectInformationW")]
+    private static extern bool GetDesktopInputState(IntPtr desktop, int field, out int input, int length, out int needed);
+
     private Application app;
     private Timer timer;
     private string root;
     private string inbox;
     private string staging;
+    private readonly CaptureInbox requests = new CaptureInbox();
     private const string Engine = "Inventor 2027.2 Read-Only";
 
     //////////////////////////////////////////////////////////////////////////
@@ -53,15 +59,8 @@ public sealed class SwzCapture : ApplicationAddInServer
                     app.Quit();
                     return;
                 }
-                var request = Path.Combine(inbox, "request");
-                if (!File.Exists(request)) return;
-                var next = Path.GetFullPath(File.ReadAllText(request));
-                if (!string.Equals(Path.GetDirectoryName(next), staging, StringComparison.OrdinalIgnoreCase) ||
-                    !Path.GetFileName(next).StartsWith("inventor-", StringComparison.Ordinal) ||
-                    !File.Exists(Path.Combine(next, "job.json")))
-                    throw new InvalidOperationException("批次目录无效");
-                File.Move(request, Path.Combine(next, "accepted.txt"));
-                root = next;
+                root = requests.Accept(inbox, staging);
+                if (root == null) return;
             }
             RunJob();
             root = null;
@@ -69,19 +68,27 @@ public sealed class SwzCapture : ApplicationAddInServer
             File.WriteAllText(Path.Combine(root ?? inbox, "error.txt"), ex.ToString());
             root = null;
         } finally {
-            if (app != null && (root != null || !string.IsNullOrEmpty(inbox))) timer.Start();
+            if (app != null) {
+                if (root != null || !string.IsNullOrEmpty(inbox)) timer.Start();
+                else if (app.Documents.Count == 0) app.Quit();
+            }
         }
     }
 
     private void RunJob()
     {
+        var desktop = GetThreadDesktop(GetCurrentThreadId());
+        if (!GetDesktopInputState(desktop, 6, out int input, sizeof(int), out _) || input != 0)
+            throw new InvalidOperationException("采集插件未运行在非输入桌面");
+        app.Visible = false;
         var version = app.SoftwareVersion;
         var internalBuild = version.BuildIdentifier;
         var build = internalBuild == 312334000 && version.Major == 31 && version.Minor == 2 && version.DisplayName.Contains("334") ? 334 : -1;
         var edition = version.ProductEdition;
         File.WriteAllText(Path.Combine(root, "host.json"), JsonSerializer.Serialize(new {
             version.DisplayName, version.Major, version.Minor, internalBuild, build, edition = edition.ToString(),
-            processId = System.Environment.ProcessId
+            processId = System.Environment.ProcessId, inputDesktop = input != 0, visible = app.Visible,
+            window = (long)app.MainFrameHWND
         }));
         if (edition != ProductEditionEnum.kProductEditionInventorRO || version.Major != 31 || build != 334)
             throw new InvalidOperationException($"要求 2027.2 只读版，实际为 {version.DisplayName} {edition} / {build}");
@@ -90,13 +97,24 @@ public sealed class SwzCapture : ApplicationAddInServer
 
         using var job = JsonDocument.Parse(File.ReadAllText(Path.Combine(root, "job.json")));
         var options = app.DisplayOptions;
+        var notebook = app.NotebookOptions;
+        bool icons = notebook.DisplayNoteIcons;
+        bool text = notebook.DisplayNoteText;
         bool indicator = options.Show3DIndicator;
         bool silent = app.SilentOperation;
         try {
             app.SilentOperation = true;
             options.Show3DIndicator = false;
-            foreach (var item in job.RootElement.GetProperty("items").EnumerateArray())
-                CaptureModel(item, job.RootElement, build);
+            // 设计笔记与三维标注是独立开关，图标也会被 SaveAsBitmap 导出。
+            try {
+                notebook.DisplayNoteIcons = false;
+                notebook.DisplayNoteText = false;
+                foreach (var item in job.RootElement.GetProperty("items").EnumerateArray())
+                    CaptureModel(item, job.RootElement, build);
+            } finally {
+                try { notebook.DisplayNoteText = text; }
+                finally { notebook.DisplayNoteIcons = icons; }
+            }
         } finally {
             try { options.Show3DIndicator = indicator; }
             finally { app.SilentOperation = silent; }
@@ -147,6 +165,58 @@ public sealed class SwzCapture : ApplicationAddInServer
         foreach (PresentationComponent child in component.SubComponents) AddScene(child, bodies);
     }
 
+    // COM 的 SAFEARRAY 出参需要显式按引用传递，保留宿主返回的完整数组。
+    private static object[] Facets(object body, string method, int firstOutput, params object[] args)
+    {
+        var modifier = new System.Reflection.ParameterModifier(args.Length);
+        for (int i = firstOutput; i < args.Length; ++i) modifier[i] = true;
+        body.GetType().InvokeMember(method, System.Reflection.BindingFlags.InvokeMethod,
+            null, body, args, new[] { modifier }, null, null);
+        return args;
+    }
+
+    // PreciseRangeBox 可能漏掉圆弧极值，保存的显示网格也可能超出解析面。
+    // 仅合入可见实体的显示三角形。所有级别使用同一个毫米包围盒。
+    private static void IncludeDisplayMesh(SurfaceBody body, double[] min, double[] max)
+    {
+        var sets = Facets(body, "GetExistingFacetTolerances", 0, 0, Array.Empty<double>());
+        if ((int)sets[0] == 0) return;
+        foreach (double tolerance in (double[])sets[1]) {
+            var data = Facets(body, "GetExistingFacets", 1,
+                tolerance, 0, 0, Array.Empty<double>(), Array.Empty<double>(), Array.Empty<int>());
+            var points = (double[])data[3];
+            var indices = (int[])data[5];
+            if (points.Length != 3 * (int)data[1] || indices.Length != 3 * (int)data[2])
+                throw new InvalidDataException("显示网格坐标或索引数量异常");
+            foreach (int index in indices) {
+                for (int k = 0; k < 3; ++k) {
+                    double mm = 10 * points[3 * (index - 1) + k];
+                    min[k] = Math.Min(min[k], mm);
+                    max[k] = Math.Max(max[k], mm);
+                }
+            }
+        }
+    }
+
+    // STEP 导入器把 PMI 保存在客户端图形中，普通三维标注开关不控制这些图形。
+    private static void HideImportedAnnotations(PartComponentDefinition part, List<string> settings)
+    {
+        const string pmiClient = "{FED04CF7-03CB-4BD0-AFD0-716867B48219}";
+        const GraphicsVisibilityEnum hidden = GraphicsVisibilityEnum.kNoGraphicsVisible;
+        foreach (ClientFeature feature in part.Features.ClientFeatures) {
+            if (!string.Equals(feature.ClientId, pmiClient, StringComparison.OrdinalIgnoreCase)
+                || feature.ClientGraphicsVisible == hidden) continue;
+            try { feature.ClientGraphicsVisible = hidden; }
+            catch (COMException ex) when (ex.HResult == unchecked((int)0x80004005) &&
+                                          feature.ClientGraphicsVisible == hidden) {
+                settings.Add(feature.Name + " 0x80004005, verified off");
+            }
+            if (feature.ClientGraphicsVisible != hidden)
+                throw new InvalidOperationException("导入标注未关闭 " + feature.Name);
+            settings.Add("ClientGraphics " + feature.Name + " -> off");
+        }
+    }
+
     // STL 仅供浏览器回放，基准始终由原件 Camera.SaveAsBitmap 生成。
     private static void ExportMesh(string dir, List<SurfaceBody> parts, List<PresentationBody> scene, List<Matrix> transforms)
     {
@@ -165,11 +235,8 @@ public sealed class SwzCapture : ApplicationAddInServer
                 }
             }
             void Tessellate(object body, Matrix transform = null) {
-                object[] args = { .005, 0, 0, new double[0], new double[0], new int[0] };
-                var modifier = new System.Reflection.ParameterModifier(args.Length);
-                for (int i = 1; i < args.Length; i++) modifier[i] = true;
-                body.GetType().InvokeMember("CalculateFacets", System.Reflection.BindingFlags.InvokeMethod,
-                    null, body, args, new[] { modifier }, null, null);
+                var args = Facets(body, "CalculateFacets", 1, .005, 0, 0,
+                    Array.Empty<double>(), Array.Empty<double>(), Array.Empty<int>());
                 var points = (double[])args[3];
                 if (transform != null) {
                     var m = new double[3,4];
@@ -290,6 +357,27 @@ public sealed class SwzCapture : ApplicationAddInServer
                     settings.Add(name + " " + before + " -> " + cmd.Pressed);
                     File.WriteAllLines(Path.Combine(dir, "settings.txt"), settings);
                 }
+                if (ext == ".ipt") {
+                    var part = ((PartDocument)doc).ComponentDefinition;
+                    HideImportedAnnotations(part, settings);
+                    File.WriteAllLines(Path.Combine(dir, "settings.txt"), settings);
+                }
+                // 文档的环境照片会覆盖 SaveAsBitmap 的纯色背景。保留环境光本身。
+                var lighting = ext == ".ipt" ? ((PartDocument)doc).ActiveLightingStyle
+                    : ext == ".iam" ? ((AssemblyDocument)doc).ActiveLightingStyle
+                    : ((PresentationDocument)doc).ActiveLightingStyle;
+                if (lighting.LightingStyleType == LightingStyleTypeEnum.kImageBasedLightingStyle &&
+                    lighting.ImageBasedLightingShowImage) {
+                    try { lighting.ImageBasedLightingShowImage = false; }
+                    catch (COMException ex) when (ex.HResult == unchecked((int)0x80004005) &&
+                                                  !lighting.ImageBasedLightingShowImage) {
+                        settings.Add("ImageBasedLightingShowImage 0x80004005, verified off");
+                    }
+                    if (lighting.ImageBasedLightingShowImage)
+                        throw new InvalidOperationException("环境光背景图片未关闭");
+                    settings.Add("ImageBasedLightingShowImage True -> False");
+                    File.WriteAllLines(Path.Combine(dir, "settings.txt"), settings);
+                }
                 view.Update();
                 view.DisplayMode = DisplayModeEnum.kShadedRendering;
                 view.ShowAmbientShadows = false;
@@ -297,17 +385,23 @@ public sealed class SwzCapture : ApplicationAddInServer
                 view.ShowGroundReflections = false;
                 view.ShowGroundShadows = false;
                 view.ShowObjectShadows = false;
-                if (app.DisplayOptions.Show3DIndicator || view.DisplayMode != DisplayModeEnum.kShadedRendering ||
+                if (app.NotebookOptions.DisplayNoteIcons || app.NotebookOptions.DisplayNoteText ||
+                    app.DisplayOptions.Show3DIndicator || view.DisplayMode != DisplayModeEnum.kShadedRendering ||
                     view.ShowAmbientShadows || view.ShowGroundPlane || view.ShowGroundReflections ||
                     view.ShowGroundShadows || view.ShowObjectShadows)
                     throw new InvalidOperationException("显示设置回读与采集要求不符。");
 
+                if (ext == ".ipt") {
+                    foreach (SurfaceBody body in ((PartDocument)doc).ComponentDefinition.SurfaceBodies)
+                        if (body.Visible && body.Faces.Count > 0) IncludeDisplayMesh(body, min, max);
+                }
                 var frames = new List<object>();
+                var bitmaps = new BitmapCapture();
                 foreach (var axes in shots.EnumerateArray()) {
                     string name = axes.GetProperty("view").GetString();
                     try {
                         Progress("render", name);
-                        frames.Add(CaptureView(view, min, max, job, axes, Path.Combine(dir, name + ".png")));
+                        frames.Add(CaptureView(view, min, max, job, axes, Path.Combine(dir, name + ".png"), bitmaps));
                     } catch (Exception ex) {
                         File.WriteAllText(Path.Combine(dir, name + ".error.txt"), $"{Engine} {file} {name}\n{ex}");
                     }
@@ -346,7 +440,7 @@ public sealed class SwzCapture : ApplicationAddInServer
     //        [IN] axes 视角名称及正交基向量
     //        [IN] path 要输出的 PNG 文件路径
     //Result: 与回放器一致的取景数据，无法确认正交相机时抛出异常
-    private object CaptureView(View view, double[] min, double[] max, JsonElement job, JsonElement axes, string path)
+    private object CaptureView(View view, double[] min, double[] max, JsonElement job, JsonElement axes, string path, BitmapCapture bitmaps)
     {
         var size = (axes.TryGetProperty("size", out var pixels) ? pixels : job.GetProperty("size")).Deserialize<int[]>();
         var rgb = job.GetProperty("rgb").Deserialize<int[]>();
@@ -404,7 +498,8 @@ public sealed class SwzCapture : ApplicationAddInServer
         var at = Millimeters(active.Target);
         var au = active.UpVector;
         var actual = new { eye = ae, target = at, up = new[]{au.X,au.Y,au.Z}, perspective = active.Perspective, width = aw * 10, height = ah * 10 };
-        camera.SaveAsBitmap(path, size[0], size[1], background);
+        if (app.Visible) throw new InvalidOperationException("只读宿主在采集时重新显示");
+        bitmaps.Save(path, output => camera.SaveAsBitmap(output, size[0], size[1], background));
         return new { view = axes.GetProperty("view").GetString(), size, center, right, up, normal, unit, actual,
             planarEdgeOn = Math.Min(spanX, spanY) < diag * 1e-5 };
     }

@@ -159,6 +159,50 @@ pub(crate) fn entry_id(ordinal: usize) -> String {
     format!("inventor:protein:entry#{ordinal}")
 }
 
+// Inventor 的链式页头中，页宽为首个 u16，后两个字节随文档变化。
+// 仅在整条物理页链与记录边界都吻合时，将页宽转换为共享解码器的 u32。
+// 原始存档保持不变，记录内容仍由共享解码器校验。
+fn instance_frames(
+    bytes: &[u8],
+) -> Result<Vec<cadmpeg_protein::framing::RecordFrame>, CodecError> {
+    use cadmpeg_protein::{framing::record_frames, PAGE_SIZE, STREAM_HEADER_LEN};
+    let Some((header, pages)) = bytes.split_at_checked(STREAM_HEADER_LEN) else {
+        return record_frames(bytes);
+    };
+    if header[2..4] == [0, 0] {
+        return record_frames(bytes);
+    }
+    let width = u16::from_le_bytes([header[0], header[1]]);
+    if usize::from(width) != PAGE_SIZE
+        || header[4..12] != [0xff; 8]
+        || header[12..] != [0; 4]
+        || pages.is_empty()
+        || !pages.len().is_multiple_of(PAGE_SIZE)
+    {
+        return Err(CodecError::malformed("invalid Inventor Protein page header"));
+    }
+    let mut start = true;
+    for (index, page) in pages.chunks_exact(PAGE_SIZE).enumerate() {
+        let next = u32::from_le_bytes([page[0], page[1], page[2], page[3]]);
+        let used = usize::from(u16::from_le_bytes([page[4], page[5]]));
+        let first = u16::from_le_bytes([page[6], page[7]]);
+        let terminal = next == u32::MAX;
+        if first != u16::from(start)
+            || used > PAGE_SIZE - 8
+            || (!terminal && (next as usize != index + 1 || used != PAGE_SIZE - 8))
+        {
+            return Err(CodecError::malformed("invalid Inventor Protein page chain"));
+        }
+        start = terminal;
+    }
+    if !start {
+        return Err(CodecError::malformed("unterminated Inventor Protein record"));
+    }
+    let mut stream = bytes.to_vec();
+    stream[..4].copy_from_slice(&u32::from(width).to_le_bytes());
+    record_frames(&stream)
+}
+
 fn decode_instances_from<'a>(
     ctx: &DecodeContext<'a>,
     archive: &ArchiveSnapshot<'a>,
@@ -201,7 +245,7 @@ fn decode_instances_from<'a>(
                 return Ok(None);
             }
             let instance = archive.open(ctx, &entry.name)?;
-            let frames = cadmpeg_protein::framing::record_frames(instance.window())?;
+            let frames = instance_frames(instance.window())?;
             if catalog.is_empty() {
                 return Ok(None);
             }
@@ -428,6 +472,55 @@ mod tests {
             assert_eq!(instances[0].records[0].guid, "asset-guid");
             assert!(instances[0].rejected.is_empty());
         });
+    }
+
+    #[test]
+    fn inventor_linked_instance_uses_the_page_width_and_checks_the_chain() {
+        let schema = br#"<Schema><UID val="SimpleSchema"/><String id="comment"/></Schema>"#;
+        let mut record = Vec::new();
+        for value in ["SimpleSchema", "asset-guid", "Simple", ""] {
+            push_lp(&mut record, value);
+        }
+        push_lp(&mut record, &"x".repeat(160));
+        let mut instance = paged_instance(&record);
+        // 两页，首部和页号取自换挡齿轮的 InstanceProperties。
+        instance[2..4].copy_from_slice(&[0x80, 0x28]);
+        instance[4..12].fill(0xff);
+        instance[16..20].copy_from_slice(&1_u32.to_le_bytes());
+        let check = |data: &[u8], valid: bool| {
+            let zip = zip_entries(&[
+                ("Schemas/SimpleSchema.xml", schema),
+                ("AssetData/InstanceProperties.bin", data),
+            ]);
+            let mut bytes = u32::try_from(zip.len()).unwrap().to_le_bytes().to_vec();
+            bytes.extend_from_slice(&zip);
+            with_stream(&bytes, |ctx, root| {
+                let ParsedProtein::Package { archive, payload, .. } =
+                    parse_stream(ctx, root).unwrap()
+                else {
+                    panic!("package state")
+                };
+                let instances = decode_instances_from(ctx, &archive, payload).unwrap();
+                if valid {
+                    assert_eq!(instances.members.len(), 1);
+                    let member = &instances.members[0];
+                    assert_eq!(member.records.len(), 1);
+                    assert_eq!(member.records[0].guid, "asset-guid");
+                    assert!(member.rejected.is_empty());
+                    assert!(instances.give_ups(ctx).unwrap().is_empty());
+                } else {
+                    assert!(instances.members.is_empty());
+                    assert_eq!(instances.give_ups(ctx).unwrap().len(), 1);
+                }
+            });
+        };
+        check(&instance, true);
+        check(&instance[..instance.len() - 1], false);
+        for offset in [0, 4, 16, 20, 152] {
+            let mut damaged = instance.clone();
+            damaged[offset] ^= 1;
+            check(&damaged, false);
+        }
     }
 
     #[test]

@@ -246,7 +246,7 @@ export function testPlan(staged, {changes = new Map(), forceFull = false, fixtur
         browser('inventor-replay','sldprt');
       if (file === 'formats.mjs') unit('dev-server');
       if (file === 'capture.mjs' || file === 'EdCapture.cs') add('edrawings');
-      if (/\/inventor\/(?:SwzCapture\.(?:cs|addin)|build\.ps1|manifest\.json)$/.test(path)) add('plugin');
+      if (/\/inventor\/(?:SwzCapture\.(?:cs|addin)|CaptureInbox\.cs|BitmapCapture\.cs|build\.ps1|manifest\.json)$/.test(path)) add('plugin');
       if (file === 'capture.mjs' || file.endsWith('capture-freecad.py')) add('freecad');
       if (file === 'capture-blender.py') add('blender');
       if (path.endsWith('.ps1')) add('powershell');
@@ -321,6 +321,7 @@ export function testPlan(staged, {changes = new Map(), forceFull = false, fixtur
     } else if (path === 'tools/build-web.mjs' || path.startsWith('source/website/') ||
                root === 'public' || (root === 'website' && path !== 'website/phoenix.js')) {
       if (path.startsWith('source/website/')) unit('model-regressions');
+      if (path === 'tools/build-web.mjs') unit('build-web');
       browser('*');
     } else if (['source','website','libs'].includes(root)) {
       add('unit','visual');
@@ -379,7 +380,7 @@ export function commitScope(staged, local, plan = testPlan(staged)) {
     if (path.startsWith('vendor/')) return has('part','wasm','ffi','android','ios','container','codec-sldprt','codec-inventor');
     if (/^(?:crates\/|Cargo\.)/.test(path)) return has('part','wasm','test-support','container','codec-sldprt','codec-inventor');
     if (path.startsWith('tools/model-visual/')) {
-      if (path === 'tools/model-visual/inventor/guard.ps1' && has('visual')) return true;
+      if (['tools/model-visual/inventor/guard.ps1','tools/model-visual/inventor/CaptureInbox.cs','tools/model-visual/inventor/BitmapCapture.cs'].includes(path) && has('visual')) return true;
       if (/\.(?:cs|addin|ps1|py)$/.test(path)) return has('plugin','edrawings','blender','freecad','powershell');
       return has('visual','web') || plan.specs.length > 0 || plan.units.length > 0;
     }

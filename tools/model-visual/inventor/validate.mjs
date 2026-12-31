@@ -65,7 +65,8 @@ export function validateFrame(frame, bbox, bytes, shot = {view: frame.view}) {
         throw new Error('像素超出包围盒投影，检查工作平面或取景');
     }
   }
-  if (!pixels && !(local && shot.allowEmpty)) throw new Error('PNG 没有前景');
+  if (!pixels && !(local && shot.allowEmpty))
+    throw Object.assign(new Error('PNG 没有前景'), {nativeInk: pixels});
   return pixels;
 }
 

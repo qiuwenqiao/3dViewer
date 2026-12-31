@@ -9,7 +9,7 @@ import {auditModels} from '../audit.mjs';
 import {ENGINES, formatRule} from '../formats.mjs';
 import {sha256File} from '../library.mjs';
 import {writeAdaptivePage} from './report.mjs';
-import {hdPlan, localPlan} from './plan.mjs';
+import {hdPlans, localPlan} from './plan.mjs';
 
 const save = (path, data) => writeFileSync(path, JSON.stringify(data, null, 2));
 const png = path => PNG.sync.read(readFileSync(path));
@@ -49,18 +49,13 @@ export async function runAdaptive(items, base) {
     for (const issue of result.batchIssues) report.failures.push({level, engine: report.engine, ...issue});
     persist();
     console.log(level, result.summary);
-    return {rows, frames: result.frames, dir};
+    return {rows, frames: result.frames, failures, dir};
   }
   try {
     items = items.map(i => ({...i, sha256: i.sha256 || sha256File(i.file)}));
     if (new Set(items.map(i => i.sha256)).size !== items.length) throw new Error('清单中原件重复');
     const global = await stage('global', items);
-    const hd = new Map();
-    for (const row of global.rows) {
-      if (row.status !== 'ok') continue;
-      const shots = hdPlan(row.primary.summary, global.frames.filter(f => f.id === row.sha256));
-      if (shots.length) hd.set(row.sha256, shots);
-    }
+    const hd = hdPlans(items, global);
     if (hd.size) {
       const high = await stage('hd', items.filter(j => hd.has(j.sha256)), hd);
       const local = new Map();

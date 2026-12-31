@@ -56,6 +56,7 @@ function checkItem(item, host, shots = views) {
       row.png = sha256File(path);
     } catch (err) {
       row.error = err.message;
+      if (err.nativeInk !== undefined) row.nativeInk = err.nativeInk;
     }
     results.push(row);
   }

@@ -105,6 +105,15 @@ pub(super) fn whole(index: &ModelIndex, face: &Face, options: Options) -> Option
     })
 }
 
+// 共边按导出坐标匹配。正负零代表同一点，其余 f32 值仍逐位区分。
+#[cfg(feature = "inventor")]
+pub(super) fn vertex_key(p: Point3) -> [u32; 3] {
+    [p.x, p.y, p.z].map(|v| {
+        let x = v as f32;
+        if x == 0. { 0 } else { x.to_bits() }
+    })
+}
+
 pub(super) fn rounded(p: Point3, center: Point3) -> Vector3 {
     Point3::new(p.x as f32 as f64, p.y as f32 as f64, p.z as f32 as f64).vector_from(center)
 }
@@ -265,7 +274,7 @@ pub(super) fn band(
 // 从有向边 ab 向左找空外接圆。比较第四点在圆平面哪一侧，
 // 四点的有向体积换边后只变符号，不受起始弦长和圆平面倾角影响。
 #[cfg(feature = "inventor")]
-fn neighbor(dirs: &[Vector3], i: usize, j: usize) -> Option<usize> {
+fn neighbor(dirs: &[Vector3], rim: &[Vec<usize>], i: usize, j: usize) -> Option<usize> {
     let (a, b) = (dirs[i], dirs[j]);
     let pole = a.cross(b);
     let edge = b - a;
@@ -292,6 +301,13 @@ fn neighbor(dirs: &[Vector3], i: usize, j: usize) -> Option<usize> {
         if volume < -eps {
             continue;
         }
+        // 凹口另一侧的点即使满足空圆条件，也可能落在端点的裁剪扇区外。
+        // 只考虑 ab 左侧的相邻边。ac、bc 都不能转过各自端点的第一条裁剪边。
+        if rim[i].iter().any(|&v| pole.dot(dirs[v]) > 1e-14 && dirs[v].cross(a).dot(c) < -1e-14)
+            || rim[j].iter().any(|&v| pole.dot(dirs[v]) > 1e-14 && b.cross(dirs[v]).dot(c) < -1e-14)
+        {
+            continue;
+        }
         // 共圆时按采样序号作符号扰动，同一四边形从各边得到一致的对角线。
         let u = (c - a).dot(edge) / edge.dot(edge);
         let tie = (k as f64 - i as f64 + (i as f64 - j as f64) * u) / d;
@@ -313,6 +329,11 @@ pub(super) fn triangulate(
 ) -> Option<Vec<[usize; 3]>> {
     // 欧拉示性数为 2 - 孔数，额外的孤立接触点也是网格顶点。
     let expected = 2 * dirs.len() + 2 * rings - 4 - pending.len();
+    let mut rim = vec![Vec::new(); dirs.len()];
+    for &(a, b) in &queue {
+        rim[a].push(b);
+        rim[b].push(a);
+    }
     let mut todo = Vec::new();
     let mut used = HashSet::new();
     let mut area = 0.;
@@ -320,7 +341,7 @@ pub(super) fn triangulate(
         if !pending.remove(&(a, b)) {
             continue;
         }
-        let c = neighbor(dirs, a, b)?;
+        let c = neighbor(dirs, &rim, a, b)?;
         if todo.len() >= expected {
             return None;
         }
@@ -366,7 +387,15 @@ fn near_circular_slot_keeps_the_same_diagonal_from_every_rim_edge() {
         Vector3::new(0.13756673718353815, 0.17960461754457976, 0.9740726739711676),
         Vector3::new(0.1367581066035314, 0.17961933659686885, 0.9741838195118608),
     ];
-    for points in [dirs.as_slice(), arc.as_slice()] {
+    // 全向轮锥面展开到球面后的凹口。从 0→1 开始时，连接 0→3 会越过 4→0。
+    let notch = [
+        Vector3::new(-0.9785195386182759, -0.1856646933789351, -0.08959985588594807),
+        Vector3::new(-0.9809562228440163, -0.18566469337893543, -0.057039552032835616),
+        Vector3::new(-0.9817626216234525, -0.1856646933789355, 0.04087513199429826),
+        Vector3::new(-0.9950116036853435, 0.04702815363800181, 0.08797875480433424),
+        Vector3::new(-0.9837111852454086, -0.17881997091913318, -0.01832271878170884),
+    ];
+    for points in [dirs.as_slice(), arc.as_slice(), notch.as_slice()] {
         let count = points.len();
         let mut rim: VecDeque<_> = (0..count).map(|i| (i, (i + 1) % count)).collect();
         let edges: HashSet<_> = rim.iter().copied().collect();
@@ -396,7 +425,16 @@ pub(super) fn matches_trim(mesh: &FaceMesh) -> bool {
 
 #[cfg(feature = "inventor")]
 pub(super) fn unpaired(mesh: &FaceMesh) -> Option<HashSet<([u32; 3], [u32; 3])>> {
-    let key = |p: Point3| [p.x, p.y, p.z].map(|v| (v as f32).to_bits());
+    let (trim, edges) = boundary_diff(mesh)?;
+    trim.is_empty().then_some(edges)
+}
+
+#[cfg(feature = "inventor")]
+type Segments = HashSet<([u32; 3], [u32; 3])>;
+
+#[cfg(feature = "inventor")]
+pub(super) fn boundary_diff(mesh: &FaceMesh) -> Option<(Segments, Segments)> {
+    let key = vertex_key;
     let mut trim = HashSet::new();
     for e in &mesh.coedges {
         for pair in e.points.windows(2) {
@@ -418,7 +456,7 @@ pub(super) fn unpaired(mesh: &FaceMesh) -> Option<HashSet<([u32; 3], [u32; 3])>>
             }
         }
     }
-    trim.is_empty().then_some(edges)
+    Some((trim, edges))
 }
 
 // 只有原始弦段能构成球面三角网边时才重建。每条内部边必须
@@ -443,7 +481,7 @@ pub(super) fn perforated(
     for trace in &old.coedges {
         let mut last = None;
         for &p in &trace.points {
-            let key = [p.x, p.y, p.z].map(|x| (x as f32).to_bits());
+            let key = vertex_key(p);
             let i = *ids.entry(key).or_insert(positions.len());
             if i == positions.len() {
                 if (rounded(p, origin).norm() - radius).abs() > options.chord {
@@ -504,8 +542,12 @@ pub(super) fn perforated(
                 a.cross(b).dot(pole).atan2(a.dot(b) - a.dot(pole) * b.dot(pole))
             }).sum::<f64>() > PI
         {
-            positions.push(origin.translated(pole, radius));
-            dirs.push(pole);
+            // 退化环可能已经给出极点。面积向量有舍入误差，重复加入
+            // 同一方向会使三角化按两个不同顶点计算所需的三角形数。
+            if dirs.iter().all(|&d| (d - pole).norm() > 64. * f64::EPSILON) {
+                positions.push(origin.translated(pole, radius));
+                dirs.push(pole);
+            }
         }
     }
     if rings > 1 {

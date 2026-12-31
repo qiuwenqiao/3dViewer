@@ -37,7 +37,114 @@ pub(super) fn preview<'a>(
     let (mut decoded, sketch) = InventorCodec::preview(ctx, snapshot, root)?;
     crate::rolling::build(&mut decoded.ir, &sketch.rolling);
     orient_spindles(&mut decoded.ir, ctx)?;
+    restore_plane_curves(&mut decoded.ir);
     Ok((decoded, sketch))
+}
+
+// 平面参数曲线可以逐控制点映射到三维，保持节点、权重与参数不变。
+// 仅恢复原拟合偏离端点、映射后两个拓扑端点均吻合的参数边。
+fn restore_plane_curves(ir: &mut CadIr) {
+    use cadmpeg_ir::geometry::{
+        CurveGeometry, SolvedCurveGeometry, procedural_curves::ProceduralCurveDefinition,
+        surface_curves::SurfaceCurveFamily,
+    };
+    if !ir.geometry.procedural_curves.iter().any(|p| matches!(p.definition(),
+        ProceduralCurveDefinition::SurfaceCurve { family: SurfaceCurveFamily::Parametric { .. }, .. }))
+    {
+        return;
+    }
+    let model = cadmpeg_ir::index::ModelIndex::new_model_only(ir);
+    let mut fixes = HashMap::new();
+    for edge in &ir.geometry.edges {
+        if let Some(id) = edge.curve()
+            && !fixes.contains_key(id)
+            && let Some(n) = plane_curve(&model, edge)
+        {
+            fixes.insert(id.clone(), n);
+        }
+    }
+    for curve in &mut ir.geometry.curves {
+        if let Some(n) = fixes.remove(&curve.id)
+            && let CurveGeometry::Procedural { cache, .. } = &mut curve.geometry
+        {
+            *cache = Some(SolvedCurveGeometry::Nurbs(n));
+        }
+    }
+}
+
+fn plane_curve(
+    model: &cadmpeg_ir::index::ModelIndex,
+    edge: &cadmpeg_ir::topology::Edge,
+) -> Option<cadmpeg_ir::geometry::nurbs::NurbsCurve> {
+    use cadmpeg_ir::eval::{
+        admission::EvaluationAdmission::Standard, decode::nurbs_curve_point_at, surface_partials_solved,
+    };
+    use cadmpeg_ir::geometry::{
+        CurveGeometry, SolvedCurveGeometry, nurbs::{NurbsCurve, NurbsPoles3}, pcurve::PcurveGeometry,
+        procedural_curves::ProceduralCurveDefinition, surface_curves::SurfaceCurveFamily,
+    };
+    use cadmpeg_ir::index::StandardIndex;
+    let cadmpeg_ir::topology::EdgeCarrier::Bounded(id, range) = &edge.carrier else { return None };
+    let CurveGeometry::Procedural { construction, cache: Some(SolvedCurveGeometry::Nurbs(old)) } =
+        &model.curves(id.as_str(), StandardIndex)?.geometry else { return None };
+    let ProceduralCurveDefinition::SurfaceCurve { family: SurfaceCurveFamily::Parametric { context, .. }, .. } =
+        model.procedural_curves(construction.as_str(), StandardIndex)?.definition() else { return None };
+    let mut sides = context.sides().iter().filter(|s| s.pcurve.is_some());
+    let side = sides.next()?;
+    let pc = side.pcurve.as_ref()?;
+    if sides.next().is_some() || pc.parameter_range.is_some() { return None; }
+    let PcurveGeometry::Nurbs { nurbs, .. } = &pc.geometry else { return None };
+    let SurfaceGeometry::Solved(s @ SolvedSurfaceGeometry::Plane(_)) =
+        &model.surfaces(side.surface.as_ref()?.as_str(), StandardIndex)?.geometry else { return None };
+    let [l, h]: [f64; 2] = (*range).into();
+    let [a, b] = crate::rolling::ends(model, edge)?;
+    let gap = |n: &NurbsCurve| {
+        let p = nurbs_curve_point_at(Standard, n, l).ok()?.get();
+        let q = nurbs_curve_point_at(Standard, n, h).ok()?.get();
+        Some(p.distance(a).max(q.distance(b)))
+    };
+    if gap(old)? <= 1e-7 { return None; }
+    let poles = nurbs.control_points().into_iter().map(|p| {
+        let p = p.get();
+        Some(surface_partials_solved(Standard, s, p.u, p.v).ok()?.into_raw().point)
+    }).collect::<Option<Vec<_>>>()?;
+    let weights = nurbs.weights().map(|w| w.iter().map(|v| v.get()).collect());
+    let points = NurbsPoles3::from_lanes(poles, weights).ok()?;
+    let n = NurbsCurve::new(nurbs.degree(), nurbs.knots().clone(), points, nurbs.periodic()).ok()?;
+    (gap(&n)? <= 1e-7).then_some(n)
+}
+
+// cadmpeg 合并面内与共边二分耗尽的标记。锥尖扇形通过面内校验后，
+// 只接受同一个采样缓存中邻面已确认的、反向逐点相同的边界。
+pub(super) fn cone_edges_confirmed(
+    model: &cadmpeg_ir::index::ModelIndex,
+    mesh: &cadmpeg_tessellate::FaceMesh,
+    builder: &mut cadmpeg_tessellate::Tessellator<'_>,
+    chord: f64,
+) -> Option<()> {
+    use cadmpeg_ir::geometry::{CurveGeometry, SolvedCurveGeometry};
+    use cadmpeg_ir::index::StandardIndex;
+    if mesh.coedges.is_empty() { return None; }
+    for trace in &mesh.coedges {
+        let co = model.coedges(trace.coedge.as_str(), StandardIndex)?;
+        let edge = model.edges(co.edge.as_str(), StandardIndex)?;
+        if matches!(trace.points.as_slice(), [a,b] if a == b)
+            && matches!(model.curves(edge.curve()?.as_str(), StandardIndex)?.geometry,
+                CurveGeometry::Solved(SolvedCurveGeometry::Degenerate(_)))
+        {
+            continue;
+        }
+        let other = model.coedges(co.radial_next.as_str(), StandardIndex)?;
+        if other.radial_next != co.id || other.edge != co.edge { return None; }
+        let id = &model.loops(other.owner_loop.as_str(), StandardIndex)?.face;
+        let peer = builder.face(id).ok()?;
+        if peer.refinement_exhausted || peer.deviation > chord
+            || !peer.coedges.iter().any(|e| e.coedge == other.id && e.points.iter().rev().eq(&trace.points))
+        {
+            return None;
+        }
+    }
+    Some(())
 }
 
 // 即使首轮无法生成任何网格，也能从原始闭合圆边取得小圆锥的实际底半径。
@@ -116,6 +223,695 @@ fn crosses_trim(mesh: &cadmpeg_tessellate::FaceMesh, stored: &cadmpeg_tessellate
         }
     }
     false
+}
+
+// 容差顶点可能位于圆弧参数端点的内侧。网格器反复二分后会先走到
+// 参数端点，再沿原方向折回顶点。记录实际越过顶点且投影仍在弦高内的情况。
+pub(super) fn folded_corners(
+    ir: &CadIr, model: &cadmpeg_ir::index::ModelIndex, chord: f64,
+) -> HashSet<cadmpeg_ir::ids::VertexId> {
+    use cadmpeg_ir::geometry::{CurveGeometry, SolvedCurveGeometry};
+    use cadmpeg_ir::index::StandardIndex;
+    let mut vertices = HashSet::new();
+    for edge in &ir.geometry.edges {
+        let Some(ends) = &edge.ends else { continue };
+        let Some(range) = edge.param_range() else { continue };
+        if ends.start == ends.end { continue; }
+        for (j, id) in [&ends.start, &ends.end].into_iter().enumerate() {
+            let Some(v) = model.vertices(id.as_str(), StandardIndex) else { continue };
+            let Some(t) = v.tolerance.filter(|t| t.get() > chord) else { continue };
+            let Some(CurveGeometry::Solved(SolvedCurveGeometry::Circle(c))) = edge.curve()
+                .and_then(|key| model.curves(key.as_str(), StandardIndex)).map(|c| &c.geometry)
+            else { continue };
+            let Some(point) = model.points(v.point.as_str(), StandardIndex) else { continue };
+            let p = point.position().get().vector_from(c.center().get());
+            let n = *c.frame().axis().as_raw();
+            let x = *c.frame().reference().as_raw();
+            let (s, b) = range.get()[j].sin_cos();
+            let at = x.scale(b) + n.cross(x).scale(s);
+            let radius = c.radius().get();
+            let turn = at.cross(p).dot(n).atan2(at.dot(p));
+            let overshoot = if j == 0 { turn } else { -turn };
+            if overshoot * radius > chord
+                && (p - at.scale(radius)).norm() <= t.get()
+                && (p.cross(n).norm() - radius).hypot(p.dot(n)) <= chord
+            {
+                vertices.insert(id.clone());
+            }
+        }
+    }
+    vertices
+}
+
+// 共用同一个容差顶点的圆弧必须在相邻面上作相同的收拢。只合并顶点
+// 容差球内的连续采样点，并用新弦到圆轴的最近及最远距离校验整段弦高。
+pub(super) fn join_corner(
+    model: &cadmpeg_ir::index::ModelIndex,
+    corners: &HashSet<cadmpeg_ir::ids::VertexId>,
+    mesh: &mut cadmpeg_tessellate::FaceMesh,
+    options: Options,
+) {
+    use cadmpeg_ir::geometry::{CurveGeometry, SolvedCurveGeometry};
+    use cadmpeg_ir::index::StandardIndex;
+    use cadmpeg_ir::math::{Point3, Vector3};
+    if corners.is_empty() { return; }
+    let key = |p: Point3| [p.x, p.y, p.z].map(f64::to_bits);
+    let mut merge = HashMap::new();
+    for trace in &mesh.coedges {
+        if trace.points.len() < 3 { continue; }
+        let Some(co) = model.coedges(trace.coedge.as_str(), StandardIndex) else { continue };
+        let Some(e) = model.edges(co.edge.as_str(), StandardIndex) else { continue };
+        let Some(CurveGeometry::Solved(SolvedCurveGeometry::Circle(c))) = e.curve()
+            .and_then(|k| model.curves(k.as_str(), StandardIndex)).map(|c| &c.geometry)
+        else { continue };
+        for id in e.vertices().filter(|v| corners.contains(*v)) {
+            let Some(v) = model.vertices(id.as_str(), StandardIndex) else { continue };
+            let Some(vertex) = model.points(v.point.as_str(), StandardIndex) else { continue };
+            let Some(t) = v.tolerance else { continue };
+            let p = vertex.position().get();
+            let mut points = trace.points.clone();
+            if points[0] != p { points.reverse(); }
+            if points[0] != p { continue; }
+            let Some(stop) = points.iter().position(|q| q.distance(p) > t.get()) else { continue };
+            if stop <= 1 || stop == points.len() - 1 { continue; }
+            let axis = *c.frame().axis().as_raw();
+            let radial = |v: Vector3| v - axis.scale(axis.dot(v));
+            let [a, b] = [p, points[stop]].map(|q| crate::sphere::rounded(q, c.center().get()));
+            let (u, w) = (radial(a), radial(b));
+            let r = c.radius().get();
+            let d = w - u;
+            if d.dot(d) == 0. { continue; }
+            let near = (u + d.scale((-u.dot(d) / d.dot(d)).clamp(0., 1.))).norm();
+            let far = u.norm().max(w.norm());
+            let height = axis.dot(a).abs().max(axis.dot(b).abs());
+            if (r - near).max(far - r).hypot(height) > options.chord
+                || u.dot(w) < u.norm() * w.norm() * options.angle.cos()
+            {
+                continue;
+            }
+            for q in &points[1..stop] {
+                merge.insert(key(*q), p);
+            }
+        }
+    }
+    if merge.is_empty() { return; }
+    let Some((trim, edges)) = crate::sphere::boundary_diff(mesh) else { return };
+    let mut candidate = mesh.clone();
+    let mut remap = Vec::with_capacity(mesh.positions.len());
+    for (i, &p) in mesh.positions.iter().enumerate() {
+        let Some(&v) = merge.get(&key(p)) else { remap.push(i); continue };
+        let Some(j) = mesh.positions.iter().position(|&q| q == v) else { return };
+        remap.push(j);
+    }
+    for e in &mut candidate.coedges {
+        for p in &mut e.points {
+            if let Some(&v) = merge.get(&key(*p)) { *p = v; }
+        }
+        e.points.dedup();
+    }
+    candidate.triangles.clear();
+    for &t in &mesh.triangles {
+        let tri = t.map(|j| remap[j]);
+        if tri != t {
+            let [x, y, z] = tri;
+            if x == y || y == z || z == x { continue; }
+            let [a, b, c] = tri.map(|j| crate::sphere::rounded(mesh.positions[j], Point3::new(0., 0., 0.)));
+            let normal = mesh.normals[x] + mesh.normals[y] + mesh.normals[z];
+            if (b - a).cross(c - a).dot(normal) <= 0. { return; }
+        }
+        candidate.triangles.push(tri);
+    }
+    // 原网格可能还有其他未配对的边，禁止引入新的断边或反向片。
+    let Some((new_trim, new_edges)) = crate::sphere::boundary_diff(&candidate) else { return };
+    if !candidate.triangles.is_empty() && new_trim.is_subset(&trim) && new_edges.is_subset(&edges) {
+        *mesh = candidate;
+    }
+}
+
+// 容差端点偏离曲线时，细分会把偏移量挤到末段，转角无法收敛。
+// 用控制多边形约束整段曲线，包含共边两侧各自的三维曲线。
+// 同一半角锥内的正向控制边限制转角，凸包到导出线段的距离限制弦高。
+fn chord_error(
+    model: &cadmpeg_ir::index::ModelIndex,
+    edge: &cadmpeg_ir::topology::Edge,
+    co: &cadmpeg_ir::topology::Coedge,
+    options: Options,
+    require_offset: bool,
+) -> Option<f64> {
+    use cadmpeg_ir::geometry::{CurveGeometry, SolvedCurveGeometry};
+    use cadmpeg_ir::geometry::procedural_curves::ProceduralCurveDefinition;
+    use cadmpeg_ir::index::StandardIndex;
+    use cadmpeg_ir::topology::EdgeCarrier;
+    let EdgeCarrier::Bounded(id, range) = &edge.carrier else { return None };
+    let ends = edge.ends.as_ref()?;
+    let [a, b] = crate::rolling::ends(model, edge)?;
+    let dir = b.vector_from(a).unit()?;
+    let length = a.distance(b);
+    let [l, h]: [f64; 2] = (*range).into();
+    let point = |t| cadmpeg_ir::eval::model_curve_point_by_id(
+        cadmpeg_ir::eval::admission::EvaluationAdmission::Standard, model, id, t,
+    ).ok().map(|p| p.get());
+    let (p, q) = (point(l)?, point(h)?);
+    let mut error = p.distance(a).max(q.distance(b));
+    if require_offset && error <= 1e-7 { return None; }
+    for (gap, vertex) in [(p.distance(a), &ends.start), (q.distance(b), &ends.end)] {
+        let tol = model.vertices(vertex.as_str(), StandardIndex)?.tolerance.map_or(0., |t| t.get());
+        if gap > tol + 1e-7 { return None; }
+    }
+    let other = model.coedges(co.radial_next.as_str(), StandardIndex)?;
+    let local = [&co.use_curve, &other.use_curve].into_iter().flatten().map(|c| &c.curve);
+    for cid in std::iter::once(id).chain(local) {
+        let mut poles: Vec<_> = match &model.curves(cid.as_str(), StandardIndex)?.geometry {
+            CurveGeometry::Solved(SolvedCurveGeometry::Line(_)) if cid == id => vec![p, q],
+            CurveGeometry::Procedural { construction, cache: Some(SolvedCurveGeometry::Nurbs(n)) }
+                if matches!(model.procedural_curves(construction.as_str(), StandardIndex)?.definition(),
+                    ProceduralCurveDefinition::SurfaceCurve { .. }) =>
+                n.control_points().into_iter().map(|p| p.get()).collect(),
+            CurveGeometry::Solved(SolvedCurveGeometry::Nurbs(n)) if cid != id =>
+                n.control_points().into_iter().map(|p| p.get()).collect(),
+            _ => return None,
+        };
+        if poles.first()?.distance(a) > poles.last()?.distance(a) { poles.reverse(); }
+        if !poles.windows(2).all(|w| w[1].vector_from(w[0]).unit()
+            .is_some_and(|v| v.dot(dir) >= (options.angle * 0.5).cos())) { return None; }
+        for p in poles {
+            let t = (p.vector_from(a).dot(dir) / length).clamp(0., 1.);
+            let x = crate::sphere::rounded(a, p);
+            let y = crate::sphere::rounded(b, p);
+            error = error.max((x + (y - x).scale(t)).norm());
+        }
+    }
+    (error <= options.chord).then_some(error)
+}
+
+fn stored_chord(
+    facets: &cadmpeg_codec_inventor::Facets,
+    a: cadmpeg_ir::math::Point3,
+    b: cadmpeg_ir::math::Point3,
+    chord: f64,
+) -> bool {
+    use cadmpeg_ir::math::Point3;
+    let point = |i: usize| {
+        let [x, y, z] = facets.positions[i].map(f64::from);
+        Point3::new(x, y, z)
+    };
+    facets.triangles.iter().filter(|t| {
+        let tri = t.map(|i| point(i as usize));
+        let [x, y, z] = tri;
+        y.vector_from(x).cross(z.vector_from(x)).norm() > 0. && (0..3).any(|i| {
+            let (p, q) = (tri[i], tri[(i + 1) % 3]);
+            p.distance(a).max(q.distance(b)).min(p.distance(b).max(q.distance(a))) < chord * 0.01
+        })
+    }).take(2).count() == 1
+}
+
+// 薄壁两侧的圆弧若独立二分，弦会在尖端相交，平面三角化即使成功也可能漏掉整段裁剪边。
+// 用有理二次曲线精确表示原圆弧，按相同弧长从共端点划分节点，两侧的相邻面共用新参数化。
+fn align_trim_arcs(ir: &mut CadIr) {
+    use cadmpeg_ir::{
+        geometry::{
+            Curve, CurveGeometry, SolvedCurveGeometry,
+            analytic::CircleCurve,
+            nurbs::{NurbsCurve, NurbsPoles3},
+        },
+        ids::{CurveId, EdgeId},
+        index::StandardIndex,
+        math::Point3,
+        topology::{EdgeCarrier, LoopBoundary},
+    };
+    struct Arc<'a> {
+        edge: &'a EdgeId,
+        circle: &'a CircleCurve,
+        range: [f64; 2],
+        ends: [Point3; 2],
+        length: f64,
+    }
+    fn split(arc: &Arc, spans: usize, step: f64, forward: bool) -> Option<NurbsCurve> {
+        let [a, b] = arc.range;
+        let c = arc.circle;
+        let o = c.center().get();
+        let x = *c.frame().reference().as_raw();
+        let y = c.frame().axis().as_raw().cross(x);
+        let r = c.radius().get();
+        let offset = |i: usize| {
+            if i == spans {
+                arc.length
+            } else {
+                i as f64 * step
+            }
+        };
+        let mut pts = Vec::new();
+        let mut weights = Vec::new();
+        let mut knots = vec![0.];
+        for k in 0..=2 * spans {
+            let j = if forward { k } else { 2 * spans - k };
+            let p = offset(j / 2);
+            let q = offset(j.div_ceil(2));
+            let angle = (p + q) / (2. * r);
+            let (sn, cs) = (if forward { a + angle } else { b - angle }).sin_cos();
+            let w = if k % 2 == 0 {
+                let u = k as f64 / (2 * spans) as f64;
+                knots.extend([u, u]);
+                1.
+            } else {
+                ((q - p) / (2. * r)).cos()
+            };
+            if w <= 0. {
+                return None;
+            }
+            pts.push(o.translated(x.scale(cs) + y.scale(sn), r / w));
+            weights.push(w);
+        }
+        knots.push(1.);
+        NurbsCurve::new(
+            2,
+            knots,
+            NurbsPoles3::from_lanes(pts, Some(weights)).ok()?,
+            false,
+        )
+        .ok()
+    }
+    if !ir.geometry.loops.iter().any(
+        |l| matches!(&l.boundary, LoopBoundary::Ring(r) if (2..=3).contains(&r.coedges().len())),
+    ) {
+        return;
+    }
+    let options = crate::tolerance::sampling(ir, Options::default());
+    let model = cadmpeg_ir::index::ModelIndex::new_model_only(ir);
+    let mut probe = None;
+    let mut edits = HashMap::new();
+    'faces: for face in &ir.geometry.faces {
+        let mut loops = face.loops.stated();
+        let (Some(id), None) = (loops.next(), loops.next()) else {
+            continue;
+        };
+        let Some(LoopBoundary::Ring(ring)) =
+            model.loops(id.as_str(), StandardIndex).map(|l| &l.boundary)
+        else {
+            continue;
+        };
+        if !(2..=3).contains(&ring.coedges().len())
+            || !matches!(
+                model
+                    .surfaces(face.surface.as_str(), StandardIndex)
+                    .map(|s| &s.geometry),
+                Some(SurfaceGeometry::Solved(SolvedSurfaceGeometry::Plane(_)))
+            )
+        {
+            continue;
+        }
+        let mut arcs = Vec::new();
+        for key in ring.coedges() {
+            let Some(co) = model.coedges(key.as_str(), StandardIndex) else {
+                continue 'faces;
+            };
+            let Some(e) = model.edges(co.edge.as_str(), StandardIndex) else {
+                continue 'faces;
+            };
+            let Some(curve) = e
+                .curve()
+                .and_then(|id| model.curves(id.as_str(), StandardIndex))
+                .and_then(|s| s.geometry.solved())
+            else {
+                continue 'faces;
+            };
+            let c = match curve {
+                SolvedCurveGeometry::Circle(c) => c,
+                SolvedCurveGeometry::Line(_) => continue,
+                _ => continue 'faces,
+            };
+            // 带参数线的面必须保留原参数域。
+            if !co.pcurves.is_empty()
+                || co.use_curve.is_some()
+                || model
+                    .coedges(co.radial_next.as_str(), StandardIndex)
+                    .is_none_or(|m| {
+                        m.radial_next != co.id || !m.pcurves.is_empty() || m.use_curve.is_some()
+                    })
+            {
+                continue 'faces;
+            }
+            let Some([a, b]) = e.param_range().map(|t| t.get()) else {
+                continue 'faces;
+            };
+            let Some(ends) = crate::rolling::ends(&model, e) else {
+                continue 'faces;
+            };
+            if b <= a || b - a > TAU || edits.contains_key(&e.id) {
+                continue 'faces;
+            }
+            arcs.push(Arc {
+                edge: &e.id,
+                circle: c,
+                range: [a, b],
+                ends,
+                length: (b - a) * c.radius().get(),
+            });
+        }
+        if arcs.len() < 2 {
+            continue;
+        }
+        let trial = probe.get_or_insert_with(|| Tessellator::new(ir, options));
+        let Ok(mesh) = trial.face(&face.id) else {
+            continue;
+        };
+        if mesh.refinement_exhausted
+            || mesh.deviation > options.chord
+            || crate::sphere::matches_trim(&mesh)
+        {
+            continue;
+        }
+        arcs.sort_by(|a, b| b.length.total_cmp(&a.length));
+        // 每个节点区间至少采样两段。保留原采样密度，并给半圈分成两条弧的另一侧留出中点。
+        let step = arcs
+            .iter()
+            .map(|arc| {
+                let r = arc.circle.radius().get();
+                2. * r * (2. * (1. - options.chord / r).clamp(-1., 1.).acos()).min(options.angle)
+            })
+            .fold(f64::INFINITY, f64::min);
+        let segments = mesh
+            .coedges
+            .iter()
+            .map(|e| e.points.len() / 2)
+            .max()
+            .unwrap_or(0);
+        let n = ((arcs[0].length / step).ceil() as usize)
+            .max(segments)
+            .max(2);
+        if n > options.max_vertices / 2 {
+            continue;
+        }
+        let n = n.next_multiple_of(2);
+        let step = arcs[0].length / n as f64;
+        let mut changes = Vec::new();
+        for arc in &arcs {
+            let (count, stride) = if ring.coedges().len() == 2 {
+                (n, arc.length / n as f64)
+            } else {
+                ((arc.length / step).round() as usize, step)
+            };
+            if count == 0 {
+                continue;
+            }
+            let Some(spline) = split(arc, count, stride, arcs[0].ends.contains(&arc.ends[0]))
+            else {
+                continue 'faces;
+            };
+            changes.push((arc.edge.clone(), spline));
+        }
+        if changes.len() >= 2 {
+            edits.extend(changes)
+        }
+    }
+    if edits.is_empty() {
+        return;
+    }
+    for (i, edge) in ir.geometry.edges.iter_mut().enumerate() {
+        let Some(n) = edits.remove(&edge.id) else {
+            continue;
+        };
+        let Ok(id) = CurveId::mint(format!("inventor:preview:arc#{i}")) else {
+            continue;
+        };
+        let Ok(carrier) = EdgeCarrier::new(Some(id.clone()), Some([0., 1.])) else {
+            continue;
+        };
+        edge.carrier = carrier;
+        ir.geometry.curves.push(Curve {
+            id,
+            source_object: None,
+            parameter_range: None,
+            geometry: CurveGeometry::Solved(SolvedCurveGeometry::Nurbs(n)),
+        });
+    }
+}
+
+// 容差边可能一侧已按原件直连，另一侧仍然在端点处折返。两侧均有
+// 独立拟合曲线时，先用控制多边形和两份存储网格确认，再统一采样。
+pub(super) fn shared_chords(ir: &mut CadIr, display: &HashMap<FaceId, cadmpeg_codec_inventor::Facets>) {
+    use cadmpeg_ir::geometry::{Curve, CurveGeometry, SolvedCurveGeometry, analytic::LineCurve};
+    use cadmpeg_ir::ids::CurveId;
+    use cadmpeg_ir::index::StandardIndex;
+    use cadmpeg_ir::topology::EdgeCarrier;
+    align_trim_arcs(ir);
+    if display.is_empty() || !ir.geometry.coedges.iter().any(|c| c.use_curve.is_some()) {
+        return;
+    }
+    let options = Options::default();
+    let model = cadmpeg_ir::index::ModelIndex::new_model_only(ir);
+    let mut probe = None;
+    let mut lines = HashMap::new();
+    for co in &ir.geometry.coedges {
+        if co.use_curve.is_none() || co.id.as_str() >= co.radial_next.as_str() {
+            continue;
+        }
+        let Some(other) = model.coedges(co.radial_next.as_str(), StandardIndex) else { continue };
+        if other.use_curve.is_none() || other.radial_next != co.id { continue; }
+        let Some(edge) = model.edges(co.edge.as_str(), StandardIndex) else { continue };
+        let Some([a, b]) = crate::rolling::ends(&model, edge) else { continue };
+        let Some(dir) = b.vector_from(a).unit() else { continue };
+        let Some(left) = model.loops(co.owner_loop.as_str(), StandardIndex) else { continue };
+        let Some(right) = model.loops(other.owner_loop.as_str(), StandardIndex) else { continue };
+        if left.face == right.face || chord_error(&model, edge, co, options, true).is_none()
+            || ![&left.face, &right.face].into_iter().all(|id|
+                display.get(id).is_some_and(|f| stored_chord(f, a, b, options.chord)))
+        {
+            continue;
+        }
+        let trial = probe.get_or_insert_with(|| Tessellator::new(ir,
+            Options { max_vertices: 0, ..crate::tolerance::sampling(ir, options) }));
+        // 两侧可能仅一侧从参数曲线取点。以直接采样的空间边确认折返。
+        if [(&left.face, co), (&right.face, other)].into_iter().any(|(face, side)| {
+            trial.face(face).is_ok_and(|m| m.coedges.iter().any(|e| {
+                e.coedge == side.id && !e.from_pcurve && e.points.windows(3).any(|w| {
+                    w[1].vector_from(w[0]).unit().zip(w[2].vector_from(w[1]).unit())
+                        .is_some_and(|(u, v)| u.dot(v) < options.angle.cos())
+                })
+            }))
+        }) {
+            lines.insert(edge.id.clone(), (a, dir));
+        }
+    }
+    if lines.is_empty() { return; }
+    for (i, edge) in ir.geometry.edges.iter_mut().enumerate() {
+        let Some(&(a, dir)) = lines.get(&edge.id) else { continue };
+        let Ok(line) = LineCurve::try_new(a, dir) else { continue };
+        let Ok(id) = CurveId::mint(format!("inventor:preview:chord#{i}")) else { continue };
+        edge.carrier = EdgeCarrier::Curve(id.clone());
+        ir.geometry.curves.push(Curve {
+            id, source_object: None, parameter_range: None,
+            geometry: CurveGeometry::Solved(SolvedCurveGeometry::Line(line)),
+        });
+    }
+}
+
+// 每个零件只在需要修整平面时复制一次。记录改过的边，下一面仍从原始几何开始。
+#[derive(Default)]
+pub(super) struct PlaneRepair {
+    part: Option<CadIr>,
+    changed: Vec<usize>,
+}
+
+// 容差顶点可偏离支撑直线。反复向支撑直线细分会在端点折返。
+// 仅当原件两侧都沿两个拓扑端点直连时，按该线段重新三角化平面。
+pub(super) fn straighten(
+    repair: &mut PlaneRepair,
+    ir: &CadIr,
+    face: &cadmpeg_ir::topology::Face,
+    model: &cadmpeg_ir::index::ModelIndex,
+    corners: &HashSet<cadmpeg_ir::ids::VertexId>,
+    mesh: &cadmpeg_tessellate::FaceMesh,
+    data: &cadmpeg_codec_inventor::Facets,
+    display: &HashMap<FaceId, cadmpeg_codec_inventor::Facets>,
+    options: Options,
+) -> Option<cadmpeg_tessellate::FaceMesh> {
+    use cadmpeg_ir::geometry::{Curve, CurveGeometry, SolvedCurveGeometry, analytic::LineCurve};
+    use cadmpeg_ir::ids::CurveId;
+    use cadmpeg_ir::topology::EdgeCarrier;
+    use cadmpeg_ir::index::StandardIndex;
+    if !mesh.refinement_exhausted {
+        return None;
+    }
+    let chord = options.chord;
+    let mut lines = HashMap::new();
+    let mut residual = 0f64;
+    let mut uncertain = false;
+    for trace in &mesh.coedges {
+        if trace.points.len() < 3 {
+            continue;
+        }
+        let Some(co) = model.coedges(trace.coedge.as_str(), StandardIndex) else { continue };
+        let Some(edge) = model.edges(co.edge.as_str(), StandardIndex) else { continue };
+        let Some(cid) = edge.curve() else { continue };
+        let Some(curve) = model.curves(cid.as_str(), StandardIndex) else { continue };
+        let Some([a, b]) = crate::rolling::ends(model, edge) else { continue };
+        let Some(ends) = &edge.ends else { continue };
+        let Some(dir) = b.vector_from(a).unit() else { continue };
+        let tolerance = |id: &cadmpeg_ir::ids::VertexId| {
+            model.vertices(id.as_str(), StandardIndex).and_then(|v| v.tolerance).map_or(0., |t| t.get())
+        };
+        let outside = if let CurveGeometry::Solved(SolvedCurveGeometry::Line(line)) = &curve.geometry {
+            [(a, &ends.start), (b, &ends.end)].into_iter().any(|(p, id)| {
+                let off = p.vector_from(line.origin().get()).cross(*line.direction().as_raw()).norm();
+                off > chord && off <= tolerance(id) + 1e-7
+            }) && trace.points.iter().any(|p| p.vector_from(a).cross(dir).norm() > chord)
+        } else { false };
+        let gap = if outside {
+            None
+        } else {
+            if trace.from_pcurve || !trace.points.windows(3).any(|w| {
+                w[1].vector_from(w[0]).unit().zip(w[2].vector_from(w[1]).unit())
+                    .is_some_and(|(u, v)| u.dot(v) < options.angle.cos())
+            }) { continue; }
+            let Some(error) = chord_error(model, edge, co, options, false) else { continue };
+            Some(error)
+        };
+        let Some(other) = model.coedges(co.radial_next.as_str(), StandardIndex)
+            .filter(|c| c.radial_next == co.id && c.owner_loop != co.owner_loop)
+            .and_then(|c| model.loops(c.owner_loop.as_str(), StandardIndex))
+            .and_then(|ring| display.get(&ring.face))
+        else { continue };
+        if !std::ptr::eq(data, other) && stored_chord(data, a, b, chord) && stored_chord(other, a, b, chord) {
+            if let Some(error) = gap {
+                residual = residual.max(error);
+            } else {
+                uncertain = true;
+            }
+            lines.insert(edge.id.clone(), (a, dir));
+        }
+    }
+    if lines.is_empty() { return None; }
+    let part = repair.part.get_or_insert_with(|| ir.clone());
+    for i in repair.changed.drain(..) {
+        part.geometry.edges[i].carrier = ir.geometry.edges[i].carrier.clone();
+    }
+    part.geometry.curves.truncate(ir.geometry.curves.len());
+    for (i, edge) in part.geometry.edges.iter_mut().enumerate() {
+        let Some(&(a, dir)) = lines.get(&edge.id) else { continue };
+        let id = CurveId::mint(format!("inventor:preview:line#{i}")).ok()?;
+        repair.changed.push(i);
+        edge.carrier = EdgeCarrier::Curve(id.clone());
+        part.geometry.curves.push(Curve {
+            id, source_object: None, parameter_range: None,
+            geometry: CurveGeometry::Solved(SolvedCurveGeometry::Line(LineCurve::try_new(a, dir).ok()?)),
+        });
+    }
+    // 面积不符的平面此前可能已经加密。除了要修正的直线，保留每段原采样。
+    let mut fixed = std::iter::once(options).chain(crate::strips::finer_planes(options))
+        .find_map(|limits| {
+            let sampling = crate::tolerance::sampling(ir, limits);
+            let m = Tessellator::new(part, sampling).face(&face.id).ok()?;
+            let preserved = m.coedges.len() == mesh.coedges.len()
+                && m.coedges.iter().zip(&mesh.coedges).all(|(new, old)| {
+                    new.coedge == old.coedge && (new.points == old.points ||
+                        new.points.len() == 2 && model.coedges(new.coedge.as_str(), StandardIndex)
+                            .is_some_and(|c| lines.contains_key(&c.edge)))
+                });
+            (preserved && !m.triangles.is_empty()).then_some(m)
+        })?;
+    if uncertain {
+        finish_plane(&mut fixed);
+    } else {
+        fixed.deviation = fixed.deviation.max(residual);
+        if fixed.refinement_exhausted || fixed.deviation > chord || !crate::sphere::matches_trim(&fixed) { return None; }
+    }
+    join_corner(model, corners, &mut fixed, options);
+    // 原始曲边也可能绕过容差顶点。不得因拉直相邻边而撕开已有的闭环。
+    if fixed.triangles.is_empty() || crate::sphere::matches_trim(mesh) && !crate::sphere::matches_trim(&fixed) {
+        return None;
+    }
+    Some(fixed)
+}
+
+// 容差端点偏离平面时，细分点可能投影到同一单精度坐标，连线就成了
+// 垂直于面的短边。只合并面内点，保留原始裁剪点以及整圈有向边。
+fn merge_projected(mesh: &mut cadmpeg_tessellate::FaceMesh) {
+    use cadmpeg_ir::math::Point3;
+    let Some(&normal) = mesh.normals.first() else { return };
+    let rounded = |i: usize| {
+        let p = mesh.positions[i];
+        Point3::new(p.x as f32 as f64, p.y as f32 as f64, p.z as f32 as f64)
+    };
+    let boundary = |i| mesh.coedges.iter().any(|e| e.points.contains(&mesh.positions[i]));
+    let key = |i| {
+        let p = rounded(i);
+        [p.x, p.y, p.z].map(f64::to_bits)
+    };
+    // 连续二分的多个面内点可能已经舍入为同一坐标，必须整组处理。
+    let mut merge = HashMap::new();
+    for &t in &mesh.triangles {
+        let [a, b, c] = t.map(rounded);
+        let n = b.vector_from(a).cross(c.vector_from(a));
+        if n.dot(normal) != 0. || n.norm() == 0. { continue; }
+        for j in 0..3 {
+            let (u, v) = (t[j], t[(j+1)%3]);
+            let edge = rounded(u).vector_from(rounded(v));
+            if edge.cross(normal).norm() > f64::EPSILON * edge.norm() { continue; }
+            let (from, to) = if boundary(u) { (v, u) } else { (u, v) };
+            if !boundary(from) && boundary(to) {
+                merge.insert(key(from), to);
+            }
+        }
+    }
+    if merge.is_empty() { return; }
+    let Some(before) = crate::sphere::boundary_diff(mesh) else { return };
+    let mut triangles = Vec::with_capacity(mesh.triangles.len());
+    for &old in &mesh.triangles {
+        let t = old.map(|i| merge.get(&key(i)).copied().unwrap_or(i));
+        if t != old {
+            let [a,b,c] = t;
+            if a == b || b == c || c == a { continue; }
+            let [p,q,r] = t.map(rounded);
+            if q.vector_from(p).cross(r.vector_from(p)).dot(normal) <= 0. { return; }
+        }
+        triangles.push(t);
+    }
+    std::mem::swap(&mut mesh.triangles, &mut triangles);
+    if crate::sphere::boundary_diff(mesh) != Some(before) {
+        mesh.triangles = triangles;
+    }
+}
+
+fn finish_plane(mesh: &mut cadmpeg_tessellate::FaceMesh) {
+    merge_projected(mesh);
+    // 端点与原始直线的偏差仍然存在，不能将新网格计为已达标。
+    mesh.refinement_exhausted = true;
+    let Some(ring) = mesh.coedges.iter()
+        .find(|e| e.points.len() > 2 && e.points.first() == e.points.last())
+    else { return };
+    let Some(edges) = crate::sphere::unpaired(mesh) else { return };
+    // 闭合曲线和直边环只在一个顶点相接时，展开环可能多连一片。
+    // 必须已覆盖全部有向裁剪段，且余下三条边正好构成这个三角形。
+    if edges.len() == 3
+        && let Some(i) = mesh.triangles.iter().position(|t| {
+            let p = t.map(|j| crate::sphere::vertex_key(mesh.positions[j]));
+            (0..3).all(|j| edges.contains(&(p[j], p[(j+1)%3])))
+        })
+    {
+        mesh.triangles.swap_remove(i);
+    } else if edges.len() == 4 && mesh.coedges.len() == 4 {
+        // 连线中间还可能插入面内点。保留闭合曲线内的原片，把另三条
+        // 直边恢复成单片，验证所有裁剪段和内部边后才接受。
+        let mut ids = mesh.coedges.iter().filter(|e| e.points.len() == 2)
+            .filter_map(|e| mesh.positions.iter().position(|p| p == &e.points[0]));
+        let (Some(i), Some(j), Some(k)) = (ids.next(), ids.next(), ids.next()) else { return };
+        let tri = [i, j, k];
+        let [a, b, c] = tri.map(|q| mesh.positions[q]);
+        if !tri.iter().any(|&q| mesh.positions[q] == ring.points[0])
+            || b.vector_from(a).cross(c.vector_from(a)).dot(mesh.normals[i]) <= 0.
+        {
+            return;
+        }
+        let key = |p: &cadmpeg_ir::math::Point3| [p.x, p.y, p.z].map(f64::to_bits);
+        let points: HashSet<_> = ring.points.iter().map(key).collect();
+        let old = mesh.triangles.clone();
+        mesh.triangles.retain(|t| t.iter().all(|&q| points.contains(&key(&mesh.positions[q]))));
+        mesh.triangles.push(tri);
+        if !crate::sphere::matches_trim(mesh) {
+            mesh.triangles = old;
+        }
+    }
 }
 
 // 只对无解、未收敛且覆盖异常、或明确越过裁剪域的面采用原件网格。保留精度提示。
@@ -498,6 +1294,901 @@ mod tests {
     }
 
     #[test]
+    fn t_slot_bore_has_only_one_wall_across_the_unfolding_seam() {
+        let bytes = include_bytes!("../../../tests/fixtures/t-slot-bore.ipt");
+        let (part, preview) = read(bytes).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let mut mesh = PartMesh::default();
+        let mut uncertain = 0;
+        let missing = append_faces(&ir, false, [8], &mut mesh, &mut uncertain, &preview.facets, false);
+        assert!(missing.is_empty());
+        // 在 z=0 截取孔壁。正 x 半平面上的每条径向射线只应穿过一层。
+        for slope in [0.25, 0.28, 0.31, 0.33] {
+            let mut hits = 0;
+            for tri in mesh.indices.chunks_exact(3) {
+                let mut sides = Vec::new();
+                for j in 0..3 {
+                    let a = &mesh.positions[3 * tri[j] as usize..];
+                    let b = &mesh.positions[3 * tri[(j + 1) % 3] as usize..];
+                    if (a[2] > 0.) != (b[2] > 0.) {
+                        let u = a[2] / (a[2] - b[2]);
+                        let [x, y] = [0, 1].map(|k| a[k] + u * (b[k] - a[k]));
+                        if x > 0. {
+                            sides.push(y + slope * x);
+                        }
+                    }
+                }
+                if sides.len() == 2 && sides[0] * sides[1] < 0. {
+                    hits += 1;
+                }
+            }
+            assert_eq!(hits, 1, "孔壁重叠或缺失，斜率 {slope}");
+        }
+        assert_eq!(uncertain, 0);
+    }
+
+    #[test]
+    fn rotor_cylinder_keeps_the_short_axial_edge_at_the_seam() {
+        let bytes = include_bytes!("../../../tests/fixtures/slotted-rotor.ipt");
+        let (part, _) = read(bytes).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let index = cadmpeg_ir::index::ModelIndex::new_model_only(&ir);
+        let face = &ir.geometry.faces[0];
+        let options = Options::default();
+        let mut builder = Tessellator::new(&ir, crate::tolerance::sampling(&ir, options));
+        crate::tolerance::sample_trim(&ir, &index, &mut builder, options);
+        let original = builder.face(&face.id).unwrap();
+        let mesh = crate::strips::repair(&ir, &index, face, Some(&original), options)
+            .unwrap_or_else(|| original.clone());
+        // 槽壁上长约 0.108 mm 的轴向边必须直接连接两个端点。
+        let at = |i: usize, z: f64| {
+            let p = mesh.positions[i];
+            (p.x - 43.948937).abs() < 1e-5 && (p.y + 23.843048).abs() < 1e-5 && (p.z - z).abs() < 1e-5
+        };
+        assert!(mesh.triangles.iter().any(|t| (0..3).any(|i| {
+            at(t[i], -14.673429) && at(t[(i + 1) % 3], -14.565617)
+        })), "展开缝缺少轴向槽边");
+        assert_eq!(mesh.coedges, original.coedges);
+        assert!(crate::sphere::matches_trim(&mesh));
+        assert!(!mesh.refinement_exhausted);
+    }
+
+    #[test]
+    fn cylinder_seam_does_not_span_the_roller_slot() {
+        let bytes = include_bytes!("../../../tests/fixtures/slotted-roller.ipt");
+        let (part, preview) = read(bytes).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let mut mesh = PartMesh::default();
+        let mut uncertain = 0;
+        let missing = append_faces(&ir, false, [2, 11], &mut mesh, &mut uncertain, &preview.facets, false);
+        assert!(missing.is_empty() && !mesh.indices.is_empty());
+        // 侧视图中槽宽 0.2 mm，槽底位于 z=2.5。检查三角形三边与
+        // 槽内横截面的交点，顶点都在槽外时仍可能跨过槽口。
+        for tri in mesh.indices.chunks_exact(3) {
+            for j in 0..3 {
+                let a = 3 * tri[j] as usize;
+                let b = 3 * tri[(j + 1) % 3] as usize;
+                let (z0, z1) = (mesh.positions[a + 2], mesh.positions[b + 2]);
+                if z0 <= 2. && z1 > 2. || z1 <= 2. && z0 > 2. {
+                    let t = (2. - z0) / (z1 - z0);
+                    let y = mesh.positions[a + 1] * (1. - t) + mesh.positions[b + 1] * t;
+                    assert!(y.abs() >= 0.099999, "圆柱面跨过槽口 y={y} mm");
+                }
+            }
+        }
+        assert_eq!(uncertain, 0);
+    }
+
+    #[test]
+    fn horn_torus_uses_the_limiting_normal_for_each_sector() {
+        for (bytes, i) in [
+            (include_bytes!("../../../tests/fixtures/switch-contact.ipt").as_slice(), 9),
+            (include_bytes!("../../../tests/fixtures/horn-corner.ipt").as_slice(), 261),
+        ] {
+            let (part, _) = read(bytes).unwrap();
+            let (ir, _, _) = part.into_parts();
+            let index = cadmpeg_ir::index::ModelIndex::new_model_only(&ir);
+            let face = &ir.geometry.faces[i];
+            let options = Options::default();
+            let mut builder = Tessellator::new(&ir, crate::tolerance::sampling(&ir, options));
+            crate::tolerance::sample_trim(&ir, &index, &mut builder, options);
+            let original = builder.face(&face.id).unwrap();
+            let mesh = crate::strips::repair(&ir, &index, face, Some(&original), options)
+                .unwrap_or_else(|| original.clone());
+            assert!(!mesh.triangles.is_empty() && crate::sphere::matches_trim(&mesh));
+            assert_eq!(mesh.coedges, original.coedges);
+            for tri in &mesh.triangles {
+                let [a, b, c] = tri.map(|j| mesh.positions[j]);
+                let [x, y, z] = tri.map(|j| mesh.normals[j]);
+                let normal = b.vector_from(a).cross(c.vector_from(a));
+                assert!([x, y, z].into_iter().all(|n| normal.dot(n) > 0.), "面 {i} 尖点翻面");
+                let cos = x.dot(y).min(y.dot(z)).min(z.dot(x));
+                assert!(cos >= options.angle.cos(), "面 {i} 尖点法线跳变 {} rad", cos.acos());
+            }
+            assert!(!mesh.refinement_exhausted);
+        }
+    }
+
+    #[test]
+    fn motor_hub_torus_keeps_both_the_chord_and_the_normal_limit() {
+        let bytes = include_bytes!("../../../tests/fixtures/motor-hub.ipt");
+        let (part, preview) = read(bytes).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let face = &ir.geometry.faces[170];
+        let surface = ir.geometry.surfaces.iter().find(|s| s.id == face.surface).unwrap();
+        let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Torus(t)) = &surface.geometry else {
+            panic!("预期为轮毂圆角");
+        };
+        let o = t.center().get();
+        let axis = *t.frame().axis().as_raw();
+        let options = Options::default();
+        let mut mesh = PartMesh::default();
+        let mut uncertain = 0;
+        let missing = append_faces(&ir, false, [170], &mut mesh, &mut uncertain, &preview.facets, false);
+        assert!(missing.is_empty() && !mesh.indices.is_empty());
+        let vector = |data: &[f32], i: u32| {
+            let j = 3 * i as usize;
+            Vector3::new(data[j].into(), data[j + 1].into(), data[j + 2].into())
+        };
+        for tri in mesh.indices.chunks_exact(3) {
+            for j in 0..3 {
+                let (a, b) = (tri[j], tri[(j + 1) % 3]);
+                let p = (vector(&mesh.positions, a) + vector(&mesh.positions, b)).scale(0.5)
+                    - Vector3::new(o.x, o.y, o.z);
+                let rho = p.cross(axis).norm() - t.major_radius().get();
+                let gap = (rho.hypot(p.dot(axis)) - t.minor_radius().get().abs()).abs();
+                assert!(gap <= options.chord, "轮毂圆角弦高 {gap} mm");
+                let cos = vector(&mesh.normals, a).dot(vector(&mesh.normals, b));
+                assert!(cos >= options.angle.cos() - 1e-6, "轮毂圆角法线夹角 {} rad", cos.acos());
+            }
+        }
+        assert_eq!(uncertain, 0);
+    }
+
+    #[test]
+    fn fillet_sampling_preserves_the_adjacent_flat_contacts() {
+        let bytes = include_bytes!("../../../tests/fixtures/board-fillet.ipt");
+        let (part, preview) = read(bytes).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let mut mesh = PartMesh::default();
+        let mut uncertain = 0;
+        let missing = append_faces(&ir, false, [1856, 2338, 2340], &mut mesh, &mut uncertain, &preview.facets, false);
+        assert!(missing.is_empty() && !mesh.indices.is_empty());
+        assert_eq!(uncertain, 0, "圆角及相邻平面必须同时满足精度要求");
+        for tri in mesh.indices.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|j| {
+                let k = 3 * tri[j] as usize;
+                let p = &mesh.positions[k..k + 3];
+                Vector3::new(p[0].into(), p[1].into(), p[2].into())
+            });
+            let k = 3 * tri[0] as usize;
+            let n = &mesh.normals[k..k + 3];
+            assert!((b - a).cross(c - a).dot(Vector3::new(n[0].into(), n[1].into(), n[2].into())) > 0.);
+        }
+    }
+
+    #[test]
+    fn torus_trim_limits_surface_normals_even_when_the_curve_is_flat() {
+        let bytes = include_bytes!("../../../tests/fixtures/mount-blends.ipt");
+        let (part, preview) = read(bytes).unwrap();
+        let (ir, _, _) = part.into_parts();
+        for i in [0, 18] {
+            let mut mesh = PartMesh::default();
+            let mut uncertain = 0;
+            let missing = append_faces(&ir, false, [i], &mut mesh, &mut uncertain, &preview.facets, false);
+            assert!(missing.is_empty() && !mesh.indices.is_empty());
+            for tri in mesh.indices.chunks_exact(3) {
+                let [a, b, c] = [0, 1, 2].map(|j| {
+                    let k = 3 * tri[j] as usize;
+                    let n = &mesh.normals[k..k + 3];
+                    Vector3::new(n[0].into(), n[1].into(), n[2].into())
+                });
+                let cos = a.dot(b).min(a.dot(c)).min(b.dot(c));
+                assert!(cos >= Options::default().angle.cos() - 1e-6,
+                    "圆角面 {i} 法线夹角 {} rad", cos.acos());
+            }
+            assert_eq!(uncertain, 0);
+        }
+    }
+
+    #[test]
+    fn round_helical_threads_stay_on_their_turn_across_the_profile_seam() {
+        let bytes = include_bytes!("../../../tests/fixtures/round-threads.ipt");
+        let (part, preview) = read(bytes).unwrap();
+        let (mut ir, _, _) = part.into_parts();
+        let faces = [4, 5, 9, 10];
+        restore_surfaces(&mut ir, &faces);
+        let mut mesh = PartMesh::default();
+        let mut uncertain = 0;
+        let missing = append_faces(&ir, false, faces, &mut mesh, &mut uncertain, &preview.facets, true);
+        assert!(missing.is_empty() && !mesh.indices.is_empty());
+        let vector = |data: &[f32], i: u32| {
+            let i = 3 * i as usize;
+            Vector3::new(data[i].into(), data[i + 1].into(), data[i + 2].into())
+        };
+        for tri in mesh.indices.chunks_exact(3) {
+            let [a,b,c] = [0,1,2].map(|k| vector(&mesh.positions, tri[k]));
+            let [u,v,w] = [0,1,2].map(|k| vector(&mesh.normals, tri[k]));
+            assert!((b-a).cross(c-a).dot(u+v+w) > 0., "圆弧牙侧翻折");
+            assert!(u.dot(v).min(v.dot(w)).min(w.dot(u)) >= Options::default().angle.cos() - 1e-6,
+                "牙底或牙顶法线跳变");
+            for p in [(a+b).scale(0.5), (b+c).scale(0.5), (a+c).scale(0.5)] {
+                let r = p.x.hypot(if p.y > 15. {p.y - 30.} else {p.y});
+                assert!((2.2485..=2.3194).contains(&r) || (2.9395..=3.01).contains(&r),
+                    "螺纹跨圈，弦中点半径 {r} mm");
+            }
+        }
+        assert_eq!(uncertain, 0);
+    }
+    #[test]
+    fn helical_flanks_have_no_inverted_triangles() {
+        let bytes = include_bytes!("../../../tests/fixtures/helical-bores.ipt");
+        check_orientation(bytes, [4, 10, 13, 19, 21, 34, 40, 45], true);
+    }
+
+    #[test]
+    fn periodic_ball_path_preserves_the_bearing_fillet_normals() {
+        check_rolling_normals(include_bytes!("../../../tests/fixtures/bearing-fillet.ipt"),
+            [0, 3, 10, 12, 15, 21, 25, 26]);
+    }
+
+    #[test]
+    fn open_ball_path_preserves_the_shaft_fillet_normals() {
+        check_rolling_normals(include_bytes!("../../../tests/fixtures/shaft-fillet.ipt"),
+            [0, 4, 16, 23, 26, 29, 30, 31]);
+    }
+
+    fn check_rolling_normals(bytes: &[u8], faces: [usize; 8]) {
+        let (part, preview) = read(bytes).unwrap();
+        let (ir, _, _) = part.into_parts();
+        for i in faces {
+            let mut mesh = PartMesh::default();
+            let mut uncertain = 0;
+            let missing = append_faces(&ir, false, [i], &mut mesh, &mut uncertain, &preview.facets, false);
+            assert!(missing.is_empty() && !mesh.indices.is_empty());
+            assert_eq!(uncertain, 0, "圆角面 {i} 未收敛");
+            let vector = |data: &[f32], k: u32| {
+                let k = 3 * k as usize;
+                Vector3::new(data[k].into(), data[k + 1].into(), data[k + 2].into())
+            };
+            for tri in mesh.indices.chunks_exact(3) {
+                let [a, b, c] = [0, 1, 2].map(|k| vector(&mesh.positions, tri[k]));
+                let [u, v, w] = [0, 1, 2].map(|k| vector(&mesh.normals, tri[k]));
+                assert!((b - a).cross(c - a).dot(u + v + w) > 0., "圆角面 {i} 翻转");
+                let cos = u.dot(v).min(v.dot(w)).min(w.dot(u));
+                assert!(cos >= Options::default().angle.cos() - 1e-6, "圆角面 {i} 的法线突变");
+            }
+        }
+    }
+
+    #[test]
+    fn pierced_rim_keeps_the_opening_and_both_bands() {
+        let (part, preview) = read(include_bytes!("../../../tests/fixtures/pierced-rim.ipt")).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let mut mesh = PartMesh::default();
+        let mut uncertain = 0;
+        let missing = append_faces(&ir, false, [24], &mut mesh, &mut uncertain, &preview.facets, false);
+        assert!(missing.is_empty() && !mesh.indices.is_empty());
+        assert_eq!(uncertain, 0, "带内孔的轮辐曲面未收敛");
+        assert!(mesh.positions.len() / 3 <= Options::default().max_vertices);
+        let vector = |data: &[f32], k: u32| {
+            let k = 3 * k as usize;
+            Vector3::new(data[k].into(), data[k + 1].into(), data[k + 2].into())
+        };
+        // z=30 处沿 Y 投影，内孔两端约为 x=-420.62 和 -215.41 mm。
+        let mut hits = [0; 3];
+        // x=-292.735 的截面上，相邻孔壁的三维共边位于 z=124.825 mm。
+        let mut rim = f64::INFINITY;
+        for tri in mesh.indices.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|k| vector(&mesh.positions, tri[k]));
+            let [u, v, w] = [0, 1, 2].map(|k| vector(&mesh.normals, tri[k]));
+            assert!((b - a).cross(c - a).dot(u + v + w) > 0.);
+            assert!(u.dot(v).min(v.dot(w)).min(w.dot(u)) >= Options::default().angle.cos() - 1e-6);
+            for (p, q) in [(a, b), (b, c), (c, a)] {
+                if (p.x > -292.735) != (q.x > -292.735) {
+                    let z = p.z + (q.z - p.z) * (-292.735 - p.x) / (q.x - p.x);
+                    if z > 0. {
+                        rim = rim.min(z);
+                    }
+                }
+            }
+            for (j, x) in [-440., -320., -208.].into_iter().enumerate() {
+                let side = [(a, b), (b, c), (c, a)].map(|(p, q)| {
+                    (q.x - p.x) * (30. - p.z) - (q.z - p.z) * (x - p.x)
+                });
+                if side.iter().all(|&d| d > 0.) || side.iter().all(|&d| d < 0.) {
+                    hits[j] += 1;
+                }
+            }
+        }
+        assert_eq!(hits, [1, 0, 1]);
+        assert!((rim - 124.825).abs() <= Options::default().chord, "轮辐与孔壁分离，边界 z={rim}");
+    }
+
+    #[test]
+    fn wrist_support_collapses_both_poles_without_reversed_slivers() {
+        check_orientation(include_bytes!("../../../tests/fixtures/wrist-support.ipt"), [0], false);
+    }
+
+    #[test]
+    fn connector_fillet_keeps_trim_endpoints_without_folded_columns() {
+        check_orientation(include_bytes!("../../../tests/fixtures/connector-fillet.ipt"), [8, 32], false);
+    }
+
+    #[test]
+    fn skewed_socket_screw_thread_keeps_both_triangles_facing_outward() {
+        check_orientation(include_bytes!("../../../tests/fixtures/socket-thread.ipt"), [19], false);
+    }
+
+    #[test]
+    fn coil_keeps_the_precise_winding_within_the_vertex_budget() {
+        let (part, preview) = read(include_bytes!("../../../tests/fixtures/coil-strip.ipt")).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let mut mesh = PartMesh::default();
+        let mut uncertain = 0;
+        let missing = append_faces(&ir, false, [5], &mut mesh, &mut uncertain, &preview.facets, false);
+        assert!(missing.is_empty() && !mesh.indices.is_empty());
+        assert_eq!(uncertain, 0, "不应退回原存的粗网格");
+        assert!(mesh.positions.len() / 3 <= Options::default().max_vertices);
+        for tri in mesh.indices.chunks_exact(3) {
+            let point = |j: usize| {
+                let k = 3 * tri[j] as usize;
+                Vector3::new(mesh.positions[k].into(), mesh.positions[k + 1].into(), mesh.positions[k + 2].into())
+            };
+            let (a, b, c) = (point(0), point(1), point(2));
+            assert!((b - a).cross(c - a).norm() > 0., "线圈有退化三角形");
+        }
+    }
+
+    #[test]
+    fn trimmed_nut_thread_respects_chord_and_corner_angles() {
+        let (part, preview) = read(include_bytes!("../../../tests/fixtures/threaded-hex-nut.ipt")).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let vector = |data: &[f32], i: u32| {
+            let i = 3 * i as usize;
+            Vector3::new(data[i].into(), data[i + 1].into(), data[i + 2].into())
+        };
+        for i in [4, 9, 10, 13, 15, 17, 19] {
+            let mut mesh = PartMesh::default();
+            let mut uncertain = 0;
+            let missing = append_faces(&ir, false, [i], &mut mesh, &mut uncertain, &preview.facets, false);
+            assert!(missing.is_empty() && !mesh.indices.is_empty());
+            for tri in mesh.indices.chunks_exact(3) {
+                let [a, b, c] = [0, 1, 2].map(|j| vector(&mesh.positions, tri[j]));
+                let [u, v, w] = [0, 1, 2].map(|j| vector(&mesh.normals, tri[j]));
+                if i == 4 {
+                    // 牙顶在半径 2.512861 mm 的圆柱上，末段原来切入内孔 0.033 mm。
+                    for p in [(a + b).scale(0.5), (b + c).scale(0.5), (a + c).scale(0.5)] {
+                        let r = p.x.hypot(p.y);
+                        assert!((r - 2.512861).abs() <= Options::default().chord, "牙顶弦中点半径 {r}");
+                    }
+                }
+                assert!((b - a).cross(c - a).dot(u + v + w) > 0., "面 {i} 翻转或退化");
+                let cos = u.dot(v).min(v.dot(w)).min(w.dot(u));
+                assert!(cos >= Options::default().angle.cos() - 1e-6, "面 {i} 法线夹角 {}", cos.acos());
+            }
+            assert_eq!(uncertain, 0);
+        }
+    }
+
+    #[test]
+    fn oblique_thread_end_keeps_the_inner_turn_facing_outward() {
+        // 斜切端的两条长边分别有 616 和 560 段，原剖分在内侧翻折。
+        check_orientation(include_bytes!("../../../tests/fixtures/oblique-thread.ipt"), [46], false);
+    }
+
+    #[test]
+    fn long_lead_screw_flanks_stay_on_the_same_turn_at_both_ends() {
+        check_orientation(include_bytes!("../../../tests/fixtures/long-lead-screw.ipt"), [9, 11], true);
+    }
+
+    #[test]
+    fn long_lead_screw_root_keeps_both_rims_and_the_cylindrical_wall() {
+        let (part, _) = read(include_bytes!("../../../tests/fixtures/long-lead-screw.ipt")).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let options = Options::default();
+        let face = &ir.geometry.faces[1];
+        let surface = ir.geometry.surfaces.iter().find(|s| s.id == face.surface).unwrap();
+        let mut builder = Tessellator::new(&ir, Options {
+            max_vertices: 0, ..crate::tolerance::sampling(&ir, options)
+        });
+        let mut wall = builder.face(&face.id).unwrap();
+        let rings = face.loops.stated().count();
+        assert_eq!(rings, 2);
+        crate::rims::trimmed_band(&surface.geometry, face.sense, rings, &mut wall, options).unwrap();
+        assert!(crate::sphere::matches_trim(&wall));
+        assert!(!wall.triangles.is_empty());
+        for t in &wall.triangles {
+            let [a, b, c] = t.map(|i| crate::sphere::rounded(wall.positions[i], Point3::new(0., 0., 0.)));
+            let mid = (a + b + c).scale(1. / 3.);
+            assert!((mid.x.hypot(mid.z) - 4.).abs() <= options.chord);
+            assert!((b - a).cross(c - a).dot(Vector3::new(mid.x, 0., mid.z)) > 0.);
+        }
+    }
+
+    #[test]
+    fn helical_probe_preserves_refined_shared_edges_on_nearby_flanks() {
+        check_orientation(include_bytes!("../../../tests/fixtures/refined-flanks.ipt"), [6, 8], true);
+    }
+
+    #[test]
+    fn threaded_cone_retains_the_valid_annulus_at_the_grease_fitting() {
+        check_orientation(include_bytes!("../../../tests/fixtures/threaded-cone.ipt"), [0], false);
+    }
+
+    #[test]
+    fn trimmed_helix_flanks_preserve_winding_at_oblique_ends() {
+        check_orientation(include_bytes!("../../../tests/fixtures/imperial-thread.ipt"), [0, 4, 6], true);
+    }
+
+    #[test]
+    fn spring_flank_keeps_its_winding_even_without_a_chord_warning() {
+        check_orientation(include_bytes!("../../../tests/fixtures/flat-wire-spring.ipt"), [8], true);
+    }
+
+    #[test]
+    fn interrupted_thread_keeps_triangular_and_folded_ends_on_the_correct_turn() {
+        check_orientation(
+            include_bytes!("../../../tests/fixtures/interrupted-thread.ipt"),
+            [8, 17, 21, 45, 86, 147, 196, 217],
+            true,
+        );
+    }
+
+    #[test]
+    fn interrupted_thread_checks_interior_chords_against_the_original_pitch() {
+        let (part, _) = read(include_bytes!("../../../tests/fixtures/interrupted-thread.ipt")).unwrap();
+        let (mut ir, _, _) = part.into_parts();
+        restore_surfaces(&mut ir, &[17]);
+        let options = Options::default();
+        let index = cadmpeg_ir::index::ModelIndex::new_model_only(&ir);
+        let mut builder = Tessellator::new(&ir, crate::tolerance::sampling(&ir, options));
+        let mut faces = crate::trimmed::round_threads(&ir, &index, &mut builder, options, true);
+        let mesh = faces.remove(&ir.geometry.faces[17].id).unwrap();
+        // 两条螺旋边之间的内部弦。原始半径 8.75 mm，每转升高 1.5 mm，
+        // 牙侧沿径向每收缩 1 mm，轴向下降 0.5 mm。
+        check_thread_chords(&mesh, |u, v| {
+            let drop = u * 20f64.sqrt();
+            let r = 8.75 - 2. * drop;
+            let h = -0.75 + 1.5 * v / std::f64::consts::TAU - drop;
+            Point3::new(r * v.cos(), h, -r * v.sin())
+        });
+    }
+
+    #[test]
+    fn imperial_thread_checks_repaired_chords_against_the_original_pitch() {
+        let (part, _) = read(include_bytes!("../../../tests/fixtures/imperial-thread.ipt")).unwrap();
+        let (mut ir, _, _) = part.into_parts();
+        restore_surfaces(&mut ir, &[0, 4, 6]);
+        let options = Options::default();
+        let index = cadmpeg_ir::index::ModelIndex::new_model_only(&ir);
+        let mut builder = Tessellator::new(&ir, crate::tolerance::sampling(&ir, options));
+        crate::trimmed::round_threads(&ir, &index, &mut builder, options, true);
+        crate::trimmed::sample_strips(&ir, &index, &mut builder, options);
+        let face = &ir.geometry.faces[6];
+        let old = builder.face(&face.id).unwrap();
+        let mesh = crate::strips::repair(&ir, &index, face, Some(&old), options).unwrap();
+        // 32 牙/英寸，导程 0.79375 mm，轴向沿 X。
+        check_thread_chords(&mesh, |u, v| {
+            let r = 11.476620209841313 * (1. + 0.7545996887148128 * u);
+            let x = -0.69453125 + 0.79375 * v / std::f64::consts::TAU + 5. * u;
+            Point3::new(x, r * v.cos(), r * v.sin())
+        });
+    }
+
+    fn check_thread_chords(mesh: &cadmpeg_tessellate::FaceMesh, surface: impl Fn(f64, f64) -> Point3) {
+        let key = |p: Point3| [p.x, p.y, p.z].map(f64::to_bits);
+        let boundary: HashMap<_, _> = mesh.coedges.iter()
+            .flat_map(|e| e.points.iter().zip(&e.uv).map(|(&p, &uv)| (key(p), uv))).collect();
+        let mut checked = 0;
+        for t in &mesh.triangles {
+            for i in 0..3 {
+                let [a, b] = [t[i], t[(i + 1) % 3]].map(|j| mesh.positions[j]);
+                if let (Some(x), Some(y)) = (boundary.get(&key(a)), boundary.get(&key(b))) {
+                    let u = (x[0] + y[0]) * 0.5;
+                    let v = (x[1] + y[1]) * 0.5;
+                    let p = surface(u, v);
+                    let gap = (crate::sphere::rounded(a, p) + crate::sphere::rounded(b, p)).norm() * 0.5;
+                    assert!(gap <= Options::default().chord, "螺旋面弦中点偏差 {gap} mm");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 0);
+    }
+
+    #[test]
+    fn split_lead_screw_flanks_keep_their_winding_and_chord() {
+        check_orientation(include_bytes!("../../../tests/fixtures/split-lead-screw.ipt"), [8, 36, 80], false);
+    }
+
+    #[test]
+    fn oblique_screw_trim_keeps_the_end_segment_within_chord() {
+        check_orientation(include_bytes!("../../../tests/fixtures/split-socket-screw.ipt"), [24], false);
+    }
+
+    #[test]
+    fn helical_wall_with_axial_end_keeps_both_turns_on_the_cylinder() {
+        // 一段母线的经度完全相等，另一段累加三十余圈后相差一个浮点间距。
+        check_orientation(include_bytes!("../../../tests/fixtures/split-lead-screw.ipt"), [85, 102], false);
+    }
+
+    #[test]
+    fn orthogonal_taper_follows_the_support_normal_on_both_sides_of_the_knob() {
+        check_orientation(include_bytes!("../../../tests/fixtures/orthogonal-knob.ipt"), [1, 18], false);
+    }
+
+    #[test]
+    fn split_taper_tip_keeps_both_segments_on_each_fan_blade() {
+        check_orientation(
+            include_bytes!("../../../tests/fixtures/split-taper-fan.ipt"),
+            [1, 12, 13, 18, 39, 42],
+            false,
+        );
+    }
+
+    #[test]
+    fn crank_extrusion_preserves_both_trims_along_the_profile() {
+        // 两侧分别由多段曲线构成，沿 U 推进，末端有恒定 U 的母线。
+        check_orientation(include_bytes!("../../../tests/fixtures/crank-extrusion.ipt"), [79], false);
+    }
+
+    #[test]
+    fn d_sub_screw_keeps_the_trimmed_flank_facing_outward() {
+        // 二次加密后共边中点仍偏离曲面，不能改用折返的网格。
+        check_orientation(include_bytes!("../../../tests/fixtures/d-sub-screw.ipt"), [5], false);
+    }
+
+    #[test]
+    fn crank_curved_strip_keeps_the_short_end_facing_outward() {
+        // 双向弯曲的窄面，短端的四段采样点几乎沿同一条参数线。
+        check_orientation(include_bytes!("../../../tests/fixtures/crank-extrusion.ipt"), [63], false);
+    }
+
+    #[test]
+    fn crank_long_rings_keep_their_orientation_and_project_from_any_start() {
+        // 39 段闭合参数环、断开的参数环，以及三维采样起点轮换一段的 46 段环。
+        check_orientation(include_bytes!("../../../tests/fixtures/crank-extrusion.ipt"), [70, 89, 99], false);
+    }
+
+    #[test]
+    fn crank_poles_keep_sector_normals_and_outward_triangles() {
+        // 一个接点在参数域覆盖整个端列，另一端的两侧还能有微小的拟合偏差。
+        check_orientation(include_bytes!("../../../tests/fixtures/crank-pole.ipt"), [26, 35], false);
+    }
+
+    #[test]
+    fn cable_shoe_three_edge_poles_keep_the_curved_corners() {
+        check_orientation(include_bytes!("../../../tests/fixtures/cable-shoe.ipt"), [31, 42], false);
+    }
+
+    #[test]
+    fn connector_tolerant_endpoints_do_not_fold_or_exhaust_plane_edges() {
+        // 11 号面的两条直线和 72 号面的拟合曲线都偏离容差顶点。
+        check_orientation(include_bytes!("../../../tests/fixtures/connector-edge.ipt"), [11, 72], false);
+    }
+
+    #[test]
+    fn led_adjacent_planes_share_the_same_straight_trim_despite_vertex_tolerance() {
+        let (part, mut preview) = read(include_bytes!("../../../tests/fixtures/led-tolerant-edge.ipt")).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let model = cadmpeg_ir::index::ModelIndex::new_model_only(&ir);
+        let edge = model.edges("inventor:brep:entity#662", cadmpeg_ir::index::StandardIndex).unwrap();
+        let [a, b] = crate::rolling::ends(&model, edge).unwrap();
+        for face in [25, 30] {
+            let mut mesh = PartMesh::default();
+            let mut uncertain = 0;
+            let missing = append_faces(&ir, false, [face], &mut mesh, &mut uncertain, &preview.facets, false);
+            assert!(missing.is_empty());
+            let point = |j: u32| {
+                let k = 3 * j as usize;
+                let p = &mesh.positions[k..];
+                cadmpeg_ir::math::Point3::new(p[0].into(), p[1].into(), p[2].into())
+            };
+            let mut count = 0;
+            for t in mesh.indices.chunks_exact(3) {
+                for j in 0..3 {
+                    let (p, q) = (point(t[j]), point(t[(j + 1) % 3]));
+                    if p.distance(a).max(q.distance(b)).min(p.distance(b).max(q.distance(a))) < 1e-5 {
+                        count += 1;
+                    }
+                }
+            }
+            assert_eq!(count, 1, "面 {face} 没有沿共用端点闭合");
+            if face == 25 {
+                let mut builder = Tessellator::new(&ir, crate::tolerance::sampling(&ir, Options::default()));
+                let original = builder.face(&ir.geometry.faces[face].id).unwrap();
+                let curve = original.coedges.iter().find(|c|
+                    c.coedge.as_str() == "inventor:brep:entity#385").unwrap();
+                for p in &curve.points {
+                    assert!(mesh.indices.iter().any(|&j| point(j).distance(*p) < 1e-5),
+                        "修正直线不应降低相邻曲边采样精度 {p:?}");
+                }
+            }
+            assert_eq!(uncertain, 1, "原始直线与顶点偏差超过 0.01 mm，必须保留告警");
+            if face == 25 {
+                // 原件可能在直边一侧保留端点重复的零面积片。它没有覆盖这条边。
+                let facets = preview.facets.get_mut(&ir.geometry.faces[face].id).unwrap();
+                let index = |p: Point3| facets.positions.iter().position(|v| {
+                    let [x, y, z] = v.map(f64::from);
+                    p.distance(Point3::new(x, y, z)) < 1e-5
+                }).unwrap() as u32;
+                let (i, j) = (index(a), index(b));
+                facets.triangles.push([i, j, i]);
+            }
+        }
+    }
+
+    #[test]
+    fn touching_plane_keeps_both_lobes_without_a_triangle_across_the_contact() {
+        use cadmpeg_tessellate::{CoedgeTrace, FaceMesh};
+        // 端点 0 和 3 重合，闭合曲线 0-1-2-0 与直边环 3-4-5-3 只接触于一点。
+        let positions: Vec<_> = [(0.,0.), (1.,0.), (0.,1.), (0.,0.), (-1.,0.), (-1.,-1.)]
+            .into_iter().map(|(x,y)| Point3::new(x,y,0.)).collect();
+        let coedges = [vec![0,1,2,0], vec![3,4], vec![4,5], vec![5,3]].into_iter()
+            .enumerate().map(|(i, ids)| CoedgeTrace {
+                coedge: CoedgeId::mint(format!("test:ipt:contact#{i}")).unwrap(),
+                uv: vec![], points: ids.into_iter().map(|j| positions[j]).collect(),
+                from_pcurve: false, derived: None,
+            }).collect();
+        let mut mesh = FaceMesh {
+            normals: vec![Vector3::new(0.,0.,1.); 6], positions, coedges,
+            triangles: vec![[0,1,2], [3,4,5], [5,0,2]],
+            deviation: 0.16, refinement_exhausted: true,
+        };
+        finish_plane(&mut mesh);
+        assert_eq!(mesh.triangles, [[0,1,2], [3,4,5]]);
+        assert!(crate::sphere::matches_trim(&mesh));
+        assert!(mesh.refinement_exhausted);
+
+        // 网格器也可能在错误的连线上插入偏离直边的点，外露的边会从三条变为四条。
+        mesh.positions.push(Point3::new(-0.4, -0.5, 0.));
+        mesh.normals.push(Vector3::new(0.,0.,1.));
+        mesh.triangles = vec![[0,1,2], [5,6,4], [6,3,4], [5,0,2]];
+        finish_plane(&mut mesh);
+        assert_eq!(mesh.triangles.len(), 2);
+        assert!(crate::sphere::matches_trim(&mesh));
+        assert!(mesh.triangles.iter().all(|t| !t.contains(&6)));
+    }
+
+    #[test]
+    fn trimmer_plane_has_no_perpendicular_triangles_after_rounding() {
+        let (part, preview) = read(include_bytes!("../../../tests/fixtures/trimmer-plane.ipt")).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let mut mesh = PartMesh::default();
+        let mut uncertain = 0;
+        assert!(append_faces(&ir, false, [221], &mut mesh, &mut uncertain, &preview.facets, false).is_empty());
+        assert_eq!(uncertain, 1);
+        assert!(!mesh.indices.is_empty());
+        for t in mesh.indices.chunks_exact(3) {
+            let point = |j: u32| {
+                let p = &mesh.positions[j as usize * 3..];
+                Point3::new(p[0].into(), p[1].into(), p[2].into())
+            };
+            let [a, b, c] = [t[0], t[1], t[2]].map(point);
+            assert!(b.vector_from(a).cross(c.vector_from(a)).y > 0., "平面上出现立片或翻面 {a:?} {b:?} {c:?}");
+        }
+    }
+
+    #[test]
+    fn folded_pole_on_knob_preserves_winding_without_a_chord_warning() {
+        check_orientation(include_bytes!("../../../tests/fixtures/orthogonal-knob.ipt"), [16], false);
+    }
+
+    #[test]
+    fn folded_poles_on_cover_keep_both_fillet_tips_after_shared_sampling() {
+        check_orientation(include_bytes!("../../../tests/fixtures/pole-cover.ipt"), [144, 200], false);
+    }
+
+    #[test]
+    fn screw_drive_plane_curves_meet_the_cone_without_folding() {
+        check_orientation(include_bytes!("../../../tests/fixtures/drive-screw.ipt"), [6, 8, 9, 20, 26], false);
+    }
+
+    #[test]
+    fn pointed_cones_close_the_apex_and_follow_the_reversing_trim() {
+        let cover = include_bytes!("../../../tests/fixtures/pole-cover.ipt");
+        check_orientation(cover, [55, 130], false);
+        check_orientation(include_bytes!("../../../tests/fixtures/cone-housing.ipt"), [17], false);
+    }
+
+    #[test]
+    fn pointed_cones_keep_the_elliptic_fan_sectors_open() {
+        let fan = include_bytes!("../../../tests/fixtures/elliptic-fan.ipt");
+        check_orientation(fan, [3, 6, 18, 26], false);
+    }
+
+    #[test]
+    fn crank_pole_keeps_consistent_edges_after_f32_rounding() {
+        let bytes = include_bytes!("../../../tests/fixtures/valve-crank.ipt");
+        let (part, preview) = read(bytes).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let mut mesh = PartMesh::default();
+        let mut uncertain = 0;
+        let missing = append_faces(&ir, false, [17, 19], &mut mesh, &mut uncertain, &preview.facets, false);
+        assert!(missing.is_empty() && !mesh.indices.is_empty());
+        let point = |i: u32| std::array::from_fn::<_, 3, _>(|k| mesh.positions[i as usize * 3 + k].to_bits());
+        let mut edges = std::collections::HashSet::new();
+        for tri in mesh.indices.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|k| point(tri[k]));
+            for edge in [(a, b), (b, c), (c, a)] {
+                assert!(edges.insert(edge), "相邻三角形重复使用同向边");
+            }
+        }
+        assert_eq!(uncertain, 0);
+    }
+
+    #[test]
+    fn shared_short_chord_preserves_the_cone_and_thread_without_a_gap() {
+        let bytes = include_bytes!("../../../tests/fixtures/probe-thread.ipt");
+        let (part, preview) = read(bytes).unwrap();
+        let (mut ir, _, _) = part.into_parts();
+        let mesh = mesh_with_display(&mut ir, false, &preview.facets);
+        assert!(mesh.warning.is_empty(), "{}", mesh.warning);
+        // 螺纹收尾与锥面只共享这一条短边，导出后须一正一反各出现一次。
+        let ends = [[0.86678666_f32, 1.4227568, -5.], [0.88705695, 1.4118366, -5.0007997]];
+        let mut count = [0; 2];
+        for t in mesh.indices.chunks_exact(3) {
+            for j in 0..3 {
+                let at = |k: usize| {
+                    let i = t[k % 3] as usize * 3;
+                    &mesh.positions[i..i+3]
+                };
+                for k in 0..2 {
+                    if at(j) == ends[k] && at(j+1) == ends[1-k] { count[k] += 1; }
+                }
+            }
+        }
+        assert_eq!(count, [1, 1]);
+    }
+
+    #[test]
+    fn rebuilt_cone_confirms_the_rim_with_the_adjoining_face() {
+        check_orientation(include_bytes!("../../../tests/fixtures/clear-beak.ipt"), [1], false);
+    }
+
+    #[test]
+    fn solved_blend_poles_keep_the_connecting_rod_fillets_outward() {
+        check_orientation(include_bytes!("../../../tests/fixtures/rod-blend.ipt"), [30, 61], false);
+    }
+
+    #[test]
+    fn inward_spherical_band_keeps_its_native_trim_and_normals() {
+        use cadmpeg_ir::geometry::pcurve::{Pcurve, PcurveGeometry, PcurveNurbs};
+        use cadmpeg_ir::ids::PcurveId;
+        use cadmpeg_ir::math::Point2;
+        use cadmpeg_ir::topology::PcurveUse;
+        let sphere = SphereSurface::try_new(
+            Point3::new(0., 0., 0.), Vector3::new(0., 0., 1.), Vector3::new(1., 0., 0.), -1.,
+        ).unwrap();
+        let mut ir = circular_band_ir(SolvedSurfaceGeometry::Sphere(sphere), 0.8, [0.6, -0.6]);
+        let id = PcurveId::mint("test:ipt:pcurve#latitude").unwrap();
+        let v = -0.6_f64.asin();
+        let nurbs = PcurveNurbs::from_lanes(
+            1, vec![0., 0., TAU, TAU],
+            vec![Point2::new(-TAU / 2., v), Point2::new(TAU / 2., v)], None, false,
+        ).unwrap();
+        ir.geometry.pcurves.push(Pcurve {
+            id: id.clone(), metadata: Default::default(), geometry: PcurveGeometry::Nurbs { nurbs },
+        });
+        ir.geometry.coedges[0].pcurves.push(PcurveUse {
+            pcurve: id, isoparametric: None, parameter_range: None,
+        });
+        normalize_spheres(&mut ir);
+        let SurfaceGeometry::Solved(s) = &ir.geometry.surfaces[0].geometry else { panic!() };
+        let boundary = &ir.geometry.pcurves[0].geometry;
+        use cadmpeg_ir::eval::{admission::EvaluationAdmission::Standard,
+            pcurve_point_and_tangent, surface_partials_solved};
+        for i in 0..=16 {
+            let t = TAU * i as f64 / 16.;
+            let uv = pcurve_point_and_tangent(Standard, boundary, t).point.unwrap().get();
+            let p = surface_partials_solved(Standard, s, uv.u, uv.v).unwrap().into_raw().point;
+            assert!(p.distance(Point3::new(0.8 * t.cos(), 0.8 * t.sin(), 0.6)) < 1e-10);
+        }
+        let mesh = mesh_faces(&mut ir, false);
+        assert!(!mesh.indices.is_empty() && mesh.warning.is_empty(), "{}", mesh.warning);
+        for (p, n) in mesh.positions.chunks_exact(3).zip(mesh.normals.chunks_exact(3)) {
+            assert!(p[2].abs() <= 0.60001);
+            assert!(p[0] * n[0] + p[1] * n[1] + p[2] * n[2] < -0.999);
+        }
+    }
+
+    #[test]
+    fn rolling_fillet_on_a_spherical_end_keeps_the_contact_circle() {
+        let (part, preview) = read(include_bytes!("../../../tests/fixtures/resistor-fillet.ipt")).unwrap();
+        let mesh = finish_inventor(part, preview).unwrap();
+        assert_closed_rolling_solid(&mesh);
+        // 两端球面都必须采到与内侧圆角相切的纬圈。
+        for x in [-2.8883682433473057, 2.8883682433473057] {
+            let mut quadrants = HashSet::new();
+            for p in mesh.positions.chunks_exact(3) {
+                if (f64::from(p[0]) - x).abs() < 1e-6
+                    && (f64::from(p[1]).hypot(p[2].into()) - 0.8036708890933).abs() < 1e-6
+                {
+                    quadrants.insert((p[1] > 0., p[2] > 0.));
+                }
+            }
+            assert_eq!(quadrants.len(), 4, "接触圆未覆盖整周，x = {x}");
+        }
+    }
+
+    fn check_orientation<const N: usize>(bytes: &[u8], flanks: [usize; N], restore: bool) {
+        let (part, preview) = read(bytes).unwrap();
+        let (mut ir, _, _) = part.into_parts();
+        let vector = |data: &[f32], i: u32| {
+            let i = 3 * i as usize;
+            Vector3::new(data[i].into(), data[i + 1].into(), data[i + 2].into())
+        };
+        if restore {
+            restore_surfaces(&mut ir, &flanks);
+        }
+        let mut mesh = PartMesh::default();
+        let mut uncertain = 0;
+        let missing = append_faces(&ir, false, flanks, &mut mesh, &mut uncertain, &preview.facets, restore);
+        assert!(missing.is_empty() && !mesh.indices.is_empty());
+        for tri in mesh.indices.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|k| vector(&mesh.positions, tri[k]));
+            let [u, v, w] = [0, 1, 2].map(|k| vector(&mesh.normals, tri[k]));
+            assert!((b - a).cross(c - a).dot(u + v + w) > 0., "三角形翻转或退化");
+        }
+        assert_eq!(uncertain, 0);
+    }
+    #[test]
+    fn helical_bores_do_not_bridge_turns_on_nearly_cylindrical_cones() {
+        let bytes = include_bytes!("../../../tests/fixtures/helical-bores.ipt");
+        let (part, preview) = read(bytes).unwrap();
+        let (ir, _, _) = part.into_parts();
+        for i in [9, 26, 28, 29] {
+            let mut mesh = PartMesh::default();
+            let mut uncertain = 0;
+            let missing = append_faces(&ir, false, [i], &mut mesh, &mut uncertain, &preview.facets, false);
+            assert!(missing.is_empty() && !mesh.indices.is_empty());
+            let id = &ir.geometry.faces[i].surface;
+            let surface = ir.geometry.surfaces.iter().find(|s| &s.id == id).unwrap();
+            let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cone(c)) = &surface.geometry else {
+                panic!("预期为锥面");
+            };
+            let o = c.origin().get();
+            for tri in mesh.indices.chunks_exact(3) {
+                for j in 0..3 {
+                    let a = tri[j] as usize * 3;
+                    let b = tri[(j + 1) % 3] as usize * 3;
+                    let mid = |k: usize| (f64::from(mesh.positions[a + k]) + f64::from(mesh.positions[b + k])) * 0.5;
+                    let gap = ((mid(0) - o.x).hypot(mid(2) - o.z) - 1.543).abs();
+                    assert!(gap <= 0.01, "螺纹孔面 {i} 跨圈偏差 {gap} mm");
+                }
+            }
+            assert_eq!(uncertain, 0);
+        }
+    }
+
+    #[test]
+    fn helical_faucet_wall_keeps_the_original_thread_edges() {
+        let bytes = include_bytes!("../../../tests/fixtures/spout.ipt");
+        let (part, _) = read(bytes).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let face = &ir.geometry.faces[90];
+        let index = cadmpeg_ir::index::ModelIndex::new_model_only(&ir);
+        let options = Options::default();
+        let mut builder = Tessellator::new(&ir, crate::tolerance::sampling(&ir, options));
+        crate::tolerance::sample_trim(&ir, &index, &mut builder, options);
+        let original = builder.face(&face.id).unwrap();
+        assert!(original.refinement_exhausted);
+        let mesh = crate::strips::repair(&ir, &index, face, Some(&original), options).unwrap();
+        assert!(!mesh.refinement_exhausted && !mesh.triangles.is_empty());
+        assert_eq!(mesh.coedges.len(), original.coedges.len(), "螺纹切开后丢失共享边");
+        assert!(crate::sphere::matches_trim(&mesh));
+        for (old, new) in original.coedges.iter().zip(&mesh.coedges) {
+            assert_eq!(old.points, new.points);
+        }
+        for tri in &mesh.triangles {
+            let [a, b, c] = tri.map(|i| mesh.positions[i]);
+            let n = b.vector_from(a).cross(c.vector_from(a));
+            assert!(tri.iter().all(|&i| n.dot(mesh.normals[i]) > 0.));
+        }
+    }
+
+    #[test]
     fn narrow_motor_walls_keep_their_circle_samples_instead_of_coarse_facets() {
         let bytes = include_bytes!("../../../tests/fixtures/motor-rims.ipt");
         let (part, preview) = read(bytes).unwrap();
@@ -567,18 +2258,153 @@ mod tests {
 
         // 同一螺纹作为内孔时，轮廓方向、边界和细分点法线都必须反向。
         let surface = ir.geometry.surfaces.iter().find(|s| s.id == face.surface).unwrap();
-        let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cone(c)) = &surface.geometry else {
-            panic!("预期为螺纹锥面");
-        };
         for edge in &mut original.coedges {
             edge.points.reverse();
             edge.uv.reverse();
         }
-        crate::rims::trimmed_cone(c, cadmpeg_ir::topology::Sense::Reversed, 2, &mut original, options).unwrap();
+        crate::rims::trimmed_band(&surface.geometry, cadmpeg_ir::topology::Sense::Reversed, 2, &mut original, options).unwrap();
         assert!(crate::sphere::matches_trim(&original));
         for (p, n) in original.positions.iter().zip(&original.normals) {
             assert!(p.x * n.x + p.y * n.y < 0. && n.z > 0.);
         }
+    }
+
+    #[test]
+    fn group_finish_replaces_imported_colors_only_on_faces_without_a_style() {
+        let (part, preview) = read(include_bytes!("../../../tests/fixtures/shift-gear.ipt")).unwrap();
+        let mesh = finish_inventor(part, preview).unwrap();
+        // 换挡齿轮的齿圈为金色，内圈为缎面青铜，文档默认材质是铝。
+        let colors: Vec<_> = mesh.color_values.chunks_exact(4)
+            .map(|c| std::array::from_fn::<_, 4, _>(|j| (c[j] * 255.).round() as u8))
+            .collect();
+        assert_eq!(colors.len(), 19);
+        for (i, rgba) in colors.iter().enumerate() {
+            let expected = if i % 2 == 0 { [179, 141, 1, 255] } else { [105, 77, 59, 255] };
+            assert_eq!(*rgba, expected);
+        }
+
+        // 胎面有独立面样式，不能改为组的黑色橡胶。
+        let (part, preview) = read(include_bytes!("../../../tests/fixtures/tread.ipt")).unwrap();
+        let mesh = finish_inventor(part, preview).unwrap();
+        let rgba: Vec<_> = mesh.color_values.iter().map(|v| (v * 255.).round() as u8).collect();
+        assert_eq!(rgba, [128, 128, 128, 255]);
+    }
+
+    #[test]
+    fn explicit_face_finish_overrides_imported_roller_color() {
+        let (part, preview) = read(include_bytes!("../../../tests/fixtures/roller-finish.ipt")).unwrap();
+        let mesh = finish_inventor(part, preview).unwrap();
+        assert!(!mesh.indices.is_empty());
+        assert_eq!(mesh.color_ranges, [0, (mesh.indices.len() / 3 - 1) as u32]);
+        let rgba: Vec<_> = mesh.color_values.iter().map(|v| (v * 255.).round() as u8).collect();
+        assert_eq!(rgba, [82, 82, 82, 255]);
+    }
+
+    #[test]
+    fn cached_group_preserves_current_material_rgb_and_opacity() {
+        for (bytes, expected) in [
+            (include_bytes!("../../../tests/fixtures/clear-beak.ipt").as_slice(), [204, 204, 204, 117]),
+            (include_bytes!("../../../tests/fixtures/aluminum-handle.ipt").as_slice(), [254, 254, 255, 255]),
+            (include_bytes!("../../../tests/fixtures/polished-aluminum.ipt").as_slice(), [244, 244, 244, 255]),
+        ] {
+            let (part, preview) = read(bytes).unwrap();
+            let mesh = finish_inventor(part, preview).unwrap();
+            assert!(!mesh.indices.is_empty());
+            let rgba: Vec<_> = mesh.color_values.iter().map(|v| (v * 255.).round() as u8).collect();
+            assert_eq!(rgba, expected);
+        }
+    }
+
+    #[test]
+    fn finish_overrides_resolve_internal_names_in_localized_parts() {
+        // 各取两个有表面处理的面，再检查未覆盖的组色。
+        for (bytes, faces) in [
+            (include_bytes!("../../../tests/fixtures/finish-switch.ipt").as_slice(),
+                [(63, [179, 0, 0, 255]), (157, [0, 0, 0, 255]), (58, [76, 76, 76, 255])]),
+            (include_bytes!("../../../tests/fixtures/finish-lens.ipt").as_slice(),
+                [(7, [141, 182, 235, 168]), (9, [69, 69, 69, 255]), (10, [191, 191, 191, 255])]),
+        ] {
+            let (part, preview) = read(bytes).unwrap();
+            let (ir, _, _) = part.into_parts();
+            for (i, expected) in faces {
+                let mut mesh = PartMesh::default();
+                let missing = append_faces(&ir, false, [i], &mut mesh, &mut 0, &preview.facets, false);
+                assert!(missing.is_empty() && !mesh.indices.is_empty());
+                let rgba: Vec<_> = mesh.color_values.iter().map(|v| (v * 255.).round() as u8).collect();
+                assert_eq!(rgba, expected, "面 {i} 外观不符");
+            }
+        }
+    }
+
+    #[test]
+    fn finish_override_resolves_external_red_paint() {
+        let bytes = include_bytes!("../../../tests/fixtures/finish-red.ipt");
+        let (part, preview) = read(bytes).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let mut mesh = PartMesh::default();
+        let missing = append_faces(&ir, false, [4], &mut mesh, &mut 0, &preview.facets, false);
+        assert!(missing.is_empty() && !mesh.indices.is_empty());
+        assert_eq!(mesh.color_values, [0.7, 0., 0., 1.]);
+    }
+
+    #[test]
+    fn finish_override_uses_the_bound_material_only_on_the_lamp() {
+        let bytes = include_bytes!("../../../tests/fixtures/finish-lamp.ipt");
+        let (part, preview) = read(bytes).unwrap();
+        let (ir, _, _) = part.into_parts();
+        // 灯罩的 Yellow 来自外部材质库，中心小圆面另有 Clear - Yellow，
+        // 背板沿用组色。三者不能互相覆盖。
+        for (i, expected) in [
+            (582, [221, 221, 13, 255]),
+            (703, [212, 207, 0, 255]),
+            (56, [191, 191, 191, 255]),
+        ] {
+            let mut mesh = PartMesh::default();
+            let missing = append_faces(&ir, false, [i], &mut mesh, &mut 0, &preview.facets, false);
+            assert!(missing.is_empty() && !mesh.indices.is_empty());
+            let rgba: Vec<_> = mesh.color_values.iter().map(|v| (v * 255.).round() as u8).collect();
+            assert_eq!(rgba, expected, "面 {i} 外观不符");
+        }
+    }
+
+    #[test]
+    fn named_link_keeps_the_following_occurrence_aligned() {
+        let bytes = include_bytes!("../../../tests/fixtures/named-link.ipt");
+        let (part, preview) = read(bytes).unwrap();
+        let mesh = finish_inventor(part, preview).unwrap();
+        assert_eq!(mesh.indices.len(), 12 * 3);
+        assert!(mesh.warning.is_empty(), "{}", mesh.warning);
+
+        // 第一条记录有 8 个 UTF-16 字符的链接名，长度损坏时不能越过第二条记录。
+        let mut damaged = bytes.to_vec();
+        assert_eq!(&damaged[67514..67518], &8_u32.to_le_bytes());
+        damaged[67514..67518].copy_from_slice(&u32::MAX.to_le_bytes());
+        let (part, preview) = read(&damaged).unwrap();
+        assert!(finish_inventor(part, preview).unwrap().warning.contains("部分数据无法解析"));
+    }
+
+    #[test]
+    fn legacy_linked_part_reads_both_occurrences_and_rejects_invalid_table_state() {
+        let bytes = include_bytes!("../../../tests/fixtures/linked-part.ipt");
+        let (part, preview) = read(bytes).unwrap();
+        let mesh = finish_inventor(part, preview).unwrap();
+        assert_eq!(mesh.indices.len(), 12 * 3);
+        assert!(mesh.warning.is_empty(), "{}", mesh.warning);
+
+        // 此样本 UFRxDoc 的两条实例记录之前是表状态，未知值仍须报告。
+        let mut invalid = bytes.to_vec();
+        assert_eq!(&invalid[69296..69304], &[2, 0, 0, 0, 1, 0, 0, 0]);
+        invalid[69300] = 2;
+        let (part, preview) = read(&invalid).unwrap();
+        let damaged = finish_inventor(part, preview).unwrap();
+        assert!(damaged.warning.contains("部分数据无法解析"), "{}", damaged.warning);
+
+        // 状态有效但第二条记录的标题长度越界时也不能报告解析成功。
+        invalid[69300] = 1;
+        invalid[69803..69807].copy_from_slice(&u32::MAX.to_le_bytes());
+        let (part, preview) = read(&invalid).unwrap();
+        let damaged = finish_inventor(part, preview).unwrap();
+        assert!(damaged.warning.contains("部分数据无法解析"), "{}", damaged.warning);
     }
 
     #[test]
@@ -674,6 +2500,185 @@ mod tests {
     }
 
     #[test]
+    fn thin_triangles_face_outward_in_viewer_coordinates() {
+        // 分别覆盖裁剪条带和通用三角化输出。
+        for (bytes, face) in [
+            (include_bytes!("../../../tests/fixtures/thin-sponson.ipt").as_slice(), 3),
+            (include_bytes!("../../../tests/fixtures/coin-tray.ipt").as_slice(), 25),
+        ] {
+            let (part, preview) = read(bytes).unwrap();
+            let (ir, _, _) = part.into_parts();
+            let mut mesh = PartMesh::default();
+            let mut uncertain = 0;
+            let missing = append_faces(&ir, false, [face], &mut mesh, &mut uncertain, &preview.facets, false);
+            assert!(missing.is_empty() && !mesh.indices.is_empty());
+            assert_eq!(uncertain, 0);
+            let vector = |data: &[f32], k: u32| {
+                let k = 3 * k as usize;
+                Vector3::new(data[k].into(), data[k + 1].into(), data[k + 2].into())
+            };
+            for tri in mesh.indices.chunks_exact(3) {
+                let [a, b, c] = [0, 1, 2].map(|k| vector(&mesh.positions, tri[k]));
+                let [u, v, w] = [0, 1, 2].map(|k| vector(&mesh.normals, tri[k]));
+                assert!((b - a).cross(c - a).dot(u + v + w) > 0., "{face} 号面单精度导出后窄三角片反向");
+            }
+        }
+    }
+
+    #[test]
+    fn periodic_loft_keeps_the_blade_root_and_collapses_the_tip() {
+        check_loft_rim(
+            include_bytes!("../../../tests/fixtures/wind-propeller.ipt"),
+            &[4, 9, 15],
+        );
+    }
+
+    #[test]
+    fn periodic_loft_unwraps_a_single_closed_rim() {
+        check_loft_rim(
+            include_bytes!("../../../tests/fixtures/loft-tip.ipt"),
+            &[17],
+        );
+    }
+
+    fn check_loft_rim(bytes: &[u8], faces: &[usize]) {
+        let (part, preview) = read(bytes).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let mut builder = Tessellator::new(
+            &ir,
+            Options {
+                max_vertices: 0,
+                ..crate::tolerance::sampling(&ir, Options::default())
+            },
+        );
+        for &i in faces {
+            let mut mesh = PartMesh::default();
+            let mut uncertain = 0;
+            let missing = append_faces(
+                &ir,
+                false,
+                [i],
+                &mut mesh,
+                &mut uncertain,
+                &preview.facets,
+                false,
+            );
+            assert!(missing.is_empty() && !mesh.indices.is_empty());
+            assert_eq!(uncertain, 0, "放样面 {i} 未通过精度检查");
+            let vector = |a: &[f32], k: u32| {
+                let j = k as usize * 3;
+                Vector3::new(a[j].into(), a[j + 1].into(), a[j + 2].into())
+            };
+            for tri in mesh.indices.chunks_exact(3) {
+                let [a, b, c] = [0, 1, 2].map(|k| vector(&mesh.positions, tri[k]));
+                let [u, v, w] = [0, 1, 2].map(|k| vector(&mesh.normals, tri[k]));
+                assert!(
+                    (b - a).cross(c - a).dot(u + v + w) > 0.,
+                    "放样面 {i} 翻转或退化"
+                );
+            }
+            let mut open = open_mesh_edges(&mesh);
+            let key = |p: Point3| [p.x, p.y, p.z].map(|v| (v as f32).to_bits());
+            let trace = builder.face(&ir.geometry.faces[i].id).unwrap();
+            let mut boundary = std::collections::HashSet::new();
+            for e in trace.coedges {
+                for pair in e.points.windows(2) {
+                    let (a, b) = (key(pair[0]), key(pair[1]));
+                    if !boundary.remove(&(b, a)) {
+                        assert!(boundary.insert((a, b)));
+                    }
+                }
+            }
+            assert!(!boundary.is_empty());
+            for edge in boundary {
+                assert!(open.remove(&edge), "放样面 {i} 丢失共边")
+            }
+            assert!(open.is_empty(), "放样面 {i} 在周期缝或极点仍有开口");
+        }
+    }
+
+    #[test]
+    fn periodic_loft_checks_shared_vertices_at_the_actual_seam() {
+        let (part, preview) = read(include_bytes!("../../../tests/fixtures/perforated-hub.ipt")).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let mut mesh = PartMesh::default();
+        let mut uncertain = 0;
+        // 叶片的完整周期边从离侧边约 6.56 mm 的位置开始记录。
+        let missing = append_faces(&ir, false, [6], &mut mesh, &mut uncertain, &preview.facets, false);
+        assert!(missing.is_empty() && !mesh.indices.is_empty());
+        assert_eq!(uncertain, 0, "完整周期边应在实际侧边处闭合");
+    }
+
+    #[test]
+    fn offset_seam_keeps_the_closed_surface_and_reports_the_gap() {
+        let (part, preview) = read(include_bytes!("../../../tests/fixtures/offset-seam.ipt")).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let mut mesh = PartMesh::default();
+        let mut uncertain = 0;
+        let missing = append_faces(&ir, false, [39], &mut mesh, &mut uncertain, &preview.facets, false);
+        assert!(missing.is_empty() && !mesh.indices.is_empty(), "周期曲面不能消失");
+        assert_eq!(uncertain, 1, "侧边偏差超过弦高，必须保留精度告警");
+    }
+
+    #[test]
+    fn spring_fillet_does_not_replace_a_valid_strip_with_folded_triangles() {
+        check_orientation(include_bytes!("../../../tests/fixtures/flat-wire-spring.ipt"), [5], false);
+    }
+
+    #[test]
+    fn spring_cylinder_keeps_every_turn_of_the_multi_edge_slot() {
+        let bytes = include_bytes!("../../../tests/fixtures/flat-wire-spring.ipt");
+        let (ir, _, _) = read(bytes).unwrap().0.into_parts();
+        for (i, radius) in [(1, 4.), (2, 2.75)] {
+            let mut mesh = PartMesh::default();
+            let mut uncertain = 0;
+            let missing = append_faces(&ir, false, [i], &mut mesh, &mut uncertain, &HashMap::new(), false);
+            assert!(missing.is_empty() && uncertain == 0, "螺旋槽侧壁 {i} 未重建");
+            // 正 Y 半平面截取中间九圈，每隔 2 mm 有一段厚 0.4 mm 的实体。
+            let mut cuts = Vec::new();
+            for tri in mesh.indices.chunks_exact(3) {
+                let p = [0, 1, 2].map(|k| {
+                    let j = tri[k] as usize * 3;
+                    let [x, y, z] = [0, 1, 2].map(|d| f64::from(mesh.positions[j + d]));
+                    assert!((x.hypot(y) - radius).abs() < 0.01);
+                    [x, y, z]
+                });
+                if p[0][1] <= 0. { continue; }
+                let mut heights = Vec::new();
+                for k in 0..3 {
+                    let [x, _, z] = p[k];
+                    let [u, _, h] = p[(k + 1) % 3];
+                    if (x > 0.) != (u > 0.) {
+                        heights.push(z - x * (h - z) / (u - x));
+                    }
+                }
+                if let [a, b] = heights.as_slice() {
+                    cuts.push([a.min(*b), a.max(*b)]);
+                }
+            }
+            cuts.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            let mut spans: Vec<[f64; 2]> = Vec::new();
+            for [a, b] in cuts {
+                if let Some([_, end]) = spans.last_mut() && (a - *end).abs() < 1e-5 {
+                    *end = b;
+                } else {
+                    spans.push([a, b]);
+                }
+            }
+            assert_eq!(spans.len(), 11);
+            for (k, &[a, b]) in spans[1..10].iter().enumerate() {
+                let z = 2.5 + k as f64 * 2.;
+                assert!((a - z + 0.2).abs() < 0.01 && (b - z - 0.2).abs() < 0.01);
+            }
+        }
+    }
+
+    #[test]
+    fn fan_cylinder_keeps_distinct_columns_after_f32_export() {
+        check_orientation(include_bytes!("../../../tests/fixtures/slotted-fan.ipt"), [5], true);
+    }
+
+    #[test]
     fn cylinder_wall_keeps_twenty_staggered_holes_across_the_seam() {
         let bytes = include_bytes!("../../../tests/fixtures/perforated-hub.ipt");
         let (ir, _, _) = read(bytes).unwrap().0.into_parts();
@@ -749,6 +2754,369 @@ mod tests {
         mesh_faces(&mut ir, false)
     }
 
+    #[test]
+    fn opposed_semicircles_keep_both_sides_of_a_thin_wall() {
+        use cadmpeg_ir::geometry::analytic::PlaneSurface;
+        let o = Point3::new(0., 0., 0.);
+        let x = Vector3::new(1., 0., 0.);
+        let y = Vector3::new(0., 1., 0.);
+        let z = x.cross(y);
+        let (radius, offset) = (7.62_f64, 0.0194_f64);
+        let h = (radius * radius - offset * offset).sqrt();
+        let mut ir = circular_band_ir(
+            SolvedSurfaceGeometry::Plane(PlaneSurface::try_new(o, z, x).unwrap()),
+            radius,
+            [0., 0.],
+        );
+        let g = &mut ir.geometry;
+        let ring = g.loops[0].id.clone();
+        g.loops.truncate(1);
+        g.faces[0].loops = FaceLoops::unspecified(vec![ring.clone()]);
+        for (i, s) in [1., -1.].into_iter().enumerate() {
+            let p = o.translated(y, -s * h);
+            let center = o.translated(x, s * offset);
+            g.points[i] = Point::new(g.points[i].id.clone(), FinitePoint3::new(p).unwrap(), None);
+            g.curves[i].geometry = CurveGeometry::Solved(SolvedCurveGeometry::Circle(
+                CircleCurve::try_new(
+                    center,
+                    z.scale(s),
+                    p.vector_from(center).unit().unwrap(),
+                    radius,
+                )
+                .unwrap(),
+            ));
+            let angle = std::f64::consts::PI + 2. * s * (offset / radius).asin();
+            g.edges[i].carrier =
+                EdgeCarrier::new(Some(g.curves[i].id.clone()), Some([0., angle])).unwrap();
+            g.edges[i].ends = Some(EdgeEnds::new(
+                g.vertices[i].id.clone(),
+                g.vertices[1 - i].id.clone(),
+            ));
+            g.coedges[i].owner_loop = ring.clone();
+            g.coedges[i].sense = Sense::Forward;
+        }
+        g.loops[0].boundary = LoopBoundary::Ring(
+            LoopRing::new(g.coedges.iter().map(|c| c.id.clone()).collect(), vec![]).unwrap(),
+        );
+        check_thin_plane(ir);
+    }
+
+    #[test]
+    fn tangent_arcs_keep_the_inner_edge_up_to_the_tip() {
+        use cadmpeg_ir::geometry::analytic::{LineCurve, PlaneSurface};
+        let o = Point3::new(0., 0., 0.);
+        let x = Vector3::new(1., 0., 0.);
+        let y = Vector3::new(0., 1., 0.);
+        let z = x.cross(y);
+        let mut ir = spherical_triangle(o, 1., [x, y, z]);
+        let g = &mut ir.geometry;
+        g.surfaces[0].geometry = SurfaceGeometry::Solved(SolvedSurfaceGeometry::Plane(
+            PlaneSurface::try_new(o, z, x).unwrap(),
+        ));
+        g.faces[0].sense = Sense::Forward;
+        let (outer, inner) = (9.74160265, 9.68125);
+        let (a, b) = (1.0220336, 0.9500215);
+        let radial = |u: f64| Vector3::new(u.cos(), u.sin(), 0.);
+        let center = o.translated(x, outer - inner);
+        let points = [
+            o.translated(x, outer),
+            o.translated(radial(a), outer),
+            center.translated(radial(b), inner),
+        ];
+        for (i, p) in points.into_iter().enumerate() {
+            g.points[i] = Point::new(g.points[i].id.clone(), FinitePoint3::new(p).unwrap(), None);
+        }
+        let line = points[2].vector_from(points[1]);
+        let curves = [
+            (
+                SolvedCurveGeometry::Circle(CircleCurve::try_new(o, z, x, outer).unwrap()),
+                a,
+            ),
+            (
+                SolvedCurveGeometry::Line(
+                    LineCurve::try_new(points[1], line.unit().unwrap()).unwrap(),
+                ),
+                line.norm(),
+            ),
+            (
+                SolvedCurveGeometry::Circle(
+                    CircleCurve::try_new(center, z.scale(-1.), radial(b), inner).unwrap(),
+                ),
+                b,
+            ),
+        ];
+        for (i, (curve, span)) in curves.into_iter().enumerate() {
+            g.curves[i].geometry = CurveGeometry::Solved(curve);
+            g.edges[i].carrier =
+                EdgeCarrier::new(Some(g.curves[i].id.clone()), Some([0., span])).unwrap();
+        }
+        check_thin_plane(ir);
+    }
+
+    fn check_thin_plane(mut ir: CadIr) {
+        let mesh = mesh_faces(&mut ir, false);
+        assert!(
+            !mesh.indices.is_empty() && mesh.warning.is_empty(),
+            "{}",
+            mesh.warning
+        );
+        let mut open = open_mesh_edges(&mesh);
+        let mut trial = Tessellator::new(&ir, crate::tolerance::sampling(&ir, Options::default()));
+        let key = |p: Point3| [p.x, p.y, p.z].map(|v| (v as f32).to_bits());
+        for edge in trial.face(&ir.geometry.faces[0].id).unwrap().coedges {
+            for pair in edge.points.windows(2) {
+                assert!(
+                    open.remove(&(key(pair[0]), key(pair[1]))),
+                    "丢失裁剪边 {pair:?}"
+                );
+            }
+        }
+        assert!(open.is_empty());
+        for t in mesh.indices.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|j| &mesh.positions[t[j] as usize * 3..]);
+            assert!((b[0] - a[0]) * (c[1] - a[1]) > (c[0] - a[0]) * (b[1] - a[1]));
+        }
+    }
+
+    #[test]
+    fn spindle_cover_reserves_chord_for_the_fitted_outer_edge() {
+        check_spindle_trim(
+            include_bytes!("../../../tests/fixtures/pole-cover.ipt"),
+            261,
+            1.,
+        );
+    }
+
+    #[test]
+    fn spindle_inner_band_checks_the_inside_of_each_triangle() {
+        check_spindle_trim(
+            include_bytes!("../../../tests/fixtures/inner-tube.ipt"),
+            181,
+            -1.,
+        );
+    }
+
+    #[test]
+    fn spindle_inner_muffler_keeps_fine_hole_edges_on_the_complement() {
+        check_spindle_trim(
+            include_bytes!("../../../tests/fixtures/muffler-tip.ipt"),
+            7,
+            -1.,
+        );
+    }
+
+    #[test]
+    fn spindle_plate_holes_share_their_trim_without_folds() {
+        check_spindle_trim(
+            include_bytes!("../../../tests/fixtures/pierced-plate.ipt"),
+            9,
+            1.,
+        );
+    }
+
+    #[test]
+    fn spindle_rim_confirms_all_sixteen_loops() {
+        check_spindle_trim(
+            include_bytes!("../../../tests/fixtures/multi-hole-rim.ipt"),
+            26,
+            1.,
+        );
+    }
+
+    fn check_spindle_trim(bytes: &[u8], i: usize, sheet: f64) {
+        let (part, preview) = read(bytes).unwrap();
+        let (mut ir, _, _) = part.into_parts();
+        shared_chords(&mut ir, &preview.facets);
+        let face = &ir.geometry.faces[i];
+        let surface = ir
+            .geometry
+            .surfaces
+            .iter()
+            .find(|s| s.id == face.surface)
+            .unwrap();
+        let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Torus(t)) = &surface.geometry else {
+            panic!("预期为纺锤环面")
+        };
+        let axis = *t.frame().axis().as_raw();
+        let origin = t.center().get();
+        let mut mesh = PartMesh::default();
+        let mut uncertain = 0;
+        let missing = append_faces(
+            &ir,
+            false,
+            [i],
+            &mut mesh,
+            &mut uncertain,
+            &preview.facets,
+            false,
+        );
+        assert!(missing.is_empty() && !mesh.indices.is_empty());
+        let point = |j: u32| {
+            let j = j as usize * 3;
+            Point3::new(
+                mesh.positions[j].into(),
+                mesh.positions[j + 1].into(),
+                mesh.positions[j + 2].into(),
+            )
+            .vector_from(origin)
+        };
+        for tri in mesh.indices.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|k| point(tri[k]));
+            let normal = (b - a).cross(c - a);
+            let vertex_normal = |k: u32| {
+                let j = k as usize * 3;
+                Vector3::new(
+                    mesh.normals[j].into(),
+                    mesh.normals[j + 1].into(),
+                    mesh.normals[j + 2].into(),
+                )
+            };
+            for j in 0..3 {
+                let n = vertex_normal(tri[j]);
+                assert!(normal.dot(n) > 0., "{i} 号环面翻转或退化");
+                let next = vertex_normal(tri[(j + 1) % 3]);
+                assert!(n.dot(next) >= Options::default().angle.cos(), "{i} 号环面法线夹角超限");
+            }
+            // 最远点可能在三角形内部，边中点与重心均可达标。
+            for p in (0..=16).flat_map(|j| (0..=16 - j).map(move |k| {
+                let u = j as f64 / 16.;
+                let v = k as f64 / 16.;
+                a.scale(1. - u - v) + b.scale(u) + c.scale(v)
+            })) {
+                let gap = ((p.cross(axis).norm() - sheet * t.major_radius().get())
+                    .hypot(p.dot(axis))
+                    - t.minor_radius().get().abs())
+                .abs();
+                assert!(gap <= 0.01, "{i} 号环面超差 {gap} mm");
+            }
+        }
+        assert_eq!(uncertain, 0, "{i} 号环面仍未确认");
+        let mut open = open_mesh_edges(&mesh);
+        let limits = Options::default();
+        let model = cadmpeg_ir::index::ModelIndex::new_model_only(&ir);
+        // 只重读原始裁剪线，避免为检查共边再次细分整个面。
+        let mut builder = Tessellator::new(
+            &ir,
+            Options {
+                max_vertices: 0,
+                ..crate::tolerance::sampling(&ir, limits)
+            },
+        );
+        crate::tolerance::sample_trim(&ir, &model, &mut builder, limits);
+        let key = |p: Point3| [p.x, p.y, p.z].map(|x| (x as f32).to_bits());
+        for edge in builder.face(&face.id).unwrap().coedges {
+            for pair in edge.points.windows(2) {
+                let (a, b) = (key(pair[0]), key(pair[1]));
+                assert!(a == b || open.remove(&(a, b)), "{i} 号环面丢失共边");
+            }
+        }
+        assert!(open.is_empty(), "{i} 号环面内部仍有开口");
+    }
+
+    #[test]
+    fn spindle_inner_latitudes_join_across_the_seam() {
+        check_spindle_trim(
+            include_bytes!("../../../tests/fixtures/cup-rim.ipt"),
+            17,
+            -1.,
+        );
+    }
+
+    #[test]
+    fn spindle_inner_band_joins_unequal_rims_without_splitting_the_edges() {
+        check_spindle_trim(
+            include_bytes!("../../../tests/fixtures/muffler-tip.ipt"),
+            2,
+            -1.,
+        );
+    }
+
+    #[test]
+    fn spindle_checks_the_triangles_left_after_single_precision_conversion() {
+        check_spindle_trim(
+            include_bytes!("../../../tests/fixtures/pole-cover.ipt"),
+            260,
+            1.,
+        );
+    }
+
+    #[test]
+    fn horn_sector_keeps_the_bent_side_and_unequal_meridian_samples() {
+        let body = include_bytes!("../../../tests/fixtures/spot-body.ipt");
+        for i in [18, 36] {
+            check_spindle_trim(body, i, 1.);
+        }
+    }
+
+    #[test]
+    fn spindle_sector_preserves_both_poles_and_meridians() {
+        let plate = include_bytes!("../../../tests/fixtures/component-plate.ipt");
+        for i in [51, 37, 45, 53] {
+            check_spindle_trim(plate, i, -1.);
+        }
+    }
+
+    #[test]
+    fn spindle_sector_retains_the_equatorial_arc_at_a_single_pole() {
+        let cap = include_bytes!("../../../tests/fixtures/polar-half.ipt");
+        for i in [0, 3] {
+            check_spindle_trim(cap, i, -1.);
+        }
+    }
+
+    #[test]
+    fn spindle_sector_uses_the_outer_sheet_of_the_elbow() {
+        let elbow = include_bytes!("../../../tests/fixtures/polar-elbow.ipt");
+        for i in [9, 7] {
+            check_spindle_trim(elbow, i, 1.);
+        }
+    }
+
+    #[test]
+    fn spindle_sector_limits_normal_turn_at_the_mirrored_window_corners() {
+        let window = include_bytes!("../../../tests/fixtures/window-crown.ipt");
+        for i in [46, 41] {
+            check_spindle_trim(window, i, 1.);
+        }
+    }
+
+    #[test]
+    fn tolerant_arc_does_not_double_back_across_the_sector_endpoint() {
+        use cadmpeg_ir::geometry::analytic::{LineCurve, PlaneSurface};
+        let origin = Point3::new(0., 0., 0.);
+        let x = Vector3::new(1., 0., 0.);
+        let y = Vector3::new(0., 1., 0.);
+        let z = Vector3::new(0., 0., 1.);
+        let mut ir = spherical_triangle(origin, 2.5, [x, y, z]);
+        let g = &mut ir.geometry;
+        g.surfaces[0].geometry = SurfaceGeometry::Solved(SolvedSurfaceGeometry::Plane(
+            PlaneSurface::try_new(origin, z, x).unwrap(),
+        ));
+        g.faces[0].sense = Sense::Forward;
+        // 顶点偏离支撑圆 0.007 mm，参数起点却越过顶点约 0.027 mm。
+        for (i, p) in [(0, origin.translated(x, 2.507)), (2, origin)] {
+            g.points[i] = Point::new(g.vertices[i].point.clone(), FinitePoint3::new(p).unwrap(), None);
+        }
+        g.vertices[0].tolerance = Some(PositiveLength::new(0.047).unwrap());
+        g.edges[0].carrier = EdgeCarrier::new(
+            Some(g.curves[0].id.clone()), Some([-0.011, TAU / 4.]),
+        ).unwrap();
+        for (i, start, dir) in [(1, origin.translated(y, 2.5), y.scale(-1.)), (2, origin, x)] {
+            g.curves[i].geometry = CurveGeometry::Solved(SolvedCurveGeometry::Line(
+                LineCurve::try_new(start, dir).unwrap(),
+            ));
+            g.edges[i].carrier = EdgeCarrier::Curve(g.curves[i].id.clone());
+        }
+        let m = mesh_faces(&mut ir, false);
+        assert!(!m.indices.is_empty());
+        assert!(m.positions.chunks_exact(3).any(|p| p == [2.507, 0., 0.]));
+        assert!(m.positions.chunks_exact(3).all(|p| p[1] >= 0.), "圆弧越过扇形底边");
+        for t in m.indices.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|j| &m.positions[3 * t[j] as usize..]);
+            assert!((b[0]-a[0])*(c[1]-a[1]) > (b[1]-a[1])*(c[0]-a[0]));
+        }
+    }
+
     fn spherical_triangle(origin: Point3, radius: f64, corners: [Vector3; 3]) -> CadIr {
         let mut ir = CadIr::empty();
         let g = &mut ir.geometry;
@@ -801,6 +3169,51 @@ mod tests {
             name: None, color: None, tolerance: None,
         });
         ir
+    }
+
+    #[test]
+    fn hemisphere_has_no_internal_open_seams() {
+        let radius = 2.;
+        let center = Point3::new(0., 0., 0.);
+        let sphere = SphereSurface::try_new(
+            center, Vector3::new(0., 0., 1.), Vector3::new(0., 1., 0.), radius,
+        ).unwrap();
+        let mut ir = circular_band_ir(SolvedSurfaceGeometry::Sphere(sphere), radius, [0., 0.]);
+        ir.geometry.faces[0].loops = FaceLoops::unspecified(vec![ir.geometry.loops[0].id.clone()]);
+        ir.geometry.faces[0].sense = Sense::Reversed;
+        let mesh = mesh_faces(&mut ir, false);
+        assert!(!mesh.indices.is_empty() && mesh.warning.is_empty(), "{}", mesh.warning);
+        assert!(mesh.positions.chunks_exact(3).all(|p| p[2] <= 1e-6));
+        let edges = open_mesh_edges(&mesh);
+        assert!(!edges.is_empty());
+        assert!(edges.iter().all(|(u, v)| f32::from_bits(u[2]) == 0. && f32::from_bits(v[2]) == 0.), "半球内部存在未配对的边");
+    }
+
+    #[test]
+    fn spherical_cap_uses_the_pole_from_a_collapsed_loop() {
+        use cadmpeg_tessellate::{CoedgeTrace, FaceMesh};
+        let sphere = SphereSurface::try_new(
+            Point3::new(0., 0., 0.), Vector3::new(0., 0., 1.), Vector3::new(1., 0., 0.), 1.25,
+        ).unwrap();
+        let pole = Point3::new(1e-16, 0., 1.25);
+        let mut rim: Vec<_> = (0..32).map(|i| {
+            let (s, c) = (TAU * i as f64 / 32.).sin_cos();
+            Point3::new(c, s, -0.75)
+        }).collect();
+        rim.push(rim[0]);
+        let coedges = [vec![pole, pole], rim].into_iter().enumerate().map(|(i, points)| CoedgeTrace {
+            coedge: CoedgeId::mint(format!("test:ipt:cap#{i}")).unwrap(),
+            uv: vec![], points, from_pcurve: false, derived: None,
+        }).collect();
+        let old = FaceMesh {
+            positions: vec![], normals: vec![], triangles: vec![], coedges,
+            deviation: 0., refinement_exhausted: false,
+        };
+        let mesh = crate::sphere::perforated(&sphere, Sense::Forward, &old, Options::default())
+            .expect("退化环处的球冠必须可封闭");
+        assert!(crate::sphere::matches_trim(&mesh));
+        assert!(mesh.triangles.iter().flatten().any(|&i| mesh.positions[i] == pole));
+        assert!(mesh.positions.iter().all(|p| p.z >= -0.750001));
     }
 
     #[test]
@@ -2013,15 +4426,59 @@ mod tests {
 
     #[test]
     fn torus_seam_avoids_the_step_in_a_trimmed_rim() {
+        check_stepped_rim(36., 4., 0.72, 0.025);
+    }
+
+    #[test]
+    fn spindle_seam_meets_the_pole_without_cracks() {
+        check_stepped_rim(0.2, 2.5, 0.1, 5.38);
+    }
+
+    #[test]
+    fn spindle_cap_meets_chord_inside_the_face_without_a_warning() {
+        check_spindle_cap(0.2, 2.5, -0.008);
+    }
+
+    #[test]
+    fn spindle_inner_cap_keeps_the_pole_and_the_smaller_equator() {
+        check_spindle_cap(-65.5425225, 85.5425225, 0.);
+    }
+
+    fn check_spindle_cap(major: f64, minor: f64, z: f64) {
+        let t = TorusSurface::try_new(
+            Point3::new(0., 0., 0.),
+            Vector3::new(0., 0., 1.),
+            Vector3::new(1., 0., 0.),
+            major.abs(),
+            minor,
+        )
+        .unwrap();
+        let radius = major + (minor * minor - z * z).sqrt();
+        let mut ir = circular_band_ir(SolvedSurfaceGeometry::Torus(t), radius, [z, 0.]);
+        let pole = Point3::new(0., 0., (minor * minor - major * major).sqrt());
+        let g = &mut ir.geometry;
+        g.points[1] = Point::new(
+            g.points[1].id.clone(),
+            FinitePoint3::new(pole).unwrap(),
+            None,
+        );
+        g.edges[1].carrier = EdgeCarrier::Free;
+        if major < 0. {
+            g.faces[0].sense = Sense::Reversed;
+        }
+        check_trimmed_torus(ir, major, minor);
+    }
+
+    fn check_stepped_rim(major: f64, minor: f64, step: f64, width: f64) {
         let o = Point3::new(0., 0., 0.);
         let axis = Vector3::new(0., 0., 1.);
         let x = Vector3::new(1., 0., 0.);
-        let t = TorusSurface::try_new(o, axis, x, 36., 4.).unwrap();
+        let t = TorusSurface::try_new(o, axis, x, major, minor).unwrap();
         let upper = 1.1864_f64;
         let mut ir = circular_band_ir(
             SolvedSurfaceGeometry::Torus(t),
-            36. + 4. * upper.cos(),
-            [0., 4. * upper.sin()],
+            major + minor * upper.cos(),
+            [0., minor * upper.sin()],
         );
         let g = &mut ir.geometry;
         g.coedges.remove(0);
@@ -2029,31 +4486,38 @@ mod tests {
         g.curves.remove(0);
         g.vertices.remove(0);
         g.points.remove(0);
+        if major < minor {
+            let pole = Point3::new(0., 0., (minor * minor - major * major).sqrt());
+            g.points[0] = Point::new(
+                g.points[0].id.clone(),
+                FinitePoint3::new(pole).unwrap(),
+                None,
+            );
+            g.edges[0].carrier = EdgeCarrier::Free;
+        }
         let angle = std::f64::consts::PI - 0.01;
-        let step = 0.72_f64;
-        let width = 0.025_f64;
         let radial = |u: f64| Vector3::new(u.cos(), u.sin(), 0.);
         let a = radial(angle);
         let b = radial(angle + width);
-        let section = |v: f64| 36. + 4. * v.cos();
-        let height = 4. * step.sin();
+        let section = |v: f64| major + minor * v.cos();
+        let height = minor * step.sin();
         let corners = [
-            o.translated(a, 40.),
+            o.translated(a, major + minor),
             o.translated(a, section(step)).translated(axis, height),
             o.translated(b, section(step)).translated(axis, height),
-            o.translated(b, 40.),
+            o.translated(b, major + minor),
         ];
         let arcs = [
-            (o.translated(a, 36.), a.cross(axis), a, 4., step),
+            (o.translated(a, major), a.cross(axis), a, minor, step),
             (o.translated(axis, height), axis, a, section(step), width),
             (
-                o.translated(b, 36.),
+                o.translated(b, major),
                 axis.cross(b),
                 b.scale(step.cos()) + axis.scale(step.sin()),
-                4.,
+                minor,
                 step,
             ),
-            (o, axis, b, 40., TAU - width),
+            (o, axis, b, major + minor, TAU - width),
         ];
         let vertex = |i| VertexId::mint(&format!("test:ipt:step#{i}")).unwrap();
         let mut edges = Vec::new();
@@ -2100,6 +4564,10 @@ mod tests {
             edges.push(id);
         }
         g.loops[0].boundary = LoopBoundary::Ring(LoopRing::new(edges, vec![]).unwrap());
+        check_trimmed_torus(ir, major, minor);
+    }
+
+    fn check_trimmed_torus(mut ir: CadIr, major: f64, minor: f64) {
         let m = mesh_faces(&mut ir, false);
         assert!(!m.indices.is_empty());
         let mut peak = 0_f64;
@@ -2112,8 +4580,14 @@ mod tests {
                     m.positions[k + 2].into(),
                 )
             });
-            for p in [(a + b).scale(0.5), (b + c).scale(0.5), (c + a).scale(0.5)] {
-                peak = peak.max(((p.x.hypot(p.y) - 36.).hypot(p.z) - 4.).abs());
+            for p in [
+                a,
+                (a + b).scale(0.5),
+                (b + c).scale(0.5),
+                (c + a).scale(0.5),
+                (a + b + c).scale(1. / 3.),
+            ] {
+                peak = peak.max(((p.x.hypot(p.y) - major).hypot(p.z) - minor).abs());
             }
         }
         assert!(peak <= 0.01, "缺口处偏差 {peak}");
@@ -2126,10 +4600,69 @@ mod tests {
         let key = |p: Point3| [p.x, p.y, p.z].map(|x| (x as f32).to_bits());
         for edge in boundary {
             for pair in edge.points.windows(2) {
-                assert!(edges.remove(&(key(pair[0]), key(pair[1]))));
+                if pair[0] == pair[1] {
+                    assert!(
+                        m.positions
+                            .chunks_exact(3)
+                            .any(|p| [p[0], p[1], p[2]].map(f32::to_bits) == key(pair[0]))
+                    );
+                } else {
+                    assert!(edges.remove(&(key(pair[0]), key(pair[1]))));
+                }
             }
         }
         assert!(edges.is_empty(), "多余的接缝边 {}", edges.len());
+    }
+
+    #[test]
+    fn spindle_with_two_collapsed_rings_keeps_the_closed_inner_sheet() {
+        let (part, preview) =
+            read(include_bytes!("../../../tests/fixtures/closed-spindle.ipt")).unwrap();
+        let (ir, _, _) = part.into_parts();
+        let mut m = PartMesh::default();
+        let mut uncertain = 0;
+        let missing = append_faces(
+            &ir,
+            false,
+            [0],
+            &mut m,
+            &mut uncertain,
+            &preview.facets,
+            false,
+        );
+        assert!(missing.is_empty() && !m.indices.is_empty());
+        assert!(open_mesh_edges(&m).is_empty());
+        let mut peak = 0_f64;
+        for tri in m.indices.chunks_exact(3) {
+            let p = |j: usize| {
+                let k = tri[j] as usize * 3;
+                let v = Vector3::new(
+                    m.positions[k] as f64 - 0.02020742109292,
+                    m.positions[k + 1].into(),
+                    m.positions[k + 2].into(),
+                );
+                let n = Vector3::new(
+                    m.normals[k].into(),
+                    m.normals[k + 1].into(),
+                    m.normals[k + 2].into(),
+                );
+                assert!(n.dot(v) > 0.);
+                v
+            };
+            let [a, b, c] = [0, 1, 2].map(p);
+            for q in [
+                a,
+                (a + b).scale(0.5),
+                (b + c).scale(0.5),
+                (c + a).scale(0.5),
+                (a + b + c).scale(1. / 3.),
+            ] {
+                let gap = (q.y.hypot(q.z) + 0.32331884068388).hypot(q.x) - 4.01411151159162;
+                peak = peak.max(gap.abs());
+            }
+        }
+        assert!(peak <= 0.01, "内叶弦高 {peak}");
+        assert_eq!(uncertain, 0);
     }
 
     #[test]

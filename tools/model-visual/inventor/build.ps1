@@ -16,7 +16,7 @@ foreach ($version in '10.0.*','8.0.*') {
 if (!$core -or !$desktop) { throw '未找到 .NET 10 或 8 桌面运行库' }
 if ((Get-Item -LiteralPath $Interop).VersionInfo.FileMajorPart -ne 31) { throw '请使用 Inventor 2027 接口程序集' }
 $dest = (New-Item -ItemType Directory -Force -Path $OutputDir).FullName
-$source = Join-Path $PSScriptRoot "SwzCapture.cs"
+$sources = "$PSScriptRoot\SwzCapture.cs", "$PSScriptRoot\CaptureInbox.cs", "$PSScriptRoot\BitmapCapture.cs"
 $refs = 'System.Private.CoreLib','System.Runtime','System.Runtime.InteropServices','System.Collections',
     'System.ComponentModel.Primitives','System.ComponentModel','System.Text.Json','System.Memory',
     'mscorlib','netstandard','System.Threading','System.Windows.Forms.Primitives','System.Windows.Forms' |
@@ -32,21 +32,23 @@ if ($Compiler -eq 'VisualStudio') {
     $csc = & $vswhere -latest -products '*' -find 'MSBuild\Current\Bin\Roslyn\csc.exe' | Select-Object -First 1
     if (!$csc) { throw '未找到 Visual Studio 的 Roslyn 编译器' }
     $argsRef = ($refs + $Interop) | ForEach-Object { "/r:$_" }
-    & $csc /nologo /noconfig /nostdlib /platform:x64 /optimize+ /target:library @argsRef "/out:$dest\SwzCapture.dll" $source
+    & $csc /nologo /noconfig /nostdlib /platform:x64 /optimize+ /target:library @argsRef "/out:$dest\SwzCapture.dll" @sources
     if ($LASTEXITCODE -ne 0) { throw "采集插件编译失败，退出码 $LASTEXITCODE" }
 } else {
-    $code = Get-Content -Raw -Encoding UTF8 -LiteralPath $source
     $references = [Microsoft.CodeAnalysis.MetadataReference[]]@(
         foreach ($path in ($refs + $Interop)) {
             [Microsoft.CodeAnalysis.MetadataReference]::CreateFromFile($path)
         }
     )
-    $tree = [Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree]::ParseText($code)
+    $trees = foreach ($source in $sources) {
+        $code = Get-Content -Raw -Encoding UTF8 -LiteralPath $source
+        [Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree]::ParseText($code)
+    }
     $options = [Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions]::new(
         [Microsoft.CodeAnalysis.OutputKind]::DynamicallyLinkedLibrary).WithPlatform(
         [Microsoft.CodeAnalysis.Platform]::X64).WithOptimizationLevel([Microsoft.CodeAnalysis.OptimizationLevel]::Release)
     $compilation = [Microsoft.CodeAnalysis.CSharp.CSharpCompilation]::Create(
-        'SwzCapture', [Microsoft.CodeAnalysis.SyntaxTree[]]@($tree), $references, $options)
+        'SwzCapture', [Microsoft.CodeAnalysis.SyntaxTree[]]$trees, $references, $options)
     $stream = [IO.MemoryStream]::new()
     try {
         $result = $compilation.Emit($stream)

@@ -1187,7 +1187,8 @@ pub(crate) fn decode_with_sketch<'a>(
     colour_faces(&mut ir.geometry, &mut decoded_states, &face_colors);
     if body_preview {
         crate::presentation::preview_colors(
-            ctx, &container.rse, &presentation_inventory, &mut ir, &face_keys, visible_surfaces,
+            ctx, &container.rse, &presentation_inventory, &mut ir, &face_keys, &face_colors,
+            visible_surfaces,
         )?;
     }
     // Read before `geometry_failure` is consumed by the loss message below.

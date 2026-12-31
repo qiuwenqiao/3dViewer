@@ -227,7 +227,8 @@ export function compareModelImages(nativeImg, viewerImg, options = {}) {
   }
 
   if (expected.ink < 24 && !isolatedExtra) {
-    throw new Error(`原生基准画面前景像素过少 (${expected.ink})，疑似空图或取景丢失`);
+    throw Object.assign(new Error(`原生基准画面前景像素过少 (${expected.ink})，疑似空图或取景丢失`),
+      {nativeInk: expected.ink});
   }
 
   const findings = {};

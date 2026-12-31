@@ -9,7 +9,8 @@ import {verifyInventorMesh} from './replay.mjs';
 import {sha256Bytes} from './library.mjs';
 import assert from 'node:assert/strict';
 import {PNG} from 'pngjs';
-import {hdPlan, localPlan} from './inventor/plan.mjs';
+import {compareModelImages} from './compare.mjs';
+import {hdPlan, hdPlans, localPlan} from './inventor/plan.mjs';
 import {validateFrame, views} from './inventor/validate.mjs';
 
 test('独立采集重复列出同一 IPT 时按各自的目录报告四视角错误', () => {
@@ -45,6 +46,36 @@ test('IPT 简单模型只采全局，复杂度、细小投影、轮廓偏差与�
     assert.deepEqual(shots.map(s => s.view), ['iso','front','right','top']);
     assert.ok(shots.every(s => s.size[0] === 2048 && s.zoom === 1));
   }
+});
+
+test('IPT 全局空白或前景不足时保留错误并安排四个高清视角', () => {
+  const image = new PNG({width: 512, height: 512});
+  const shot = views[1];
+  const center = [0,0,0];
+  const frame = {...shot, size: [512,512], center, unit: 11.2/512,
+    actual: {width: 11.2, height: 11.2, perspective: false, target: center, eye: [0,0,20], up: shot.up}};
+  for (const nativeInk of [0, 1, 23]) {
+    image.data.fill(Buffer.from([30,41,59,255]));
+    image.data.fill(255, 512*256*4+400, 512*256*4+400+4*nativeInk);
+    assert.throws(() => nativeInk
+      ? compareModelImages(image, image, {engine: ENGINES.INVENTOR})
+      : validateFrame(frame, {min: [-5,-5,-5], max: [5,5,5]}, PNG.sync.write(image)), err => {
+      assert.match(err.message, /前景/);
+      assert.equal(err.nativeInk, nativeInk);
+      const failure = {sha256: 'thin', view: shot.view, error: err.message, nativeInk: err.nativeInk};
+      const plans = hdPlans([{sha256: 'thin'}, {sha256: 'other'}], {
+        rows: nativeInk ? [{sha256: 'thin', status: 'ok', primary: {summary: {}}}] : [],
+        frames: nativeInk ? [{...failure, id: 'thin', status: 'invalid'}] : [],
+        failures: nativeInk ? [] : [failure],
+      });
+      assert.deepEqual([...plans.keys()], ['thin']);
+      const shots = plans.get('thin');
+      assert.deepEqual(shots.map(s => s.view), ['iso','front','right','top']);
+      assert.ok(shots.every(s => s.size[0] === 2048 && s.reasons.includes('全局前景少于 4096 像素')));
+      return true;
+    });
+  }
+  assert.deepEqual(hdPlan({}, [{error: '打开失败'}]), []);
 });
 
 test('IPT 多尺度差异分组覆盖全部区块，局部放大不重复计入重叠区', () => {
@@ -175,6 +206,82 @@ test('IPT 无原生前景且查看器有孤立几何时同步安排原生轮廓�
   assert.equal(shots.length, 2);
   assert.ok(shots[0].allowEmpty && shots[0].viewerInk > 0);
   assert.ok(shots[1].x > .9 && shots[1].y > .85 && !shots[1].allowEmpty);
+});
+
+test('每次新开文档的第一次原生导出可能空白或缺件，正式视图必须完整并保留实际异常', () => {
+  const file = fileURLToPath(new URL('./inventor/BitmapCapture.cs', import.meta.url));
+  const result = spawnSync('pwsh', ['-NoProfile', '-Command', `
+    $ErrorActionPreference = 'Stop'
+    Add-Type -Path $env:BITMAP_SOURCE
+    foreach ($cold in 0,16519) {
+      $capture = [BitmapCapture]::new()
+      $frames = @{}
+      $render = [Action[string]]{ param($path)
+        $frames[$path] = if ($frames.Count -eq 0) { $cold } else { 37279 }
+      }
+      $capture.Save('right-roi1.png', $render)
+      $capture.Save('iso.png', $render)
+      if ($frames['right-roi1.png'] -ne 37279 -or $frames['iso.png'] -ne 37279) {
+        throw "首张正式视图仍不完整 $($frames['right-roi1.png'])"
+      }
+      if ($frames.Count -ne 3 -or $frames['right-roi1.png.initial.png'] -ne $cold) {
+        throw '首帧证据或导出次数异常'
+      }
+    }
+    $failed = [BitmapCapture]::new()
+    try { $failed.Save('front.png', [Action[string]]{ throw '原生导出失败' }); throw '吞掉采集错误' }
+    catch { if ($_.Exception.ToString() -notmatch '原生导出失败') { throw } }
+    $frames = @{}
+    $failed.Save('top.png', $render)
+    if ($frames['top.png'] -ne 37279 -or $frames.Count -ne 2) { throw '首次失败后未重新准备视图' }
+    Write-Output 'frames verified'
+  `], {encoding:'utf8', env:{...process.env, BITMAP_SOURCE:file}});
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), 'frames verified');
+});
+
+test('Inventor 请求文件共享冲突时先等待再接收一次，持续占用仍须报错', () => {
+  const file = fileURLToPath(new URL('./inventor/CaptureInbox.cs', import.meta.url));
+  const dir = mkdtempSync(join(tmpdir(), 'swz-inbox-'));
+  const result = spawnSync('pwsh', ['-NoProfile', '-Command', `
+    $ErrorActionPreference = 'Stop'
+    Add-Type -Path $env:INBOX_SOURCE
+    . (Join-Path (Split-Path $env:INBOX_SOURCE) 'guard.ps1')
+    $reader = [CaptureInbox]::new()
+    $dir = $env:INBOX_DIR
+    $request = Join-Path $dir 'request'
+    foreach ($share in 'None','Read') {
+      $batch = (New-Item -ItemType Directory -Path "$dir/inventor-$share").FullName
+      [IO.File]::WriteAllText("$batch/job.json", '{}')
+      [IO.File]::WriteAllText($request, $batch)
+      $lock = [IO.File]::Open($request, 'Open', 'Read', $share)
+      try {
+        foreach ($i in 1..4) {
+          if ($reader.Accept($dir, $dir) -or !(Test-Path $request)) { throw '提前接收' }
+        }
+      } finally { $lock.Dispose() }
+      if ($reader.Accept($dir, $dir) -ne $batch -or $reader.Accept($dir, $dir) -or
+          [IO.File]::ReadAllText("$batch/accepted.txt") -ne $batch) { throw '未准确接收一次' }
+    }
+    [IO.File]::WriteAllText($request, $dir)
+    $lock = [IO.File]::Open($request, 'Open', 'Read', 'None')
+    try {
+      foreach ($i in 1..4) { [void]$reader.Accept($dir, $dir) }
+      try { $reader.Accept($dir, $dir); throw '吞掉了持续共享冲突' }
+      catch [IO.IOException] { if (($_.Exception.HResult -band 65535) -ne 32) { throw } }
+    } finally { $lock.Dispose() }
+    try { $reader.Accept($dir, $dir); throw '未拒绝非法批次' }
+    catch [InvalidOperationException] { if ($_.Exception.Message -ne '批次目录无效') { throw } }
+    if (Test-CaptureRotation $dir $false) { throw '正常排队时意外轮换' }
+    try { Test-CaptureRotation $dir $true; throw '丢弃了未处理请求' }
+    catch { if ($_.Exception.Message -ne '还有待处理的采集请求') { throw } }
+    [IO.File]::WriteAllText("$dir/error.txt", '接收失败')
+    if (!(Test-CaptureRotation $dir $false) -or $reader.Accept($dir, $dir) -or
+        !(Test-Path $request)) { throw '错误会话未隔离' }
+    Write-Output 'verified'
+  `], {encoding:'utf8', env:{...process.env, INBOX_SOURCE:file, INBOX_DIR:dir}});
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), 'verified');
 });
 
 test('采集宿主长时间无进度会被隔离，复用前校验进程及原生回执', () => {

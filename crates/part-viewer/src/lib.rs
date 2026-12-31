@@ -646,6 +646,41 @@ fn append_mesh(
     }
 }
 
+// 负半径的球面参数 (u,v) 在正半径下对应 (u+π,-v)。对 NURBS 控制点
+// 做同一仿射变换，保持三维裁剪曲线、节点、权重和参数方向。
+// 只有该球面的全部用法都可转换且没有其他曲面共享参数曲线时才整体替换。
+fn remap_sphere_trim(
+    geometry: &cadmpeg_ir::document::Topology,
+    surface: &cadmpeg_ir::ids::SurfaceId,
+) -> Option<Vec<(usize, cadmpeg_ir::geometry::pcurve::PcurveGeometry)>> {
+    use cadmpeg_ir::geometry::pcurve::PcurveGeometry;
+    use cadmpeg_ir::math::Point2;
+    use cadmpeg_ir::units::FinitePoint2;
+    let faces: HashSet<_> = geometry.faces.iter().filter(|f| &f.surface == surface)
+        .map(|f| &f.id).collect();
+    let loops: HashSet<_> = geometry.loops.iter().filter(|l| faces.contains(&l.face))
+        .map(|l| &l.id).collect();
+    let mut ids = HashSet::new();
+    let mut other = HashSet::new();
+    for (owner, curve) in geometry.coedges.iter()
+        .flat_map(|c| c.pcurves.iter().map(|p| (&c.owner_loop, &p.pcurve)))
+        .chain(geometry.loops.iter().flat_map(|l| l.vertex_pcurves().map(|p| (&l.id, &p.pcurve))))
+    {
+        if loops.contains(owner) { ids.insert(curve); } else { other.insert(curve); }
+    }
+    if ids.is_empty() || !ids.is_disjoint(&other) { return None; }
+    let mut edits = Vec::new();
+    for (i, p) in geometry.pcurves.iter().enumerate().filter(|(_, p)| ids.contains(&p.id)) {
+        let PcurveGeometry::Nurbs { mut nurbs } = p.geometry.clone() else { return None };
+        nurbs.try_map_control_points_in_place(|p| {
+            let uv = p.get();
+            FinitePoint2::new(Point2::new(uv.u + std::f64::consts::PI, -uv.v)).ok_or(())
+        }).ok()?;
+        edits.push((i, PcurveGeometry::Nurbs { nurbs }));
+    }
+    (edits.len() == ids.len()).then_some(edits)
+}
+
 //////////////////////////////////////////////////////////////////////////
 //Desc:  校正空间边界反求参数时的球面极轴与半径符号，保持原来的面法向。
 //Params: [IN/OUT] ir 仅用于生成预览的模型
@@ -682,7 +717,7 @@ fn normalize_spheres(ir: &mut CadIr) {
         })
         .map(|ring| &ring.face)
         .collect();
-    let preserved: HashSet<_> = geometry
+    let mut preserved: HashSet<_> = geometry
         .faces
         .iter()
         .filter(|face| parametrized_faces.contains(&face.id))
@@ -690,6 +725,16 @@ fn normalize_spheres(ir: &mut CadIr) {
         .collect();
     let mut reversed = HashSet::new();
     let mut spheres = HashSet::new();
+    for surface in &geometry.surfaces {
+        if !rotate.contains(&surface.id) && preserved.contains(&surface.id)
+            && matches!(&surface.geometry, SurfaceGeometry::Solved(SolvedSurfaceGeometry::Sphere(s))
+                if s.radius().get() < 0.)
+            && let Some(edits) = remap_sphere_trim(geometry, &surface.id)
+        {
+            for (i, curve) in edits { geometry.pcurves[i].geometry = curve; }
+            preserved.remove(&surface.id);
+        }
+    }
     for surface in &mut geometry.surfaces {
         if let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Sphere(sphere)) =
             &mut surface.geometry
@@ -763,6 +808,8 @@ fn mesh_with_display(
 ) -> PartMesh {
     let mut result = PartMesh::default();
     let mut uncertain = 0;
+    #[cfg(feature = "inventor")]
+    if !solidworks { inventor::shared_chords(ir, display); }
     let missing = append_faces(ir, solidworks, 0..ir.geometry.faces.len(), &mut result, &mut uncertain,
         #[cfg(feature = "inventor")] display, #[cfg(feature = "inventor")] false);
     #[cfg(feature = "inventor")]
@@ -802,11 +849,29 @@ fn append_faces(
         .map(|body| &body.id).collect();
     let mut builder = Tessellator::new(ir, tolerance::sampling(ir, options));
     let index = std::cell::OnceCell::new();
+    #[cfg(feature = "inventor")]
+    let mut threads = if solidworks || !ir.geometry.procedural_surfaces.iter().any(|s| matches!(
+        s.definition(), cadmpeg_ir::geometry::procedural_surfaces::ProceduralSurfaceDefinition::Helix { .. }
+    )) {
+        HashMap::new()
+    } else {
+        let model = index.get_or_init(|| cadmpeg_ir::index::ModelIndex::new_model_only(ir));
+        trimmed::round_threads(ir, model, &mut builder, options, retried)
+    };
     if ir.geometry.loops.iter().any(|l| matches!(&l.boundary,
         cadmpeg_ir::topology::LoopBoundary::Ring(r) if r.coedges().len() == 2))
     {
         let model = index.get_or_init(|| cadmpeg_ir::index::ModelIndex::new_model_only(ir));
         tolerance::sample_narrow_walls(ir, model, &mut builder);
+    }
+    #[cfg(feature = "inventor")]
+    if !solidworks && ir.geometry.surfaces.iter().any(|s| matches!(
+        &s.geometry,
+        SurfaceGeometry::Procedural { cache: Some(SolvedSurfaceGeometry::Nurbs(n)), .. }
+            if trimmed::strip_candidate(n)
+    )) {
+        let model = index.get_or_init(|| cadmpeg_ir::index::ModelIndex::new_model_only(ir));
+        trimmed::sample_strips(ir, model, &mut builder, options);
     }
     #[cfg(feature = "inventor")]
     if !solidworks && ir.geometry.surfaces.iter().any(|s| {
@@ -824,6 +889,17 @@ fn append_faces(
     }
     #[cfg(feature = "inventor")]
     let planar = std::cell::OnceCell::new();
+    #[cfg(feature = "inventor")]
+    let mut plane_repair = inventor::PlaneRepair::default();
+    #[cfg(feature = "inventor")]
+    let corners = if !solidworks && ir.geometry.vertices.iter()
+        .any(|v| v.tolerance.is_some_and(|t| t.get() > options.chord))
+    {
+        let model = index.get_or_init(|| cadmpeg_ir::index::ModelIndex::new_model_only(ir));
+        inventor::folded_corners(ir, model, options.chord)
+    } else {
+        HashSet::new()
+    };
     let mut missing = Vec::new();
     for i in faces {
         let face = &ir.geometry.faces[i];
@@ -852,6 +928,8 @@ fn append_faces(
         };
         #[cfg(feature = "inventor")]
         let mut built = if let Some(mesh) = ball {
+            Ok(mesh)
+        } else if let Some(mesh) = threads.remove(&face.id) {
             Ok(mesh)
         } else if solidworks {
             builder.face(&face.id)
@@ -911,8 +989,12 @@ fn append_faces(
                         (b - a).cross(d - a).dot(x + y + z) <= 0.
                     }))
             {
-                if rings == 1 || rims::mesh_rims(model, &surface.geometry, face.sense, mesh, options).is_none() {
-                    rims::trimmed_cone(c, face.sense, rings, mesh, options);
+                if (rings == 1 || rims::mesh_rims(model, &surface.geometry, face.sense, mesh, options).is_none())
+                    && rims::trimmed_band(&surface.geometry, face.sense, rings, mesh, options).is_some()
+                    && mesh.refinement_exhausted
+                    && inventor::cone_edges_confirmed(model, mesh, &mut builder, options.chord).is_some()
+                {
+                    mesh.refinement_exhausted = false;
                 }
             }
         }
@@ -940,7 +1022,21 @@ fn append_faces(
                 let offset = multiple && surface.is_some_and(|s| inventor::is_offset(ir, s));
                 let stored = inventor::display_mesh(data, existing, sphere, offset, complex);
                 let model = index.get().unwrap();
-                if stored.is_some()
+                if stored.is_none()
+                    && matches!(surface, Some(SurfaceGeometry::Solved(SolvedSurfaceGeometry::Plane(_))))
+                    && let Some(old) = existing
+                    && let Some(m) = inventor::straighten(
+                        &mut plane_repair, ir, face, model, &corners, old, data, display, options,
+                    )
+                {
+                    Ok(m)
+                } else if existing.is_none()
+                    && let Some(SurfaceGeometry::Solved(SolvedSurfaceGeometry::Torus(t))) = surface
+                    && let Some(data) = &stored
+                    && let Some(m) = strips::closed_spindle(model, face, t, data, options)
+                {
+                    Ok(m)
+                } else if stored.is_some()
                     && let Some(m) = vertex_blend::mesh(ir, model, face, display, options)
                 {
                     Ok(m)
@@ -977,6 +1073,10 @@ fn append_faces(
             missing.push(i);
             continue;
         };
+        #[cfg(feature = "inventor")]
+        if !corners.is_empty() && let Some(model) = index.get() {
+            inventor::join_corner(model, &corners, &mut mesh, options);
+        }
         #[cfg(feature = "solidworks")]
         if solidworks && mesh.refinement_exhausted && mesh.deviation <= options.chord {
             let model = index.get_or_init(|| cadmpeg_ir::index::ModelIndex::new_model_only(ir));
@@ -1001,15 +1101,28 @@ fn append_faces(
         // 三角化会剔除退化片却保留其采样点，密集细分时单个面可遗留数十万个点。
         // 以实际输出的单精度坐标判定零面积，不丢弃仍有面积的小三角形。
         let mut indices = vec![u32::MAX; mesh.positions.len()];
-        mesh.triangles.retain(|&tri| {
+        mesh.triangles.retain_mut(|tri| {
             let [a, b, c] = tri.map(|i| {
                 let p = mesh.positions[i];
                 cadmpeg_ir::math::Point3::new(p.x as f32 as f64, p.y as f32 as f64, p.z as f32 as f64)
             });
-            if b.vector_from(a).cross(c.vector_from(a)).norm() == 0.0 {
+            let normal = b.vector_from(a).cross(c.vector_from(a));
+            if normal.norm() == 0.0 {
                 return false;
             }
-            for i in tri {
+            // 极窄片在坐标舍入后可能翻转。仅纠正原本与曲面法线同向的片，
+            // 不改变三角化阶段已经反向的片，便于继续定位源曲面的错误。
+            let [u, v, w] = tri.map(|i| mesh.normals[i]);
+            let rounded = |n: cadmpeg_ir::math::Vector3| {
+                cadmpeg_ir::math::Vector3::new(n.x as f32 as f64, n.y as f32 as f64, n.z as f32 as f64)
+            };
+            if normal.dot(rounded(u) + rounded(v) + rounded(w)) < 0. {
+                let [x, y, z] = tri.map(|i| mesh.positions[i]);
+                if y.vector_from(x).cross(z.vector_from(x)).dot(u + v + w) > 0. {
+                    tri.swap(1, 2);
+                }
+            }
+            for &i in tri.iter() {
                 indices[i] = 0;
             }
             true
