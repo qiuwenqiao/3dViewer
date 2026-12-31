@@ -9,7 +9,7 @@ importScripts ('occt-import-js.js?v=8.0.2-6');
 async function loadReader (format)
 {
     const {openKernelSource} = await import ('../../website/phoenix.js?v=13');
-    const step = format === 'step' ? await import ('../../build/website_dev/step-worker.js?v=2') : null;
+    const step = format === 'step' ? await import ('../../build/website_dev/step-worker.js?v=3') : null;
     const iges = format === 'iges' ? await import ('../../build/website_dev/iges-worker.js?v=2') : null;
     return {openKernelSource, step, iges};
 }
@@ -21,10 +21,14 @@ onmessage = async function (ev)
 {
     let source = null;
     try {
-        const {format, buffer, params} = ev.data;
+        const {format, buffer, params, stepFiles} = ev.data;
         const [occt, {openKernelSource, step, iges}] = await Promise.all ([
             occtimportjs ({locateFile: path => path + '?v=8.0.2-6'}), loadReader (format)
         ]);
+        if (format === 'step' && stepFiles?.length) {
+            postMessage (await readAssembly (occt, openKernelSource, step, stepFiles, params));
+            return;
+        }
         source = await openKernelSource (buffer, occt);
         const prepared = step?.PrepareStepGeometry (source, params);
         const {file: directory, strips} = iges?.PrepareIges (source, params) || {};
@@ -70,3 +74,41 @@ onmessage = async function (ev)
         source?.close ();
     }
 };
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  用会话白名单中的主件和零件建立只读虚拟文件。OCCT 处理嵌套装配及重复实例的坐标变换。
+//Params: [IN] files 主件在前，引用按父文件和原始路径绑定到会话文件编号。
+async function readAssembly (occt, openKernelSource, step, files, params)
+{
+    const paths = new Map (files.map ((file, i) => [file.id, 'model.part' + i + '.stp']));
+    const parts = [];
+    for (const file of files) {
+        const aliases = new Map (file.refs.map (([path, id]) => [path, paths.get (id)]));
+        const source = await openKernelSource (file.buffer, occt);
+        try {
+            parts.push (step.PrepareStepGeometry (source, params, aliases));
+        } finally {
+            source.close ();
+        }
+    }
+    // withModelFile 在同步回调退出时卸载节点，因此所有零件必须覆盖主件的整个读取过程。
+    const used = new Set ();
+    function mount (i) {
+        if (i === parts.length) {
+            return occt.withModelFile (parts[0].file, 'step', path => occt.ReadFile ('step', path, params));
+        }
+        const part = parts[i].file;
+        return occt.withModelFile ({
+            byteLength: part.byteLength,
+            readInto (...args) {
+                used.add (i);
+                part.readInto (...args);
+            }
+        }, 'part' + i + '.stp', () => mount (i + 1));
+    }
+    const result = mount (1);
+    const missing = files.slice (1).filter ((_, i) => !used.has (i + 1));
+    if (missing.length) throw new Error ('STEP 装配未能读取引用零件：' + missing.map (f => f.name).join ('、'));
+    if (result.success) step.RestoreStepStyles (parts[0].styles, result);
+    return result;
+}

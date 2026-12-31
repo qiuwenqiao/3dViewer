@@ -171,7 +171,7 @@ export class ImporterOcct extends ImporterBase
                 angularDeflection: format === 'step' ? 0.2 : 0.5
             };
             // 文件句柄不能跨线程。主线程只交付输入，所有格式处理都在持有句柄的工作线程完成。
-            this.worker.postMessage ({format, buffer: fileContent.sourceBuffer ?? fileContent, params});
+            this.worker.postMessage ({format, buffer: fileContent.sourceBuffer ?? fileContent, params, stepFiles: this.callbacks.stepFiles});
         }).catch ((error) => {
             this.SetError (error.message || Loc ('Failed to load occt-import-js.'));
             onFinish ();

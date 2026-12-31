@@ -448,7 +448,7 @@ function CheckSplineTrim (face, get, limits)
 //Desc:  为独立形状补充产品入口，并在交给 OCCT 前规范化几何引用。
 //Params: [IN] source STEP 文件句柄，[IN/OUT] params 按裁剪范围调整的网格参数
 //Result: 共用一次原件读取生成的内核输入与装配样式索引。
-export function PrepareStepGeometry (source, params = null)
+export function PrepareStepGeometry (source, params = null, aliases = null)
 {
     const records = [], surfaces = [];
     let checkStrips = false, end = -1;
@@ -457,6 +457,15 @@ export function PrepareStepGeometry (source, params = null)
     let lastId = 0;
     let hasProduct = false;
     for (const entry of StepRecords (source)) {
+        // 只改写会话已解析的外部文档引用。零件在虚拟目录中使用唯一短名，避免不同目录同名冲突。
+        if (aliases?.size && /\b(?:DOCUMENT_FILE|EXTERNAL_SOURCE|DOCUMENT_WITH_CLASS|APPLIED_EXTERNAL_IDENTIFICATION_ASSIGNMENT)\s*\(/i.test (entry.value)) {
+            entry.value = entry.value.replace (/'((?:''|[^'])*)'/g, (original, raw) => {
+                const path = raw.replaceAll ("''", "'").replace (/\\X2\\((?:[\da-f]{4})+)\\X0\\/gi,
+                    (_, hex) => hex.replace (/.{4}/g, code => String.fromCharCode (parseInt (code, 16))));
+                const alias = aliases.get (path) ?? aliases.get (new TextDecoder ().decode (Uint8Array.from (path, c => c.charCodeAt (0))));
+                return alias ? "'" + alias + "'" : original;
+            });
+        }
         const {id, value} = entry;
         records.push (entry);
         if (!id) {

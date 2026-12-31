@@ -3,7 +3,24 @@
 import {readFileSync} from 'node:fs';
 import {test, expect} from '@playwright/test';
 
-import {tetrahedron, standalone, linked, mapped, strips, assembly, occurrence} from '../fixtures/step-samples.mjs';
+import {tetrahedron, standalone, linked, mapped, strips, assembly, externalAssembly, occurrence} from '../fixtures/step-samples.mjs';
+
+test('STEP 外部引用按主装配定位并复用同一零件', async ({page}) => {
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => Boolean(window.modelViewer));
+  const summary = await page.evaluate(async ([root, part]) => {
+    const file = new File([root], 'assembly.STEP');
+    const pin = new File([part], 'pin.stp');
+    Object.assign(file, {stepId: 'f0', stepRefs: [['parts/pin.stp', 'f1']]});
+    Object.assign(pin, {stepId: 'f1', stepRefs: []});
+    await window.modelViewer.openFile(file, file.name, {extraFiles: [pin]});
+    return window.modelViewerTest.getModelSummary();
+  }, [externalAssembly, tetrahedron]);
+  expect(summary.meshInstanceCount).toBe(2);
+  expect(summary.triangleCount).toBe(8);
+  expect(summary.sceneBox.min).toEqual([10, 0, 0]);
+  expect(summary.sceneBox.max).toEqual([40, 10, 10]);
+});
 
 test('STEP 实体及覆盖面的中间色和暗色保持原文件的 sRGB 值', async ({page}) => {
   await page.goto('/3d/website/index.html');

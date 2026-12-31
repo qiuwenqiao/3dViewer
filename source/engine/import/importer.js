@@ -186,7 +186,9 @@ export class Importer
         // 首项装配体与随附零件一起打开时，零件供外部引用解析。
         const assembly = importableFiles[0].file.extension === 'sldasm' &&
             importableFiles.slice(1).every(({ file }) => file.extension === 'sldprt');
-        if (assembly || importableFiles.length === 1 || !callbacks.onSelectMainFile) {
+        // 宿主明确指定的 STEP 主件和随附零件是一套装配，不能再次弹出主文件选择框。
+        const stepAssembly = importableFiles[0].file.data?.stepId !== undefined;
+        if (stepAssembly || assembly || importableFiles.length === 1 || !callbacks.onSelectMainFile) {
             let mainFile = importableFiles[0];
             this.ImportLoadedMainFile (mainFile, settings, callbacks);
         } else {
@@ -228,10 +230,13 @@ export class Importer
         let importer = mainFile.importer;
         let input = null;
         let content = mainFile.file.content;
+        const stepFiles = mainFile.file.data?.stepId !== undefined &&
+            ['stp', 'step'].includes (mainFile.file.extension) ? this.fileList.GetFiles () : null;
         try {
             // 这些内核自己管理文件输入，主线程只负责分派，避免重复打开主文件。
             const inKernel = importer instanceof ImporterOcct || importer instanceof Importer3dm || importer instanceof ImporterIfc;
-            input = await this.openInput?.(importer, this.fileList.GetFiles (), inKernel ? content : null);
+            // STEP 的每个受控句柄都由同一 OCCT 工作线程授权和读取。
+            if (!stepFiles) input = await this.openInput?.(importer, this.fileList.GetFiles (), inKernel ? content : null);
             if (input) {
                 content = input.read (content, true);
             }
@@ -264,6 +269,9 @@ export class Importer
             getDefaultMaterialColor : () => {
                 return settings.defaultColor;
             },
+            stepFiles : stepFiles?.map (file => ({
+                id: file.data.stepId, refs: file.data.stepRefs, name: file.name, buffer: file.content
+            })),
             getFileBuffer : (filePath, ranged = true) => {
                 const path = importer instanceof ImporterGltf ? DecodeFileUri (filePath) : filePath;
                 const buffer = fileAccessor.GetFileBuffer (ResolveFilePath (path, mainFile.file.path));
