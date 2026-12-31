@@ -268,6 +268,45 @@ function nativeStep() {
   for (const test of ['geometry','spring']) execute(process.execPath,['native/step/'+test+'.test.mjs',binary],env);
 }
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  跨平台静态核对移动端实际调用的 C FFI 符号、头文件声明、Rust 导出和 Android JNI 绑定。
+//Params: [IN] os 目标平台（android 或 ios）
+function mobileContract(os) {
+  const rust = readFileSync('crates/model3d-ffi/src/lib.rs','utf8');
+  const exports = new Set([...rust.matchAll(/extern "C" fn (model3d_\w+)\s*\(/g)].map(m => m[1]));
+  const header = readFileSync('crates/model3d-ffi/include/model3d_ffi.h','utf8');
+  const declared = new Set([...header.matchAll(/\b(model3d_\w+)\s*\(/g)].map(m => m[1]));
+  for (const required of ['model3d_can_view_filename','model3d_document_open_path','model3d_document_open_protected_path','model3d_document_free']) {
+    if (!declared.has(required)) throw new Error('model3d_ffi.h 缺少声明 ' + required);
+  }
+  for (const symbol of declared) {
+    if (!exports.has(symbol)) throw new Error('model3d-ffi 缺少 Rust 实现 ' + symbol);
+  }
+  const sources = os === 'android'
+    ? ['android/NL3DViewer/Native/NativeBridge.cpp']
+    : ['ios/NL3DViewer/NL3DViewerController.m','ios/NL3DViewer/Native/NL3DMetalView.m'];
+  const used = new Set();
+  for (const file of sources) {
+    const code = readFileSync(file,'utf8');
+    for (const match of code.matchAll(/\b(model3d_\w+)\s*\(/g)) {
+      const symbol = match[1];
+      if (!declared.has(symbol) || !exports.has(symbol)) throw new Error(os + ' 调用了未声明或未实现的符号 ' + symbol + ' (' + file + ')');
+      used.add(symbol);
+    }
+  }
+  if (!used.size) throw new Error(os + ' 未检测到任何 model3d_* 原生接口调用');
+  if (os === 'android') {
+    const java = readFileSync('android/NL3DViewer/src/com/itensoft/nl3dviewer/NL3DNativeBridge.java','utf8');
+    const cpp = readFileSync('android/NL3DViewer/Native/NativeBridge.cpp','utf8');
+    const methods = [...java.matchAll(/\bnative\s+[\w\[\]]+\s+(\w+)\s*\(/g)].map(m => m[1]).sort();
+    const bridges = [...cpp.matchAll(/^\s*JNI_FN\(\s*[^,]+,\s*(\w+)\s*\)/gm)].map(m => m[1]).sort();
+    if (!methods.length || methods.join() !== bridges.join()) {
+      throw new Error('Android JNI 方法不一致 ' + methods.join(',') + ' / ' + bridges.join(','));
+    }
+  }
+  console.log(os, used.size + ' 个原生接口已核对（完整打包测试请运行 npm run test:' + os + '）');
+}
+
 function mobile(os) {
   if (os === 'ios' && process.platform !== 'darwin') throw new Error('iOS 组件检查需要装有 Xcode 和模拟器的 macOS');
   if (os === 'android' && process.platform === 'win32') throw new Error('Android 组件检查需要 Linux 或 macOS 的 NDK 和模拟器');
@@ -338,7 +377,7 @@ function buildWasm(modules) {
   const artifacts = {
     solidworks: ['libs/part/swz_solidworks.js','libs/part/swz_solidworks_bg.wasm.gz'],
     inventor: ['libs/part/swz_inventor.js','libs/part/swz_inventor_bg.wasm.gz'],
-    phoenix: ['libs/phoenix/phoenix_io.js','libs/phoenix/phoenix_io_bg.wasm','libs/phoenix/preview-key.js'],
+    phoenix: ['libs/phoenix/phoenix_io.js','libs/phoenix/phoenix_io_bg.wasm','libs/phoenix/view-key.js'],
   };
   const receipt = name => 'target/commit-wasm-' + name + '.sha256';
   const digest = name => wasmDigest(name, entries, toolchain, artifacts[name].map(file => readFileSync(file)),
@@ -365,13 +404,13 @@ async function runPlan(plan) {
     run('cargo',['metadata','--locked','--no-deps','--format-version','1','--manifest-path',path]);
     console.log('Cargo 清单校验通过',path);
   }
-  for (const job of ['ios','android']) if (has(job)) mobile(job);
+  for (const job of ['ios','android']) if (has(job)) mobileContract(job);
   const vendors = ['test-support','container','codec-inventor','codec-sldprt'].filter(has);
   if (vendors.length) vendorTests(vendors);
   for (const job of ['ffi','part']) if (has(job)) rustTests(job,true,plan.partFeatures);
   if (has('step')) nativeStep();
-  if (has('preview')) {
-    const scripts = readFileSync('tools/preview.html','utf8').matchAll(/<script>([\s\S]*?)<\/script>/g);
+  if (has('view')) {
+    const scripts = readFileSync('tools/view.html','utf8').matchAll(/<script>([\s\S]*?)<\/script>/g);
     for (const [,code] of scripts) acorn.parse(code,{ecmaVersion:'latest',sourceType:'script'});
   }
   if (has('visual')) {

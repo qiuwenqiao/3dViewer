@@ -11,11 +11,11 @@ export class FileSource {
     }
     /**
      * @param {Uint8Array} data
-     * @param {PreviewKey} key
+     * @param {ViewKey} key
      * @param {Uint8Array} grant
      */
     constructor(data, key, grant) {
-        _assertClass(key, PreviewKey);
+        _assertClass(key, ViewKey);
         var ptr0 = key.__destroy_into_raw();
         const ptr1 = passArray8ToWasm0(grant, wasm.__wbindgen_malloc);
         const len1 = WASM_VECTOR_LEN;
@@ -43,11 +43,11 @@ export class PhoenixFile {
     }
     /**
      * @param {Uint8Array} data
-     * @param {PreviewKey} key
+     * @param {ViewKey} key
      * @param {Uint8Array} grant
      */
     constructor(data, key, grant) {
-        _assertClass(key, PreviewKey);
+        _assertClass(key, ViewKey);
         var ptr0 = key.__destroy_into_raw();
         const ptr1 = passArray8ToWasm0(grant, wasm.__wbindgen_malloc);
         const len1 = WASM_VECTOR_LEN;
@@ -74,34 +74,34 @@ export class PhoenixFile {
 }
 if (Symbol.dispose) PhoenixFile.prototype[Symbol.dispose] = PhoenixFile.prototype.free;
 
-export class PreviewKey {
+export class ViewKey {
     __destroy_into_raw() {
         const ptr = this.__wbg_ptr;
         this.__wbg_ptr = 0;
-        PreviewKeyFinalization.unregister(this);
+        ViewKeyFinalization.unregister(this);
         return ptr;
     }
     free() {
         const ptr = this.__destroy_into_raw();
-        wasm.__wbg_previewkey_free(ptr, 0);
+        wasm.__wbg_viewkey_free(ptr, 0);
     }
     constructor() {
-        const ret = wasm.previewkey_new();
+        const ret = wasm.viewkey_new();
         this.__wbg_ptr = ret;
-        PreviewKeyFinalization.register(this, this.__wbg_ptr, this);
+        ViewKeyFinalization.register(this, this.__wbg_ptr, this);
         return this;
     }
     /**
      * @returns {Uint8Array}
      */
     public_key() {
-        const ret = wasm.previewkey_public_key(this.__wbg_ptr);
+        const ret = wasm.viewkey_public_key(this.__wbg_ptr);
         var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
         wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
         return v1;
     }
 }
-if (Symbol.dispose) PreviewKey.prototype[Symbol.dispose] = PreviewKey.prototype.free;
+if (Symbol.dispose) ViewKey.prototype[Symbol.dispose] = ViewKey.prototype.free;
 function __wbg_get_imports() {
     const import0 = {
         __proto__: null,
@@ -240,9 +240,9 @@ const FileSourceFinalization = (typeof FinalizationRegistry === 'undefined')
 const PhoenixFileFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_phoenixfile_free(ptr, 1));
-const PreviewKeyFinalization = (typeof FinalizationRegistry === 'undefined')
+const ViewKeyFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
-    : new FinalizationRegistry(ptr => wasm.__wbg_previewkey_free(ptr, 1));
+    : new FinalizationRegistry(ptr => wasm.__wbg_viewkey_free(ptr, 1));
 
 function addToExternrefTable0(obj) {
     const idx = wasm.__externref_table_alloc();

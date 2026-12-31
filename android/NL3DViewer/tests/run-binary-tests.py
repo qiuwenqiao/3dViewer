@@ -130,7 +130,7 @@ def main():
     app.set(android + "hardwareAccelerated", "true")
     app.set(android + "extractNativeLibs", "true")
     ET.SubElement(app, "activity", {
-        android + "name": identifier + ".BinaryPreviewHost",
+        android + "name": identifier + ".BinaryViewHost",
         android + "exported": "true",
         android + "theme": "@android:style/Theme.Material.NoActionBar",
     })
@@ -147,7 +147,7 @@ def main():
         "javac", "--release", "8",
         "-classpath", os.pathsep.join([str(platform), str(aar / "classes.jar")]),
         "-d", str(classes),
-        str(root / "tests/BinaryPreviewHost.java"),
+        str(root / "tests/BinaryViewHost.java"),
         str(root / "tests/ModelProvider.java"),
     ], check=True)
     host_jar = work / "host.jar"
@@ -192,7 +192,7 @@ def main():
         "-storepass", "android", "-keypass", "android", "-alias", "test",
         "-dname", "CN=NL3D Binary Test", "-keyalg", "RSA", "-validity", "2",
     ], check=True, stdout=subprocess.DEVNULL)
-    apk = work / "NL3DBinaryPreview.apk"
+    apk = work / "NL3DBinaryView.apk"
     subprocess.run([
         str(build_tools / "apksigner"), "sign", "--ks", str(keystore),
         "--ks-pass", "pass:android", "--out", str(apk), str(aligned),
@@ -215,10 +215,10 @@ def main():
     try:
         for sample, mode in cases:
             subprocess.run([adb, "shell", "am", "force-stop", identifier], check=True)
-            subprocess.run([adb, "shell", "run-as", identifier, "rm", "-f", "files/result.json", "files/preview.png", "files/reset.png"], check=True)
+            subprocess.run([adb, "shell", "run-as", identifier, "rm", "-f", "files/result.json", "files/view.png", "files/reset.png"], check=True)
             subprocess.run([adb, "logcat", "-c"], check=True)
             subprocess.run([
-                adb, "shell", "am", "start", "-W", "-n", identifier + "/.BinaryPreviewHost",
+                adb, "shell", "am", "start", "-W", "-n", identifier + "/.BinaryViewHost",
                 "--es", "mode", mode, "--es", "sample", sample,
             ], check=True, stdout=subprocess.DEVNULL)
             deadline = time.monotonic() + 60

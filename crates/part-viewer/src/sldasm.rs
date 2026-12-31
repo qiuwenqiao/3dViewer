@@ -562,7 +562,7 @@ pub fn decode_assembly_source(
     source: file_io::FileSource,
 ) -> Result<Assembly, JsValue> {
     let file = source.bounded(256 << 20)?;
-    preview::assembly(file).map_err(Into::into)
+    view::assembly(file).map_err(Into::into)
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -1321,7 +1321,7 @@ mod tests {
             }
             let all_hidden = decode_assembly(&wrap_native(&hidden)).unwrap();
             assert!(all_hidden.instances.is_empty());
-            crate::preview::tests::check_assembly(&raw, &asm);
+            crate::view::tests::check_assembly(&raw, &asm);
         }
     }
 
@@ -1407,7 +1407,7 @@ mod tests {
 
         let raw = wrap_native(&[("Contents/DisplayLists", &dl)]);
         let asm = decode_assembly(&raw).expect("内联装配应正常解码");
-        crate::preview::tests::check_assembly(&raw, &asm);
+        crate::view::tests::check_assembly(&raw, &asm);
         let by_name = |needle: &str| {
             let inst = asm.instances.iter().find(|i| i.name.contains(needle)).unwrap();
             &asm.meshes[inst.mesh.unwrap()]
@@ -1446,7 +1446,7 @@ mod tests {
         let restored = decode_assembly(&raw).unwrap();
         let wing = restored.instances.iter().find(|i| i.name.contains("wing2-1")).unwrap();
         assert_eq!(restored.meshes[wing.mesh.unwrap()].color_values, by_name("wing1-1").color_values);
-        crate::preview::tests::check_assembly(&raw, &restored);
+        crate::view::tests::check_assembly(&raw, &restored);
 
         // 另一种空零件头在类标记前有两个零字段和一个值为 1 的字段。
         // 这个空零件仍占用对象 18，后面的复用面必须绑定对象 24，不能退回灰色。
@@ -1461,7 +1461,7 @@ mod tests {
             let restored = decode_assembly(&alternate).unwrap();
             let wing = restored.instances.iter().find(|i| i.name.contains("wing2-1")).unwrap();
             assert_eq!(restored.meshes[wing.mesh.unwrap()].color_values, by_name("wing1-1").color_values);
-            crate::preview::tests::check_assembly(&alternate, &restored);
+            crate::view::tests::check_assembly(&alternate, &restored);
         }
 
         // 同一组件内连续两个实体各有两份属性，中间没有组件默认外观来分隔。
@@ -1479,7 +1479,7 @@ mod tests {
         let restored = decode_assembly(&raw).unwrap();
         let wing = restored.instances.iter().find(|i| i.name.contains("wing2-1")).unwrap();
         assert_eq!(restored.meshes[wing.mesh.unwrap()].color_values, by_name("wing1-1").color_values);
-        crate::preview::tests::check_assembly(&raw, &restored);
+        crate::view::tests::check_assembly(&raw, &restored);
 
         // 显示状态从 3 开始时，第二份实体属性的编号为 4，仍应计入复用序号。
         let mut numbered = dl.clone();
@@ -1501,7 +1501,7 @@ mod tests {
         dl.splice(default_start..default_end, pair);
         let raw = wrap_native(&[("Contents/DisplayLists", &dl)]);
         let asm = decode_assembly(&raw).unwrap();
-        crate::preview::tests::check_assembly(&raw, &asm);
+        crate::view::tests::check_assembly(&raw, &asm);
         let wing = asm.instances.iter().find(|i| i.name.contains("wing2-1")).unwrap();
         let colors = &asm.meshes[wing.mesh.unwrap()].color_values;
         assert!(colors.chunks_exact(4).any(|c| c[0] > 0.65 && c[1] < 0.15 && c[2] < 0.15),
@@ -1703,7 +1703,7 @@ mod tests {
             ("FaceTessellations/000-000-001", &cache),
         ]);
         let asm = decode_assembly(&raw).expect("独立面缓存装配应正常解码");
-        crate::preview::tests::check_assembly(&raw, &asm);
+        crate::view::tests::check_assembly(&raw, &asm);
         let by_name = |needle: &str| {
             let inst = asm.instances.iter().find(|i| i.name.contains(needle)).unwrap();
             &asm.meshes[inst.mesh.unwrap()]
@@ -1750,7 +1750,7 @@ mod tests {
             ("FaceTessellations/000-000-001", &cache),
         ]);
         let asm = decode_assembly(&raw).unwrap();
-        crate::preview::tests::check_assembly(&raw, &asm);
+        crate::view::tests::check_assembly(&raw, &asm);
         let cover = asm.instances.iter().find(|i| i.name.contains("cover-1")).unwrap();
         let values = &asm.meshes[cover.mesh.unwrap()].color_values;
         assert!(values.chunks_exact(4).any(|c| (c[3] - 0.25).abs() < 0.03),
@@ -1782,7 +1782,7 @@ mod tests {
 
         let raw = wrap_native(&[("Contents/DisplayLists", &dl)]);
         let asm = decode_assembly(&raw).expect("带组件透明覆盖的装配应正常解码");
-        crate::preview::tests::check_assembly(&raw, &asm);
+        crate::view::tests::check_assembly(&raw, &asm);
         let m = &asm.meshes[asm.instances[0].mesh.unwrap()];
         assert!(
             m.color_values.chunks_exact(4).any(|c| c[0] > 0.95 && (c[3] - 0.35).abs() < 0.03),
@@ -1858,7 +1858,7 @@ mod tests {
             ("FaceTessellations/000-000-001", &cache),
         ]);
         let asm = decode_assembly(&raw).expect("带装配级颜色覆盖的独立缓存装配应正常解码");
-        crate::preview::tests::check_assembly(&raw, &asm);
+        crate::view::tests::check_assembly(&raw, &asm);
         let index = |name: &str| asm.instances.iter().find(|i| i.name == name).unwrap().mesh.unwrap();
         assert_eq!(index("ring-1"), index("ring-3"));
         let m = &asm.meshes[index("ring-1")];

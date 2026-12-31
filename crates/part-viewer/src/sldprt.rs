@@ -2942,7 +2942,7 @@ pub(crate) mod tests {
     //////////////////////////////////////////////////////////////////////////
     //Desc:  验证靠近球极的加强筋圆角仍能按预览公差完成细分。
     #[test]
-    fn spherical_fillets_reach_preview_accuracy() {
+    fn spherical_fillets_reach_view_accuracy() {
         let mesh = decode(
             "sldprt",
             include_bytes!("../../../tests/fixtures/rib-round.sldprt"),
@@ -2954,7 +2954,7 @@ pub(crate) mod tests {
     //////////////////////////////////////////////////////////////////////////
     //Desc:  验证带整圆和分段圆边界的同轴筒壁均能按预览公差生成网格。
     #[test]
-    fn cylindrical_rims_reach_preview_accuracy() {
+    fn cylindrical_rims_reach_view_accuracy() {
         let mesh = decode(
             "sldprt",
             include_bytes!("../../../tests/fixtures/cap-rims.sldprt"),
@@ -3054,7 +3054,7 @@ pub(crate) mod tests {
     //////////////////////////////////////////////////////////////////////////
     //Desc:  两侧螺纹面沿母线分段，端部细分也应满足精度且不产生翻转的细长三角形。
     #[test]
-    fn elbow_thread_flanks_reach_preview_accuracy() {
+    fn elbow_thread_flanks_reach_view_accuracy() {
         let raw = include_bytes!("../../../tests/fixtures/elbow-pole.sldprt");
         let (mut ir, _, _) = crate::read_part(&crate::SldprtCodec, raw)
             .unwrap()
@@ -3643,7 +3643,7 @@ pub(crate) mod tests {
             ("Contents/DisplayLists", &dl),
             ("ImportedComp/Finger pad \u{6307}\u{8179} L5325.SLDPRT", b"dummy-imported-part"),
         ]);
-        assert!(crate::preview::tests::accepts(&valid));
+        assert!(crate::view::tests::accepts(&valid));
         let mesh = decode("sldprt", &valid).expect("含 UTF-8 中文成员名的原生容器应正常解码");
         assert_eq!(mesh.indices.len(), 3);
 
@@ -3652,7 +3652,7 @@ pub(crate) mod tests {
         let needle: Vec<u8> = "\u{6307}\u{8179}".as_bytes().iter().map(|b| b.rotate_left(4)).collect();
         let last = tampered.windows(needle.len()).rposition(|w| w == needle.as_slice()).unwrap();
         tampered[last] ^= 0x10;
-        assert!(!crate::preview::tests::accepts(&tampered));
+        assert!(!crate::view::tests::accepts(&tampered));
         assert!(decode("sldprt", &tampered).is_err(), "本地头与中央目录名不一致时不得放行");
     }
 

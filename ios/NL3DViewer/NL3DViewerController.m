@@ -123,7 +123,7 @@
 
 @property (nonatomic, weak) UIGestureRecognizer *edgePopGesture;
 @property (nonatomic, weak) UIGestureRecognizer *contentPopGesture;
-@property (nonatomic, weak) UINavigationController *previewNavigationController;
+@property (nonatomic, weak) UINavigationController *viewNavigationController;
 @property (nonatomic) BOOL returnStateSaved;
 @property (nonatomic) BOOL edgePopWasEnabled;
 @property (nonatomic) BOOL contentPopWasEnabled;
@@ -133,14 +133,14 @@
 
 @implementation NL3DViewerController
 
-+ (BOOL)canPreviewURL:(NSURL *)url {
++ (BOOL)canViewURL:(NSURL *)url {
     if (!url.isFileURL) return NO;
-    return [self canPreviewFilename:url.lastPathComponent];
+    return [self canViewFilename:url.lastPathComponent];
 }
 
-+ (BOOL)canPreviewFilename:(NSString *)filename {
++ (BOOL)canViewFilename:(NSString *)filename {
     if (filename.length == 0) return NO;
-    return model3d_can_preview_filename(filename.UTF8String);
+    return model3d_can_view_filename(filename.UTF8String);
 }
 
 - (instancetype)initWithFileURL:(NSURL *)fileURL {
@@ -588,7 +588,7 @@
         self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:[self localized:@"返回" english:@"Back"]
                                                                                  style:UIBarButtonItemStylePlain
                                                                                 target:self
-                                                                                action:@selector(closePreview)];
+                                                                                action:@selector(closeView)];
     }
 }
 
@@ -617,13 +617,13 @@
     }
 }
 
-- (void)closePreview {
+- (void)closeView {
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 
 - (void)suppressReturnGestures {
     if (!self.returnStateSaved) {
-        self.previewNavigationController = self.navigationController;
+        self.viewNavigationController = self.navigationController;
         self.edgePopGesture = self.navigationController.interactivePopGestureRecognizer;
         if (@available(iOS 26.0, *)) {
             self.contentPopGesture = self.navigationController.interactiveContentPopGestureRecognizer;
@@ -636,7 +636,7 @@
     }
     self.edgePopGesture.enabled = NO;
     self.contentPopGesture.enabled = NO;
-    self.previewNavigationController.modalInPresentation = YES;
+    self.viewNavigationController.modalInPresentation = YES;
     self.modalInPresentation = YES;
 }
 
@@ -644,7 +644,7 @@
     if (!self.returnStateSaved) return;
     self.edgePopGesture.enabled = self.edgePopWasEnabled;
     self.contentPopGesture.enabled = self.contentPopWasEnabled;
-    self.previewNavigationController.modalInPresentation = self.navigationWasModalInPresentation;
+    self.viewNavigationController.modalInPresentation = self.navigationWasModalInPresentation;
     self.modalInPresentation = self.viewerWasModalInPresentation;
     self.returnStateSaved = NO;
 }

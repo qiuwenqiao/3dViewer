@@ -10,7 +10,7 @@ export function partWorkerTest(extension, decoder) {
             const path = new URL(request.url()).pathname;
             if (path.startsWith('/3d/libs/part/')) resources.push(path.split('/').pop());
         });
-        await context.route('**/api/preview-sessions/**', route => {
+        await context.route('**/api/view-sessions/**', route => {
             requests++;
             return route.fulfill({status: 403});
         });

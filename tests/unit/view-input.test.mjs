@@ -6,7 +6,7 @@ import {Importer, ImportErrorCode} from '../../source/engine/import/importer.js'
 import {ImporterGltf} from '../../source/engine/import/importergltf.js';
 import {RGBColor} from '../../source/engine/model/color.js';
 import {openInput} from '../../website/phoenix.js';
-import {logicalSize, requestGrant} from '../../libs/phoenix/preview-key.js';
+import {logicalSize, requestGrant} from '../../libs/phoenix/view-key.js';
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  生成含前后填充的三角形缓冲，顶点只占中间 36 字节。
@@ -85,7 +85,7 @@ test('伴随文件与转换 GLB 分别申请授权，拒绝后释放临时密钥
         new DataView(data.buffer).setUint32(28, id, true);
         await assert.rejects(requestGrant(data, Key), /权限/);
     }
-    const base = '/api/preview-sessions/' + '0'.repeat(32);
+    const base = '/api/view-sessions/' + '0'.repeat(32);
     assert.deepEqual(paths, [base + '/files/f7', base + '/glb']);
     assert.equal(freed, 2);
 });
@@ -160,7 +160,7 @@ test('分块包只接受本次会话前缀，按文件和派生 GLB 分别向 gr
         assert.equal(result.grant.length, 88);
         assert.equal(new DataView(result.grant.buffer).getBigUint64(0, true), BigInt(expires));
     }
-    const base = '/api/preview-sessions/' + '0'.repeat(32);
+    const base = '/api/view-sessions/' + '0'.repeat(32);
     assert.deepEqual(paths, [base + '/files/f7/grant', base + '/glb/grant']);
     await assert.rejects(requestGrant(bytes, Key), /授权格式/);
     assert.equal(freed, 1);

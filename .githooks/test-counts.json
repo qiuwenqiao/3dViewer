@@ -11,7 +11,7 @@
     "tests/unit/model-range.test.mjs": 6,
     "tests/unit/model-regressions.test.mjs": 80,
     "tests/unit/occt-worker.test.mjs": 2,
-    "tests/unit/preview-input.test.mjs": 4,
+    "tests/unit/view-input.test.mjs": 4,
     "tests/unit/step-styles.test.mjs": 6
   },
   "browser": {

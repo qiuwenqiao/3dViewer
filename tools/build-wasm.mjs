@@ -51,5 +51,5 @@ if (selected.has('phoenix')) {
       '--features', 'model,cad-zstd', '--manifest-path', input, '--target-dir', modelTarget], {stdio: 'inherit', env});
   execFileSync('wasm-bindgen', ['--target', 'web', '--no-typescript', '--remove-name-section',
       '--out-dir', model, join(modelTarget, 'wasm32-unknown-unknown/release/phoenix_io.wasm')], {stdio: 'inherit', env});
-  copyFileSync(resolve(root, '../phoenix-io/preview-key.js'), join(model, 'preview-key.js'));
+  copyFileSync(resolve(root, '../phoenix-io/view-key.js'), join(model, 'view-key.js'));
 }

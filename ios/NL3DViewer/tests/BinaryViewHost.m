@@ -204,7 +204,7 @@ static BOOL ImagesNearlyIdentical(UIImage *a, UIImage *b, double *outDiffRatio) 
             [self finishWithResult:@{@"ok": @NO, @"error": error.localizedDescription ?: @"Load failed"}];
             return;
         }
-        BOOL popDisabledDuringPreview = !self.nav.interactivePopGestureRecognizer.enabled;
+        BOOL popDisabledDuringView = !self.nav.interactivePopGestureRecognizer.enabled;
         [viewer takeSnapshotWithCompletion:^(UIImage *initialImg, NSError *snapErr) {
             if (!initialImg || snapErr) {
                 [self finishWithResult:@{@"ok": @NO, @"error": snapErr.localizedDescription ?: @"Initial snapshot failed"}];
@@ -243,10 +243,10 @@ static BOOL ImagesNearlyIdentical(UIImage *a, UIImage *b, double *outDiffRatio) 
                             [self.nav popViewControllerAnimated:NO];
                             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                                 BOOL popRestored = (self.nav.interactivePopGestureRecognizer.enabled == origPopEnabled);
-                                BOOL ok = (nonBgRatio > 0.01) && popDisabledDuringPreview && popRestored && resetMatched;
+                                BOOL ok = (nonBgRatio > 0.01) && popDisabledDuringView && popRestored && resetMatched;
                                 [self finishWithResult:@{
                                     @"ok": @(ok),
-                                    @"popDisabledDuringPreview": @(popDisabledDuringPreview),
+                                    @"popDisabledDuringView": @(popDisabledDuringView),
                                     @"popRestored": @(popRestored),
                                     @"resetMatched": @(resetMatched),
                                     @"resetDiffRatio": @(resetDiff),

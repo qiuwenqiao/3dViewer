@@ -39,7 +39,7 @@ mod strips;
 mod trimmed;
 #[cfg(feature = "inventor")]
 mod vertex_blend;
-mod preview;
+mod view;
 mod rims;
 mod sphere;
 mod tolerance;
@@ -1366,7 +1366,7 @@ fn extract_sldprt_alphas(
 #[cfg(feature = "solidworks")]
 enum AppearanceInput<'a> {
     Local(&'a [u8]),
-    Parsed(preview::Appearance),
+    Parsed(view::Appearance),
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -1471,7 +1471,7 @@ pub fn decode_source(
     source: file_io::FileSource,
 ) -> Result<PartMesh, JsValue> {
     let file = source.bounded(256 << 20)?;
-    preview::part(extension, file).map_err(Into::into)
+    view::part(extension, file).map_err(Into::into)
 }
 
 //////////////////////////////////////////////////////////////////////////

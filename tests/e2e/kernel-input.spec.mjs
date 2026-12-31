@@ -10,7 +10,7 @@ for (const [extension, binary] of [['igs', 'occt-import-js'], ['step', 'occt-imp
             const path = new URL(request.url()).pathname;
             if (path.endsWith('.wasm')) modules.add(path.split('/').pop());
         });
-        await context.route('**/api/preview-sessions/**', route => {
+        await context.route('**/api/view-sessions/**', route => {
             keys.push(route.request().headers()['x-swz-cad-key']);
             return route.fulfill({status: 403});
         });

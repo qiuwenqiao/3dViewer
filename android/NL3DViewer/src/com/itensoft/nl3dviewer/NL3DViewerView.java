@@ -24,7 +24,7 @@ import org.json.JSONObject;
 import java.io.File;
 import java.util.Locale;
 
-/** Native offline 3D model preview view. All instance methods must be called on the UI thread. */
+/** Native offline 3D model viewer view. All instance methods must be called on the UI thread. */
 public final class NL3DViewerView extends FrameLayout {
     public enum State { CLOSED, LOADING, LOADED, FAILED }
 
@@ -125,13 +125,13 @@ public final class NL3DViewerView extends FrameLayout {
         updateToolbar();
     }
 
-    public static boolean canPreview(File file) {
-        return file != null && canPreviewName(file.getName());
+    public static boolean canView(File file) {
+        return file != null && canViewName(file.getName());
     }
 
-    public static boolean canPreviewName(String filename) {
+    public static boolean canViewName(String filename) {
         if (filename == null || filename.isEmpty()) return false;
-        return NL3DNativeBridge.canPreviewFilename(filename);
+        return NL3DNativeBridge.canViewFilename(filename);
     }
 
     public State getState() { return state; }

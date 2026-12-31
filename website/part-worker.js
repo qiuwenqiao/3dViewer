@@ -1,7 +1,7 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  按需加载零件解码模块，将可渲染的网格交给查看器主线程。
 
-import {readFile, checkOptionalFile, FileOpenError} from '../libs/phoenix/preview-key.js?v=13';
+import {readFile, checkOptionalFile, FileOpenError} from '../libs/phoenix/view-key.js?v=13';
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  由解析零件的实例接管范围读取器，普通文件直接借用字节。

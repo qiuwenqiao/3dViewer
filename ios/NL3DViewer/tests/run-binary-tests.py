@@ -70,16 +70,16 @@ def main():
     assert "WebKit" not in otool and "JavaScriptCore" not in otool, f"Forbidden WebKit linkage:\n{otool}"
 
     work = root / "Build" / "binary-tests"
-    app = work / "NL3DBinaryPreview.app"
+    app = work / "NL3DBinaryView.app"
     if app.exists():
         shutil.rmtree(app)
     framework = app / "Frameworks" / "NL3DViewer.framework"
     shutil.copytree(sim_fw_src, framework)
 
-    identifier = "com.itensoft.NL3DBinaryPreviewTest"
+    identifier = "com.itensoft.NL3DBinaryViewTest"
     info = {
         "CFBundleIdentifier": identifier,
-        "CFBundleExecutable": "NL3DBinaryPreview",
+        "CFBundleExecutable": "NL3DBinaryView",
         "CFBundleName": "NL3D Binary Test",
         "CFBundlePackageType": "APPL",
         "CFBundleVersion": "1",
@@ -113,7 +113,7 @@ def main():
         "xcrun", "clang", "-fobjc-arc", "-fmodules", "-target", "arm64-apple-ios15.0-simulator",
         "-isysroot", sdk, "-F", str(app / "Frameworks"), "-framework", "NL3DViewer",
         "-framework", "UIKit", "-framework", "MetalKit", "-Wl,-rpath,@executable_path/Frameworks",
-        str(root / "tests" / "BinaryPreviewHost.m"), "-o", str(app / "NL3DBinaryPreview"),
+        str(root / "tests" / "BinaryViewHost.m"), "-o", str(app / "NL3DBinaryView"),
     ], check=True)
     subprocess.run(["codesign", "--force", "--sign", "-", str(framework)], check=True)
     subprocess.run(["codesign", "--force", "--sign", "-", str(app)], check=True)

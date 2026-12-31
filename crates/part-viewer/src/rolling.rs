@@ -44,7 +44,7 @@ pub(super) fn tip(
             idx.coedges(k.as_str(), StandardIndex)
                 .and_then(|c| idx.edges(c.edge.as_str(), StandardIndex))
                 .and_then(|e| e.curve())
-                .is_some_and(|id| id.as_str().starts_with("inventor:preview:rail#"))
+                .is_some_and(|id| id.as_str().starts_with("inventor:view:rail#"))
         })
     {
         return None;
@@ -426,7 +426,7 @@ fn recover(
             reverse = backward ^ (co.sense != f.sense);
         }
         let id = CurveId::mint(&format!(
-            "inventor:preview:rail#{}",
+            "inventor:view:rail#{}",
             e.id.as_str().strip_prefix("inventor:brep:entity#")?
         ))
         .ok()?;
@@ -582,7 +582,7 @@ fn spherical_fillet(
         total += h;
         let circle = CircleCurve::try_new(origin, z, x, r).ok()?;
         let id = CurveId::mint(format!(
-            "inventor:preview:rail#{}",
+            "inventor:view:rail#{}",
             e.id.as_str().strip_prefix("inventor:brep:entity#")?
         ))
         .ok()?;

@@ -124,7 +124,7 @@ static bool meshShape(const TopoDS_Shape& shape, bool offsetArc, bool& hasTriang
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  支持两种调用模式：
-//       1. 默认无参模式：读取当前目录 input（禁止外参），输出 preview.glb（兼容旧版）
+//       1. 默认无参模式：读取当前目录 input（禁止外参），输出 view.glb（兼容旧版）
 //       2. 多文件沙盒模式：--root-file <rel_path> --out <out_glb>，仅允许读取沙盒根目录内已授权外参
 //Result: 0 表示导出完成，非零表示启动、安全校验、导入、网格化或导出失败
 int main(int argc, char* argv[]) try {
@@ -133,7 +133,7 @@ int main(int argc, char* argv[]) try {
     if (std::cin.get() != '1') return 1;
 #endif
     std::string rootRel;
-    std::string outPath = "preview.glb";
+    std::string outPath = "view.glb";
     bool sandboxMode = false;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];

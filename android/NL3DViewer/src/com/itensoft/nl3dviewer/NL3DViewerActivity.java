@@ -27,7 +27,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
-/** Ready-to-use native 3D preview Activity. Supports local File and content:// URI. */
+/** Ready-to-use native 3D view Activity. Supports local File and content:// URI. */
 public final class NL3DViewerActivity extends Activity {
     public static final String EXTRA_DISPLAY_NAME = "com.itensoft.nl3dviewer.displayName";
     public static final String EXTRA_LANGUAGE = "com.itensoft.nl3dviewer.language";
@@ -149,7 +149,7 @@ public final class NL3DViewerActivity extends Activity {
                     }
                 }
                 if (name == null || name.isEmpty()) throw new IOException("Missing display filename");
-                if (!cacheDir.isDirectory() && !cacheDir.mkdirs()) throw new IOException("Cannot create preview cache");
+                if (!cacheDir.isDirectory() && !cacheDir.mkdirs()) throw new IOException("Cannot create view cache");
                 copy = File.createTempFile("model-", ".bin", cacheDir);
                 try (InputStream in = resolver.openInputStream(uri); FileOutputStream out = new FileOutputStream(copy)) {
                     if (in == null) throw new IOException("Cannot open content URI");
@@ -157,7 +157,7 @@ public final class NL3DViewerActivity extends Activity {
                     long total = 0;
                     int n;
                     while ((n = in.read(buf)) != -1) {
-                        if (Thread.currentThread().isInterrupted() || destroyed) throw new IOException("Preview closed");
+                        if (Thread.currentThread().isInterrupted() || destroyed) throw new IOException("View closed");
                         total += n;
                         if (total > NL3DViewerView.MAX_FILE_BYTES) throw new IOException("Model exceeds 256 MiB limit");
                         out.write(buf, 0, n);

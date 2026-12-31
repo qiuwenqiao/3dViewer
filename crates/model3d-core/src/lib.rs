@@ -7,7 +7,7 @@ pub mod scene;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub use formats::{CPP_EXTENSION_FORMATS, NATIVE_SUPPORTED_EXTENSIONS, can_preview_filename};
+pub use formats::{CPP_EXTENSION_FORMATS, NATIVE_SUPPORTED_EXTENSIONS, can_view_filename};
 pub use scene::{
     AnimChannel, AnimInterpolation, AnimNode, AnimValues, AnimationClip, AnimationClipInfo,
     Camera, DrawBatch, MaterialDesc, ModelDocument, NodeInfo, SceneAnimation, SceneMetrics,

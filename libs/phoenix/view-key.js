@@ -18,11 +18,11 @@ export function requiresSource(bytes) {
 export function logicalSize(bytes, total = bytes.length) {
   if (!requiresSource(bytes)) return total;
   if (bytes[3] === 0x33) {
-    if (bytes[5] !== 0x53 || bytes.length < 64) throw new Error('缺少模型会话信息');
+    if (bytes[5] !== 0x53 || bytes.length < 64) throw new Error('缺少文件会话信息');
     const size = new DataView(bytes.buffer, bytes.byteOffset).getUint32(8, true);
     const count = Math.ceil(size / 65536);
-    if (!size || size > 256 * 1024 * 1024 || total < 128 + count * 25 || total > 128 + size + count * 24)
-      throw new Error('模型分块长度不符');
+    if (!size || size > 500 * 1024 * 1024 || total < 128 + count * 25 || total > 128 + size + count * 24)
+      throw new Error('文件分块长度不符');
     return size;
   }
   if (bytes.length < 64 || total < 576) throw new Error('预览模型或图纸头部不完整');
@@ -70,7 +70,7 @@ export async function requestGrant(bytes, Key) {
   const id = new DataView(bytes.buffer, bytes.byteOffset).getUint32(28, true);
   const key = new Key();
   try {
-    const path = '/api/preview-sessions/' + sid + (id === 0xffffffff ? '/glb' : '/files/f' + id);
+    const path = '/api/view-sessions/' + sid + (id === 0xffffffff ? '/glb' : '/files/f' + id);
     if (bytes[3] === 0x33) {
       const csrf = hex(bytes.subarray(32, 48)).replace(/^(........)(....)(....)(....)(............)$/, '$1-$2-$3-$4-$5');
       const response = await fetch(path + '/grant', {
@@ -81,11 +81,11 @@ export async function requestGrant(bytes, Key) {
           ...(bytes[52] ? {'X-CSRF-Token': csrf} : {}),
         },
       });
-      if (response.status !== 200) throw new Error('模型授权已失效或没有权限，请重新打开');
+      if (response.status !== 200) throw new Error('文件授权已失效或没有权限，请重新打开');
       const sealed = new Uint8Array(await response.arrayBuffer());
       const expires = Number(response.headers.get('X-SWZ-Expires'));
       if (sealed.length !== 80 || !Number.isSafeInteger(expires) || expires <= Date.now() / 1000)
-        throw new Error('模型授权格式或有效期无效');
+        throw new Error('文件授权格式或有效期无效');
       const grant = new Uint8Array(88);
       new DataView(grant.buffer).setBigUint64(0, BigInt(expires), true);
       grant.set(sealed, 8);
@@ -115,7 +115,7 @@ export async function requestGrant(bytes, Key) {
 //Result: 普通输入返回 null，范围读取器交给调用者消费或释放，授权错误原样传播。
 export async function openSource(bytes, module) {
   if (!requiresSource(bytes)) return null;
-  const {key, grant} = await requestGrant(bytes, module.PreviewKey);
+  const {key, grant} = await requestGrant(bytes, module.ViewKey);
   return new module.FileSource(bytes, key, grant);
 }
 
@@ -172,12 +172,12 @@ export async function openModelFiles(files, loadModule, kernelBuffer = null) {
 
     try {
         if (buffers.size) {
-            const {default: init, PreviewKey, PhoenixFile} = await loadModule();
+            const {default: init, ViewKey, PhoenixFile} = await loadModule();
             await init();
             for (const buffer of buffers) {
                 const data = new Uint8Array(buffer);
                 const byteLength = logicalSize(data);
-                const {key, grant} = await requestGrant(data, PreviewKey);
+                const {key, grant} = await requestGrant(data, ViewKey);
                 const handle = new PhoenixFile(data, key, grant);
                 opened.set(buffer, {byteLength, handle, sourceBuffer: buffer, readAt: (offset, length) => handle.read_at(offset, length).buffer});
             }

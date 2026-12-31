@@ -1,6 +1,6 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  读取 Rhino 模型、装配变换和外部材质。
-import { openKernelSource } from '../../../libs/phoenix/preview-key.js';
+import { openKernelSource } from '../../../libs/phoenix/view-key.js';
 
 import { Direction } from '../geometry/geometry.js';
 import { Matrix } from '../geometry/matrix.js';

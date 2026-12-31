@@ -38,7 +38,7 @@ pub fn normalize_extension(filename: &str) -> Option<String> {
     if lower.is_empty() { None } else { Some(lower) }
 }
 
-pub fn can_preview_filename(filename: &str) -> bool {
+pub fn can_view_filename(filename: &str) -> bool {
     let Some(ext) = normalize_extension(filename) else {
         return false;
     };

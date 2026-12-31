@@ -24,7 +24,7 @@ if (check) {
     'build/website_dev/step-worker.js','build/website_dev/iges-worker.js',
     'libs/part/swz_solidworks_bg.wasm.gz','libs/part/swz_inventor_bg.wasm.gz',
     'libs/part/swz_solidworks.js','libs/part/swz_inventor.js','libs/phoenix/phoenix_io_bg.wasm',
-    'libs/phoenix/phoenix_io.js','libs/phoenix/preview-key.js','libs/rhino3dm.wasm',
+    'libs/phoenix/phoenix_io.js','libs/phoenix/view-key.js','libs/rhino3dm.wasm',
     'libs/occt/occt-import-js.wasm','libs/web-ifc.wasm'];
   const html = readFileSync(join(dist,'website/index.html'),'utf8');
   for (const [,url] of html.matchAll(/(?:href|src)="([^"?#]+)/g)) {

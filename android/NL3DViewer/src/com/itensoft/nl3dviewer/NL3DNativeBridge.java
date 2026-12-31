@@ -5,7 +5,7 @@ final class NL3DNativeBridge {
         System.loadLibrary("nl3dviewer");
     }
 
-    static native boolean canPreviewFilename(String filename);
+    static native boolean canViewFilename(String filename);
     static native String supportedExtensions();
 
     static native long cancelTokenNew();

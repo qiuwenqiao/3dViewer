@@ -3,7 +3,7 @@
 
 use model3d_core::{
     Camera, CancelToken, DrawBatch, MaterialDesc, ModelDocument, NATIVE_SUPPORTED_EXTENSIONS,
-    OpenOptions, SiblingDirResolver, StandardView, Vertex, can_preview_filename, open_bytes,
+    OpenOptions, SiblingDirResolver, StandardView, Vertex, can_view_filename, open_bytes,
 };
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
@@ -241,12 +241,12 @@ pub extern "C" fn model3d_string_free(str_ptr: *mut c_char) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn model3d_can_preview_filename(utf8_filename: *const c_char) -> bool {
+pub extern "C" fn model3d_can_view_filename(utf8_filename: *const c_char) -> bool {
     catch_unwind(AssertUnwindSafe(|| {
         let Some(name) = (unsafe { read_cstr(utf8_filename) }) else {
             return false;
         };
-        can_preview_filename(name)
+        can_view_filename(name)
     }))
     .unwrap_or(false)
 }

@@ -184,9 +184,9 @@ export function startStaticServer(port = 0) {
         res.end();
         return;
       }
-      if (pathname === '/preview' || pathname === '/preview/') {
-        const previewPath = resolve(root, 'tools', 'preview.html');
-        const body = readFileSync(previewPath);
+      if (pathname === '/view' || pathname === '/view/') {
+        const viewPath = resolve(root, 'tools', 'view.html');
+        const body = readFileSync(viewPath);
         res.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8',
           'Content-Length': body.length,
@@ -360,5 +360,5 @@ if (import.meta.main) {
   const port = Number(process.env.PORT || 4173);
   const {origin} = await startStaticServer(port);
   console.log(`3dViewer static server listening at ${origin}/3d/website/index.html`);
-  console.log(`3dViewer local preview workbench:   ${origin}/preview`);
+  console.log(`3dViewer local view workbench:   ${origin}/view`);
 }

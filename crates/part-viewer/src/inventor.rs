@@ -20,7 +20,7 @@ pub(super) fn read(bytes: &[u8]) -> Result<(DecodeResult, SketchPreview), Decode
     let demand = DecodeDemand::at(DecodeDepth::Geometry).with_native(NativeDemand::None);
     let (ctx, root) = DecodeContext::from_root_bytes_at(bytes, &arena, &policy, demand)?;
     let snapshot = cadmpeg_container::compound::CompoundSnapshot::new(&ctx, root)?;
-    let (decoded, sketch) = preview(&ctx, snapshot, root)?;
+    let (decoded, sketch) = view(&ctx, snapshot, root)?;
     let part = DecodeResult::from_decoded_with(
         &ctx, decoded, InventorCodec::FORMAT, &Default::default(), ContentDigest::Omit,
     )?;
@@ -29,7 +29,7 @@ pub(super) fn read(bytes: &[u8]) -> Result<(DecodeResult, SketchPreview), Decode
 }
 
 // 本地和范围读取共用解码预算，在进入网格器前统一校正曲面方向。
-pub(super) fn preview<'a>(
+pub(super) fn view<'a>(
     ctx: &DecodeContext<'a>,
     snapshot: cadmpeg_container::compound::CompoundSnapshot<'a>,
     root: cadmpeg_core::decode::View<'a>,
@@ -631,7 +631,7 @@ fn align_trim_arcs(ir: &mut CadIr) {
         let Some(n) = edits.remove(&edge.id) else {
             continue;
         };
-        let Ok(id) = CurveId::mint(format!("inventor:preview:arc#{i}")) else {
+        let Ok(id) = CurveId::mint(format!("inventor:view:arc#{i}")) else {
             continue;
         };
         let Ok(carrier) = EdgeCarrier::new(Some(id.clone()), Some([0., 1.])) else {
@@ -697,7 +697,7 @@ pub(super) fn shared_chords(ir: &mut CadIr, display: &HashMap<FaceId, cadmpeg_co
     for (i, edge) in ir.geometry.edges.iter_mut().enumerate() {
         let Some(&(a, dir)) = lines.get(&edge.id) else { continue };
         let Ok(line) = LineCurve::try_new(a, dir) else { continue };
-        let Ok(id) = CurveId::mint(format!("inventor:preview:chord#{i}")) else { continue };
+        let Ok(id) = CurveId::mint(format!("inventor:view:chord#{i}")) else { continue };
         edge.carrier = EdgeCarrier::Curve(id.clone());
         ir.geometry.curves.push(Curve {
             id, source_object: None, parameter_range: None,
@@ -789,7 +789,7 @@ pub(super) fn straighten(
     part.geometry.curves.truncate(ir.geometry.curves.len());
     for (i, edge) in part.geometry.edges.iter_mut().enumerate() {
         let Some(&(a, dir)) = lines.get(&edge.id) else { continue };
-        let id = CurveId::mint(format!("inventor:preview:line#{i}")).ok()?;
+        let id = CurveId::mint(format!("inventor:view:line#{i}")).ok()?;
         repair.changed.push(i);
         edge.carrier = EdgeCarrier::Curve(id.clone());
         part.geometry.curves.push(Curve {
@@ -1153,11 +1153,11 @@ mod tests {
     #[test]
     fn piston_extrusion_and_its_rolling_fillet_keep_the_trim_and_chord() {
         let bytes = include_bytes!("../../../tests/fixtures/profile-piston.ipt");
-        let (part, preview) = read(bytes).unwrap();
+        let (part, sketch) = read(bytes).unwrap();
         let (ir, _, _) = part.into_parts();
         for face in [7, 31, 74] {
             let mut mesh = PartMesh::default();
-            let missing = append_faces(&ir, false, [face], &mut mesh, &mut 0, &preview.facets, false);
+            let missing = append_faces(&ir, false, [face], &mut mesh, &mut 0, &sketch.facets, false);
             assert!(missing.is_empty() && !mesh.indices.is_empty());
             // 不能填满宽 120 mm 的未裁剪拉伸面。
             assert!(mesh.positions.chunks_exact(3).all(|p| p[0].abs() < 28.));
@@ -1187,10 +1187,10 @@ mod tests {
     #[test]
     fn narrow_conical_chamfer_has_no_inverted_triangles() {
         let bytes = include_bytes!("../../../tests/fixtures/profile-piston.ipt");
-        let (part, preview) = read(bytes).unwrap();
+        let (part, sketch) = read(bytes).unwrap();
         let (ir, _, _) = part.into_parts();
         let mut mesh = PartMesh::default();
-        let missing = append_faces(&ir, false, [73], &mut mesh, &mut 0, &preview.facets, false);
+        let missing = append_faces(&ir, false, [73], &mut mesh, &mut 0, &sketch.facets, false);
         assert!(missing.is_empty() && !mesh.indices.is_empty());
         let vector = |data: &[f32], i: u32| {
             let i = 3 * i as usize;
@@ -1209,11 +1209,11 @@ mod tests {
     #[test]
     fn pulley_chamfer_retains_both_rims_when_their_sampling_differs() {
         let bytes = include_bytes!("../../../tests/fixtures/profile-pulley.ipt");
-        let (part, preview) = read(bytes).unwrap();
+        let (part, sketch) = read(bytes).unwrap();
         let (ir, _, _) = part.into_parts();
         let mut mesh = PartMesh::default();
         let mut uncertain = 0;
-        let missing = append_faces(&ir, false, [18], &mut mesh, &mut uncertain, &preview.facets, false);
+        let missing = append_faces(&ir, false, [18], &mut mesh, &mut uncertain, &sketch.facets, false);
         assert!(missing.is_empty() && !mesh.indices.is_empty());
         assert_eq!(uncertain, 0, "两圈分段数不同的锥形倒角仍未收敛");
         let mut boundary = HashSet::new();
@@ -1296,11 +1296,11 @@ mod tests {
     #[test]
     fn t_slot_bore_has_only_one_wall_across_the_unfolding_seam() {
         let bytes = include_bytes!("../../../tests/fixtures/t-slot-bore.ipt");
-        let (part, preview) = read(bytes).unwrap();
+        let (part, sketch) = read(bytes).unwrap();
         let (ir, _, _) = part.into_parts();
         let mut mesh = PartMesh::default();
         let mut uncertain = 0;
-        let missing = append_faces(&ir, false, [8], &mut mesh, &mut uncertain, &preview.facets, false);
+        let missing = append_faces(&ir, false, [8], &mut mesh, &mut uncertain, &sketch.facets, false);
         assert!(missing.is_empty());
         // 在 z=0 截取孔壁。正 x 半平面上的每条径向射线只应穿过一层。
         for slope in [0.25, 0.28, 0.31, 0.33] {
@@ -1356,11 +1356,11 @@ mod tests {
     #[test]
     fn cylinder_seam_does_not_span_the_roller_slot() {
         let bytes = include_bytes!("../../../tests/fixtures/slotted-roller.ipt");
-        let (part, preview) = read(bytes).unwrap();
+        let (part, sketch) = read(bytes).unwrap();
         let (ir, _, _) = part.into_parts();
         let mut mesh = PartMesh::default();
         let mut uncertain = 0;
-        let missing = append_faces(&ir, false, [2, 11], &mut mesh, &mut uncertain, &preview.facets, false);
+        let missing = append_faces(&ir, false, [2, 11], &mut mesh, &mut uncertain, &sketch.facets, false);
         assert!(missing.is_empty() && !mesh.indices.is_empty());
         // 侧视图中槽宽 0.2 mm，槽底位于 z=2.5。检查三角形三边与
         // 槽内横截面的交点，顶点都在槽外时仍可能跨过槽口。
@@ -1412,7 +1412,7 @@ mod tests {
     #[test]
     fn motor_hub_torus_keeps_both_the_chord_and_the_normal_limit() {
         let bytes = include_bytes!("../../../tests/fixtures/motor-hub.ipt");
-        let (part, preview) = read(bytes).unwrap();
+        let (part, sketch) = read(bytes).unwrap();
         let (ir, _, _) = part.into_parts();
         let face = &ir.geometry.faces[170];
         let surface = ir.geometry.surfaces.iter().find(|s| s.id == face.surface).unwrap();
@@ -1424,7 +1424,7 @@ mod tests {
         let options = Options::default();
         let mut mesh = PartMesh::default();
         let mut uncertain = 0;
-        let missing = append_faces(&ir, false, [170], &mut mesh, &mut uncertain, &preview.facets, false);
+        let missing = append_faces(&ir, false, [170], &mut mesh, &mut uncertain, &sketch.facets, false);
         assert!(missing.is_empty() && !mesh.indices.is_empty());
         let vector = |data: &[f32], i: u32| {
             let j = 3 * i as usize;
@@ -1448,11 +1448,11 @@ mod tests {
     #[test]
     fn fillet_sampling_preserves_the_adjacent_flat_contacts() {
         let bytes = include_bytes!("../../../tests/fixtures/board-fillet.ipt");
-        let (part, preview) = read(bytes).unwrap();
+        let (part, sketch) = read(bytes).unwrap();
         let (ir, _, _) = part.into_parts();
         let mut mesh = PartMesh::default();
         let mut uncertain = 0;
-        let missing = append_faces(&ir, false, [1856, 2338, 2340], &mut mesh, &mut uncertain, &preview.facets, false);
+        let missing = append_faces(&ir, false, [1856, 2338, 2340], &mut mesh, &mut uncertain, &sketch.facets, false);
         assert!(missing.is_empty() && !mesh.indices.is_empty());
         assert_eq!(uncertain, 0, "圆角及相邻平面必须同时满足精度要求");
         for tri in mesh.indices.chunks_exact(3) {
@@ -1470,12 +1470,12 @@ mod tests {
     #[test]
     fn torus_trim_limits_surface_normals_even_when_the_curve_is_flat() {
         let bytes = include_bytes!("../../../tests/fixtures/mount-blends.ipt");
-        let (part, preview) = read(bytes).unwrap();
+        let (part, sketch) = read(bytes).unwrap();
         let (ir, _, _) = part.into_parts();
         for i in [0, 18] {
             let mut mesh = PartMesh::default();
             let mut uncertain = 0;
-            let missing = append_faces(&ir, false, [i], &mut mesh, &mut uncertain, &preview.facets, false);
+            let missing = append_faces(&ir, false, [i], &mut mesh, &mut uncertain, &sketch.facets, false);
             assert!(missing.is_empty() && !mesh.indices.is_empty());
             for tri in mesh.indices.chunks_exact(3) {
                 let [a, b, c] = [0, 1, 2].map(|j| {
@@ -1494,13 +1494,13 @@ mod tests {
     #[test]
     fn round_helical_threads_stay_on_their_turn_across_the_profile_seam() {
         let bytes = include_bytes!("../../../tests/fixtures/round-threads.ipt");
-        let (part, preview) = read(bytes).unwrap();
+        let (part, sketch) = read(bytes).unwrap();
         let (mut ir, _, _) = part.into_parts();
         let faces = [4, 5, 9, 10];
         restore_surfaces(&mut ir, &faces);
         let mut mesh = PartMesh::default();
         let mut uncertain = 0;
-        let missing = append_faces(&ir, false, faces, &mut mesh, &mut uncertain, &preview.facets, true);
+        let missing = append_faces(&ir, false, faces, &mut mesh, &mut uncertain, &sketch.facets, true);
         assert!(missing.is_empty() && !mesh.indices.is_empty());
         let vector = |data: &[f32], i: u32| {
             let i = 3 * i as usize;
@@ -1539,12 +1539,12 @@ mod tests {
     }
 
     fn check_rolling_normals(bytes: &[u8], faces: [usize; 8]) {
-        let (part, preview) = read(bytes).unwrap();
+        let (part, sketch) = read(bytes).unwrap();
         let (ir, _, _) = part.into_parts();
         for i in faces {
             let mut mesh = PartMesh::default();
             let mut uncertain = 0;
-            let missing = append_faces(&ir, false, [i], &mut mesh, &mut uncertain, &preview.facets, false);
+            let missing = append_faces(&ir, false, [i], &mut mesh, &mut uncertain, &sketch.facets, false);
             assert!(missing.is_empty() && !mesh.indices.is_empty());
             assert_eq!(uncertain, 0, "圆角面 {i} 未收敛");
             let vector = |data: &[f32], k: u32| {
@@ -1563,11 +1563,11 @@ mod tests {
 
     #[test]
     fn pierced_rim_keeps_the_opening_and_both_bands() {
-        let (part, preview) = read(include_bytes!("../../../tests/fixtures/pierced-rim.ipt")).unwrap();
+        let (part, sketch) = read(include_bytes!("../../../tests/fixtures/pierced-rim.ipt")).unwrap();
         let (ir, _, _) = part.into_parts();
         let mut mesh = PartMesh::default();
         let mut uncertain = 0;
-        let missing = append_faces(&ir, false, [24], &mut mesh, &mut uncertain, &preview.facets, false);
+        let missing = append_faces(&ir, false, [24], &mut mesh, &mut uncertain, &sketch.facets, false);
         assert!(missing.is_empty() && !mesh.indices.is_empty());
         assert_eq!(uncertain, 0, "带内孔的轮辐曲面未收敛");
         assert!(mesh.positions.len() / 3 <= Options::default().max_vertices);
@@ -1622,11 +1622,11 @@ mod tests {
 
     #[test]
     fn coil_keeps_the_precise_winding_within_the_vertex_budget() {
-        let (part, preview) = read(include_bytes!("../../../tests/fixtures/coil-strip.ipt")).unwrap();
+        let (part, sketch) = read(include_bytes!("../../../tests/fixtures/coil-strip.ipt")).unwrap();
         let (ir, _, _) = part.into_parts();
         let mut mesh = PartMesh::default();
         let mut uncertain = 0;
-        let missing = append_faces(&ir, false, [5], &mut mesh, &mut uncertain, &preview.facets, false);
+        let missing = append_faces(&ir, false, [5], &mut mesh, &mut uncertain, &sketch.facets, false);
         assert!(missing.is_empty() && !mesh.indices.is_empty());
         assert_eq!(uncertain, 0, "不应退回原存的粗网格");
         assert!(mesh.positions.len() / 3 <= Options::default().max_vertices);
@@ -1642,7 +1642,7 @@ mod tests {
 
     #[test]
     fn trimmed_nut_thread_respects_chord_and_corner_angles() {
-        let (part, preview) = read(include_bytes!("../../../tests/fixtures/threaded-hex-nut.ipt")).unwrap();
+        let (part, sketch) = read(include_bytes!("../../../tests/fixtures/threaded-hex-nut.ipt")).unwrap();
         let (ir, _, _) = part.into_parts();
         let vector = |data: &[f32], i: u32| {
             let i = 3 * i as usize;
@@ -1651,7 +1651,7 @@ mod tests {
         for i in [4, 9, 10, 13, 15, 17, 19] {
             let mut mesh = PartMesh::default();
             let mut uncertain = 0;
-            let missing = append_faces(&ir, false, [i], &mut mesh, &mut uncertain, &preview.facets, false);
+            let missing = append_faces(&ir, false, [i], &mut mesh, &mut uncertain, &sketch.facets, false);
             assert!(missing.is_empty() && !mesh.indices.is_empty());
             for tri in mesh.indices.chunks_exact(3) {
                 let [a, b, c] = [0, 1, 2].map(|j| vector(&mesh.positions, tri[j]));
@@ -1870,7 +1870,7 @@ mod tests {
 
     #[test]
     fn led_adjacent_planes_share_the_same_straight_trim_despite_vertex_tolerance() {
-        let (part, mut preview) = read(include_bytes!("../../../tests/fixtures/led-tolerant-edge.ipt")).unwrap();
+        let (part, mut sketch) = read(include_bytes!("../../../tests/fixtures/led-tolerant-edge.ipt")).unwrap();
         let (ir, _, _) = part.into_parts();
         let model = cadmpeg_ir::index::ModelIndex::new_model_only(&ir);
         let edge = model.edges("inventor:brep:entity#662", cadmpeg_ir::index::StandardIndex).unwrap();
@@ -1878,7 +1878,7 @@ mod tests {
         for face in [25, 30] {
             let mut mesh = PartMesh::default();
             let mut uncertain = 0;
-            let missing = append_faces(&ir, false, [face], &mut mesh, &mut uncertain, &preview.facets, false);
+            let missing = append_faces(&ir, false, [face], &mut mesh, &mut uncertain, &sketch.facets, false);
             assert!(missing.is_empty());
             let point = |j: u32| {
                 let k = 3 * j as usize;
@@ -1908,7 +1908,7 @@ mod tests {
             assert_eq!(uncertain, 1, "原始直线与顶点偏差超过 0.01 mm，必须保留告警");
             if face == 25 {
                 // 原件可能在直边一侧保留端点重复的零面积片。它没有覆盖这条边。
-                let facets = preview.facets.get_mut(&ir.geometry.faces[face].id).unwrap();
+                let facets = sketch.facets.get_mut(&ir.geometry.faces[face].id).unwrap();
                 let index = |p: Point3| facets.positions.iter().position(|v| {
                     let [x, y, z] = v.map(f64::from);
                     p.distance(Point3::new(x, y, z)) < 1e-5
@@ -1953,11 +1953,11 @@ mod tests {
 
     #[test]
     fn trimmer_plane_has_no_perpendicular_triangles_after_rounding() {
-        let (part, preview) = read(include_bytes!("../../../tests/fixtures/trimmer-plane.ipt")).unwrap();
+        let (part, sketch) = read(include_bytes!("../../../tests/fixtures/trimmer-plane.ipt")).unwrap();
         let (ir, _, _) = part.into_parts();
         let mut mesh = PartMesh::default();
         let mut uncertain = 0;
-        assert!(append_faces(&ir, false, [221], &mut mesh, &mut uncertain, &preview.facets, false).is_empty());
+        assert!(append_faces(&ir, false, [221], &mut mesh, &mut uncertain, &sketch.facets, false).is_empty());
         assert_eq!(uncertain, 1);
         assert!(!mesh.indices.is_empty());
         for t in mesh.indices.chunks_exact(3) {
@@ -2001,11 +2001,11 @@ mod tests {
     #[test]
     fn crank_pole_keeps_consistent_edges_after_f32_rounding() {
         let bytes = include_bytes!("../../../tests/fixtures/valve-crank.ipt");
-        let (part, preview) = read(bytes).unwrap();
+        let (part, sketch) = read(bytes).unwrap();
         let (ir, _, _) = part.into_parts();
         let mut mesh = PartMesh::default();
         let mut uncertain = 0;
-        let missing = append_faces(&ir, false, [17, 19], &mut mesh, &mut uncertain, &preview.facets, false);
+        let missing = append_faces(&ir, false, [17, 19], &mut mesh, &mut uncertain, &sketch.facets, false);
         assert!(missing.is_empty() && !mesh.indices.is_empty());
         let point = |i: u32| std::array::from_fn::<_, 3, _>(|k| mesh.positions[i as usize * 3 + k].to_bits());
         let mut edges = std::collections::HashSet::new();
@@ -2021,9 +2021,9 @@ mod tests {
     #[test]
     fn shared_short_chord_preserves_the_cone_and_thread_without_a_gap() {
         let bytes = include_bytes!("../../../tests/fixtures/probe-thread.ipt");
-        let (part, preview) = read(bytes).unwrap();
+        let (part, sketch) = read(bytes).unwrap();
         let (mut ir, _, _) = part.into_parts();
-        let mesh = mesh_with_display(&mut ir, false, &preview.facets);
+        let mesh = mesh_with_display(&mut ir, false, &sketch.facets);
         assert!(mesh.warning.is_empty(), "{}", mesh.warning);
         // 螺纹收尾与锥面只共享这一条短边，导出后须一正一反各出现一次。
         let ends = [[0.86678666_f32, 1.4227568, -5.], [0.88705695, 1.4118366, -5.0007997]];
@@ -2095,8 +2095,8 @@ mod tests {
 
     #[test]
     fn rolling_fillet_on_a_spherical_end_keeps_the_contact_circle() {
-        let (part, preview) = read(include_bytes!("../../../tests/fixtures/resistor-fillet.ipt")).unwrap();
-        let mesh = finish_inventor(part, preview).unwrap();
+        let (part, sketch) = read(include_bytes!("../../../tests/fixtures/resistor-fillet.ipt")).unwrap();
+        let mesh = finish_inventor(part, sketch).unwrap();
         assert_closed_rolling_solid(&mesh);
         // 两端球面都必须采到与内侧圆角相切的纬圈。
         for x in [-2.8883682433473057, 2.8883682433473057] {
@@ -2113,7 +2113,7 @@ mod tests {
     }
 
     fn check_orientation<const N: usize>(bytes: &[u8], flanks: [usize; N], restore: bool) {
-        let (part, preview) = read(bytes).unwrap();
+        let (part, sketch) = read(bytes).unwrap();
         let (mut ir, _, _) = part.into_parts();
         let vector = |data: &[f32], i: u32| {
             let i = 3 * i as usize;
@@ -2124,7 +2124,7 @@ mod tests {
         }
         let mut mesh = PartMesh::default();
         let mut uncertain = 0;
-        let missing = append_faces(&ir, false, flanks, &mut mesh, &mut uncertain, &preview.facets, restore);
+        let missing = append_faces(&ir, false, flanks, &mut mesh, &mut uncertain, &sketch.facets, restore);
         assert!(missing.is_empty() && !mesh.indices.is_empty());
         for tri in mesh.indices.chunks_exact(3) {
             let [a, b, c] = [0, 1, 2].map(|k| vector(&mesh.positions, tri[k]));
@@ -2136,12 +2136,12 @@ mod tests {
     #[test]
     fn helical_bores_do_not_bridge_turns_on_nearly_cylindrical_cones() {
         let bytes = include_bytes!("../../../tests/fixtures/helical-bores.ipt");
-        let (part, preview) = read(bytes).unwrap();
+        let (part, sketch) = read(bytes).unwrap();
         let (ir, _, _) = part.into_parts();
         for i in [9, 26, 28, 29] {
             let mut mesh = PartMesh::default();
             let mut uncertain = 0;
-            let missing = append_faces(&ir, false, [i], &mut mesh, &mut uncertain, &preview.facets, false);
+            let missing = append_faces(&ir, false, [i], &mut mesh, &mut uncertain, &sketch.facets, false);
             assert!(missing.is_empty() && !mesh.indices.is_empty());
             let id = &ir.geometry.faces[i].surface;
             let surface = ir.geometry.surfaces.iter().find(|s| &s.id == id).unwrap();
@@ -2191,12 +2191,12 @@ mod tests {
     #[test]
     fn narrow_motor_walls_keep_their_circle_samples_instead_of_coarse_facets() {
         let bytes = include_bytes!("../../../tests/fixtures/motor-rims.ipt");
-        let (part, preview) = read(bytes).unwrap();
+        let (part, sketch) = read(bytes).unwrap();
         let (ir, _, _) = part.into_parts();
         for i in [18, 21] {
             let mut mesh = PartMesh::default();
             let mut uncertain = 0;
-            let missing = append_faces(&ir, false, [i], &mut mesh, &mut uncertain, &preview.facets, false);
+            let missing = append_faces(&ir, false, [i], &mut mesh, &mut uncertain, &sketch.facets, false);
             assert!(missing.is_empty() && !mesh.indices.is_empty());
             for tri in mesh.indices.chunks_exact(3) {
                 for j in 0..3 {
@@ -2214,11 +2214,11 @@ mod tests {
     #[test]
     fn thread_forming_tip_preserves_the_reversing_helix_and_cone_chord() {
         let bytes = include_bytes!("../../../tests/fixtures/thread-forming.ipt");
-        let (part, preview) = read(bytes).unwrap();
+        let (part, sketch) = read(bytes).unwrap();
         let (ir, _, _) = part.into_parts();
         let mut mesh = PartMesh::default();
         let mut uncertain = 0;
-        let missing = append_faces(&ir, false, [23], &mut mesh, &mut uncertain, &preview.facets, false);
+        let missing = append_faces(&ir, false, [23], &mut mesh, &mut uncertain, &sketch.facets, false);
         assert!(missing.is_empty() && !mesh.indices.is_empty());
         let mut boundary = HashSet::new();
         let angle = 0.28221530164371067_f64;
@@ -2271,8 +2271,8 @@ mod tests {
 
     #[test]
     fn group_finish_replaces_imported_colors_only_on_faces_without_a_style() {
-        let (part, preview) = read(include_bytes!("../../../tests/fixtures/shift-gear.ipt")).unwrap();
-        let mesh = finish_inventor(part, preview).unwrap();
+        let (part, sketch) = read(include_bytes!("../../../tests/fixtures/shift-gear.ipt")).unwrap();
+        let mesh = finish_inventor(part, sketch).unwrap();
         // 换挡齿轮的齿圈为金色，内圈为缎面青铜，文档默认材质是铝。
         let colors: Vec<_> = mesh.color_values.chunks_exact(4)
             .map(|c| std::array::from_fn::<_, 4, _>(|j| (c[j] * 255.).round() as u8))
@@ -2284,16 +2284,16 @@ mod tests {
         }
 
         // 胎面有独立面样式，不能改为组的黑色橡胶。
-        let (part, preview) = read(include_bytes!("../../../tests/fixtures/tread.ipt")).unwrap();
-        let mesh = finish_inventor(part, preview).unwrap();
+        let (part, sketch) = read(include_bytes!("../../../tests/fixtures/tread.ipt")).unwrap();
+        let mesh = finish_inventor(part, sketch).unwrap();
         let rgba: Vec<_> = mesh.color_values.iter().map(|v| (v * 255.).round() as u8).collect();
         assert_eq!(rgba, [128, 128, 128, 255]);
     }
 
     #[test]
     fn explicit_face_finish_overrides_imported_roller_color() {
-        let (part, preview) = read(include_bytes!("../../../tests/fixtures/roller-finish.ipt")).unwrap();
-        let mesh = finish_inventor(part, preview).unwrap();
+        let (part, sketch) = read(include_bytes!("../../../tests/fixtures/roller-finish.ipt")).unwrap();
+        let mesh = finish_inventor(part, sketch).unwrap();
         assert!(!mesh.indices.is_empty());
         assert_eq!(mesh.color_ranges, [0, (mesh.indices.len() / 3 - 1) as u32]);
         let rgba: Vec<_> = mesh.color_values.iter().map(|v| (v * 255.).round() as u8).collect();
@@ -2307,8 +2307,8 @@ mod tests {
             (include_bytes!("../../../tests/fixtures/aluminum-handle.ipt").as_slice(), [254, 254, 255, 255]),
             (include_bytes!("../../../tests/fixtures/polished-aluminum.ipt").as_slice(), [244, 244, 244, 255]),
         ] {
-            let (part, preview) = read(bytes).unwrap();
-            let mesh = finish_inventor(part, preview).unwrap();
+            let (part, sketch) = read(bytes).unwrap();
+            let mesh = finish_inventor(part, sketch).unwrap();
             assert!(!mesh.indices.is_empty());
             let rgba: Vec<_> = mesh.color_values.iter().map(|v| (v * 255.).round() as u8).collect();
             assert_eq!(rgba, expected);
@@ -2324,11 +2324,11 @@ mod tests {
             (include_bytes!("../../../tests/fixtures/finish-lens.ipt").as_slice(),
                 [(7, [141, 182, 235, 168]), (9, [69, 69, 69, 255]), (10, [191, 191, 191, 255])]),
         ] {
-            let (part, preview) = read(bytes).unwrap();
+            let (part, sketch) = read(bytes).unwrap();
             let (ir, _, _) = part.into_parts();
             for (i, expected) in faces {
                 let mut mesh = PartMesh::default();
-                let missing = append_faces(&ir, false, [i], &mut mesh, &mut 0, &preview.facets, false);
+                let missing = append_faces(&ir, false, [i], &mut mesh, &mut 0, &sketch.facets, false);
                 assert!(missing.is_empty() && !mesh.indices.is_empty());
                 let rgba: Vec<_> = mesh.color_values.iter().map(|v| (v * 255.).round() as u8).collect();
                 assert_eq!(rgba, expected, "面 {i} 外观不符");
@@ -2339,10 +2339,10 @@ mod tests {
     #[test]
     fn finish_override_resolves_external_red_paint() {
         let bytes = include_bytes!("../../../tests/fixtures/finish-red.ipt");
-        let (part, preview) = read(bytes).unwrap();
+        let (part, sketch) = read(bytes).unwrap();
         let (ir, _, _) = part.into_parts();
         let mut mesh = PartMesh::default();
-        let missing = append_faces(&ir, false, [4], &mut mesh, &mut 0, &preview.facets, false);
+        let missing = append_faces(&ir, false, [4], &mut mesh, &mut 0, &sketch.facets, false);
         assert!(missing.is_empty() && !mesh.indices.is_empty());
         assert_eq!(mesh.color_values, [0.7, 0., 0., 1.]);
     }
@@ -2350,7 +2350,7 @@ mod tests {
     #[test]
     fn finish_override_uses_the_bound_material_only_on_the_lamp() {
         let bytes = include_bytes!("../../../tests/fixtures/finish-lamp.ipt");
-        let (part, preview) = read(bytes).unwrap();
+        let (part, sketch) = read(bytes).unwrap();
         let (ir, _, _) = part.into_parts();
         // 灯罩的 Yellow 来自外部材质库，中心小圆面另有 Clear - Yellow，
         // 背板沿用组色。三者不能互相覆盖。
@@ -2360,7 +2360,7 @@ mod tests {
             (56, [191, 191, 191, 255]),
         ] {
             let mut mesh = PartMesh::default();
-            let missing = append_faces(&ir, false, [i], &mut mesh, &mut 0, &preview.facets, false);
+            let missing = append_faces(&ir, false, [i], &mut mesh, &mut 0, &sketch.facets, false);
             assert!(missing.is_empty() && !mesh.indices.is_empty());
             let rgba: Vec<_> = mesh.color_values.iter().map(|v| (v * 255.).round() as u8).collect();
             assert_eq!(rgba, expected, "面 {i} 外观不符");
@@ -2370,8 +2370,8 @@ mod tests {
     #[test]
     fn named_link_keeps_the_following_occurrence_aligned() {
         let bytes = include_bytes!("../../../tests/fixtures/named-link.ipt");
-        let (part, preview) = read(bytes).unwrap();
-        let mesh = finish_inventor(part, preview).unwrap();
+        let (part, sketch) = read(bytes).unwrap();
+        let mesh = finish_inventor(part, sketch).unwrap();
         assert_eq!(mesh.indices.len(), 12 * 3);
         assert!(mesh.warning.is_empty(), "{}", mesh.warning);
 
@@ -2379,15 +2379,15 @@ mod tests {
         let mut damaged = bytes.to_vec();
         assert_eq!(&damaged[67514..67518], &8_u32.to_le_bytes());
         damaged[67514..67518].copy_from_slice(&u32::MAX.to_le_bytes());
-        let (part, preview) = read(&damaged).unwrap();
-        assert!(finish_inventor(part, preview).unwrap().warning.contains("部分数据无法解析"));
+        let (part, sketch) = read(&damaged).unwrap();
+        assert!(finish_inventor(part, sketch).unwrap().warning.contains("部分数据无法解析"));
     }
 
     #[test]
     fn legacy_linked_part_reads_both_occurrences_and_rejects_invalid_table_state() {
         let bytes = include_bytes!("../../../tests/fixtures/linked-part.ipt");
-        let (part, preview) = read(bytes).unwrap();
-        let mesh = finish_inventor(part, preview).unwrap();
+        let (part, sketch) = read(bytes).unwrap();
+        let mesh = finish_inventor(part, sketch).unwrap();
         assert_eq!(mesh.indices.len(), 12 * 3);
         assert!(mesh.warning.is_empty(), "{}", mesh.warning);
 
@@ -2395,23 +2395,23 @@ mod tests {
         let mut invalid = bytes.to_vec();
         assert_eq!(&invalid[69296..69304], &[2, 0, 0, 0, 1, 0, 0, 0]);
         invalid[69300] = 2;
-        let (part, preview) = read(&invalid).unwrap();
-        let damaged = finish_inventor(part, preview).unwrap();
+        let (part, sketch) = read(&invalid).unwrap();
+        let damaged = finish_inventor(part, sketch).unwrap();
         assert!(damaged.warning.contains("部分数据无法解析"), "{}", damaged.warning);
 
         // 状态有效但第二条记录的标题长度越界时也不能报告解析成功。
         invalid[69300] = 1;
         invalid[69803..69807].copy_from_slice(&u32::MAX.to_le_bytes());
-        let (part, preview) = read(&invalid).unwrap();
-        let damaged = finish_inventor(part, preview).unwrap();
+        let (part, sketch) = read(&invalid).unwrap();
+        let damaged = finish_inventor(part, sketch).unwrap();
         assert!(damaged.warning.contains("部分数据无法解析"), "{}", damaged.warning);
     }
 
     #[test]
     fn solid_face_overrides_keep_the_switch_green_and_opaque() {
         let bytes = include_bytes!("../../../tests/fixtures/green-switch.ipt");
-        let (part, preview) = read(bytes).unwrap();
-        let mesh = finish_inventor(part, preview).unwrap();
+        let (part, sketch) = read(bytes).unwrap();
+        let mesh = finish_inventor(part, sketch).unwrap();
         let mut green = false;
         for color in mesh.color_values.chunks_exact(4) {
             let rgba = [0, 1, 2, 3].map(|i| (color[i] * 255.).round() as u8);
@@ -2426,11 +2426,11 @@ mod tests {
     #[test]
     fn rolling_ball_fillets_share_the_trimmed_bore_without_open_edges() {
         let bytes = include_bytes!("../../../tests/fixtures/rolling-bore.ipt");
-        let (part, preview) = read(bytes).unwrap();
+        let (part, sketch) = read(bytes).unwrap();
         let (mut ir, _, _) = part.into_parts();
         // 原件中该环面有四条接触线。直接使用存储的 43 个三角形时弦高达 0.087 mm。
         let mut rim = PartMesh::default();
-        let missing = append_faces(&ir, false, [58], &mut rim, &mut 0, &preview.facets, false);
+        let missing = append_faces(&ir, false, [58], &mut rim, &mut 0, &sketch.facets, false);
         assert!(missing.is_empty() && !rim.indices.is_empty());
         for tri in rim.indices.chunks_exact(3) {
             for j in 0..3 {
@@ -2443,18 +2443,18 @@ mod tests {
                 assert!(error <= 0.01, "缸孔圆角弦高 {error} mm");
             }
         }
-        let mesh = mesh_with_display(&mut ir, false, &preview.facets);
+        let mesh = mesh_with_display(&mut ir, false, &sketch.facets);
         assert_closed_rolling_solid(&mesh);
     }
 
     #[test]
     fn nested_rolling_ball_contacts_extend_beyond_both_support_rails() {
         let bytes = include_bytes!("../../../tests/fixtures/rolling-conrod-cap.ipt");
-        let (part, preview) = read(bytes).unwrap();
+        let (part, sketch) = read(bytes).unwrap();
         let (mut ir, _, _) = part.into_parts();
         assert_eq!(ir.geometry.faces.len(), 54);
         // 两个六边圆角的端部由另一层圆角裁剪，不能只取两侧接触线的共同区间。
-        let mesh = mesh_with_display(&mut ir, false, &preview.facets);
+        let mesh = mesh_with_display(&mut ir, false, &sketch.facets);
         assert_closed_rolling_solid(&mesh);
     }
 
@@ -2506,11 +2506,11 @@ mod tests {
             (include_bytes!("../../../tests/fixtures/thin-sponson.ipt").as_slice(), 3),
             (include_bytes!("../../../tests/fixtures/coin-tray.ipt").as_slice(), 25),
         ] {
-            let (part, preview) = read(bytes).unwrap();
+            let (part, sketch) = read(bytes).unwrap();
             let (ir, _, _) = part.into_parts();
             let mut mesh = PartMesh::default();
             let mut uncertain = 0;
-            let missing = append_faces(&ir, false, [face], &mut mesh, &mut uncertain, &preview.facets, false);
+            let missing = append_faces(&ir, false, [face], &mut mesh, &mut uncertain, &sketch.facets, false);
             assert!(missing.is_empty() && !mesh.indices.is_empty());
             assert_eq!(uncertain, 0);
             let vector = |data: &[f32], k: u32| {
@@ -2542,7 +2542,7 @@ mod tests {
     }
 
     fn check_loft_rim(bytes: &[u8], faces: &[usize]) {
-        let (part, preview) = read(bytes).unwrap();
+        let (part, sketch) = read(bytes).unwrap();
         let (ir, _, _) = part.into_parts();
         let mut builder = Tessellator::new(
             &ir,
@@ -2560,7 +2560,7 @@ mod tests {
                 [i],
                 &mut mesh,
                 &mut uncertain,
-                &preview.facets,
+                &sketch.facets,
                 false,
             );
             assert!(missing.is_empty() && !mesh.indices.is_empty());
@@ -2599,23 +2599,23 @@ mod tests {
 
     #[test]
     fn periodic_loft_checks_shared_vertices_at_the_actual_seam() {
-        let (part, preview) = read(include_bytes!("../../../tests/fixtures/perforated-hub.ipt")).unwrap();
+        let (part, sketch) = read(include_bytes!("../../../tests/fixtures/perforated-hub.ipt")).unwrap();
         let (ir, _, _) = part.into_parts();
         let mut mesh = PartMesh::default();
         let mut uncertain = 0;
         // 叶片的完整周期边从离侧边约 6.56 mm 的位置开始记录。
-        let missing = append_faces(&ir, false, [6], &mut mesh, &mut uncertain, &preview.facets, false);
+        let missing = append_faces(&ir, false, [6], &mut mesh, &mut uncertain, &sketch.facets, false);
         assert!(missing.is_empty() && !mesh.indices.is_empty());
         assert_eq!(uncertain, 0, "完整周期边应在实际侧边处闭合");
     }
 
     #[test]
     fn offset_seam_keeps_the_closed_surface_and_reports_the_gap() {
-        let (part, preview) = read(include_bytes!("../../../tests/fixtures/offset-seam.ipt")).unwrap();
+        let (part, sketch) = read(include_bytes!("../../../tests/fixtures/offset-seam.ipt")).unwrap();
         let (ir, _, _) = part.into_parts();
         let mut mesh = PartMesh::default();
         let mut uncertain = 0;
-        let missing = append_faces(&ir, false, [39], &mut mesh, &mut uncertain, &preview.facets, false);
+        let missing = append_faces(&ir, false, [39], &mut mesh, &mut uncertain, &sketch.facets, false);
         assert!(missing.is_empty() && !mesh.indices.is_empty(), "周期曲面不能消失");
         assert_eq!(uncertain, 1, "侧边偏差超过弦高，必须保留精度告警");
     }
@@ -2924,9 +2924,9 @@ mod tests {
     }
 
     fn check_spindle_trim(bytes: &[u8], i: usize, sheet: f64) {
-        let (part, preview) = read(bytes).unwrap();
+        let (part, sketch) = read(bytes).unwrap();
         let (mut ir, _, _) = part.into_parts();
-        shared_chords(&mut ir, &preview.facets);
+        shared_chords(&mut ir, &sketch.facets);
         let face = &ir.geometry.faces[i];
         let surface = ir
             .geometry
@@ -2947,7 +2947,7 @@ mod tests {
             [i],
             &mut mesh,
             &mut uncertain,
-            &preview.facets,
+            &sketch.facets,
             false,
         );
         assert!(missing.is_empty() && !mesh.indices.is_empty());
@@ -4164,7 +4164,7 @@ mod tests {
     }
 
     #[test]
-    fn fitted_torus_rim_keeps_the_chord_within_preview_tolerance() {
+    fn fitted_torus_rim_keeps_the_chord_within_view_tolerance() {
         let axis = Vector3::new(0., 0., 1.);
         let torus = TorusSurface::try_new(
             Point3::new(0., 0., 0.),
@@ -4616,7 +4616,7 @@ mod tests {
 
     #[test]
     fn spindle_with_two_collapsed_rings_keeps_the_closed_inner_sheet() {
-        let (part, preview) =
+        let (part, sketch) =
             read(include_bytes!("../../../tests/fixtures/closed-spindle.ipt")).unwrap();
         let (ir, _, _) = part.into_parts();
         let mut m = PartMesh::default();
@@ -4627,7 +4627,7 @@ mod tests {
             [0],
             &mut m,
             &mut uncertain,
-            &preview.facets,
+            &sketch.facets,
             false,
         );
         assert!(missing.is_empty() && !m.indices.is_empty());

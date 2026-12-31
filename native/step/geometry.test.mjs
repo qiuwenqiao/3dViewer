@@ -22,12 +22,12 @@ async function convert(source, sandbox = false) {
   const name = sandbox ? 'part.step' : 'input';
   writeFileSync(resolve(cwd, name), source);
   const args = sandbox ? ['--root-file', name, '--out', 'part.glb'] : [];
-  const output = resolve(cwd, sandbox ? 'part.glb' : 'preview.glb');
+  const output = resolve(cwd, sandbox ? 'part.glb' : 'view.glb');
   writeFileSync(output, '');
   execFileSync(resolve(process.argv[2]), args, {cwd, input: '1', windowsHide: true});
   const bytes = readFileSync(output);
   const importer = new ImporterGltf();
-  await new Promise((resolve, reject) => importer.Import('preview.glb', 'glb',
+  await new Promise((resolve, reject) => importer.Import('view.glb', 'glb',
     bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength), {
       getDefaultMaterialColor: () => new RGBColor(200, 200, 200),
       getDefaultLineMaterialColor: () => new RGBColor(0, 0, 0),

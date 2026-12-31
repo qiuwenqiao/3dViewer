@@ -91,7 +91,7 @@ export function testPlan(staged, {changes = new Map(), forceFull = false, fixtur
   };
   const format = name => {
     if (name === 'inventor') unit('inventor-mesh');
-    if (name === 'mesh') unit('engine','model-range','model-regressions','preview-input');
+    if (name === 'mesh') unit('engine','model-range','model-regressions','view-input');
     if (name === '3mf') unit('3mf','engine');
     if (name === 'fbx') unit('fbx');
     if (name === 'step') unit('step-styles');
@@ -250,8 +250,8 @@ export function testPlan(staged, {changes = new Map(), forceFull = false, fixtur
       if (file === 'capture.mjs' || file.endsWith('capture-freecad.py')) add('freecad');
       if (file === 'capture-blender.py') add('blender');
       if (path.endsWith('.ps1')) add('powershell');
-    } else if (path === 'tools/preview.html') {
-      add('preview');
+    } else if (path === 'tools/view.html' || path === 'tools/preview.html') {
+      add('view');
       unit('dev-server');
     } else if (/^tests\/unit\/.*\.test\.m?js$/.test(path)) {
       units.add(path);
@@ -356,7 +356,7 @@ export function commitScope(staged, local, plan = testPlan(staged)) {
   const dirty = local.filter(path => {
     if (plan.manifests.length && /(?:^|\/)Cargo\.(?:toml|lock)$/.test(path)) return true;
     if (/^\.cargo\/config(?:\.toml)?$/.test(path)) return plan.manifests.length > 0 || has('part','ffi','wasm','container','test-support','codec-sldprt','codec-inventor');
-    if (path === 'tools/preview.html') return has('preview','web');
+    if (path === 'tools/view.html') return has('view','web');
     if (path === 'LICENSE.md') return has('pack');
     if (docs(path)) return false;
     if (path.startsWith('tests/e2e/') && path.endsWith('.spec.mjs'))

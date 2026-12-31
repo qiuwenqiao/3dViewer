@@ -190,10 +190,10 @@ bool invokeJavaGrantCallback(
 
 #define JNI_FN(ret, name) extern "C" JNIEXPORT ret JNICALL Java_com_itensoft_nl3dviewer_NL3DNativeBridge_##name
 
-JNI_FN(jboolean, canPreviewFilename)(JNIEnv *env, jclass, jstring filename) {
+JNI_FN(jboolean, canViewFilename)(JNIEnv *env, jclass, jstring filename) {
     std::string name = utf8(env, filename);
     if (env->ExceptionCheck()) return JNI_FALSE;
-    return model3d_can_preview_filename(name.c_str()) ? JNI_TRUE : JNI_FALSE;
+    return model3d_can_view_filename(name.c_str()) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNI_FN(jstring, supportedExtensions)(JNIEnv *env, jclass) {

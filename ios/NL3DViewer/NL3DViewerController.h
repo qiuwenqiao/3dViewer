@@ -43,8 +43,8 @@ typedef NSData * _Nullable (^NL3DOnlineGrantHandler)(NSData *publicKey32, NSErro
 @property (nonatomic, copy, nullable) void (^onLoaded)(NL3DViewerController *viewer);
 @property (nonatomic, copy, nullable) void (^onError)(NL3DViewerController *viewer, NSError *error);
 
-+ (BOOL)canPreviewURL:(NSURL *)url;
-+ (BOOL)canPreviewFilename:(NSString *)filename;
++ (BOOL)canViewURL:(NSURL *)url;
++ (BOOL)canViewFilename:(NSString *)filename;
 
 - (instancetype)initWithFileURL:(NSURL *)fileURL NS_DESIGNATED_INITIALIZER;
 - (instancetype)initWithFileURL:(NSURL *)fileURL

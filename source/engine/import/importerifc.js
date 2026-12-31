@@ -1,6 +1,6 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  将 IFC 构件网格、表面材质和属性集转换为查看器的米制模型。
-import { openKernelSource } from '../../../libs/phoenix/preview-key.js';
+import { openKernelSource } from '../../../libs/phoenix/view-key.js';
 import { Vector3 } from 'three';
 import { Coord3D } from '../geometry/coord3d.js';
 import { Direction } from '../geometry/geometry.js';

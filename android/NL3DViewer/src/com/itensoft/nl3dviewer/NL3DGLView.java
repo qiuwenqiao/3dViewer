@@ -165,7 +165,7 @@ final class NL3DGLView extends GLSurfaceView implements GLSurfaceView.Renderer {
     void close() {
         closed = true;
         SnapshotHandler snap = pendingSnapshot.getAndSet(null);
-        if (snap != null) snap.onComplete(null, new IllegalStateException("Preview closed"));
+        if (snap != null) snap.onComplete(null, new IllegalStateException("View closed"));
         detachDocumentAndWait();
     }
 
@@ -494,7 +494,7 @@ final class NL3DGLView extends GLSurfaceView implements GLSurfaceView.Renderer {
                     }
                     Bitmap bmp = Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888);
                     main.post(() -> {
-                        if (closed) { bmp.recycle(); snap.onComplete(null, new IllegalStateException("Preview closed")); }
+                        if (closed) { bmp.recycle(); snap.onComplete(null, new IllegalStateException("View closed")); }
                         else snap.onComplete(bmp, null);
                     });
                 } catch (RuntimeException | OutOfMemoryError error) {

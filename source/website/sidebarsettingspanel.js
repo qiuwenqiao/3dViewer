@@ -96,7 +96,7 @@ class EnvironmentMapPopup extends PopupDialog
                 name : 'noimage'
             });
             for (let envMapImage of envMapImages) {
-                envMapImage.element = AddDomElement (contentDiv, 'img', 'ov_environment_map_preview');
+                envMapImage.element = AddDomElement (contentDiv, 'img', 'ov_environment_map_view');
                 envMapImage.element.setAttribute ('src', 'assets/envmaps/' + envMapImage.name + '.jpg');
                 let isSelected = false;
                 if (settings.backgroundIsEnvMap) {
@@ -133,7 +133,7 @@ class EnvironmentMapPopup extends PopupDialog
             }
 
             for (let envMapImage of envMapImages) {
-                envMapImage.element = AddDomElement (contentDiv, 'img', 'ov_environment_map_preview');
+                envMapImage.element = AddDomElement (contentDiv, 'img', 'ov_environment_map_view');
                 envMapImage.element.setAttribute ('src', 'assets/envmaps/' + envMapImage.name + '.jpg');
                 if (envMapImage.name === settings.environmentMapName) {
                     envMapImage.element.classList.add ('selected');
@@ -312,10 +312,10 @@ class SettingsModelDisplaySection extends SettingsSection
         if (this.environmentMapPhongDiv !== null) {
             if (this.settings.backgroundIsEnvMap) {
                 UpdateImage (this.environmentMapPhongInput, this.settings.environmentMapName);
-                this.environmentMapPhongInput.classList.remove ('ov_environment_map_preview_no_color');
+                this.environmentMapPhongInput.classList.remove ('ov_environment_map_view_no_color');
             } else {
                 this.environmentMapPhongInput.style.backgroundImage = null;
-                this.environmentMapPhongInput.classList.add ('ov_environment_map_preview_no_color');
+                this.environmentMapPhongInput.classList.add ('ov_environment_map_view_no_color');
             }
         }
         if (this.environmentMapPbrDiv !== null) {

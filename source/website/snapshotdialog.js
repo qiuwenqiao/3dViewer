@@ -24,10 +24,10 @@ export function ShowSnapshotDialog (viewer)
         return viewer.GetImageAsDataUrl (size[0], size[1], isTransparent);
     }
 
-    function UpdatePreview (viewer, previewImage, size, isTransparent)
+    function UpdateView (viewer, viewImage, size, isTransparent)
     {
         let url = GetImageUrl (viewer, size, isTransparent);
-        previewImage.src = url;
+        viewImage.src = url;
     }
 
     function UpdateCustomStatus (sizes, customIndex, selectedIndex)
@@ -111,8 +111,8 @@ export function ShowSnapshotDialog (viewer)
     let dialogDiv = dialog.GetContentDiv ();
     dialogDiv.classList.add ('ov_snapshot_dialog');
 
-    let previewImage = CreateDomElement ('img', 'ov_snapshot_dialog_preview');
-    contentDiv.appendChild (previewImage);
+    let viewImage = CreateDomElement ('img', 'ov_snapshot_dialog_view');
+    contentDiv.appendChild (viewImage);
 
     let optionsDiv = AddDiv (contentDiv, 'ov_snapshot_dialog_options');
 
@@ -131,17 +131,17 @@ export function ShowSnapshotDialog (viewer)
         AddSizeRadioButton (optionsDiv, 'snapshot_' + i.toString (), size.name, selected, () => {
             selectedIndex = i;
             CookieSetStringVal ('ov_last_snapshot_size', size.name);
-            UpdatePreview (viewer, previewImage, GetSize (sizes, i), isTransparent);
+            UpdateView (viewer, viewImage, GetSize (sizes, i), isTransparent);
             UpdateCustomStatus (sizes, customIndex, selectedIndex);
         });
     }
 
     customSize.widthInput = AddWidthHeightNumberInput (optionsDiv, Loc ('Width'), (val) => {
-        UpdatePreview (viewer, previewImage, GetSize (sizes, selectedIndex), isTransparent);
+        UpdateView (viewer, viewImage, GetSize (sizes, selectedIndex), isTransparent);
         CookieSetIntVal ('ov_snapshot_custom_width', val);
     });
     customSize.heightInput = AddWidthHeightNumberInput (optionsDiv, Loc ('Height'), (val) => {
-        UpdatePreview (viewer, previewImage, GetSize (sizes, selectedIndex), isTransparent);
+        UpdateView (viewer, viewImage, GetSize (sizes, selectedIndex), isTransparent);
         CookieSetIntVal ('ov_snapshot_custom_height', val);
     });
     customSize.widthInput.value = CookieGetIntVal ('ov_snapshot_custom_width', 1000);
@@ -152,11 +152,11 @@ export function ShowSnapshotDialog (viewer)
 
     let transparentCheckbox = AddCheckbox (optionsDiv, 'snapshot_transparent_background', Loc ('Transparent background'), isTransparent, () => {
         isTransparent = transparentCheckbox.checked;
-        UpdatePreview (viewer, previewImage, GetSize (sizes, selectedIndex), isTransparent);
+        UpdateView (viewer, viewImage, GetSize (sizes, selectedIndex), isTransparent);
         CookieSetBoolVal ('ov_last_snapshot_transparent', isTransparent);
     });
 
-    UpdatePreview (viewer, previewImage, GetSize (sizes, selectedIndex), isTransparent);
+    UpdateView (viewer, viewImage, GetSize (sizes, selectedIndex), isTransparent);
 
     dialog.Open ();
     return dialog;

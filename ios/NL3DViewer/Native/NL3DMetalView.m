@@ -292,7 +292,7 @@ static simd_float4x4 MatrixFromColumnMajor(const float m[16]) {
     if (self.snapshotCompletion) {
         void (^cb)(UIImage *, NSError *) = self.snapshotCompletion;
         self.snapshotCompletion = nil;
-        cb(nil, NL3DMetalError(@"预览已关闭 / Preview closed"));
+        cb(nil, NL3DMetalError(@"预览已关闭 / View closed"));
     }
 }
 
@@ -682,7 +682,7 @@ static simd_float4x4 MatrixFromColumnMajor(const float m[16]) {
         dispatch_async(dispatch_get_main_queue(), ^{
             typeof(self) self = weakSelf;
             if (!self) {
-                if (snapshot) snapshot(nil, NL3DMetalError(@"预览已关闭 / Preview closed"));
+                if (snapshot) snapshot(nil, NL3DMetalError(@"预览已关闭 / View closed"));
                 return;
             }
             self.drawingInFlight = NO;

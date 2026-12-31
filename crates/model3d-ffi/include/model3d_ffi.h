@@ -20,8 +20,8 @@ const char* model3d_last_error(void);
 /** Frees a heap-allocated UTF-8 string returned by Rust (safe with NULL). */
 void model3d_string_free(char* str);
 
-/** Returns true if filename extension is natively previewable in this build. */
-bool model3d_can_preview_filename(const char* utf8_filename);
+/** Returns true if filename extension is natively viewable in this build. */
+bool model3d_can_view_filename(const char* utf8_filename);
 
 /** Returns a static comma-separated list of natively supported extensions (e.g. "stl,obj,..."). */
 const char* model3d_supported_extensions(void);

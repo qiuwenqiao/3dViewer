@@ -108,7 +108,7 @@ flowchart TD
 
 ## 4. 跨端串行 C ABI 规范（`model3d_ffi.h`）
 
-设计原则对齐 `dxfViewer` 的 `dwg-native-preview`：
+设计原则对齐 `dxfViewer` 的 `dwg-native-view`：
 - **单一所有权**：Rust 分配的不透明句柄（`Model3dDocument*`、`Model3dPreparedMesh*`、`Model3dCancelToken*`）和返回字符串只能由对应的 `model3d_*_free` 释放一次；帧缓冲指针为向句柄借用的连续只读内存切片，平台层完成 Metal `MTLBuffer` / GLES `glBufferData` 上传后即可通知 Rust 释放 CPU 侧几何副本（仅保留轻量构件树、包围球和变换供交互与上下文丢失恢复，或按内存预算保留）。
 - **异常隔离**：所有 `extern "C"` 入口内部统一通过 `std::panic::catch_unwind` 包裹，任何错误或 panic 均写入当前线程的 `LAST_ERROR` 并返回空指针或 `false`，绝不跨 FFI 栈展开。
 - **多文件与附带资源回调**：针对 `.gltf + .bin + *.png` 或 `.obj + .mtl + *.jpg` 等同目录多文件模型，默认支持在受控父目录内按相对路径安全只读解析（拒绝 `..` 路径穿越与符号链接越界），同时支持宿主通过回调按文件名提供内存流。
@@ -373,8 +373,8 @@ typedef NS_ENUM(NSInteger, NL3DStandardView) {
 @property (nonatomic, readonly) NSArray<NSDictionary *> *modelNodes;
 @property (nonatomic, readonly, nullable) NSDictionary *renderStatistics;
 
-+ (BOOL)canPreviewURL:(NSURL *)url;
-+ (BOOL)canPreviewFilename:(NSString *)filename;
++ (BOOL)canViewURL:(NSURL *)url;
++ (BOOL)canViewFilename:(NSString *)filename;
 
 - (instancetype)initWithFileURL:(NSURL *)fileURL NS_DESIGNATED_INITIALIZER;
 - (instancetype)initWithFileURL:(NSURL *)fileURL

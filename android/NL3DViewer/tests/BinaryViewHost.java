@@ -18,7 +18,7 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 
-public final class BinaryPreviewHost extends Activity {
+public final class BinaryViewHost extends Activity {
     private final Handler main = new Handler(Looper.getMainLooper());
     private NL3DViewerView viewer;
     private boolean finished;
@@ -93,7 +93,7 @@ public final class BinaryPreviewHost extends Activity {
                         writeResult(false, "Initial snapshot failed: " + err, null);
                         return;
                     }
-                    savePng(initial, "preview.png");
+                    savePng(initial, "view.png");
                     double nonBg = nonBackgroundRatio(initial);
                     if (!runControls) {
                         JSONObject extra = new JSONObject();
@@ -103,7 +103,7 @@ public final class BinaryPreviewHost extends Activity {
                             extra.put("statistics", v.getRenderStatistics());
                         } catch (Exception ignored) {}
                         initial.recycle();
-                        writeResult(nonBg > 0.01, nonBg > 0.01 ? null : "Blank preview image", extra);
+                        writeResult(nonBg > 0.01, nonBg > 0.01 ? null : "Blank view image", extra);
                         return;
                     }
                     // Exercise full control API then reset and compare pixels.
@@ -183,7 +183,7 @@ public final class BinaryPreviewHost extends Activity {
         intent.putExtra(NL3DViewerActivity.EXTRA_DELETE_FILE_ON_CLOSE, deleteOnClose);
         startActivityForResult(intent, 1001);
         final File checkFile = target;
-        // Finish the launched preview activity after it renders so we verify lifecycle & cleanup.
+        // Finish the launched view activity after it renders so we verify lifecycle & cleanup.
         main.postDelayed(() -> finishActivity(1001), 2200);
         main.postDelayed(() -> {
             boolean ok = !deleteOnClose || !checkFile.exists();

@@ -192,9 +192,9 @@ pub fn parse(
     let policy = DecodePolicy::default();
     let (ctx, root) = DecodeContext::from_root_bytes_at(bytes, &arena, &policy, demand)
         .map_err(|e| format!("SolidWorks container setup failed: {e}"))?;
-    let mut preview_display = Vec::new();
+    let mut view_display = Vec::new();
     let decoded = SldprtCodec
-        .preview_bytes(&ctx, root, Some(&mut preview_display))
+        .preview_bytes(&ctx, root, Some(&mut view_display))
         .map_err(|e| format!("SolidWorks .sldprt decode failed: {e}"))?;
     ctx.finish_session()
         .map_err(|e| format!("SolidWorks decode session error: {e}"))?;
@@ -202,8 +202,8 @@ pub fn parse(
 
     check_cancelled(cancel)?;
     let mut inline_alphas = collect_inline_alphas(bytes);
-    if !preview_display.is_empty() {
-        scan_visual_alphas(&preview_display, &mut inline_alphas);
+    if !view_display.is_empty() {
+        scan_visual_alphas(&view_display, &mut inline_alphas);
     }
 
     let mut appearances: HashMap<&AppearanceId, [u8; 4]> = HashMap::new();

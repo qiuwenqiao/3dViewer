@@ -133,7 +133,7 @@ fn parse(
         #[cfg(feature = "inventor")]
         "ipt" => {
             let snapshot = cadmpeg_container::compound::CompoundSnapshot::from_input(&ctx, file)?;
-            let (decoded, sketch) = inventor::preview(
+            let (decoded, sketch) = inventor::view(
                 &ctx, snapshot, cadmpeg_core::decode::View::over_retained(identity),
             )?;
             (decoded, InventorCodec::FORMAT, Attributes { sketch, ..Default::default() })
@@ -323,7 +323,7 @@ pub(crate) mod tests {
     //////////////////////////////////////////////////////////////////////////
     //Desc:  显示网格已覆盖全部面时，两种预览入口均保留拓扑和网格，不再派生建模用的参数边界。
     #[test]
-    fn cached_preview_keeps_topology_without_rebuilding_boundaries() {
+    fn cached_view_keeps_topology_without_rebuilding_boundaries() {
         let bytes = include_bytes!("../../../tests/fixtures/new900/rob-12107.sldprt");
         let (input, _) = sldprt::prepare(bytes);
         let local = read_part(&SldprtCodec, &input).unwrap();
@@ -344,7 +344,7 @@ pub(crate) mod tests {
     //////////////////////////////////////////////////////////////////////////
     //Desc:  缺少显示网格的零件仍需补齐参数边界，保证能从实体生成完整三角面。
     #[test]
-    fn uncached_preview_tessellates_solid() {
+    fn uncached_view_tessellates_solid() {
         let source = Probe { bytes: PART, forbidden: 0..0, largest: Default::default() };
         let (part, attrs) = parse("sldprt", &source, &[1; 32]).unwrap();
         assert!(part.ir().model.tessellations.is_empty());

@@ -19,9 +19,9 @@ mkdirSync(cwd, {recursive: true});
 async function convert(name) {
   copyFileSync('tests/fixtures/' + name + '.step', resolve(cwd, 'input'));
   execFileSync(resolve(process.argv[2]), [], {cwd, input: '1', windowsHide: true});
-  const bytes = readFileSync(resolve(cwd, 'preview.glb'));
+  const bytes = readFileSync(resolve(cwd, 'view.glb'));
   const importer = new ImporterGltf();
-  await new Promise((resolve, reject) => importer.Import('preview.glb', 'glb',
+  await new Promise((resolve, reject) => importer.Import('view.glb', 'glb',
     bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength), {
       getDefaultMaterialColor: () => new RGBColor(200, 200, 200),
       getDefaultLineMaterialColor: () => new RGBColor(0, 0, 0),
