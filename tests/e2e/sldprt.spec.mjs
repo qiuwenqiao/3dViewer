@@ -1379,6 +1379,59 @@ test('SLDPRT 基准轴名称放大后按正交视口短边保持字距和基线'
   for (const {bottom} of bounds) expect(Math.abs(bottom - 101)).toBeLessThanOrEqual(1);
 });
 
+test('SLDPRT 基准轴名称中同一存档宽度的字母仍保留各自的步进', async ({page}) => {
+  const starts = [];
+  for (const letter of ['H', 'a']) {
+    const height = await openLabel(page, 'Century Gothic', letter.repeat(14),
+      Array(14).fill(492 / 720 * 12 * .0254 / 72), false, 0, true, undefined, 0);
+    starts.push(await page.evaluate(height => {
+      const unit = height / 256;
+      window.modelViewerTest.setOrthographicView({
+        center: [(2170 + 384) * unit, -30 + height / 2, 0],
+        right: [1, 0, 0], up: [0, 1, 0], size: [768, 768], unit, background: [0, 0, 0, 0],
+      });
+      // 第十三个字母前有留白。沿竖向统计笔画，以免横线或圆弧影响左界。
+      const pixels = new Uint8Array(160 * 256 * 4);
+      const gl = document.getElementById('viewer').getContext('webgl2');
+      gl.readPixels(20, 256, 160, 256, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      for (let x = 0; x < 160; x++) {
+        for (let y = 0; y < 256; y++) {
+          if (pixels[(y * 160 + x) * 4 + 3] >= 128) return 2190 + x;
+        }
+      }
+      return -1;
+    }, height));
+  }
+  expect(Math.abs(starts[0] - 2233)).toBeLessThanOrEqual(2);
+  expect(Math.abs(starts[1] - 2205)).toBeLessThanOrEqual(2);
+});
+
+test('SLDPRT 长基准面名称放大后各字母的间距不累积漂移', async ({page}) => {
+  const widths = [466, 468, 439, 244, 468, 217, 471, 226, 484, 217, 471, 438, 439, 493];
+  const height = await openLabel(page, 'Century Gothic', 'centerofground',
+    widths.map(width => width / 720 * 12 * .0254 / 72), false, 0, false, undefined, 0);
+  const edges = await page.evaluate(height => {
+    // 正对字框，沿 n 和 d 的中部横穿四条竖笔，记录它们相对于文字原点的左界。
+    const unit = height / 512;
+    window.modelViewerTest.setOrthographicView({
+      center: [(3430 + 384) * unit, -30 + height * .54256, 0],
+      right: [1, 0, 0], up: [0, 1, 0], size: [768, 768], unit, background: [0, 0, 0, 0],
+    });
+    const gl = document.getElementById('viewer').getContext('webgl2');
+    const pixels = new Uint8Array(768 * 4);
+    gl.readPixels(0, 384, 768, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    const starts = [];
+    for (let i = 1; i < 768; i++) {
+      if (pixels[i * 4 + 3] >= 128 && pixels[i * 4 - 1] < 128) starts.push(3430 + i);
+    }
+    return starts;
+  }, height);
+  expect(edges).toHaveLength(4);
+  for (const [i, x] of [3470, 3681, 3788, 4047].entries()) {
+    expect(Math.abs(edges[i] - x)).toBeLessThanOrEqual(2);
+  }
+});
+
 test('SLDPRT 基准面末位跟随正交视口短边排版，横竖视口保持同一锚点', async ({page}) => {
   const em = 12 * .0254 / 72;
   const height = await openLabel(page, 'Century Gothic', 'Plane1',

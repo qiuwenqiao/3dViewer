@@ -22,6 +22,22 @@ for (let i = 0; i < 256; i++) {
 	SRGB_BYTE_TO_LINEAR[i] = SRGBToLinear (i / 255.0);
 }
 
+// eDrawings 常规 Century Gothic 基准名称的水平步进，单位为大写字高的 1/254。
+// 用连续同字符的正视投影测量。相同的浏览器字宽也可能对应不同步进（如 H 和 a）。
+const REFERENCE_NAME_ADVANCE = {
+	' ': 98,
+	0: 196, 1: 196, 2: 196, 3: 196, 4: 196, 5: 196, 6: 196, 7: 196,
+	8: 196, 9: 196,
+	A: 262, B: 203, C: 288, D: 263, E: 189, F: 172, G: 308, H: 243,
+	I: 79, J: 171, K: 209, L: 163, M: 325, N: 261, O: 307, P: 210,
+	Q: 307, R: 214, S: 176, T: 151, U: 232, V: 248, W: 340, X: 215,
+	Y: 209, Z: 170,
+	a: 241, b: 241, c: 229, d: 243, e: 230, f: 111, g: 238, h: 216,
+	i: 71, j: 72, k: 178, l: 71, m: 332, n: 216, o: 231, p: 241,
+	q: 241, r: 106, s: 138, t: 120, u: 215, v: 196, w: 294, x: 170,
+	y: 190, z: 151
+};
+
 const WHITE_RGB = new RGBColor (255, 255, 255);
 
 let sharedKtx2Loader = null;
@@ -2370,7 +2386,20 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		const symbol = (label.font === 'Symbol' || label.font === 'SWLink') && label.text.length === 1;
 		const fitWidth = label.table || !(longFangSong || mixedScript || symbol || label.naturalWidth);
 		const scale = fitWidth && metrics.width > 0 ? advance / metrics.width : 1;
-		const extent = Math.max (width, metrics.actualBoundingBoxRight * scale);
+		// 只拆分已测量的独立字形。其他文字仍由浏览器整行塑形，保留组合字符和字体回退。
+		const positions = [];
+		let inkRight = metrics.actualBoundingBoxRight;
+		if (referenceName && /^[A-Za-z0-9 ]+$/.test (label.text)) {
+			let advanceUnits = 0;
+			inkRight = 0;
+			for (const ch of label.text) {
+				const x = advanceUnits * 96 / 254;
+				positions.push (x);
+				inkRight = Math.max (inkRight, x + ctx.measureText (ch).actualBoundingBoxRight);
+				advanceUnits += REFERENCE_NAME_ADVANCE[ch];
+			}
+		}
+		const extent = Math.max (width, inkRight * scale);
 		// 汉字顶部和字母降部都可能超出字框。扩大纹理时同步移动平面，保留文档基线。
 		const baseline = 128 * (1 - label.baseline);
 		const above = Math.max (0, Math.ceil (metrics.actualBoundingBoxAscent - baseline));
@@ -2396,7 +2425,13 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 			brush.fillRect (0, 0, surface.width, surface.height);
 			brush.fillStyle = 'white';
 			brush.scale (surface.width * scale / extent, surface.height / baseHeight);
-			brush.fillText (label.text, 0, baseline + above);
+			if (positions.length > 0) {
+				for (let i = 0; i < positions.length; i++) {
+					brush.fillText (label.text[i], positions[i], baseline + above);
+				}
+			} else {
+				brush.fillText (label.text, 0, baseline + above);
+			}
 			if (supersample) {
 				ctx.drawImage (surface, 0, 0, canvas.width, canvas.height);
 			}
