@@ -2898,9 +2898,11 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 			const z = new THREE.Vector3 ().fromArray (dimensionPivot, 6);
 			const y = new THREE.Vector3 ().crossVectors (z, x);
 			threeLine.position.fromArray (dimensionPivot);
-			threeLine.quaternion.setFromRotationMatrix (new THREE.Matrix4 ().makeBasis (x, y, z));
-			threeLine.updateMatrix ();
-			threeGeometry.applyMatrix4 (threeLine.matrix.clone ().invert ());
+			const frame = new THREE.Matrix4 ().makeBasis (x, y, z);
+			threeLine.quaternion.setFromRotationMatrix (frame);
+			// 远处小符号的顶点已减去中心，转到锚点坐标系时只扣除两者的差值。
+			frame.setPosition (threeLine.position.clone ().sub (center));
+			threeGeometry.applyMatrix4 (frame.invert ());
 			threeLine.userData.dimension = true;
 			threeLine.userData.pivotNormal = z;
 		}
