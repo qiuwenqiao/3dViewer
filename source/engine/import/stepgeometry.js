@@ -1,5 +1,6 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  将 OCCT 网页接口无法直接传递的 STEP 几何表示整理为等价的内存输入。
+import { OutlineTypes, StepOutline } from './stepoutline.js';
 import { StepFile, StepRecords } from './stepinput.js';
 import { RefineStepSurfaces } from './stepmesh.js';
 import { IndexStepStyle } from './stepstyles.js';
@@ -448,7 +449,7 @@ function CheckSplineTrim (face, get, limits)
 //Desc:  为独立形状补充产品入口，并在交给 OCCT 前规范化几何引用。
 //Params: [IN] source STEP 文件句柄，[IN/OUT] params 按裁剪范围调整的网格参数
 //Result: 共用一次原件读取生成的内核输入与装配样式索引。
-export function PrepareStepGeometry (source, params = null, aliases = null)
+export function PrepareStepGeometry (source, params = null, aliases = null, onOutline = null)
 {
     const records = [], surfaces = [];
     let checkStrips = false, end = -1;
@@ -480,15 +481,28 @@ export function PrepareStepGeometry (source, params = null, aliases = null)
         if (!type && /\bREPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION\s*\(/i.test (value) &&
             /\bSHAPE_REPRESENTATION_RELATIONSHIP\s*\(/i.test (value)) {
             const refs = value.replace (/'(?:''|[^'])*'/g, '').match (/#\d+/g);
-            if (refs?.length === 3) placements.push ({ relation: id, child: refs[0], parent: refs[1] });
+            if (refs?.length === 3) placements.push ({ relation: id, child: refs[0], parent: refs[1], transform: refs[2] });
         }
         if (type === 'SHAPE_DEFINITION_REPRESENTATION') hasProduct = true;
-        if (!GeometryTypes.has (type)) continue;
+        if (!GeometryTypes.has (type) && !(onOutline && OutlineTypes.has (type))) continue;
         const refs = value.includes ('#') ? value.replace (/'(?:''|[^'])*'/g, '').match (/#\d+/g) || [] : [];
         entities.set (id, { type, value, refs, record: entry });
     }
 
     const get = ref => entities.get (ref);
+    if (onOutline) {
+        const lines = StepOutline (entities, placements, Coordinates);
+        if (lines) {
+            // 同一面上的多个边界参与联合剖分。把各面分开统计，独立零件的孔不会相互放大预算。
+            let boundaryPairs = 0;
+            for (const {type, refs} of entities.values ()) {
+                if (type !== 'ADVANCED_FACE' && type !== 'FACE_SURFACE' && type !== 'FACE') continue;
+                const count = refs.length - (type === 'FACE' ? 0 : 1);
+                if (count > 1) boundaryPairs += count * (count - 1) / 2;
+            }
+            onOutline (lines, boundaryPairs);
+        }
+    }
     const limits = { strip: Infinity, chord: Infinity };
     let tolerance = 1e-7;
     if (params) {

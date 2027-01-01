@@ -138,8 +138,41 @@ export class ImporterOcct extends ImporterBase
     {
         CreateOcctWorker ().then ((worker) => {
             this.worker = worker;
-            this.worker.addEventListener ('message', (ev) => {
+            let checkMemory = null;
+            this.worker.addEventListener ('message', async (ev) => {
+                if (ev.data.overview) {
+                    try {
+                        const {lines, bytes, boundaryPairs} = ev.data;
+                        // OCCT 工作集与导出的网格会同时存在。密集孔面按实测峰值为每对边界
+                        // 额外预估 2 KiB，这是网格化前的经验值，返回后再按实际三角面数复查。
+                        const kernelBytes = bytes * 80 + boundaryPairs * 2048;
+                        const meshBytes = lines.byteLength * 128;
+                        checkMemory = await this.callbacks.onOverview ({lines}, kernelBytes + meshBytes, bytes + meshBytes);
+                        worker.postMessage ({resume: true});
+                    } catch (error) {
+                        this.ClearContent ();
+                        this.SetError (error.message);
+                        onFinish ();
+                    }
+                    return;
+                }
+                this.ClearContent ();
                 if (format === 'step' && ev.data.success) {
+                    // OCCT 同步调用返回时，其他程序可能已占用内存。按实际面数复查 JS 展开和绘制开销。
+                    if (checkMemory) {
+                        try {
+                            let estimate = 0;
+                            for (const mesh of ev.data.meshes) {
+                                const triangles = mesh.index.array.length / 3;
+                                estimate += triangles * (CanKeepIndices (mesh) ? 64 : 768);
+                            }
+                            await checkMemory (estimate);
+                        } catch (error) {
+                            this.SetError (error.message);
+                            onFinish ();
+                            return;
+                        }
+                    }
                     // 装配件端面可能与安装面等深。按实例次序覆盖，避免材质创建顺序决定遮挡。
                     // 透明面仍需由渲染器按相机距离排序。
                     for (const [index, mesh] of ev.data.meshes.entries ()) {
@@ -147,7 +180,7 @@ export class ImporterOcct extends ImporterBase
                     }
                 }
                 this.ImportResultJson (ev.data, onFinish);
-            }, { once: true });
+            });
             this.worker.addEventListener ('error', (ev) => {
                 this.SetWorkerError (ev, Loc ('Failed to load occt-import-js.'));
                 onFinish ();
@@ -177,7 +210,7 @@ export class ImporterOcct extends ImporterBase
                 angularDeflection: format === 'step' ? 0.2 : 0.5
             };
             // 文件句柄不能跨线程。主线程只交付输入，所有格式处理都在持有句柄的工作线程完成。
-            this.worker.postMessage ({format, buffer: fileContent.sourceBuffer ?? fileContent, params, stepFiles: this.callbacks.stepFiles});
+            this.worker.postMessage ({format, buffer: fileContent.sourceBuffer ?? fileContent, params, overview: Boolean (this.callbacks.onOverview), stepFiles: this.callbacks.stepFiles});
         }).catch ((error) => {
             this.SetError (isOutOfMemoryError (error) ? OUT_OF_MEMORY_ERROR : (error.message || Loc ('Failed to load occt-import-js.')));
             onFinish ();

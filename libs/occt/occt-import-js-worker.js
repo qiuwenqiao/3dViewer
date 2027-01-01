@@ -9,7 +9,7 @@ importScripts ('occt-import-js.js?v=8.0.2-6');
 async function loadReader (format)
 {
     const phoenix = await import ('../../website/phoenix.js?v=17');
-    const step = format === 'step' ? await import ('../../build/website_dev/step-worker.js?v=3') : null;
+    const step = format === 'step' ? await import ('../../build/website_dev/step-worker.js?v=7') : null;
     const iges = format === 'iges' ? await import ('../../build/website_dev/iges-worker.js?v=2') : null;
     return {...phoenix, step, iges};
 }
@@ -32,7 +32,16 @@ onmessage = async function (ev)
             return;
         }
         source = await openKernelSource (buffer, occt);
-        const prepared = step?.PrepareStepGeometry (source, params);
+        let resume;
+        // 主线程绘制完成并确认内存余量后才能启动同步的 OCCT 解析。
+        const outline = ev.data.overview ? (lines, boundaryPairs) => {
+            resume = new Promise (resolve => {
+                self.onmessage = () => resolve ();
+            });
+            postMessage ({lines, overview: true, bytes: source.byteLength, boundaryPairs}, [lines.buffer]);
+        } : null;
+        const prepared = step?.PrepareStepGeometry (source, params, null, outline);
+        if (resume) await resume;
         const {file: directory, strips} = iges?.PrepareIges (source, params) || {};
 
         //////////////////////////////////////////////////////////////////////////

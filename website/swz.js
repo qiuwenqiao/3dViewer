@@ -152,7 +152,7 @@ function attachViewer(website) {
         //Desc:  按宿主调用顺序加载模型，避免并发请求覆盖同一个查看器的完成回调。
         //Params: [IN] file 主模型文件，扩展名用于选择导入器
         //        [IN] sourceName 守望者中的原文件名，省略时使用主文件名
-        //        [IN] options 可选参数：{ extraFiles?: File[], incomplete?: boolean }
+        //        [IN] options 可选参数：{ extraFiles?: File[], incomplete?: boolean, getAvailableMemory?: () => number | Promise<number> }
         //Result: 当前文件加载成功后完成，失败时拒绝且不影响后续请求
         openFile(file, sourceName = file.name, options = {}) {
             const load = () => {
@@ -201,7 +201,7 @@ function attachViewer(website) {
                             reject(new Error(params?.error_message || '三维模型加载失败'));
                         }
                     });
-                    website.LoadModelFromFileList(fileList);
+                    website.LoadModelFromFileList(fileList, options?.getAvailableMemory);
                 }).finally(() => {
                     if (canvas && onContextLost) canvas.removeEventListener('webglcontextlost', onContextLost);
                     OV.SetWebsiteEventHandler(onWebsiteEvent);
@@ -216,7 +216,7 @@ function attachViewer(website) {
         //Params: [IN] maxEdge 缩略图最长边的像素上限
         //Result: 成功返回 JPEG，零件解析不完整或编码失败时拒绝保存
         async captureImage(maxEdge) {
-            if (currentIncomplete || !document.getElementById('part_warning').hidden) {
+            if (website.modelLoaderUI.GetModelLoader().InProgress() || !website.HasLoadedModel() || currentIncomplete || !document.getElementById('part_warning').hidden) {
                 throw new Error('零件模型不完整');
             }
             const source = document.querySelector('#main_viewer canvas');

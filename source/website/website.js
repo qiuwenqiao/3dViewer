@@ -22,6 +22,7 @@ import { AddSvgIconElement, GetFilesFromDataTransfer, InstallTooltip, IsSmallWid
 import { ShowOpenUrlDialog } from './openurldialog.js';
 import { ShowSharingDialog } from './sharingdialog.js';
 import { GetDefaultMaterials, ReplaceDefaultMaterialsColor } from '../engine/model/modelutils.js';
+import { ModelOverview } from './modeloverview.js';
 import { Direction } from '../engine/geometry/geometry.js';
 import { CookieGetBoolVal, CookieSetBoolVal } from './cookiehandler.js';
 import { MeasureTool } from './measuretool.js';
@@ -38,7 +39,8 @@ const WebsiteUIState =
     Undefined : 0,
     Intro : 1,
     Model : 2,
-    Loading : 3
+    Loading : 3,
+    Overview : 4
 };
 
 class WebsiteLayouter
@@ -279,6 +281,9 @@ export class Website
             ShowDomElement (this.parameters.headerDiv, true);
             ShowDomElement (this.parameters.mainDiv, false);
             ShowOnlyOnModelElements (false);
+        } else if (this.uiState === WebsiteUIState.Overview) {
+            ShowDomElement (this.parameters.mainDiv, true);
+            this.UpdatePanelsVisibility ();
         }
 
         this.layouter.Resize ();
@@ -317,6 +322,7 @@ export class Website
 
     OnModelClicked (button, mouseCoordinates)
     {
+        if (!this.HasLoadedModel ()) return;
         if (button !== 1) {
             return;
         }
@@ -336,6 +342,7 @@ export class Website
 
     OnModelMouseMoved (mouseCoordinates)
     {
+        if (!this.HasLoadedModel ()) return;
         if (this.measureTool.IsActive ()) {
             this.measureTool.MouseMove (mouseCoordinates);
         }
@@ -343,6 +350,7 @@ export class Website
 
     OnModelContextMenu (globalMouseCoordinates, mouseCoordinates)
     {
+        if (!this.HasLoadedModel ()) return;
         let meshUserData = this.viewer.GetMeshUserDataUnderMouse (IntersectionMode.MeshAndLine, mouseCoordinates);
         let items = [];
         if (meshUserData === null) {
@@ -491,9 +499,10 @@ export class Website
         this.ClearHashIfNotOnlyUrlList ();
     }
 
-    LoadModelFromFileList (files)
+    LoadModelFromFileList (files, getAvailableMemory)
     {
         let importSettings = new ImportSettings ();
+        importSettings.getAvailableMemory = getAvailableMemory;
         importSettings.defaultLineColor = this.settings.defaultLineColor;
         importSettings.defaultColor = this.settings.defaultColor;
         let inputFiles = InputFilesFromFileObjects (files);
@@ -503,6 +512,15 @@ export class Website
 
     LoadModelFromInputFiles (files, settings)
     {
+        let overview = null;
+        settings.onOverview = async (geometry, estimate, heapEstimate) => {
+            overview = new ModelOverview (this.viewer, settings.getAvailableMemory);
+            CloseAllDialogs ();
+            this.SetUIState (WebsiteUIState.Overview);
+            await overview.Show (geometry);
+            await overview.WaitForDetail (estimate, heapEstimate);
+            return remaining => overview.WaitForDetail (remaining);
+        };
         this.modelLoaderUI.LoadModel (files, settings, {
             onStart : () =>
             {
@@ -511,8 +529,10 @@ export class Website
             },
             onFinish : (importResult, threeObject) =>
             {
+                const camera = overview?.Close ();
                 this.SetUIState (WebsiteUIState.Model);
                 this.OnModelLoaded (importResult, threeObject);
+                if (camera) overview.RestoreCamera (camera);
                 let importedExtension = GetFileExtension (importResult.mainFile);
                 HandleEvent ('model_loaded', importedExtension);
             },
@@ -522,6 +542,7 @@ export class Website
             },
             onError : (importError) =>
             {
+                overview?.Close ();
                 this.SetUIState (WebsiteUIState.Intro);
                 let extensionStr = null;
                 if (importError.mainFile !== null) {

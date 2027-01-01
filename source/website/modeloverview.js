@@ -1,0 +1,103 @@
+import { Box3, BufferAttribute, BufferGeometry, LineBasicMaterial, LineSegments, Mesh, MeshMatcapMaterial, DoubleSide, Sphere } from 'three';
+import { CameraIsEqual3D } from '../engine/viewer/camera.js';
+import { AddCoord3D, CoordDistance3D, SubCoord3D } from '../engine/geometry/coord3d.js';
+import { Direction } from '../engine/geometry/geometry.js';
+
+async function LocalAvailableMemory ()
+{
+    const response = await fetch ('/api/local-available-memory', {cache: 'no-store'});
+    if (!response.ok) throw Error ('无法读取本机可用内存');
+    return response.json ();
+}
+
+// 远端站点不能借用服务器的内存数值。宿主可提供本机采样回调，纯网页只能检查自身堆余量。
+export class ModelOverview
+{
+    constructor (viewer, getAvailableMemory)
+    {
+        this.viewer = viewer;
+        this.sample = getAvailableMemory;
+        if (!this.sample && document.querySelector ('meta[name="local-memory-monitor"]') &&
+            location.hostname === '127.0.0.1') this.sample = LocalAvailableMemory;
+        this.status = document.createElement ('div');
+        this.status.setAttribute ('role', 'status');
+        this.cancelled = false;
+    }
+
+    async Show ({lines, triangles})
+    {
+        const geometry = new BufferGeometry ();
+        geometry.setAttribute ('position', new BufferAttribute (lines || triangles, 3));
+        const object = lines
+            ? new LineSegments (geometry, new LineBasicMaterial ({color: 0x508aad}))
+            : new Mesh (geometry, new MeshMatcapMaterial ({color: 0x93bad5, flatShading: true, side: DoubleSide}));
+        const sphere = new Box3 ().setFromObject (object).getBoundingSphere (new Sphere ());
+        this.viewer.AddExtraObject (object);
+        this.viewer.SetUpVector (Direction.Y, false);
+        this.viewer.AdjustClippingPlanesToSphere (sphere);
+        this.viewer.FitSphereToWindow (sphere, false);
+        this.initial = this.viewer.GetCamera ().Clone ();
+        this.status.dataset.overview = 'drawing';
+        this.status.textContent = '整体轮廓';
+        document.body.append (this.status);
+        // 留出一次实际绘制机会，不能让同一帧内的同步解析挡住轮廓。
+        if (!document.hidden) await new Promise (resolve => {
+            const done = () => {
+                document.removeEventListener ('visibilitychange', done);
+                resolve ();
+            };
+            document.addEventListener ('visibilitychange', done);
+            requestAnimationFrame (() => requestAnimationFrame (done));
+        });
+    }
+
+    // 系统余量需覆盖整个任务，主线程 JS 堆只核算在此展开的几何，不能把 Worker 的 WASM 堆计入两次。
+    async WaitForDetail (estimate, heapEstimate = estimate)
+    {
+        for (;;) {
+            if (this.cancelled) throw Error ('已取消加载模型细节');
+            const heap = performance.memory;
+            const free = this.sample ? await this.sample () : null;
+            if (this.sample && (!Number.isFinite (free) || free < 0)) throw Error ('可用内存读数无效');
+            // 预留其他进程增长空间。暂停后要求更多余量再继续，避免临界点反复切换。
+            const ratio = this.status.dataset.overview === 'waiting' ? 0.6 : 0.75;
+            if ((free === null || estimate <= free * ratio) &&
+                (!heap?.jsHeapSizeLimit || heapEstimate <= (heap.jsHeapSizeLimit - heap.usedJSHeapSize) * ratio)) break;
+            if (this.status.dataset.overview !== 'waiting') {
+                this.status.dataset.overview = 'waiting';
+                this.status.textContent = '当前显示整体轮廓，可用内存恢复后将自动加载细节。';
+                const button = document.createElement ('button');
+                button.textContent = '取消加载';
+                button.onclick = () => { this.cancelled = true; };
+                this.status.append (button);
+            }
+            await new Promise (resolve => setTimeout (resolve, 750));
+        }
+        if (this.status.dataset.overview !== 'refining') {
+            this.status.dataset.overview = 'refining';
+            this.status.textContent = '正在加载模型细节…';
+        }
+    }
+
+    // 轮廓可能使用原件单位和近似边界，精细场景已经完成单位换算和重新取景。
+    // 用两次适窗时的视距换算相机和焦点，保留用户相对于全图的平移、旋转和缩放。
+    RestoreCamera (camera)
+    {
+        const fitted = this.viewer.GetCamera ();
+        const distance = CoordDistance3D (this.initial.eye, this.initial.center);
+        if (!(distance > 0)) return;
+        const scale = CoordDistance3D (fitted.eye, fitted.center) / distance;
+        const remap = p => AddCoord3D (fitted.center, SubCoord3D (p, this.initial.center).MultiplyScalar (scale));
+        camera.eye = remap (camera.eye);
+        camera.center = remap (camera.center);
+        this.viewer.SetCamera (camera);
+    }
+
+    Close ()
+    {
+        this.status.remove ();
+        this.viewer.ClearExtra ();
+        const camera = this.viewer.GetCamera ();
+        return this.initial && !CameraIsEqual3D (this.initial, camera) ? camera.Clone () : null;
+    }
+}

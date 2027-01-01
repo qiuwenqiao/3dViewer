@@ -1,5 +1,6 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  提供与守望者站点同构的静态资源服务（/3d/* 与根路径主题资源），供端到端测试与视觉回放复用。
+import {freemem} from 'node:os';
 import {createServer} from 'node:http';
 import {existsSync, readdirSync, readFileSync, statSync} from 'node:fs';
 import {dirname, extname, join, normalize, relative, resolve} from 'node:path';
@@ -179,6 +180,11 @@ export function startStaticServer(port = 0) {
     try {
       const url = new URL(req.url || '/', 'http://127.0.0.1');
       let pathname = decodeURIComponent(url.pathname);
+      if (pathname === '/api/local-available-memory' && req.headers.host === '127.0.0.1:' + req.socket.localPort) {
+        res.writeHead(200, {'Content-Type': 'application/json', 'Cache-Control': 'no-store'});
+        res.end(String(freemem()));
+        return;
+      }
       if (pathname === '/') {
         res.writeHead(302, {Location: '/3d/website/index.html'});
         res.end();
@@ -330,7 +336,10 @@ export function startStaticServer(port = 0) {
         return;
       }
       const ext = extname(target).toLowerCase();
-      const body = readFileSync(target);
+      // 仅回环开发服务能代表浏览器所在的机器，发布到远端的静态网页不含此标记。
+      const body = pathname === '/3d/website/index.html'
+        ? Buffer.from(readFileSync(target, 'utf8').replace('</head>', '<meta name="local-memory-monitor"></head>'))
+        : readFileSync(target);
       res.writeHead(200, {
         'Content-Type': mimeTypes[ext] || 'application/octet-stream',
         'Content-Length': body.length,

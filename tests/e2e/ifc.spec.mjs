@@ -70,6 +70,29 @@ async function inspect(page, source) {
   }, source);
 }
 
+test('IFC 展开时可用内存下降会停留在轮廓，恢复后补齐构件', async ({page}) => {
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => Boolean(window.modelViewer));
+  await page.evaluate(text => {
+    const file = new File([text], 'part.ifc');
+    window.reads = 0;
+    window.available = 0;
+    window.finished = window.modelViewer.openFile(file, file.name, {
+      getAvailableMemory: () => ++window.reads === 1 ? 2 ** 32 : window.available
+    });
+  }, modelText('#19=IFCBLOCK(#2,2.,3.,4.);\n#20=IFCCSGSOLID(#19);'));
+  await expect(page.locator('[data-overview="waiting"]')).toBeVisible();
+  expect(await page.evaluate(() => window.modelViewerTest.getModelSummary())).toBeNull();
+  const summary = await page.evaluate(async () => {
+    window.available = 2 ** 32;
+    await window.finished;
+    return window.modelViewerTest.getModelSummary();
+  });
+  expect(summary.triangleCount).toBe(12);
+  expect(summary.sceneBox.size).toEqual([2, 4, 3]);
+  await expect(page.locator('[data-overview]')).toHaveCount(0);
+});
+
 for (const schema of ['IFC4X3_ADD2', 'IFC2X3']) {
   test(`${schema} 的 CSG 方块保留三轴尺寸`, async ({page}) => {
     const part = await inspect(page, modelText('#19=IFCBLOCK(#2,2.,3.,4.);\n#20=IFCCSGSOLID(#19);', schema));

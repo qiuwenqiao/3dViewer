@@ -4,7 +4,7 @@ import {execFileSync} from 'node:child_process';
 
 const docs = path => /^(?:docs\/.*|[^/]+)\.md$/i.test(path);
 const formats = {
-  step: ['step','batch-cad','range-model','kernel-input','viewer-compat'],
+  step: ['step','overview','batch-cad','range-model','kernel-input','viewer-compat'],
   iges: ['iges','range-model','kernel-input'],
   ifc: ['ifc','batch-ifc','range-model','kernel-input'],
   rhino: ['range-model','kernel-input'],

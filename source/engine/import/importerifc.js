@@ -1,7 +1,7 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  将 IFC 构件网格、表面材质和属性集转换为查看器的米制模型。
 import { openKernelSource, installWasmMemoryGuard, isOutOfMemoryError, OUT_OF_MEMORY_ERROR } from '../../../libs/phoenix/view-key.js';
-import { Vector3 } from 'three';
+import { Matrix4, Vector3 } from 'three';
 import { Coord3D } from '../geometry/coord3d.js';
 import { Direction } from '../geometry/geometry.js';
 import { Matrix } from '../geometry/matrix.js';
@@ -34,6 +34,28 @@ function ReversedIndices (vertices, indices)
         if (dot !== 0) return dot < 0;
     }
     return false;
+}
+
+// 每个子件最多采样一个长方体的面数。直接写入连续缓冲，避免线框透视叠加和临时坐标副本。
+function IfcOverview (pending, scale, count)
+{
+    const triangles = new Float32Array (count * 9);
+    const matrix = new Matrix4 (), vertex = new Vector3 ();
+    let at = 0;
+    for (const item of pending) {
+        for (const {ifcVertices, ifcIndices, transform, samples} of item.parts) {
+            matrix.fromArray (transform);
+            for (let j = 0; j < samples; j++) {
+                const start = 3 * Math.floor (j * (ifcIndices.length / 3) / samples);
+                for (let k = start; k < start + 3; k++) {
+                    vertex.fromArray (ifcVertices, 6 * ifcIndices[k]).applyMatrix4 (matrix).multiplyScalar (scale);
+                    vertex.toArray (triangles, at);
+                    at += 3;
+                }
+            }
+        }
+    }
+    return triangles;
 }
 
 export class ImporterIfc extends ImporterBase
@@ -83,7 +105,7 @@ export class ImporterIfc extends ImporterBase
             }
             const source = await openKernelSource (fileContent, this.ifc.wasmModule);
             try {
-                this.ImportIfcContent (source);
+                await this.ImportIfcContent (source);
             } finally {
                 source.close ();
             }
@@ -96,7 +118,7 @@ export class ImporterIfc extends ImporterBase
     //////////////////////////////////////////////////////////////////////////
     //Desc:  按构件读取已经扣除洞口的实体，导入完成后释放原始模型。
     //Params: [IN] fileContent IFC 字节或内核输入句柄
-    ImportIfcContent (fileContent)
+    async ImportIfcContent (fileContent)
     {
         const modelID = this.ifc.OpenModelFromCallback (fileContent, {
             COORDINATE_TO_ORIGIN : true,
@@ -138,11 +160,41 @@ export class ImporterIfc extends ImporterBase
                 scale = 0.001;
             }
             this.model.SetUnit (Unit.Meter);
+            const pending = [];
+            let estimate = 0, countSamples = 0;
             this.ifc.StreamAllMeshes (modelID, (ifcMesh) => {
-                if (ifcMesh.geometries.size () > 0) {
-                    this.ImportIfcMesh (modelID, ifcMesh, scale);
+                if (!ifcMesh.geometries.size ()) return;
+                const item = this.ReadIfcMesh (modelID, ifcMesh);
+                if (!this.callbacks?.onOverview) {
+                    this.ImportIfcMesh (item, scale);
+                    return;
+                }
+                pending.push (item);
+                for (const part of item.parts) {
+                    // 顶点对象、三角面和最终转换所需的法线及绘制缓冲，按实际网格而非 IFC 文本大小估算。
+                    estimate += part.ifcVertices.length / 6 * 192 + part.ifcIndices.length / 3 * 768;
+                    part.samples = Math.min (12, part.ifcIndices.length / 3);
+                    countSamples += part.samples;
                 }
             });
+            if (pending.length) {
+                const check = countSamples && await this.callbacks.onOverview ({
+                    triangles: IfcOverview (pending, scale, countSamples)
+                }, estimate);
+                let next = performance.now () + 100;
+                for (let i = 0; i < pending.length; i++) {
+                    if (check && performance.now () >= next) {
+                        await check (estimate);
+                        next = performance.now () + 100;
+                    }
+                    const item = pending[i];
+                    this.ImportIfcMesh (item, scale);
+                    // 已展开的部分仍需为场景转换留出空间。
+                    for (const part of item.parts) estimate -= part.ifcVertices.length / 6 * 96 + part.ifcIndices.length / 3 * 256;
+                    pending[i] = null;
+                }
+                if (check) await check (estimate);
+            }
             this.ImportProperties (modelID);
         } finally {
             if (modelID >= 0) {
@@ -152,16 +204,10 @@ export class ImporterIfc extends ImporterBase
     }
 
     //////////////////////////////////////////////////////////////////////////
-    //Desc:  将构件各部分的局部顶点变换到场景坐标并合并索引。
-    //Params: [IN] modelID 当前打开的 IFC 模型编号
-    //        [IN] ifcMesh 内核回调提供的构件几何
-    //        [IN] scale 场景坐标到米的换算系数
-    ImportIfcMesh (modelID, ifcMesh, scale)
+    //Desc:  在内核流回调中只取紧凑数组，轮廓和后续精细模型共用同一次几何计算。
+    ReadIfcMesh (modelID, ifcMesh)
     {
-        let mesh = new Mesh ();
-        mesh.SetName (FLoc ('Mesh {0}', ifcMesh.expressID.toString ()));
-
-        let vertexOffset = 0;
+        const parts = [];
         const ifcGeometries = ifcMesh.geometries;
         for (let geometryIndex = 0; geometryIndex < ifcGeometries.size (); geometryIndex++) {
             const ifcGeometry = ifcGeometries.get (geometryIndex);
@@ -170,8 +216,20 @@ export class ImporterIfc extends ImporterBase
             const ifcIndices = this.ifc.GetIndexArray (ifcGeometryData.GetIndexData (), ifcGeometryData.GetIndexDataSize ());
             // 两组数据均已复制到 JS 数组，无需在 WASM 堆中继续持有几何。
             ifcGeometryData.delete ();
-            const materialIndex = this.GetMaterialIndexByColor (ifcGeometry.color);
-            const matrix = new Matrix (ifcGeometry.flatTransformation);
+            parts.push ({ifcVertices, ifcIndices, color: ifcGeometry.color, transform: ifcGeometry.flatTransformation});
+        }
+        return {expressID: ifcMesh.expressID, parts};
+    }
+
+    // 将构件各部分的局部顶点变换到场景坐标并合并索引。
+    ImportIfcMesh (ifcMesh, scale)
+    {
+        const mesh = new Mesh ();
+        mesh.SetName (FLoc ('Mesh {0}', ifcMesh.expressID.toString ()));
+        let vertexOffset = 0;
+        for (const {ifcVertices, ifcIndices, color, transform} of ifcMesh.parts) {
+            const materialIndex = this.GetMaterialIndexByColor (color);
+            const matrix = new Matrix (transform);
             const transformation = new Transformation (matrix);
 
             for (let i = 0; i < ifcVertices.length; i += 6) {

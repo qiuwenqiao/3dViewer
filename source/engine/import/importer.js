@@ -269,6 +269,7 @@ export class Importer
             getDefaultMaterialColor : () => {
                 return settings.defaultColor;
             },
+            onOverview : settings.onOverview,
             stepFiles : stepFiles?.map (file => ({
                 id: file.data.stepId, refs: file.data.stepRefs, name: file.name, buffer: file.content
             })),
