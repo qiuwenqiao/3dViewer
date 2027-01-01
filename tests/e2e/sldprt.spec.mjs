@@ -266,6 +266,25 @@ test('SLDPRT 不透明面保留原始 sRGB，复用外观与带纹理名称的�
   expect(faces?.[2]).toEqual([48, 80, 128, 102]);
 });
 
+test('SLDPRT 全透明面不改变不透明边缘的抗锯齿颜色', async ({page}) => {
+  // 两个重合的暗红三角形及一个完全透明的面。让左边缘平分像素，背景为深蓝色。
+  const file = displayPart(Buffer.alloc(0), false, false, false, false, 1);
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => Boolean(window.modelViewerTest));
+  const pixels = await page.evaluate(async bytes => {
+    await window.modelViewer.openFile(new File([new Uint8Array(bytes)], 'edge.sldprt'));
+    const gl = document.getElementById('viewer').getContext('webgl2');
+    window.modelViewerTest.setOrthographicView({
+      center: [-.5, 200, 0], up: [0, 1, 0], right: [1, 0, 0], size: [128, 128],
+      unit: 1, background: [0, 0, 128, 255], unlit: true,
+    });
+    const rgba = new Uint8Array(12);
+    gl.readPixels(63, 64, 3, 1, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+    return [...rgba];
+  }, [...file]);
+  expect(pixels).toEqual([0, 0, 128, 255, 96, 0, 64, 255, 192, 0, 0, 255]);
+});
+
 test('SLDPRT 螺纹只作用于带纹理坐标的面，按当前配置的 40 牙每英寸重复', async ({page}) => {
   const faces = await readFaces(page, displayPart(Buffer.alloc(0), false, false, false, true), 'thread');
   expect(faces[0]).not.toBeNull();

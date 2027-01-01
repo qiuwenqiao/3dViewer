@@ -8,7 +8,8 @@ import * as THREE from 'three';
 //Result: 需要半透明合成时返回 true
 function IsBlended (material)
 {
-    return material.visible && material.transparent && !material.alphaTest && !material.transmission;
+    // 全透明面不贡献颜色，不应让其余不透明面的抗锯齿改走线性光合成。
+    return material.visible && material.transparent && material.opacity > 0 && !material.alphaTest && !material.transmission;
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -240,7 +241,7 @@ export class TransparencyRenderer
                 if (!Array.isArray (mesh.material)) continue;
                 // 文字和表格也关联原始网格，不能将字形贴图的透明区域写入深度。
                 const surface = !mesh.userData.annotation && mesh.userData.originalMeshInstance?.mesh.singleLayerTransparency
-                    && mesh.material.length === 1 && mesh.material[0].opacity > 0;
+                    && mesh.material.length === 1;
                 if (!surface && !sortFaces) continue;
                 original.set (mesh, {groups : mesh.geometry.groups, material : mesh.material});
                 if (surface) {
