@@ -505,6 +505,57 @@ fn diameter_child_curves_keep_dimension_normal() {
 }
 
 //////////////////////////////////////////////////////////////////////////
+//Desc:  带缓存圆和斜线的直径符号按前一段文字的字体排版，符号角度仅旋转留边。
+#[test]
+fn diameter_with_cached_curves_uses_text_orientation() {
+    let mut symbol = record(370, 19, 158);
+    symbol[32] = 1;
+    symbol[36] = 1;
+    let plane = [-1f64, 0., 0., 0., 0., 1., 0., 1., 0.];
+    symbol[37..109].copy_from_slice(&plane.into_iter().flat_map(f64::to_le_bytes).collect::<Vec<_>>());
+    symbol[142..150].copy_from_slice(&std::f64::consts::FRAC_PI_2.to_le_bytes());
+    symbol[150..158].copy_from_slice(&0.01f64.to_le_bytes());
+    symbol.extend_from_slice(b"\xff\xfe\xff\x03M\0O\0D\0\xff\xfe\xff\x04D\0I\0A\0M\0\x02\0\0\0");
+    // 缓存曲线随外框转过 90°，圆心在 (5, 0, 5) 毫米处。
+    let mut circle = record(128, 101, 108);
+    for (at, coords) in [
+        (8, [0.005f64, 0., 0.0078]), (32, [0.005, 0., 0.0078]),
+        (56, [0.005, 0., 0.005]), (80, [0., 1., 0.]),
+    ] {
+        circle[at..at + 24].copy_from_slice(&coords.into_iter().flat_map(f64::to_le_bytes).collect::<Vec<_>>());
+    }
+    symbol.extend(circle);
+    let mut line = record(80, 4, 57);
+    let endpoints = [0.001f64, 0., 0.0034, 0.009, 0., 0.0066];
+    line[8..56].copy_from_slice(&endpoints.into_iter().flat_map(f64::to_le_bytes).collect::<Vec<_>>());
+    symbol.extend(line);
+
+    let mut font = record(110, 10, 40);
+    font[8..16].copy_from_slice(&0.0035f64.to_le_bytes());
+    font[20..28].copy_from_slice(&std::f64::consts::FRAC_PI_2.to_le_bytes());
+    font.extend_from_slice(b"\xff\xfe\xff\x06S\0y\0m\0b\0o\0l\0");
+    font.extend([0; 16]);
+    let mut space = record(156, 18, 82);
+    space.extend_from_slice(b"\xff\xfe\xff\x01 \0\x01\0\x01\0\0\0");
+    space.extend(0.001f32.to_le_bytes());
+    space.extend([0; 12]);
+
+    for assembly in [false, true] {
+        // 只有字体设置、没有前置文字时，留边仍旋转，字形沿显式平面。圆心应为 (-3, 0, 5)。
+        let mesh = read_document(&[font.clone(), symbol.clone()], assembly);
+        assert_eq!(mesh.line_ends, [121, 123]);
+        assert_eq!(&mesh.positions[121 * 3..], &[-1.4, 0., 1., -4.6, 0., 9.]);
+        assert_eq!(&mesh.positions[..3], &[-5.8, 0., 5.]);
+        // 空格也是文字。改变缓存端点后，斜线仍按空格的字体角度定位。
+        let mut symbol = symbol.clone();
+        let line = symbol.len() - 57;
+        symbol[line + 8..line + 16].copy_from_slice(&0.002f64.to_le_bytes());
+        let mesh = read_document(&[font.clone(), space.clone(), symbol], assembly);
+        assert_eq!(&mesh.positions[121 * 3..], &[1., 0., 3.4, 9., 0., 6.6]);
+    }
+}
+
+//////////////////////////////////////////////////////////////////////////
 //Desc:  角焊缝标记在引线上方保留闭合的直角三角形，不能将其他焊缝类型画成角焊缝。
 #[test]
 fn fillet_weld_symbol() {

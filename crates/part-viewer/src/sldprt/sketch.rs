@@ -273,7 +273,7 @@ fn label(record: &[u8], style: &LabelFont, view: &[u8], color: u32, note: bool, 
 }
 
 //////////////////////////////////////////////////////////////////////////
-//Desc:  在标注平面展开没有子图元的直径或角焊缝符号。
+//Desc:  在标注平面按符号参数展开直径或角焊缝符号。
 //Params: [IN] record 完整符号命令
 //        [IN] text_angle 紧邻符号的前一段文字的字体角度，单位为弧度，无前置文字时为零
 //        [OUT] points 圆周或闭合三角形的折线顶点
@@ -311,9 +311,9 @@ fn dimension_symbol(record: &[u8], text_angle: f64, points: &mut Vec<Vector3>) -
         return None;
     }
     // MOD DIAM 的完整记录以符号框中心为圆心，半径为边长的 28%，斜线为另一笔。
-    // 留边随符号自身旋转。没有显式平面时，圆心和斜线使用前一段文字的字体方向。
+    // 留边随符号自身旋转。带缓存曲线的符号即使有显式平面，也在平面内沿用前一段文字的字体方向。
     let inset = origin + (right + up).scale(0.1);
-    let (right, up) = if record[36] == 1 {
+    let (right, up) = if record[36] == 1 && length(record) != Some(370) {
         (right, up)
     } else {
         let (sin, cos) = text_angle.sin_cos();
@@ -867,10 +867,17 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, pictures:
                 screen_note = false;
             }
             19 if !hidden_dimension && length(record) == Some(370) => {
-                // 子命令与引线共用颜色和尺寸结束记录中的法向量。
-                let children = &record[size - 108 - 57..];
-                curves.push((2, &children[8..108], color, None, 0, 0.));
-                curves.push((4, &children[116..], color, None, 0, 0.));
+                // MOD DIAM 的缓存圆和斜线可能按外框角度预旋转。符号尺寸有效时，
+                // 用外层参数排版。没有可用尺寸的记录仍按保存的子曲线绘制。
+                let (symbol, children) = record.split_at(size - 108 - 57);
+                let at = 78 + 72 * usize::from(record[36]);
+                let height = f64::from_le_bytes(record[at..at + 8].try_into().unwrap());
+                if height.is_finite() && height > 0. {
+                    curves.push((kind, &symbol[..symbol.len() - 4], color, None, 0, previous_angle));
+                } else {
+                    curves.push((2, &children[8..108], color, None, 0, 0.));
+                    curves.push((4, &children[116..], color, None, 0, 0.));
+                }
             }
             31 if !hidden_dimension => curves.push((kind, record, 0, None, 0, 0.)),
             33 if !hidden_dimension => {
