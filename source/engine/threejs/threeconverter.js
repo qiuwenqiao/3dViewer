@@ -2397,6 +2397,26 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		geometry.translate (0.5 * extent / width, 1 + (above - baselineOffset) / 128 - baseHeight / 256, 0);
 		const map = new THREE.CanvasTexture (canvas);
 		const mesh = CreateThreeAnnotation (meshInstance, geometry, label.color, map);
+		// 一次三线性过滤会把细笔画两侧的留白一起平均。缩小时分四个子像素采样，
+		// 用各自的覆盖范围选择 mip 层，保留斜视下的各向异性过滤和字形总覆盖率。
+		AddOnBeforeCompileHook (mesh.material[0], 'swz-label-coverage', (shader) => {
+			shader.fragmentShader = shader.fragmentShader.replace ('#include <alphamap_fragment>', `
+				vec2 dx = dFdx(vAlphaMapUv);
+				vec2 dy = dFdy(vAlphaMapUv);
+				vec2 size = vec2(textureSize(alphaMap, 0));
+				if (max(length(dx * size), length(dy * size)) > 1.0) {
+					vec2 a = (dx + dy) * 0.25;
+					vec2 b = (dx - dy) * 0.25;
+					diffuseColor.a *= 0.25 * (
+						textureGrad(alphaMap, vAlphaMapUv + a, dx * 0.5, dy * 0.5).g +
+						textureGrad(alphaMap, vAlphaMapUv - a, dx * 0.5, dy * 0.5).g +
+						textureGrad(alphaMap, vAlphaMapUv + b, dx * 0.5, dy * 0.5).g +
+						textureGrad(alphaMap, vAlphaMapUv - b, dx * 0.5, dy * 0.5).g);
+				} else {
+					diffuseColor.a *= textureGrad(alphaMap, vAlphaMapUv, dx, dy).g;
+				}
+			`);
+		});
 		if (label.pivot?.length) {
 			// 将局部原点移到尺寸锚点，反向观察时只翻转文字横轴，保留与引线的间距。
 			mesh.position.fromArray (label.pivot);

@@ -1379,6 +1379,31 @@ test('SLDPRT 基准轴名称放大后按正交视口短边保持字距和基线'
   for (const {bottom} of bounds) expect(Math.abs(bottom - 101)).toBeLessThanOrEqual(1);
 });
 
+test('SLDPRT 缩小基准面名称时保留细笔画的实心部分和宽度', async ({page}) => {
+  const em = 12 * 0.0254 / 72;
+  const height = await openLabel(page, 'Century Gothic', 'I', [em * .25], false, 0, false, undefined, 0);
+  const profiles = await page.evaluate(height => {
+    const gl = document.getElementById('viewer').getContext('webgl2');
+    function sample(pixels, shift) {
+      window.modelViewerTest.setOrthographicView({
+        center: [height / 8 + shift * height / pixels, -30 + height / 2, 0],
+        up: [0, 1, 0], right: [1, 0, 0], size: [256, 128], unit: height / pixels, background: [0, 0, 0, 0],
+      });
+      const rgba = new Uint8Array(256 * 4);
+      gl.readPixels(0, 64, 256, 1, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+      const alpha = rgba.filter((_, i) => i % 4 === 3);
+      return {peak: Math.max(...alpha), width: alpha.reduce((sum, a) => sum + a, 0) / 255};
+    }
+    return [512, 24, 40, 48].map(size => [0, .25, .5, .75].map(shift => sample(size, shift)));
+  }, height);
+  // 24 像素字框中的直笔画约宽 1.8 像素。平移一整像素期间至少能完整覆盖一列。
+  const [large, small] = profiles;
+  expect(Math.max(...small.map(row => row.peak))).toBeGreaterThanOrEqual(242);
+  for (const [index, size] of [24, 40, 48].entries()) {
+    for (const {width} of profiles[index + 1]) expect(Math.abs(width - large[0].width * size / 512)).toBeLessThan(.35);
+  }
+});
+
 test('SLDPRT 放大基准面名称时直笔画边缘保持清晰', async ({page}) => {
   const em = 12 * 0.0254 / 72;
   const height = await openLabel(page, 'Century Gothic', 'I', [em * .25], false, 0);
