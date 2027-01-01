@@ -8,10 +8,44 @@ importScripts ('occt-import-js.js?v=8.0.2-9');
 //Result: 文件入口及本次导入使用的格式处理器。
 async function loadReader (format)
 {
-    const phoenix = await import ('../../website/phoenix.js?v=17');
-    const step = format === 'step' ? await import ('../../build/website_dev/step-worker.js?v=8') : null;
+    const phoenix = await import ('../../website/phoenix.js?v=18');
+    const step = format === 'step' ? await import ('../../build/website_dev/step-worker.js?v=9') : null;
     const iges = format === 'iges' ? await import ('../../build/website_dev/iges-worker.js?v=2') : null;
     return {...phoenix, step, iges};
+}
+
+// 局部网格在独立短生命周期的工作线程生成。移开视野时可立即终止同步剖分，
+// 释放整块 WASM 线性内存，主读取器仍然持有原来的授权和记录。
+function parseRegion (occt, {bytes, params, count, limit})
+{
+    const grow = WebAssembly.Memory.prototype.grow;
+    // 仅约束本次局部工作线程，扩容请求由 Emscripten 负责重试。
+    WebAssembly.Memory.prototype.grow = function (pages) {
+        if (this.buffer.byteLength + pages * 65536 > limit) throw new RangeError ('局部网格超出内存预算');
+        return grow.call (this, pages);
+    };
+    let result;
+    try {
+        result = occt.withModelFile (bytes, 'step', path => occt.ReadFile ('step', path, params));
+    } finally {
+        WebAssembly.Memory.prototype.grow = grow;
+        bytes.fill (0);
+    }
+    let faces = 0, size = 0;
+    const transfer = [], meshes = [];
+    for (const mesh of result.meshes || []) {
+        const {position, normal} = mesh.attributes;
+        size += 4 * (position.array.length + (normal?.array.length || 0) + mesh.index.array.length);
+        if (size > limit) throw Error ('局部网格超出内存预算');
+        if (!mesh.index.array.length) continue;
+        faces += mesh.brep_faces.filter (f => f.last >= f.first).length;
+        const part = {position: new Float32Array (position.array), index: new Uint32Array (mesh.index.array)};
+        if (normal) part.normal = new Float32Array (normal.array);
+        meshes.push (part);
+        for (const array of Object.values (part)) transfer.push (array.buffer);
+    }
+    if (!result.success || faces !== count) throw Error ('局部网格面数不完整');
+    postMessage ({meshes}, transfer);
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -27,6 +61,10 @@ onmessage = async function (ev)
         const {openKernelSource, installWasmMemoryGuard, step, iges} = reader;
         installWasmMemoryGuard?.();
         const occt = await occtimportjs ({locateFile: path => path + '?v=8.0.2-9'});
+        if (ev.data.region) {
+            parseRegion (occt, ev.data);
+            return;
+        }
         if (format === 'step' && stepFiles?.length) {
             postMessage (await readAssembly (occt, openKernelSource, step, stepFiles, params));
             return;
@@ -34,9 +72,61 @@ onmessage = async function (ev)
         source = await openKernelSource (buffer, occt);
         let preview, resume, detail, budget;
         // 每级提交后由主线程确认已经显示且有空间构建下一级。完整解析只执行一次。
-        function present (geometry, {estimate, heapEstimate}, transfer) {
-            const ready = new Promise (resolve => { self.onmessage = () => resolve (); });
-            postMessage ({overview: true, geometry, estimate, heapEstimate}, transfer);
+        function present (geometry, {estimate, heapEstimate}, transfer, local = null) {
+            const ready = new Promise (resolve => {
+                let regions, child;
+                self.onmessage = ({data}) => {
+                    child?.terminate ();
+                    child = null;
+                    if (data.resume) {
+                        regions = null;
+                        self.onmessage = null;
+                        resolve ();
+                        return;
+                    }
+                    if (!local || data.cancelRegion) return;
+                    const {index, limit} = data;
+                    const fail = message => postMessage ({region: true, index, error: message});
+                    try {
+                        if (data.plan) {
+                            regions = local.Regions ();
+                            postMessage ({region: true, plan: regions.regions.map (r => r.view)});
+                            return;
+                        }
+                        const input = regions.Read (index, limit - reader.lastWasmMemoryBytes ());
+                        if (!input) {
+                            fail ('局部模型超出内存预算');
+                            return;
+                        }
+                        const job = new Worker (self.location.href);
+                        child = job;
+                        job.onmessage = ({data: result}) => {
+                            if (child !== job) return;
+                            job.terminate ();
+                            child = null;
+                            if (result.error) return fail (result.error);
+                            const transfer = result.meshes.flatMap (mesh => Object.values (mesh).map (a => a.buffer));
+                            postMessage ({region: true, index, meshes: result.meshes}, transfer);
+                        };
+                        job.onerror = event => {
+                            event.preventDefault ();
+                            if (child !== job) return;
+                            job.terminate ();
+                            child = null;
+                            fail (event.message || '局部解析线程失败');
+                        };
+                        job.postMessage ({...input, params, limit, region: true}, [input.bytes.buffer]);
+                    } catch (error) {
+                        fail (error.message);
+                    }
+                };
+            });
+            const region = local ? {
+                minimum: reader.lastWasmMemoryBytes (),
+                indexBytes: local.records.length * 64 + local.faces.length * 256,
+                cache: buffer instanceof ArrayBuffer && !reader.requiresSource (new Uint8Array (buffer, 0, Math.min (8, buffer.byteLength)))
+            } : null;
+            postMessage ({overview: true, geometry, estimate, heapEstimate, region}, transfer);
             return ready;
         }
         const outline = ev.data.overview ? (lines, boundaryPairs, topology) => {
@@ -53,9 +143,10 @@ onmessage = async function (ev)
         while (preview) {
             const geometry = preview.Build (prepared.styles, budget);
             if (geometry) geometry.level = budget.medium ? 'medium' : 'coarse';
+            const local = geometry ? preview : null;
             if (budget.medium || !preview.canRefine) preview = null;
             budget = preview ? preview.Budget (true) : detail;
-            await present (geometry, budget, geometry ? [geometry.triangles.buffer, geometry.colors.buffer] : []);
+            await present (geometry, budget, geometry ? [geometry.triangles.buffer, geometry.colors.buffer] : [], local);
         }
         const {file: directory, strips} = iges?.PrepareIges (source, params) || {};
 

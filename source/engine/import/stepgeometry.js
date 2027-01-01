@@ -490,18 +490,18 @@ export function PrepareStepGeometry (source, params = null, aliases = null, onOu
     }
 
     const get = ref => entities.get (ref);
-    if (onOutline) {
-        const preview = StepOutline (entities, placements, Coordinates);
-        if (preview) {
-            // 同一面上的多个边界参与联合剖分。把各面分开统计，独立零件的孔不会相互放大预算。
-            let boundaryPairs = 0;
-            for (const {type, refs} of entities.values ()) {
-                if (type !== 'ADVANCED_FACE' && type !== 'FACE_SURFACE' && type !== 'FACE') continue;
-                const count = refs.length - (type === 'FACE' ? 0 : 1);
-                if (count > 1) boundaryPairs += count * (count - 1) / 2;
-            }
-            onOutline (preview.lines, boundaryPairs, preview);
+    const preview = onOutline && StepOutline (entities, placements, Coordinates);
+    if (preview) {
+        // 同一面上的多个边界参与联合剖分。把各面分开统计，独立零件的孔不会相互放大预算。
+        let boundaryPairs = 0;
+        for (const {type, refs} of entities.values ()) {
+            if (type !== 'ADVANCED_FACE' && type !== 'FACE_SURFACE' && type !== 'FACE') continue;
+            const count = refs.length - (type === 'FACE' ? 0 : 1);
+            if (count > 1) boundaryPairs += count * (count - 1) / 2;
         }
+        // 修正后的记录可供低内存时提取局部面，进入整模解析前随预览释放。
+        if (preview.faces.length) preview.records = records;
+        onOutline (preview.lines, boundaryPairs, preview);
     }
     const limits = { strip: Infinity, chord: Infinity };
     let tolerance = 1e-7;

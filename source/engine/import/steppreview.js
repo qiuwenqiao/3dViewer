@@ -1,5 +1,6 @@
 import { Box3, ShapeUtils, Vector2, Vector3 } from 'three';
 import { LinearToSRGB } from '../model/color.js';
+import { StepRegions } from './stepregions.js';
 import { StepSurfaceStyles } from './stepstyles.js';
 
 function EdgeSegments ({start, end, shape}, span, medium)
@@ -145,6 +146,11 @@ export class StepPreview
         return {capacity, medium, estimate: capacity * 320, heapEstimate: capacity * 48};
     }
 
+    Regions ()
+    {
+        return new StepRegions (this);
+    }
+
     Build (styles, {medium, capacity})
     {
         const span = this.span;
@@ -163,8 +169,11 @@ export class StepPreview
         const positions = new Float32Array (capacity * 9), rgb = new Uint8ClampedArray (positions.length);
         let offset = 0;
         const defaultColor = [0.38, 0.54, 0.7];
-        for (const {id, surface, loops, cylinder} of this.faces) {
+        for (const face of this.faces) {
+            const {id, surface, loops, cylinder} = face;
+            face.first = face.end = offset / 3;
             const color = colors.get (id)?.color.map (LinearToSRGB) || defaultColor;
+            face.color = color;
             const emit = (a,b,c) => {
                 a.toArray (positions, offset);
                 b.toArray (positions, offset + 3);
@@ -209,6 +218,7 @@ export class StepPreview
                     Fill ([outer], emit);
                 }
             }
+            face.end = offset / 3;
         }
         if (!offset) return null;
         // 粗略层省掉大量小孔后，避免将未使用的整块缓冲带到主线程。

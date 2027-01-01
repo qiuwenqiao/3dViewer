@@ -142,8 +142,8 @@ export class ImporterOcct extends ImporterBase
             this.worker.addEventListener ('message', async (ev) => {
                 if (ev.data.overview) {
                     try {
-                        const {geometry, estimate, heapEstimate} = ev.data;
-                        checkMemory = await this.callbacks.onOverview (geometry, estimate, heapEstimate);
+                        const {geometry, estimate, heapEstimate, region} = ev.data;
+                        checkMemory = await this.callbacks.onOverview (geometry, estimate, heapEstimate, region && {worker, ...region});
                         worker.postMessage ({resume: true});
                     } catch (error) {
                         this.ClearContent ();
@@ -152,6 +152,7 @@ export class ImporterOcct extends ImporterBase
                     }
                     return;
                 }
+                if (ev.data.region) return;
                 this.ClearContent ();
                 if (format === 'step' && ev.data.success) {
                     // OCCT 同步调用返回时，其他程序可能已占用内存。按实际面数复查 JS 展开和绘制开销。

@@ -205,7 +205,7 @@ export function StepOutline (entities, placements, coordinates)
             if (!loops.length) continue;
             const cylinder = loops.length === 1 && surface === 'CYLINDRICAL_SURFACE'
                 ? frame (get (face.refs.at (-1)).refs[0])?.premultiply (world).invert () : null;
-            faces.push ({id: faceId, surface, loops, cylinder});
+            faces.push ({id: faceId, surface, loops, cylinder, world, contextId: get (id).refs.at (-1)});
         }
     }
     return lines.length ? new StepPreview (new Float32Array (lines), faces) : null;

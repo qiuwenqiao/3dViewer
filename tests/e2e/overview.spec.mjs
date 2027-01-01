@@ -46,13 +46,10 @@ test('STEP 先交付可见装配轮廓，内存恢复后才完成精细模型', 
   await expect(page.locator('[data-overview]')).toHaveCount(0);
 });
 
-test('同一面上有密集孔时，文件虽小也要在网格化前等候可用内存', async ({page}) => {
-  await page.goto('/3d/website/index.html');
-  await page.waitForFunction(() => window.modelViewer);
-  // 三角形底面上的一百个独立内环。
-  const bounds = [], entities = [];
-  for (let i = 0; i < 100; ++i) {
-    const n = 1000 + 5 * i, x = 1 + 0.3 * (i % 10), y = 1 + 0.3 * Math.floor(i / 10);
+function perforatedAssembly(side) {
+  const bounds = [], entities = [], step = 3 / side;
+  for (let i = 0; i < side * side; ++i) {
+    const n = 1000 + 5 * i, x = 1 + step * (i % side), y = 1 + step * Math.floor(i / side);
     bounds.push('#' + n);
     entities.push(`#${n}=FACE_BOUND('',#${n+1},.T.);
 #${n+1}=POLY_LOOP('',(#${n+2},#${n+3},#${n+4}));
@@ -60,8 +57,15 @@ test('同一面上有密集孔时，文件虽小也要在网格化前等候可�
 #${n+3}=CARTESIAN_POINT('',(${x+0.1},${y},0.));
 #${n+4}=CARTESIAN_POINT('',(${x},${y+0.1},0.));`);
   }
-  const text = assembly.replace('(#24),#50', '(#24,' + bounds.join(',') + '),#50')
+  return assembly.replace('(#24),#50', '(#24,' + bounds.join(',') + '),#50')
     .replace('#24=FACE_OUTER_BOUND', entities.join('\n') + '\n#24=FACE_OUTER_BOUND');
+}
+
+test('同一面上有密集孔时，文件虽小也要在网格化前等候可用内存', async ({page}) => {
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => window.modelViewer);
+  // 三角形底面上的一百个独立内环。
+  const text = perforatedAssembly(10);
   await page.evaluate(input => {
     const file = new File([input], 'perforated.stp');
     window.release = [];
@@ -83,4 +87,75 @@ test('同一面上有密集孔时，文件虽小也要在网格化前等候可�
   expect(images[2].equals(images[1])).toBe(false);
   await page.locator('[data-overview] button').click();
   expect(await page.evaluate(() => window.finished)).toContain('已取消');
+});
+
+test('STEP 低内存下按视野细化实例，移出视野回收，余量恢复后完成整模', async ({page}) => {
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => window.modelViewer);
+  const text = perforatedAssembly(20).replace('ENDSEC;\nEND-ISO', `#90=CARTESIAN_POINT('',(110.,0.,0.));
+#91=AXIS2_PLACEMENT_3D('',#90,#58,#62);
+#92=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#93,#95);
+#93=(REPRESENTATION_RELATIONSHIP('','',#9,#75)REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#94)SHAPE_REPRESENTATION_RELATIONSHIP());
+#94=ITEM_DEFINED_TRANSFORMATION('','',#54,#91);
+#95=PRODUCT_DEFINITION_SHAPE('','',#96);
+#96=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','T','',#72,#6,$);
+ENDSEC;
+END-ISO`).replace('(#54,#76)', '(#54,#76,#91)');
+  await page.evaluate(input => {
+    const post = Worker.prototype.postMessage;
+    window.parsed = new Set();
+    window.duplicates = [];
+    Worker.prototype.postMessage = function (message, ...args) {
+      if (Number.isInteger(message?.index) && message.limit && window.parsed.has(message.index)) {
+        window.duplicates.push(message.index);
+      }
+      return post.call(this, message, ...args);
+    };
+    const proto = window.OV.Engine.Viewer.prototype;
+    const add = proto.AddExtraObject;
+    proto.AddExtraObject = function (object) {
+      window.viewer = this;
+      window.preview = object;
+      return add.call(this, object);
+    };
+    window.available = 96 * 1024 ** 2;
+    window.aim = x => {
+      const camera = viewer.GetCamera().Clone();
+      Object.assign(camera.center, {x, y: 5, z: 5});
+      Object.assign(camera.eye, {x, y: 5, z: 24});
+      viewer.SetCamera(camera);
+    };
+    window.parts = () => preview.children.map(group => group.matrix.elements[12]);
+    const file = new File([input], 'instances.step');
+    window.finished = window.modelViewer.openFile(file, file.name, {getAvailableMemory: () => window.available});
+  }, text);
+  await expect(page.locator('[data-overview="waiting"]')).toBeVisible();
+  await page.evaluate(() => window.aim(15));
+  await page.waitForFunction(() => window.parts().includes(10));
+  expect(await page.evaluate(() => window.modelViewerTest.getModelSummary())).toBeNull();
+  const count = await page.evaluate(() => {
+    const geometry = preview.geometry;
+    for (const group of preview.children) window.parsed.add(group.userData.regionIndex);
+    window.disposed = false;
+    preview.children[0].children[0].geometry.addEventListener('dispose', () => { window.disposed = true; });
+    return [geometry.drawRange.count, geometry.attributes.position.count];
+  });
+  expect(count[0]).toBeLessThan(count[1]);
+  await page.evaluate(() => window.aim(115));
+  await page.waitForFunction(() => window.disposed && window.parts().includes(110) && !window.parts().includes(10));
+  await page.evaluate(() => window.aim(15));
+  await page.waitForFunction(() => preview.children.some(group => window.parsed.has(group.userData.regionIndex)));
+  expect(await page.evaluate(() => window.duplicates)).toEqual([]);
+  await page.evaluate(() => { window.available = 0; });
+  await page.waitForFunction(() => !window.parts().length && preview.geometry.drawRange.count === preview.geometry.attributes.position.count);
+  await page.evaluate(() => { window.available = 96 * 1024 ** 2; });
+  await page.waitForFunction(() => window.parts().includes(10));
+  await page.evaluate(async () => {
+    window.available = 2 ** 32;
+    await window.finished;
+  });
+  await expect(page.locator('[data-overview]')).toHaveCount(0);
+  expect(await page.evaluate(() => window.modelViewerTest.getModelSummary().triangleCount)).toBe(4008);
+  await expect.poll(() => page.evaluate(async () =>
+    (await indexedDB.databases()).filter(db => db.name.startsWith('step-regions-')).length)).toBe(0);
 });

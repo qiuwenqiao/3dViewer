@@ -513,14 +513,14 @@ export class Website
     LoadModelFromInputFiles (files, settings)
     {
         let overview = null;
-        settings.onOverview = async (geometry, estimate, heapEstimate) => {
+        settings.onOverview = async (geometry, estimate, heapEstimate, region) => {
             if (!overview) {
                 overview = new ModelOverview (this.viewer, settings.getAvailableMemory);
                 CloseAllDialogs ();
                 this.SetUIState (WebsiteUIState.Overview);
             }
             if (geometry) await overview.Show (geometry);
-            await overview.WaitForDetail (estimate, heapEstimate);
+            await overview.WaitForDetail (estimate, heapEstimate, region);
             return remaining => overview.WaitForDetail (remaining);
         };
         this.modelLoaderUI.LoadModel (files, settings, {

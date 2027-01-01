@@ -3,6 +3,8 @@
 import {openModelFiles} from '../libs/phoenix/view-key.js?v=17';
 export {
     openKernelSource,
+    requiresSource,
+    lastWasmMemoryBytes,
     OUT_OF_MEMORY_ERROR,
     isOutOfMemoryError,
     installWasmMemoryGuard,

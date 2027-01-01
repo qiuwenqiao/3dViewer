@@ -1,4 +1,5 @@
 import { Box3, BufferAttribute, BufferGeometry, LineBasicMaterial, LineSegments, Mesh, MeshLambertMaterial, MeshMatcapMaterial, DoubleSide, Sphere } from 'three';
+import { RegionWorkRatio, StepRegionView } from './stepregionview.js';
 import { CameraIsEqual3D } from '../engine/viewer/camera.js';
 import { AddCoord3D, CoordDistance3D, SubCoord3D } from '../engine/geometry/coord3d.js';
 import { Direction } from '../engine/geometry/geometry.js';
@@ -36,6 +37,7 @@ export class ModelOverview
                 : new MeshMatcapMaterial ({color: 0x93bad5, flatShading: true, side: DoubleSide}));
         // 各级预览共用原件坐标，只有首帧适窗。替换网格时保留当前相机和最终换算所需的初始视距。
         if (this.initial) this.viewer.ClearExtra ();
+        this.object = object;
         this.viewer.AddExtraObject (object);
         if (!this.initial) {
             const sphere = new Box3 ().setFromObject (object).getBoundingSphere (new Sphere ());
@@ -61,7 +63,7 @@ export class ModelOverview
     }
 
     // 系统余量需覆盖整个任务，主线程 JS 堆只核算在此展开的几何，不能把 Worker 的 WASM 堆计入两次。
-    async WaitForDetail (estimate, heapEstimate = estimate)
+    async WaitForDetail (estimate, heapEstimate = estimate, region = null)
     {
         for (;;) {
             if (this.cancelled) throw Error ('已取消加载模型细节');
@@ -80,8 +82,18 @@ export class ModelOverview
                 button.onclick = () => { this.cancelled = true; };
                 this.status.append (button);
             }
-            await new Promise (resolve => setTimeout (resolve, 750));
+            if (region) {
+                const remaining = heap?.jsHeapSizeLimit ? heap.jsHeapSizeLimit - heap.usedJSHeapSize : Infinity;
+                const available = Math.min (free ?? Infinity, remaining);
+                if (!this.regions && available * RegionWorkRatio > region.minimum + region.indexBytes) {
+                    this.regions = new StepRegionView (this.viewer, this.object, this.status, region);
+                }
+                this.regions?.Update (available);
+            }
+            await new Promise (resolve => setTimeout (resolve, this.regions ? 150 : 750));
         }
+        this.regions?.Close ();
+        this.regions = null;
         if (this.status.dataset.overview !== 'refining') {
             this.status.dataset.overview = 'refining';
             this.status.textContent = this.label + '，正在加载模型细节…';
@@ -104,6 +116,9 @@ export class ModelOverview
 
     Close ()
     {
+        this.regions?.Close ();
+        this.regions = null;
+        this.cancelled = true;
         this.status.remove ();
         this.viewer.ClearExtra ();
         const camera = this.viewer.GetCamera ();
