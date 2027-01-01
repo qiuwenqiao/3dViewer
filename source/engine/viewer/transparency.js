@@ -240,13 +240,14 @@ export class TransparencyRenderer
             for (const mesh of meshes) {
                 if (!Array.isArray (mesh.material)) continue;
                 // 文字和表格也关联原始网格，不能将字形贴图的透明区域写入深度。
-                const surface = !mesh.userData.annotation && mesh.userData.originalMeshInstance?.mesh.singleLayerTransparency
-                    && mesh.material.length === 1;
+                // SolidWorks 标注也按显示色混合，即使场景里没有半透明外壳。
+                const singleLayer = mesh.userData.originalMeshInstance?.mesh.singleLayerTransparency;
+                if (singleLayer) displayBlend = true;
+                const surface = singleLayer && !mesh.userData.annotation && mesh.material.length === 1;
                 if (!surface && !sortFaces) continue;
                 original.set (mesh, {groups : mesh.geometry.groups, material : mesh.material});
                 if (surface) {
                     this.PrepareSurfaceDepth (mesh);
-                    displayBlend = true;
                 } else {
                     mesh.geometry.groups = DepthGroups (mesh, camera, this.indices);
                 }

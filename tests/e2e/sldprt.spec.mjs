@@ -1251,9 +1251,10 @@ test('SLDPRT 与 SLDASM 的质心标记按文档坐标显示且保留同组线�
 //        [IN] flags 字体命令中的样式位，默认常规字形
 //        [IN] axis 为真时使用基准轴样式组
 //        [IN] lang 加载模型前设置的网页语言
+//        [IN] transparency 测试实体的透明度，0 表示完全不透明
 //Result: 字框实际高度，单位为毫米
-async function openLabel(page, font, text, widths, dimension, flags, axis = false, lang) {
-  const file = displayPart(Buffer.alloc(0));
+async function openLabel(page, font, text, widths, dimension, flags, axis = false, lang, transparency = 0.6) {
+  const file = displayPart(Buffer.alloc(0), false, false, false, false, transparency);
   const start = 8 + 26 + 'Contents/DisplayLists'.length;
   const em = dimension ? .0035 * 4 / 3 : 12 * .0254 / 72;
   const style = dimension ? .0035 : -1;
@@ -1307,6 +1308,29 @@ async function labelBounds(page, font, text, widths, dimension = false, flags = 
     return {top, right, ink};
   }, size);
 }
+
+test('SLDPRT 无半透明外壳时标注按显示色混合到背景', async ({page}) => {
+  const height = await openLabel(page, 'Century Gothic', 'O', [.004], false, 0, false, undefined, 0);
+  const {ink, count, error} = await page.evaluate(height => {
+    const [mask, black] = [0, 255].map(alpha => {
+      window.modelViewerTest.setOrthographicView({
+        center: [height / 2, -30 + height / 2, 0], up: [0, 1, 0], right: [1, 0, 0],
+        size: [256, 256], unit: height / 256, background: [0, 0, 0, alpha],
+      });
+      const gl = document.getElementById('viewer').getContext('webgl2');
+      const rgba = new Uint8Array(256 * 256 * 4);
+      gl.readPixels(0, 0, 256, 256, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+      return [...rgba].filter((_, i) => i % 4 === (alpha ? 0 : 3));
+    });
+    // 灰色文字覆盖黑底，边缘亮度应和字形遮罩的覆盖率成正比。
+    const ink = Math.max(...black);
+    const errors = mask.flatMap((a, i) => a > 50 && a < 200 ? [Math.abs(black[i] - ink * a / 255)] : []);
+    return {ink, count: errors.length, error: Math.max(...errors)};
+  }, height);
+  expect(ink).toBe(192);
+  expect(count).toBeGreaterThan(100);
+  expect(error).toBeLessThanOrEqual(1);
+});
 
 test('SLDPRT 无光照回放保留基准面名称的笔画和透明留白', async ({page}) => {
   const height = await openLabel(page, 'Century Gothic', 'O', [.004], false, 0);
