@@ -91,10 +91,11 @@ if 'occt' in targets:
     if not objects:
         raise RuntimeError('未生成 OCCT 目标文件')
     Path('occt.rsp').write_text('\n'.join(p.as_posix() for p in objects), encoding='utf8')
+    # wasm32 未声明上限时 Emscripten 默认只允许 2 GiB，高密度多孔 STEP 网格化会超过该值，按架构上限 4 GiB 链接。
     execute('em++', *sorted(Path('oi/occt-import-js/src').glob('*.cpp')), '@occt.rsp',
             '-Iocct-build/include/opencascade', '-std=gnu++17', '-DEMSCRIPTEN',
             '-DOCCT_NO_PLUGINS', '-Oz', '-fwasm-exceptions', '-lembind', '-sMODULARIZE=1',
-            '-sEXPORT_NAME=occtimportjs', '-sSTACK_SIZE=10MB', '-sALLOW_MEMORY_GROWTH=1',
+            '-sEXPORT_NAME=occtimportjs', '-sSTACK_SIZE=10MB', '-sALLOW_MEMORY_GROWTH=1', '-sMAXIMUM_MEMORY=4GB',
             '-sFORCE_FILESYSTEM=1', '--pre-js', pre, *flags, '-o', 'occt-import-js.js')
 
     for suffix in ('js', 'wasm'):

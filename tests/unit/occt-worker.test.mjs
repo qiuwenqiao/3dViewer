@@ -5,6 +5,36 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
 
+test('OCCT 发布内核按需扩容，允许多孔 STEP 的网格化工作集超过 2 GiB', () => {
+  // 直接读取产物声明的内存页范围，回归测试本身无需向操作系统申请数 GiB。
+  const wasm = readFileSync(new URL('../../libs/occt/occt-import-js.wasm', import.meta.url));
+  assert.ok(WebAssembly.validate(wasm));
+  let pos = 8;
+  function readUnsigned() {
+    let value = 0, factor = 1;
+    for (;;) {
+      const byte = wasm.readUInt8(pos++);
+      value += (byte & 127) * factor;
+      if (byte < 128) return value;
+      factor *= 128;
+    }
+  }
+  while (pos < wasm.length) {
+    const section = wasm[pos++], size = readUnsigned();
+    if (section !== 5) {
+      pos += size;
+      continue;
+    }
+    assert.equal(readUnsigned(), 1);
+    assert.equal(readUnsigned() & 1, 1);
+    const initial = readUnsigned(), maximum = readUnsigned();
+    assert.ok(initial < 32768);
+    assert.ok(maximum > 32768, 'OCCT 仍受 2 GiB 上限限制');
+    return;
+  }
+  assert.fail('未找到 OCCT 的 WASM 内存段');
+});
+
 test('OCCT 解析异常通过工作线程返回一次失败通知', async () => {
   const messages = [];
   const context = {
