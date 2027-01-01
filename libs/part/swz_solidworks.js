@@ -520,6 +520,14 @@ export class PartLabel {
         return v1;
     }
     /**
+     * 带保存视图的扩展基准面名称。尺寸、注释、表格及旧版名称不使用该排版。
+     * @returns {boolean}
+     */
+    get plane_name() {
+        const ret = wasm.__wbg_get_partlabel_plane_name(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
      * @returns {boolean}
      */
     get table() {
@@ -628,6 +636,13 @@ export class PartLabel {
         const ptr0 = passArrayF32ToWasm0(arg0, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
         wasm.__wbg_set_partlabel_pivot(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
+     * 带保存视图的扩展基准面名称。尺寸、注释、表格及旧版名称不使用该排版。
+     * @param {boolean} arg0
+     */
+    set plane_name(arg0) {
+        wasm.__wbg_set_partlabel_plane_name(this.__wbg_ptr, arg0);
     }
     /**
      * @param {boolean} arg0

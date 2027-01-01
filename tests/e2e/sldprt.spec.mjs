@@ -1379,6 +1379,56 @@ test('SLDPRT 基准轴名称放大后按正交视口短边保持字距和基线'
   for (const {bottom} of bounds) expect(Math.abs(bottom - 101)).toBeLessThanOrEqual(1);
 });
 
+test('SLDPRT 基准面末位跟随正交视口短边排版，横竖视口保持同一锚点', async ({page}) => {
+  const em = 12 * .0254 / 72;
+  const height = await openLabel(page, 'Century Gothic', 'Plane1',
+    [426, 144, 492, 439, 468, 399].map(width => width / 720 * em), false, 0, false, undefined, 0);
+  const spans = await page.evaluate(height => {
+    const gl = document.getElementById('viewer').getContext('webgl2');
+    // 保持字框高 512 像素，沿字框中线量末位竖笔相对于标注锚点的位置。
+    return [[320, 128], [1024, 512], [512, 1024], [1536, 1536], [320, 128]].map(([w, h]) => {
+      const unit = height / 512;
+      window.modelViewerTest.setOrthographicView({
+        center: [(1500 + w / 2) * unit, -30 + height / 2, 0],
+        up: [0, 1, 0], right: [1, 0, 0], size: [w, h], unit, background: [0, 0, 0, 0],
+      });
+      const pixels = new Uint8Array(240 * 4);
+      gl.readPixels(0, h / 2, 240, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      const alpha = pixels.filter((_, i) => i % 4 === 3);
+      return 1501 + alpha.findLastIndex(a => a >= 128);
+    });
+  }, height);
+  expect(Math.abs(spans[0] - 1663)).toBeLessThanOrEqual(2);
+  expect(Math.abs(spans[1] - 1644)).toBeLessThanOrEqual(2);
+  expect(spans[2]).toBe(spans[1]);
+  expect(Math.abs(spans[3] - 1639)).toBeLessThanOrEqual(2);
+  expect(spans[4]).toBe(spans[0]);
+});
+
+test('SLDPRT 斜视基准面名称保留字母下沿的位置', async ({page}) => {
+  const em = 12 * .0254 / 72;
+  await openLabel(page, 'Century Gothic', 'Plane1',
+    [426, 144, 492, 439, 468, 399].map(width => width / 720 * em), false, 0, false, undefined, 0);
+  const edges = await page.evaluate(() => {
+    // 将零件的右视方向转换到文字坐标系，检查斜投影下弧形笔画与留白的分界。
+    window.modelViewerTest.setOrthographicView({
+      center: [7.334851562, -30 + 2.320589203, .650302443],
+      right: [.220943394, .891110830, -.396365362], up: [.303762889, .323318280, .896210575],
+      size: [768, 768], unit: .004836646743, background: [0, 0, 0, 0],
+    });
+    const gl = document.getElementById('viewer').getContext('webgl2');
+    const pixels = new Uint8Array(6 * 24 * 4);
+    gl.readPixels(511, 768 - 576, 6, 24, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    return Array.from({length: 6}, (_, x) => {
+      for (let y = 0; y < 24; y++) {
+        if (pixels[((23 - y) * 6 + x) * 4 + 3] >= 128) return 552 + y;
+      }
+      return -1;
+    });
+  });
+  for (const y of edges) expect(Math.abs(y - 556)).toBeLessThanOrEqual(2);
+});
+
 test('SLDPRT 缩小基准面名称时保留细笔画的实心部分和宽度', async ({page}) => {
   const em = 12 * 0.0254 / 72;
   const height = await openLabel(page, 'Century Gothic', 'I', [em * .25], false, 0, false, undefined, 0);
@@ -1408,24 +1458,28 @@ test('SLDPRT 基准面名称移出视口时末位直笔画不拖出竖线', asyn
   const em = 12 * .0254 / 72;
   const height = await openLabel(page, 'Century Gothic', 'Plane1',
     [426, 144, 492, 439, 468, 399].map(width => width / 720 * em), false, 0, false, undefined, 0);
-  const rows = await page.evaluate(height => {
+  const samples = await page.evaluate(height => {
     const gl = document.getElementById('viewer').getContext('webgl2');
-    // 字框高约 57.44 像素，末位竖笔右缘在距文字起点约 184.24 像素处。
-    return [1, 0, -1, 1].map(shift => {
-      const unit = height / 57.44;
-      window.modelViewerTest.setOrthographicView({
-        center: [(184.24 + 128 - shift) * unit, -30 + height / 2, 0],
-        up: [0, 1, 0], right: [1, 0, 0], size: [256, 128], unit, background: [0, 0, 0, 0],
+    // 原始分区是 768 像素见方。小视口同步调整字框投影，使末位竖笔仍在距起点 184.24 像素处。
+    return [[768, 768, 57.44], [256, 128, 56.69]].map(([w, h, pixels]) => {
+      const unit = height / pixels;
+      return [1, 0, -1, 1].map(shift => {
+        window.modelViewerTest.setOrthographicView({
+          center: [(184.24 + w / 2 - shift) * unit, -30 + height / 2, 0],
+          up: [0, 1, 0], right: [1, 0, 0], size: [w, h], unit, background: [0, 0, 0, 0],
+        });
+        const rgba = new Uint8Array(16 * 4);
+        gl.readPixels(0, h / 2 - 8, 1, 16, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+        return [...rgba].filter((_, i) => i % 4 === 3);
       });
-      const pixels = new Uint8Array(16 * 4);
-      gl.readPixels(0, 56, 1, 16, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-      return [...pixels].filter((_, i) => i % 4 === 3);
     });
   }, height);
-  expect(Math.min(...rows[0])).toBeGreaterThan(230);
-  expect(Math.max(...rows[1])).toBeLessThanOrEqual(15);
-  expect(Math.max(...rows[2])).toBe(0);
-  expect(rows[3]).toEqual(rows[0]);
+  for (const rows of samples) {
+    expect(Math.min(...rows[0])).toBeGreaterThan(230);
+    expect(Math.max(...rows[1])).toBeLessThanOrEqual(15);
+    expect(Math.max(...rows[2])).toBe(0);
+    expect(rows[3]).toEqual(rows[0]);
+  }
 });
 
 test('SLDPRT 放大基准面名称时直笔画边缘保持清晰', async ({page}) => {

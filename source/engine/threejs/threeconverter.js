@@ -2354,9 +2354,9 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		const mixedScript = gothic && /[\p{Script=Han}\p{Script=Hangul}]/u.test (label.text);
 		// 显示记录没有网页语言。让回退字体使用默认字形，避免界面语言替换汉字笔画。
 		if (mixedScript) canvas.lang = 'und';
-		// 常规基准轴名称按自然字距排版。尺寸、随视图旋转的注释和缺字回退另有自己的字度。
-		const axisName = label.axisName && natural && gothic && !label.bold && !mixedScript;
-		if (axisName) em = 133.8;
+		// 常规基准面和基准轴名称按自然字距排版。尺寸、随视图旋转的注释和缺字回退另有自己的字度。
+		const referenceName = (label.axisName || label.planeName) && natural && gothic && !label.bold && !mixedScript;
+		if (referenceName) em = 133.8;
 		const fallback = mixedScript ? ', "Arial Unicode MS", sans-serif' : ', sans-serif';
 		const font = (label.bold ? 'bold ' : '') + em + 'px ' + JSON.stringify (label.font) + fallback;
 		// Times New Roman 的西里尔字母按单字步进。浏览器自动收紧 к、о 时笔画会相连。
@@ -2381,19 +2381,31 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		{
 			canvas.width = baseWidth * scaleFactor;
 			canvas.height = baseHeight * scaleFactor;
-			ctx.font = font;
-			ctx.fontKerning = kerning;
-			ctx.fillStyle = 'black';
-			ctx.fillRect (0, 0, canvas.width, canvas.height);
-			ctx.fillStyle = 'white';
-			ctx.scale (canvas.width * scale / extent, scaleFactor);
-			ctx.fillText (label.text, 0, baseline + above);
+			// 小字号下 Canvas 的字形栅格化会将竖笔吸附到整像素。先在双倍分辨率绘制，
+			// 再按覆盖率缩回原纹理，避免末笔在分区边界多出一列。
+			const supersample = referenceName && scaleFactor === 1;
+			const surface = supersample ? document.createElement ('canvas') : canvas;
+			if (supersample) {
+				surface.width = 2 * canvas.width;
+				surface.height = 2 * canvas.height;
+			}
+			const brush = surface.getContext ('2d');
+			brush.font = font;
+			brush.fontKerning = kerning;
+			brush.fillStyle = 'black';
+			brush.fillRect (0, 0, surface.width, surface.height);
+			brush.fillStyle = 'white';
+			brush.scale (surface.width * scale / extent, surface.height / baseHeight);
+			brush.fillText (label.text, 0, baseline + above);
+			if (supersample) {
+				ctx.drawImage (surface, 0, 0, canvas.width, canvas.height);
+			}
 		}
 		drawText (1);
 		const geometry = new THREE.PlaneGeometry (extent / width, baseHeight / 128);
-		// 正对字面的 512 像素字框中，常规字的基线在约 401 像素处。
+		// 基准轴在 512 像素字框中的基线约为 401 像素，基准面名称保留文件中的基线。
 		// 按文档的纸面缩放还原偏移，平移几何以保留亚像素精度。
-		const baselineOffset = axisName ? 0.375 * label.baseline / 0.22 : 0;
+		const baselineOffset = label.axisName && referenceName ? 0.375 * label.baseline / 0.22 : 0;
 		geometry.translate (0.5 * extent / width, 1 + (above - baselineOffset) / 128 - baseHeight / 256, 0);
 		const map = new THREE.CanvasTexture (canvas);
 		const mesh = CreateThreeAnnotation (meshInstance, geometry, label.color, map);
@@ -2434,7 +2446,7 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 			mesh.userData.dimension = true;
 		} else {
 			const frame = new THREE.Matrix4 ().makeBasis (right, up, normal);
-			if (axisName) {
+			if (referenceName) {
 				mesh.position.copy (origin);
 			} else {
 				frame.setPosition (origin);
@@ -2460,8 +2472,8 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 				if (geometry.drawRange.count === 0) return;
 			}
 			const viewport = renderer.getCurrentViewport (new THREE.Vector4 ());
-			if (axisName) {
-				// 正交投影下，基准轴名称的排版宽高按短边扣除两端各一个像素换算。
+			if (referenceName) {
+				// 正交投影下，基准面和基准轴名称的排版宽高按短边扣除两端各一个像素换算。
 				// 只围绕文字起点缩放，不移动标注锚点。
 				const span = Math.min (viewport.z, viewport.w);
 				const factor = camera.isOrthographicCamera && span > 2 ? span / (span - 2) : 1;

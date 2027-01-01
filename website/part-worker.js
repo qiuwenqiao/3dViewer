@@ -44,9 +44,9 @@ function readMesh(mesh, buffers, standalone = false) {
     // 标注含字符串和局部坐标，转成普通数据后再释放各自的 WASM 句柄。
     const labels = mesh.labels?.map(label => {
         const {text, font, bold, color, frame, baseline, pivot, pivot_normal: pivotNormal, table, natural_width: naturalWidth,
-            axis_name: axisName, view_axes: viewAxes, view_normal: viewNormal} = label;
+            axis_name: axisName, plane_name: planeName, view_axes: viewAxes, view_normal: viewNormal} = label;
         label.free();
-        return {text, font, bold, color, frame, baseline, pivot, pivotNormal, table, naturalWidth, axisName, viewAxes, viewNormal};
+        return {text, font, bold, color, frame, baseline, pivot, pivotNormal, table, naturalWidth, axisName, planeName, viewAxes, viewNormal};
     });
     const images = mesh.images?.map(image => {
         const {bytes, ranges, uv, screen_rect: screenRect} = image;
@@ -135,8 +135,8 @@ self.onmessage = async ({data}) => {
         installWasmMemoryGuard();
         // Worker 只加载当前主文件需要的解码器，授权密钥也由同一实例创建和消费。
         const name = data.extension === 'ipt' ? 'swz_inventor' : 'swz_solidworks';
-        const parser = await import('../libs/part/' + name + '.js?v=18');
-        const response = await fetch(new URL('../libs/part/' + name + '_bg.wasm.gz?v=18', import.meta.url));
+        const parser = await import('../libs/part/' + name + '.js?v=19');
+        const response = await fetch(new URL('../libs/part/' + name + '_bg.wasm.gz?v=19', import.meta.url));
         if (!response.ok) {
             throw new Error('零件解析器加载失败，HTTP ' + response.status);
         }

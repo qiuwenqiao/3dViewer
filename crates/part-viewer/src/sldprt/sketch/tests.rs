@@ -256,6 +256,8 @@ fn assembly_reference_label_scale() {
         assert_eq!(assembly.labels[0].frame[3], 2.);
         assert!((assembly.labels[0].frame[7] - 4.233333).abs() < 1e-5);
         assert_eq!(assembly.labels[0].baseline, 0.22);
+        assert!(part.labels[0].plane_name && assembly.labels[0].plane_name);
+        assert!(!part.labels[0].axis_name && !assembly.labels[0].axis_name);
     }
 }
 
@@ -286,6 +288,7 @@ fn reference_axis_cap_height() {
         assert!((axis.frame[3] - 4.065764 * scale).abs() < 1e-5);
         assert_eq!(axis.baseline, 0.22 / scale);
         assert!(axis.axis_name);
+        assert!(!axis.plane_name);
     }
 }
 

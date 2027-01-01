@@ -71,6 +71,8 @@ pub struct PartLabel {
     pub natural_width: bool,
     /// 扩展基准轴组中的名称，区别于平面名称和带独立坐标的尺寸。
     pub axis_name: bool,
+    /// 带保存视图的扩展基准面名称。尺寸、注释、表格及旧版名称不使用该排版。
+    pub plane_name: bool,
     pub table: bool,
     pub color: u32,
     /// 左下角、整行宽度向量、字高向量，均为文档坐标中的三个分量。

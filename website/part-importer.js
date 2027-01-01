@@ -2,7 +2,7 @@
 //Desc:  为 Online3DViewer 注册 Inventor 和 SolidWorks 零件导入器。
 
 {
-    const workerUrl = new URL('part-worker.js?v=23', document.currentScript.src);
+    const workerUrl = new URL('part-worker.js?v=24', document.currentScript.src);
 
     class PartImporter extends OV.Engine.ImporterOcct {
         //////////////////////////////////////////////////////////////////////////

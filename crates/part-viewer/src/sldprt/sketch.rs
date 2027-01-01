@@ -262,7 +262,8 @@ fn label(record: &[u8], style: &LabelFont, view: &[u8], color: u32, note: bool, 
     frame.iter().all(|v| v.is_finite()).then(|| PartLabel {
         text, font: style.name.clone(), bold: style.bold, color, frame, baseline: (0.22 / scale) as f32,
         pivot: Vec::new(), pivot_normal: Vec::new(), natural_width,
-        axis_name: reference && style.axis_group && !note && !table, table: false, view_normal: Vec::new(),
+        axis_name: reference && style.axis_group && !note && !table,
+        plane_name: reference && !style.axis_group && !note && !table, table: false, view_normal: Vec::new(),
         view_axes: if note && offset == 48 {
             [x.x, x.y, x.z, y.x, y.y, y.z].map(|v| v as f32).to_vec()
         } else {
@@ -580,7 +581,7 @@ fn plane_name(record: &[u8], style: &LabelFont, view: &[u8], color: u32) -> Opti
     frame.iter().all(|v| v.is_finite()).then(|| PartLabel {
         text, font: style.name.clone(), bold: style.bold, color, frame, baseline: 0.,
         pivot: Vec::new(), pivot_normal: Vec::new(), natural_width: true,
-        axis_name: false, table: false, view_normal: Vec::new(), view_axes: Vec::new(),
+        axis_name: false, plane_name: false, table: false, view_normal: Vec::new(), view_axes: Vec::new(),
     })
 }
 
