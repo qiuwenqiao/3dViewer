@@ -514,10 +514,12 @@ export class Website
     {
         let overview = null;
         settings.onOverview = async (geometry, estimate, heapEstimate) => {
-            overview = new ModelOverview (this.viewer, settings.getAvailableMemory);
-            CloseAllDialogs ();
-            this.SetUIState (WebsiteUIState.Overview);
-            await overview.Show (geometry);
+            if (!overview) {
+                overview = new ModelOverview (this.viewer, settings.getAvailableMemory);
+                CloseAllDialogs ();
+                this.SetUIState (WebsiteUIState.Overview);
+            }
+            if (geometry) await overview.Show (geometry);
             await overview.WaitForDetail (estimate, heapEstimate);
             return remaining => overview.WaitForDetail (remaining);
         };

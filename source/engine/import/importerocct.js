@@ -142,12 +142,8 @@ export class ImporterOcct extends ImporterBase
             this.worker.addEventListener ('message', async (ev) => {
                 if (ev.data.overview) {
                     try {
-                        const {lines, bytes, boundaryPairs} = ev.data;
-                        // OCCT 工作集与导出的网格会同时存在。密集孔面按实测峰值为每对边界
-                        // 额外预估 2 KiB，这是网格化前的经验值，返回后再按实际三角面数复查。
-                        const kernelBytes = bytes * 80 + boundaryPairs * 2048;
-                        const meshBytes = lines.byteLength * 128;
-                        checkMemory = await this.callbacks.onOverview ({lines}, kernelBytes + meshBytes, bytes + meshBytes);
+                        const {geometry, estimate, heapEstimate} = ev.data;
+                        checkMemory = await this.callbacks.onOverview (geometry, estimate, heapEstimate);
                         worker.postMessage ({resume: true});
                     } catch (error) {
                         this.ClearContent ();

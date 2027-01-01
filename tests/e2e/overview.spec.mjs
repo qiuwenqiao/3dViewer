@@ -64,11 +64,23 @@ test('同一面上有密集孔时，文件虽小也要在网格化前等候可�
     .replace('#24=FACE_OUTER_BOUND', entities.join('\n') + '\n#24=FACE_OUTER_BOUND');
   await page.evaluate(input => {
     const file = new File([input], 'perforated.stp');
+    window.release = [];
     window.finished = window.modelViewer.openFile(file, file.name, {
-      getAvailableMemory: () => 8 * 1024 ** 2
+      getAvailableMemory: () => {
+        const level = document.querySelector('[data-overview]').dataset.level;
+        return level === 'medium' || window.release.includes(level) ? 8 * 1024 ** 2 : 0;
+      }
     }).then(() => 'loaded', error => error.message);
   }, text);
-  await expect(page.locator('[data-overview="waiting"]')).toBeVisible();
+  const images = [];
+  for (const level of ['outline', 'coarse', 'medium']) {
+    await expect(page.locator(`[data-overview="waiting"][data-level="${level}"]`)).toBeVisible();
+    images.push(await page.locator('#main_viewer canvas').screenshot());
+    expect(await page.evaluate(() => window.modelViewerTest.getModelSummary())).toBeNull();
+    if (level !== 'medium') await page.evaluate(value => window.release.push(value), level);
+  }
+  expect(images[1].equals(images[0])).toBe(false);
+  expect(images[2].equals(images[1])).toBe(false);
   await page.locator('[data-overview] button').click();
   expect(await page.evaluate(() => window.finished)).toContain('已取消');
 });

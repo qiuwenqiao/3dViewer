@@ -1,3 +1,4 @@
+import { StepPreview } from './steppreview.js';
 import { Matrix4, Vector3, Vector4 } from 'three';
 import { calcBSplinePoint } from 'three/examples/jsm/curves/NURBSUtils.js';
 
@@ -50,7 +51,7 @@ export function StepOutline (entities, placements, coordinates)
         if (type === 'MAPPED_ITEM') return null;
     }
 
-    const lines = [];
+    const lines = [], faces = [];
     function segment (a, b, world) {
         if (!a || !b || a.equals (b)) return;
         a.applyMatrix4 (world);
@@ -82,10 +83,11 @@ export function StepOutline (entities, placements, coordinates)
             segment (previous, next.clone (), world);
             previous = next;
         }
+        return {basis: basis.premultiply (world), rx, ry, start, sweep};
     }
 
     // 按非空节点区间采样，既保留细长螺旋上的转折，也覆盖首尾重合的样条孔。
-    function spline (curve, world) {
+    function spline (curve, world, a, b, reverse) {
         const degree = Number (curve.value.match (/^\w+\s*\(\s*'(?:''|[^'])*'\s*,\s*(\d+)/)?.[1]);
         const lists = curve.value.match (/\(([\d,\s]+)\)\s*,\s*\(([-+\d.E,\s]+)\)\s*,\s*\.\w+\.\s*\)$/i);
         if (!lists || !degree || degree >= curve.refs.length) return;
@@ -104,18 +106,33 @@ export function StepOutline (entities, placements, coordinates)
             if (!p) return;
             poles.push (new Vector4 (p.x, p.y, p.z, 1));
         }
-        let previous = null;
+        const samples = [];
         const steps = degree === 1 ? 1 : 2;
         for (let i = degree; i < poles.length; i++) {
             const lo = knots[i], hi = knots[i+1];
             if (lo === hi) continue;
-            for (let j = previous ? 1 : 0; j <= steps; j++) {
+            for (let j = samples.length ? 1 : 0; j <= steps; j++) {
                 const p = calcBSplinePoint (degree, knots, poles, j === steps ? hi : lo + (hi - lo) * j / steps);
-                const next = new Vector3 (p.x, p.y, p.z).divideScalar (p.w);
-                if (previous) segment (previous, next.clone (), world);
-                previous = next;
+                samples.push (new Vector3 (p.x, p.y, p.z).divideScalar (p.w));
             }
         }
+        // EDGE_CURVE 可以只使用样条的一部分。按拓扑端点裁掉延伸段，避免在闭环处跨接。
+        if (reverse) samples.reverse ();
+        function nearest (point) {
+            let index = 0;
+            for (let i = 1; i < samples.length; i++) {
+                if (samples[i].distanceToSquared (point) < samples[index].distanceToSquared (point)) index = i;
+            }
+            return index;
+        }
+        const closed = a.equals (b);
+        const first = closed ? 0 : nearest (a), last = closed ? samples.length - 1 : nearest (b);
+        let previous = a;
+        for (let i = first + 1; i < last; i++) {
+            segment (previous, samples[i].clone (), world);
+            previous = samples[i];
+        }
+        segment (previous, b, world);
     }
 
     function edge ({refs, value}, world) {
@@ -124,9 +141,9 @@ export function StepOutline (entities, placements, coordinates)
         let curve = get (refs[2]);
         if (curve?.type === 'SURFACE_CURVE' || curve?.type === 'SEAM_CURVE') curve = get (curve.refs[0]);
         if (curve?.type === 'CIRCLE' || curve?.type === 'ELLIPSE') {
-            arc (curve, a, b, /\.F\.\s*\)$/i.test (value), world);
+            return arc (curve, a, b, /\.F\.\s*\)$/i.test (value), world);
         } else if (curve?.type === 'B_SPLINE_CURVE_WITH_KNOTS') {
-            spline (curve, world);
+            spline (curve, world, a, b, /\.F\.\s*\)$/i.test (value));
         } else {
             segment (a, b, world);
         }
@@ -141,6 +158,7 @@ export function StepOutline (entities, placements, coordinates)
             if (--remaining < 0) return null;
             queue.push ({id: child, world: world.clone ().multiply (transform)});
         }
+        const ranges = new Map (), faceIds = [];
         const pending = get (id)?.refs.slice () || [], visited = new Set ();
         while (pending.length) {
             const ref = pending.pop (), entity = get (ref);
@@ -149,13 +167,46 @@ export function StepOutline (entities, placements, coordinates)
             visited.add (ref);
             const {type, refs} = entity;
             if (type === 'EDGE_CURVE') {
-                edge (entity, world);
+                const start = lines.length;
+                const shape = edge (entity, world);
+                if (lines.length > start) ranges.set (ref, {start, end: lines.length, shape});
             } else if (type === 'POLY_LOOP') {
+                const start = lines.length;
                 for (let i = 0; i < refs.length; i++) segment (point (refs[i]), point (refs[(i + 1) % refs.length]), world);
+                if (lines.length > start) ranges.set (ref, {start, end: lines.length});
             } else if (containers.has (type)) {
+                if (type === 'ADVANCED_FACE' || type === 'FACE_SURFACE' || type === 'FACE') faceIds.push (ref);
                 for (const child of refs) pending.push (child);
             }
         }
+        // 按实例保存有向边对轮廓缓冲的引用，后续不再需要 STEP 实体表和原始文本。
+        for (const faceId of faceIds) {
+            const face = get (faceId);
+            const surface = face.type === 'FACE' ? 'PLANE' : get (face.refs.at (-1))?.type;
+            const loops = [];
+            for (const boundId of face.refs) {
+                const bound = get (boundId);
+                if (bound?.type !== 'FACE_OUTER_BOUND' && bound?.type !== 'FACE_BOUND') continue;
+                const loopId = bound.refs[0], loop = get (loopId);
+                if (!loop) continue;
+                const edges = [];
+                if (loop.type === 'POLY_LOOP') {
+                    if (ranges.has (loopId)) edges.push ({range: ranges.get (loopId)});
+                } else if (loop.type === 'EDGE_LOOP') {
+                    for (const oe of loop.refs) {
+                        const oriented = get (oe), range = ranges.get (oriented?.refs[0]);
+                        if (!range) break;
+                        edges.push ({range, reverse: /\.F\.\s*\)$/i.test (oriented.value)});
+                    }
+                    if (edges.length !== loop.refs.length) continue;
+                }
+                if (edges.length) loops.push (edges);
+            }
+            if (!loops.length) continue;
+            const cylinder = loops.length === 1 && surface === 'CYLINDRICAL_SURFACE'
+                ? frame (get (face.refs.at (-1)).refs[0])?.premultiply (world).invert () : null;
+            faces.push ({id: faceId, surface, loops, cylinder});
+        }
     }
-    return lines.length ? new Float32Array (lines) : null;
+    return lines.length ? new StepPreview (new Float32Array (lines), faces) : null;
 }

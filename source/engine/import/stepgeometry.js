@@ -491,8 +491,8 @@ export function PrepareStepGeometry (source, params = null, aliases = null, onOu
 
     const get = ref => entities.get (ref);
     if (onOutline) {
-        const lines = StepOutline (entities, placements, Coordinates);
-        if (lines) {
+        const preview = StepOutline (entities, placements, Coordinates);
+        if (preview) {
             // 同一面上的多个边界参与联合剖分。把各面分开统计，独立零件的孔不会相互放大预算。
             let boundaryPairs = 0;
             for (const {type, refs} of entities.values ()) {
@@ -500,7 +500,7 @@ export function PrepareStepGeometry (source, params = null, aliases = null, onOu
                 const count = refs.length - (type === 'FACE' ? 0 : 1);
                 if (count > 1) boundaryPairs += count * (count - 1) / 2;
             }
-            onOutline (lines, boundaryPairs);
+            onOutline (preview.lines, boundaryPairs, preview);
         }
     }
     const limits = { strip: Infinity, chord: Infinity };

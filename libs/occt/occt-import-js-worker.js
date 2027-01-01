@@ -9,7 +9,7 @@ importScripts ('occt-import-js.js?v=8.0.2-8');
 async function loadReader (format)
 {
     const phoenix = await import ('../../website/phoenix.js?v=17');
-    const step = format === 'step' ? await import ('../../build/website_dev/step-worker.js?v=7') : null;
+    const step = format === 'step' ? await import ('../../build/website_dev/step-worker.js?v=8') : null;
     const iges = format === 'iges' ? await import ('../../build/website_dev/iges-worker.js?v=2') : null;
     return {...phoenix, step, iges};
 }
@@ -32,16 +32,31 @@ onmessage = async function (ev)
             return;
         }
         source = await openKernelSource (buffer, occt);
-        let resume;
-        // 主线程绘制完成并确认内存余量后才能启动同步的 OCCT 解析。
-        const outline = ev.data.overview ? (lines, boundaryPairs) => {
-            resume = new Promise (resolve => {
-                self.onmessage = () => resolve ();
-            });
-            postMessage ({lines, overview: true, bytes: source.byteLength, boundaryPairs}, [lines.buffer]);
+        let preview, resume, detail, budget;
+        // 每级提交后由主线程确认已经显示且有空间构建下一级。完整解析只执行一次。
+        function present (geometry, {estimate, heapEstimate}, transfer) {
+            const ready = new Promise (resolve => { self.onmessage = () => resolve (); });
+            postMessage ({overview: true, geometry, estimate, heapEstimate}, transfer);
+            return ready;
+        }
+        const outline = ev.data.overview ? (lines, boundaryPairs, topology) => {
+            // OCCT 工作集与导出的网格会同时存在。密集孔面每对边界额外预估 2 KiB，
+            // 主线程的 JS 堆只计算文件和网格。内核返回后再按实际三角面数复查。
+            const bytes = source.byteLength, mesh = lines.byteLength * 128;
+            detail = {estimate: bytes * 80 + boundaryPairs * 2048 + mesh, heapEstimate: bytes + mesh};
+            preview = topology.faces.length ? topology : null;
+            budget = preview ? preview.Budget (false) : detail;
+            resume = present ({lines}, budget, preview ? [] : [lines.buffer]);
         } : null;
         const prepared = step?.PrepareStepGeometry (source, params, null, outline);
         if (resume) await resume;
+        while (preview) {
+            const geometry = preview.Build (prepared.styles, budget);
+            if (geometry) geometry.level = budget.medium ? 'medium' : 'coarse';
+            if (budget.medium || !preview.canRefine) preview = null;
+            budget = preview ? preview.Budget (true) : detail;
+            await present (geometry, budget, geometry ? [geometry.triangles.buffer, geometry.colors.buffer] : []);
+        }
         const {file: directory, strips} = iges?.PrepareIges (source, params) || {};
 
         //////////////////////////////////////////////////////////////////////////

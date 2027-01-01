@@ -1,4 +1,4 @@
-import { Box3, BufferAttribute, BufferGeometry, LineBasicMaterial, LineSegments, Mesh, MeshMatcapMaterial, DoubleSide, Sphere } from 'three';
+import { Box3, BufferAttribute, BufferGeometry, LineBasicMaterial, LineSegments, Mesh, MeshLambertMaterial, MeshMatcapMaterial, DoubleSide, Sphere } from 'three';
 import { CameraIsEqual3D } from '../engine/viewer/camera.js';
 import { AddCoord3D, CoordDistance3D, SubCoord3D } from '../engine/geometry/coord3d.js';
 import { Direction } from '../engine/geometry/geometry.js';
@@ -24,22 +24,31 @@ export class ModelOverview
         this.cancelled = false;
     }
 
-    async Show ({lines, triangles})
+    async Show ({lines, triangles, colors, level = 'outline'})
     {
         const geometry = new BufferGeometry ();
         geometry.setAttribute ('position', new BufferAttribute (lines || triangles, 3));
+        if (colors) geometry.setAttribute ('color', new BufferAttribute (colors, 3, true));
         const object = lines
             ? new LineSegments (geometry, new LineBasicMaterial ({color: 0x508aad}))
-            : new Mesh (geometry, new MeshMatcapMaterial ({color: 0x93bad5, flatShading: true, side: DoubleSide}));
-        const sphere = new Box3 ().setFromObject (object).getBoundingSphere (new Sphere ());
+            : new Mesh (geometry, colors
+                ? new MeshLambertMaterial ({vertexColors: true, flatShading: true, side: DoubleSide})
+                : new MeshMatcapMaterial ({color: 0x93bad5, flatShading: true, side: DoubleSide}));
+        // 各级预览共用原件坐标，只有首帧适窗。替换网格时保留当前相机和最终换算所需的初始视距。
+        if (this.initial) this.viewer.ClearExtra ();
         this.viewer.AddExtraObject (object);
-        this.viewer.SetUpVector (Direction.Y, false);
-        this.viewer.AdjustClippingPlanesToSphere (sphere);
-        this.viewer.FitSphereToWindow (sphere, false);
-        this.initial = this.viewer.GetCamera ().Clone ();
+        if (!this.initial) {
+            const sphere = new Box3 ().setFromObject (object).getBoundingSphere (new Sphere ());
+            this.viewer.SetUpVector (Direction.Y, false);
+            this.viewer.AdjustClippingPlanesToSphere (sphere);
+            this.viewer.FitSphereToWindow (sphere, false);
+            this.initial = this.viewer.GetCamera ().Clone ();
+            document.body.append (this.status);
+        }
+        this.label = {outline: '整体轮廓', coarse: '粗略实体', medium: '中等精度模型'}[level];
+        this.status.dataset.level = level;
         this.status.dataset.overview = 'drawing';
-        this.status.textContent = '整体轮廓';
-        document.body.append (this.status);
+        this.status.textContent = this.label;
         // 留出一次实际绘制机会，不能让同一帧内的同步解析挡住轮廓。
         if (!document.hidden) await new Promise (resolve => {
             const done = () => {
@@ -65,7 +74,7 @@ export class ModelOverview
                 (!heap?.jsHeapSizeLimit || heapEstimate <= (heap.jsHeapSizeLimit - heap.usedJSHeapSize) * ratio)) break;
             if (this.status.dataset.overview !== 'waiting') {
                 this.status.dataset.overview = 'waiting';
-                this.status.textContent = '当前显示整体轮廓，可用内存恢复后将自动加载细节。';
+                this.status.textContent = '当前显示' + this.label + '，可用内存恢复后将自动加载细节。';
                 const button = document.createElement ('button');
                 button.textContent = '取消加载';
                 button.onclick = () => { this.cancelled = true; };
@@ -75,7 +84,7 @@ export class ModelOverview
         }
         if (this.status.dataset.overview !== 'refining') {
             this.status.dataset.overview = 'refining';
-            this.status.textContent = '正在加载模型细节…';
+            this.status.textContent = this.label + '，正在加载模型细节…';
         }
     }
 

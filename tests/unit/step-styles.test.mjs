@@ -15,13 +15,63 @@ test('STEP 预览轮廓按装配位姿绘制，同一零件沿 X 方向平移后
 #103=(REPRESENTATION_RELATIONSHIP('','',#9,#75)REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#102)SHAPE_REPRESENTATION_RELATIONSHIP());
 ENDSEC;
 END-ISO`));
-  let lines;
-  PrepareStepGeometry({
+  let lines, topology;
+  const {styles} = PrepareStepGeometry({
     byteLength: input.length,
     readAt: (at, n) => input.slice(at, at + n).buffer
-  }, null, null, data => { lines = data; });
+  }, null, null, (data, _, preview) => { lines = data; topology = preview; });
   const x = lines.filter((_, i) => i % 3 === 0);
   assert.deepEqual([...new Set(x)].sort((a, b) => a - b), [10, 20, 40, 50]);
+  for (const medium of [false, true]) {
+    const {triangles, colors} = topology.Build(styles, topology.Budget(medium));
+    assert.equal(triangles.length / 9, 8);
+    assert.deepEqual([...new Set(triangles.filter((_, i) => i % 3 === 0))].sort((a, b) => a - b), [10, 20, 40, 50]);
+    const palette = new Set();
+    for (let i = 0; i < colors.length; i += 3) palette.add(colors.slice(i, i + 3).join(','));
+    assert.deepEqual(palette, new Set(['255,153,0', '5,204,255']));
+  }
+});
+
+test('不同方向的圆柱边界连接成侧壁，中等精度加密后也不能跨过圆心封顶', () => {
+  const bytes = new TextEncoder().encode(`
+#1=SHAPE_REPRESENTATION('',(#2),#99);
+#2=ADVANCED_FACE('',(#3,#4),#5,.T.);
+#3=FACE_BOUND('',#6,.T.);
+#4=FACE_BOUND('',#7,.T.);
+#5=CYLINDRICAL_SURFACE('',#8,4.);
+#6=EDGE_LOOP('',(#10));
+#7=EDGE_LOOP('',(#11,#12));
+#8=AXIS2_PLACEMENT_3D('',#20,$,$);
+#9=AXIS2_PLACEMENT_3D('',#21,$,$);
+#10=ORIENTED_EDGE('',*,*,#13,.T.);
+#11=ORIENTED_EDGE('',*,*,#14,.F.);
+#12=ORIENTED_EDGE('',*,*,#15,.F.);
+#13=EDGE_CURVE('',#16,#16,#18,.T.);
+#14=EDGE_CURVE('',#17,#24,#19,.T.);
+#15=EDGE_CURVE('',#24,#17,#19,.T.);
+#16=VERTEX_POINT('',#22);
+#17=VERTEX_POINT('',#23);
+#18=CIRCLE('',#8,4.);
+#19=CIRCLE('',#9,4.);
+#20=CARTESIAN_POINT('',(0.,0.,0.));
+#21=CARTESIAN_POINT('',(0.,0.,3.));
+#22=CARTESIAN_POINT('',(4.,0.,0.));
+#23=CARTESIAN_POINT('',(4.,0.,3.));
+#24=VERTEX_POINT('',#25);
+#25=CARTESIAN_POINT('',(-4.,0.,3.));
+`);
+  let topology;
+  const {styles} = PrepareStepGeometry({byteLength: bytes.length, readAt: (p,n) => bytes.slice(p,p+n).buffer},
+    null, null, (_, pairs, preview) => { topology = preview; });
+  const levels = [false, true].map(medium => topology.Build(styles, topology.Budget(medium)).triangles);
+  assert.ok(levels[1].length > levels[0].length && levels[0].length > 0);
+  for (const points of levels) {
+    for (let i = 0; i < points.length; i += 9) {
+      assert.equal(new Set([points[i+2], points[i+5], points[i+8]]).size, 2);
+      const x = points[i] + points[i+3] + points[i+6], y = points[i+1] + points[i+4] + points[i+7];
+      assert.ok(Math.hypot(x, y) / 3 > 3.9);
+    }
+  }
 });
 
 // 两端落在直径上的边必须沿圆弧走，不能直接穿过圆心。
@@ -61,6 +111,11 @@ test('STEP 闭合椭圆和弯曲的样条轮廓保留离开端点连线的部分
   assert.equal(Math.min(...ellipse), -2);
   const spline = previewEdge("B_SPLINE_CURVE_WITH_KNOTS('',2,(#6,#10,#7),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.)");
   assert.equal(Math.max(...spline), 4);
+});
+
+test('裁剪样条仅取拓扑端点之间的一段', () => {
+  const y = previewEdge("B_SPLINE_CURVE_WITH_KNOTS('',1,(#6,#10,#7,#13),.UNSPECIFIED.,.F.,.F.,(2,1,1,2),(0.,1.,2.,3.),.UNSPECIFIED.);\n#13=CARTESIAN_POINT('',(0.,80.,0.))");
+  assert.equal(Math.max(...y), 8);
 });
 
 // 同名子件按装配使用关系排列，第二个子件的内腔有一个单独指定颜色的面。

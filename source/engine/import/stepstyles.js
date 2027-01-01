@@ -101,13 +101,27 @@ function CollectShells (id, children, productShells, limit)
     return group;
 }
 
+// 中间模型和完整模型共用面色优先级，实例专属的覆盖色在完整装配阶段处理。
+export function StepSurfaceStyles (entities)
+{
+    const styles = new Map ();
+    for (const entity of entities.values ()) {
+        if (entity.type !== 'STYLED_ITEM' && entity.type !== 'OVER_RIDING_STYLED_ITEM') continue;
+        const style = ReadSurfaceStyle (entities, entity);
+        const override = entity.type === 'OVER_RIDING_STYLED_ITEM';
+        const target = entity.refs.at (override ? -2 : -1);
+        if (style && (override || !styles.has (target))) styles.set (target, style);
+    }
+    return styles;
+}
+
 //////////////////////////////////////////////////////////////////////////
 //Desc:  根据产品定义和零件网格补全装配实例丢失的面样式及 STEP 透明度。
 //Params: [IN] entities 已索引的样式与产品关系，[IN/OUT] result 带原始拓扑面色的网格
 //Note:  面的位置变化由 OCCT 按拓扑处理，实例覆盖色和透明度按产品关系补齐。
 export function RestoreStepStyles (entities, result)
 {
-    const styles = new Map ();
+    const styles = StepSurfaceStyles (entities);
     const representations = new Map ();
     const products = new Map ();
     const byName = new Map ();
@@ -116,13 +130,7 @@ export function RestoreStepStyles (entities, result)
     const occurrences = new Map ();
     for (const [key, entity] of entities) {
         const [first, second] = entity.refs;
-        if (entity.type === 'STYLED_ITEM' || entity.type === 'OVER_RIDING_STYLED_ITEM') {
-            const style = ReadSurfaceStyle (entities, entity);
-            // 覆盖样式的最后一个引用指向被覆盖的样式，倒数第二个才是目标面。
-            const override = entity.type === 'OVER_RIDING_STYLED_ITEM';
-            const target = entity.refs.at (override ? -2 : -1);
-            if (style && (override || !styles.has (target))) styles.set (target, style);
-        } else if (entity.type === 'CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM') {
+        if (entity.type === 'CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM') {
             // 上下文引用的是装配变换关系。不能把实例涂装写回所有实例共用的产品定义。
             const style = ReadSurfaceStyle (entities, entity);
             if (style && entity.refs.length === 4) overrides.set (entity.refs[3], { target: second, style });
