@@ -1404,25 +1404,52 @@ test('SLDPRT 缩小基准面名称时保留细笔画的实心部分和宽度', a
   }
 });
 
+test('SLDPRT 基准面名称移出视口时末位直笔画不拖出竖线', async ({page}) => {
+  const em = 12 * .0254 / 72;
+  const height = await openLabel(page, 'Century Gothic', 'Plane1',
+    [426, 144, 492, 439, 468, 399].map(width => width / 720 * em), false, 0, false, undefined, 0);
+  const rows = await page.evaluate(height => {
+    const gl = document.getElementById('viewer').getContext('webgl2');
+    // 字框高约 57.44 像素，末位竖笔右缘在距文字起点约 184.24 像素处。
+    return [1, 0, -1, 1].map(shift => {
+      const unit = height / 57.44;
+      window.modelViewerTest.setOrthographicView({
+        center: [(184.24 + 128 - shift) * unit, -30 + height / 2, 0],
+        up: [0, 1, 0], right: [1, 0, 0], size: [256, 128], unit, background: [0, 0, 0, 0],
+      });
+      const pixels = new Uint8Array(16 * 4);
+      gl.readPixels(0, 56, 1, 16, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      return [...pixels].filter((_, i) => i % 4 === 3);
+    });
+  }, height);
+  expect(Math.min(...rows[0])).toBeGreaterThan(230);
+  expect(Math.max(...rows[1])).toBeLessThanOrEqual(15);
+  expect(Math.max(...rows[2])).toBe(0);
+  expect(rows[3]).toEqual(rows[0]);
+});
+
 test('SLDPRT 放大基准面名称时直笔画边缘保持清晰', async ({page}) => {
   const em = 12 * 0.0254 / 72;
   const height = await openLabel(page, 'Century Gothic', 'I', [em * .25], false, 0);
   // 在字干中部读取横截面。放大后笔画变宽，但两侧的半透明过渡仍只占少数像素。
-  const rows = await page.evaluate(height => [128, 1024, 128].map(pixels => {
+  const rows = await page.evaluate(height => [128, 1024, 8192, 128].map(pixels => {
     window.modelViewerTest.setOrthographicView({
       center: [height / 8, -30 + height / 2, 0], up: [0, 1, 0], right: [1, 0, 0],
-      size: [512, 256], unit: height / pixels, background: [0, 0, 0, 0], unlit: false,
+      size: [1024, 256], unit: height / pixels, background: [0, 0, 0, 0], unlit: false,
     });
     const gl = document.getElementById('viewer').getContext('webgl2');
-    const rgba = new Uint8Array(512 * 4);
-    gl.readPixels(0, 128, 512, 1, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+    const rgba = new Uint8Array(1024 * 4);
+    gl.readPixels(0, 128, 1024, 1, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
     const alpha = rgba.filter((_, i) => i % 4 === 3);
     return {ink: alpha.filter(a => a >= 128).length, edge: alpha.filter(a => a > 12 && a < 243).length};
   }), height);
   expect(rows[0].ink).toBeGreaterThan(4);
   expect(Math.abs(rows[1].ink - 8 * rows[0].ink)).toBeLessThanOrEqual(8);
   expect(rows[1].edge).toBeLessThanOrEqual(6);
-  expect(rows[2]).toEqual(rows[0]);
+  // 超过字形纹理的 8 倍重绘上限后，笔画应继续按投影放大，边缘过渡不能一起放大。
+  expect(Math.abs(rows[2].ink - 8 * rows[1].ink)).toBeLessThanOrEqual(8);
+  expect(rows[2].edge).toBeLessThanOrEqual(6);
+  expect(rows[3]).toEqual(rows[0]);
 });
 
 test('SLDPRT 倾斜尺寸的文字箭头和引线跟随关联标注视图显隐', async ({page}) => {

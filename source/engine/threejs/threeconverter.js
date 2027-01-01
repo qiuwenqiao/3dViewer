@@ -2404,16 +2404,23 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 				vec2 dx = dFdx(vAlphaMapUv);
 				vec2 dy = dFdy(vAlphaMapUv);
 				vec2 size = vec2(textureSize(alphaMap, 0));
-				if (max(length(dx * size), length(dy * size)) > 1.0) {
-					vec2 a = (dx + dy) * 0.25;
-					vec2 b = (dx - dy) * 0.25;
+				vec2 span = vec2(length(dx * size), length(dy * size));
+				float footprint = max(span.x, span.y);
+				if (footprint > 2.0) {
+					// 双线性采样本身向两侧各延伸一个纹素。范围不足时收拢采样点，
+					// 避免越过像素边界把相邻笔画混入留白。
+					vec2 offset = clamp(0.5 - 1.0 / max(span, vec2(1.0)), 0.0, 0.25);
+					vec2 a = dx * offset.x + dy * offset.y;
+					vec2 b = dx * offset.x - dy * offset.y;
 					diffuseColor.a *= 0.25 * (
 						textureGrad(alphaMap, vAlphaMapUv + a, dx * 0.5, dy * 0.5).g +
 						textureGrad(alphaMap, vAlphaMapUv - a, dx * 0.5, dy * 0.5).g +
 						textureGrad(alphaMap, vAlphaMapUv + b, dx * 0.5, dy * 0.5).g +
 						textureGrad(alphaMap, vAlphaMapUv - b, dx * 0.5, dy * 0.5).g);
 				} else {
-					diffuseColor.a *= textureGrad(alphaMap, vAlphaMapUv, dx, dy).g;
+					// 放大时，按屏幕像素在纹理中的跨度还原覆盖率，保持半覆盖轮廓的位置。
+					float coverage = textureGrad(alphaMap, vAlphaMapUv, dx * 0.5, dy * 0.5).g;
+					diffuseColor.a *= clamp((coverage - 0.5) / clamp(footprint, 1e-5, 1.0) + 0.5, 0.0, 1.0);
 				}
 			`);
 		});
