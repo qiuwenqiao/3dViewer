@@ -1,6 +1,6 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  在同一工作线程打开文件、准备几何和恢复样式，原件只交给文件层。
-importScripts ('occt-import-js.js?v=8.0.2-8');
+importScripts ('occt-import-js.js?v=8.0.2-9');
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  按格式装入所需的预处理逻辑。
@@ -26,7 +26,7 @@ onmessage = async function (ev)
         reader = await loadReader (format);
         const {openKernelSource, installWasmMemoryGuard, step, iges} = reader;
         installWasmMemoryGuard?.();
-        const occt = await occtimportjs ({locateFile: path => path + '?v=8.0.2-8'});
+        const occt = await occtimportjs ({locateFile: path => path + '?v=8.0.2-9'});
         if (format === 'step' && stepFiles?.length) {
             postMessage (await readAssembly (occt, openKernelSource, step, stepFiles, params));
             return;

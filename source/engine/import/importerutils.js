@@ -299,7 +299,7 @@ export class ColorToMaterialConverter
 
 export async function CreateOcctWorker ()
 {
-    return new Worker ('../libs/occt/occt-import-js-worker.js?v=8.0.2-15');
+    return new Worker ('../libs/occt/occt-import-js-worker.js?v=8.0.2-16');
 }
 
 export function LoadExternalLibrary (libraryName)

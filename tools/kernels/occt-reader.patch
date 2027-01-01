@@ -374,3 +374,202 @@
 +    Importer::Result importResult = importer->LoadFile (buffer.as<std::string> (), params);
      resultObj.set ("success", importResult == Importer::Result::Success);
      if (importResult != Importer::Result::Success) {
+--- a/oc8/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_CircleTool.cxx
++++ b/oc8/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_CircleTool.cxx
+@@ -20,6 +20,34 @@
+ #include <Precision.hxx>
+ #include <BRepMesh_Circle.hxx>
+ #include <BRepMesh_CircleInspector.hxx>
++
++void BRepMesh_CircleTool::CircleGrid::Add(int theId, const gp_XY& theMin, const gp_XY& theMax)
++{
++  const Cell aMin(theMin, myCellSize), aMax(theMax, myCellSize);
++  for (int y = aMin.index[1]; y <= aMax.index[1]; ++y)
++    for (int x = aMin.index[0]; x <= aMax.index[0]; ++x)
++      myBuckets[key(x, y)].push_back(theId);
++}
++
++void BRepMesh_CircleTool::CircleGrid::Inspect(const gp_XY& thePoint,
++                                               BRepMesh_CircleInspector& theInspector)
++{
++  const Cell aCell(thePoint, myCellSize);
++  auto it = myBuckets.find(key(aCell.index[0], aCell.index[1]));
++  if (it == myBuckets.end())
++    return;
++
++  auto& ids = it->second;
++  size_t kept = 0;
++  for (int id : ids)
++  {
++    if (theInspector.Inspect(id) != CellFilter_Purge)
++      ids[kept++] = id;
++  }
++  ids.resize(kept);
++  // OCCT prepends new entries. Preserve its newest-first tie breaking.
++  theInspector.GetShotCircles().Reverse();
++}
+
+ //=================================================================================================
+
+--- a/oc8/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_CircleTool.hxx
++++ b/oc8/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_CircleTool.hxx
+@@ -25,6 +25,9 @@
+ #include <Standard_Boolean.hxx>
+ #include <IMeshData_Types.hxx>
+ #include <NCollection_Array1.hxx>
++#include <cstdint>
++#include <unordered_map>
++#include <vector>
+
+ class gp_Circ2d;
+
+@@ -127,7 +130,28 @@
+ private:
+   double                                myTolerance;
+   occ::handle<NCollection_IncAllocator> myAllocator;
+-  IMeshData::CircleCellFilter           myCellFilter;
++  // Keep the original OCCT cell coordinates, but store circle IDs contiguously.
++  // Removed entries can be reused instead of accumulating in the face arena.
++  class CircleGrid : public IMeshData::CircleCellFilter
++  {
++  public:
++    using IMeshData::CircleCellFilter::CircleCellFilter;
++
++    template <typename Size>
++    void Reset(Size& theSize, const occ::handle<NCollection_IncAllocator>& theAlloc)
++    {
++      myBuckets.clear();
++      IMeshData::CircleCellFilter::Reset(theSize, theAlloc);
++    }
++
++    void Add(int theId, const gp_XY& theMin, const gp_XY& theMax);
++    void Inspect(const gp_XY& thePoint, BRepMesh_CircleInspector& theInspector);
++
++  private:
++    static uint64_t key(int x, int y) { return (uint64_t(uint32_t(y)) << 32) | uint32_t(x); }
++    std::unordered_map<uint64_t, std::vector<int>> myBuckets;
++  };
++  CircleGrid                            myCellFilter;
+   BRepMesh_CircleInspector              mySelector;
+   gp_XY                                 myFaceMax;
+   gp_XY                                 myFaceMin;
+--- a/oc8/CMakeLists.txt
++++ b/oc8/CMakeLists.txt
+@@ -1496,3 +1496,17 @@
+ OCCT_UPDATE_TARGET_FILE ()
+
+ message (STATUS "Info: \(${CURRENT_TIME}\) OCCT configuration files prepared")
++
++# Only optimize hot meshing and STEP transfer loops for speed. Keep -Oz elsewhere.
++set_property(SOURCE
++  src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_CircleTool.cxx
++  src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_Delaun.cxx
++  src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_MeshAlgoFactory.cxx
++  src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_DataStructureOfDelaun.cxx
++  TARGET_DIRECTORY TKMesh APPEND PROPERTY COMPILE_OPTIONS -O3)
++set_property(SOURCE src/FoundationClasses/TKMath/CSLib/CSLib_Class2d.cxx
++  TARGET_DIRECTORY TKMath APPEND PROPERTY COMPILE_OPTIONS -O3)
++set_property(SOURCE src/ModelingData/TKGeomBase/Extrema/Extrema_GenExtPS.cxx
++  TARGET_DIRECTORY TKGeomBase APPEND PROPERTY COMPILE_OPTIONS -O3)
++set_property(SOURCE src/ModelingAlgorithms/TKGeomAlgo/Geom2dInt/Geom2dInt_TheIntPCurvePCurveOfGInter_0.cxx
++  TARGET_DIRECTORY TKGeomAlgo APPEND PROPERTY COMPILE_OPTIONS -O3)
+--- a/oc8/src/FoundationClasses/TKMath/CSLib/CSLib_Class2d.cxx
++++ b/oc8/src/FoundationClasses/TKMath/CSLib/CSLib_Class2d.cxx
+@@ -85,6 +85,23 @@
+   myPnts2dX.ChangeLast() = myPnts2dX.First();
+   myPnts2dY.ChangeLast() = myPnts2dY.First();
+
++  // Each block includes both endpoints, including the polygon's closing edge.
++  myBlocks.Resize(0, (myPointsCount - 1) / BlockSize, false);
++  for (int i = 0; i < myPointsCount; i += BlockSize)
++  {
++    EdgeBlock& aBlock = myBlocks(i / BlockSize);
++    aBlock.MinX = aBlock.MaxX = myPnts2dX(i);
++    aBlock.MinY = aBlock.MaxY = myPnts2dY(i);
++    const int anEnd = std::min(i + BlockSize, myPointsCount);
++    for (int j = i + 1; j <= anEnd; ++j)
++    {
++      aBlock.MinX = std::min(aBlock.MinX, myPnts2dX(j));
++      aBlock.MaxX = std::max(aBlock.MaxX, myPnts2dX(j));
++      aBlock.MinY = std::min(aBlock.MinY, myPnts2dY(j));
++      aBlock.MaxY = std::max(aBlock.MaxY, myPnts2dY(j));
++    }
++  }
++
+   // Normalize tolerances.
+   constexpr double THE_MIN_RANGE = 1e-10;
+   if (aDu > THE_MIN_RANGE)
+@@ -242,6 +259,19 @@
+
+   for (int aNextIdx = 1; aNextIdx <= myPointsCount; ++aNextIdx)
+   {
++    if ((aNextIdx - 1) % BlockSize == 0)
++    {
++      const EdgeBlock& aBlock = myBlocks((aNextIdx - 1) / BlockSize);
++      // All vertices are on the same side of the horizontal ray.
++      if (aBlock.MinY >= thePy || aBlock.MaxY < thePy)
++      {
++        aNextIdx = std::min(aNextIdx + BlockSize - 1, myPointsCount);
++        aPrevDx = myPnts2dX(aNextIdx) - thePx;
++        aPrevDy = myPnts2dY(aNextIdx) - thePy;
++        aPrevYIsNegative = aPrevDy < 0.0;
++        continue;
++      }
++    }
+     const double aCurrDx          = myPnts2dX.Value(aNextIdx) - thePx;
+     const double aCurrDy          = myPnts2dY.Value(aNextIdx) - thePy;
+     const bool   aCurrYIsNegative = (aCurrDy < 0.0);
+@@ -288,6 +318,20 @@
+
+   for (int aNextIdx = 1; aNextIdx <= myPointsCount; ++aNextIdx)
+   {
++    if ((aNextIdx - 1) % BlockSize == 0)
++    {
++      const EdgeBlock& aBlock = myBlocks((aNextIdx - 1) / BlockSize);
++      // Also exclude X overlap before skipping the original ON-edge interpolation.
++      if ((aBlock.MinY - thePy > std::abs(myTolV) || aBlock.MaxY - thePy < -std::abs(myTolV))
++          && (aBlock.MinX - thePx > std::abs(myTolU) || aBlock.MaxX - thePx < -std::abs(myTolU)))
++      {
++        aNextIdx = std::min(aNextIdx + BlockSize - 1, myPointsCount);
++        aPrevDx = myPnts2dX(aNextIdx) - thePx;
++        aPrevDy = myPnts2dY(aNextIdx) - thePy;
++        aPrevYIsNegative = aPrevDy < 0.0;
++        continue;
++      }
++    }
+     const int    aPrevIdx = aNextIdx - 1;
+     const double aCurrDx  = myPnts2dX.Value(aNextIdx) - thePx;
+     const double aCurrDy  = myPnts2dY.Value(aNextIdx) - thePy;
+--- a/oc8/src/FoundationClasses/TKMath/CSLib/CSLib_Class2d.hxx
++++ b/oc8/src/FoundationClasses/TKMath/CSLib/CSLib_Class2d.hxx
+@@ -112,7 +112,8 @@
+
+   //! Move constructor.
+   CSLib_Class2d(CSLib_Class2d&& theOther) noexcept
+-      : myPnts2dX(std::move(theOther.myPnts2dX)),
++      : myBlocks(std::move(theOther.myBlocks)),
++        myPnts2dX(std::move(theOther.myPnts2dX)),
+         myPnts2dY(std::move(theOther.myPnts2dY)),
+         myTolU(theOther.myTolU),
+         myTolV(theOther.myTolV),
+@@ -129,6 +130,7 @@
+   {
+     if (this != &theOther)
+     {
++      myBlocks     = std::move(theOther.myBlocks);
+       myPnts2dX     = std::move(theOther.myPnts2dX);
+       myPnts2dY     = std::move(theOther.myPnts2dY);
+       myTolU        = theOther.myTolU;
+@@ -196,6 +198,12 @@
+   CSLib_Class2d& operator=(const CSLib_Class2d&) = delete;
+
+ private:
++  static constexpr int BlockSize = 16;
++  struct EdgeBlock
++  {
++    double MinX, MaxX, MinY, MaxY;
++  };
++  NCollection_Array1<EdgeBlock> myBlocks;
+   NCollection_Array1<double> myPnts2dX;           //!< X coordinates (normalized)
+   NCollection_Array1<double> myPnts2dY;           //!< Y coordinates (normalized)
+   double                     myTolU        = 0.0; //!< Tolerance in U direction (normalized)

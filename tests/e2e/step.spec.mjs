@@ -85,6 +85,30 @@ async function inspectStep(page, text) {
   }, text);
 }
 
+test('STEP 同面多个内环在修复和三角剖分后保留孔的面积', async ({page}) => {
+  // 在直角边长 10 mm 的底面上挖两个三角孔。内环与外环方向相反。
+  const text = tetrahedron.replace('(#24),#50', '(#24,#101,#106),#50')
+    .replace('#24=FACE_OUTER_BOUND', `#101=FACE_BOUND('',#102,.T.);
+#102=POLY_LOOP('',(#103,#104,#105));
+#103=CARTESIAN_POINT('',(1.,1.,0.));
+#104=CARTESIAN_POINT('',(3.,1.,0.));
+#105=CARTESIAN_POINT('',(1.,3.,0.));
+#106=FACE_BOUND('',#107,.T.);
+#107=POLY_LOOP('',(#108,#109,#110));
+#108=CARTESIAN_POINT('',(4.,1.,0.));
+#109=CARTESIAN_POINT('',(6.,1.,0.));
+#110=CARTESIAN_POINT('',(4.,3.,0.));
+#24=FACE_OUTER_BOUND`);
+  // OCCT 局部修复失败时仍可能返回 success，必须同时核对诊断和网格。
+  const failures = [];
+  page.on('console', message => {
+    if (message.text().includes('Operator FixShape failed')) failures.push(message.text());
+  });
+  const {area} = await inspectStep(page, text);
+  expect(failures).toEqual([]);
+  expect(area).toBeCloseTo(150 + 50 * Math.sqrt(3) - 4, 5);
+});
+
 test('内螺纹曲面三角形不能跨圈穿过通孔', async ({page}) => {
   // 取自 91780A533 隔离柱，FreeCAD 实测内半径 1.009955 毫米。只检查顶点无法发现跨孔连边。
   const {radius} = await inspectStep(page, readFileSync(new URL('../fixtures/thread.step', import.meta.url), 'utf8'));
