@@ -1559,6 +1559,44 @@ test('SLDPRT 放大基准面名称时直笔画边缘保持清晰', async ({page}
   expect(rows[3]).toEqual(rows[0]);
 });
 
+test('SLDPRT 从背面观察时直径符号绕尺寸锚点翻转，引线保持原位', async ({page}) => {
+  const file = displayPart(Buffer.alloc(0));
+  const start = 8 + 26 + 'Contents/DisplayLists'.length;
+  const doubles = (...values) => Buffer.from(new Float64Array(values).buffer);
+  // 圆心在锚点左侧 7 mm，斜线沿右上方穿过圆心。引线位于锚点右侧 3 mm。
+  const data = Buffer.concat([
+    Buffer.alloc(12), Buffer.alloc(25), doubles(1), Buffer.alloc(35),
+    words(0xfffeff, 1, 3, 1, 6 << 16), words(60, 9, 15, 15), Buffer.alloc(26),
+    words(66, 29, 200, 1, 1), Buffer.alloc(16), words(1, 0), utf16(''), utf16('; <1>'), utf16(''), utf16('objID1'),
+    words(370, 19), doubles(-.039, -.032, -.03), Buffer.alloc(38), doubles(0, .004), utf16('MOD'), utf16('DIAM'), words(2),
+    words(128, 101), doubles(-.037, -.02888, -.03, -.037, -.02888, -.03, -.037, -.03, -.03, 0, 0, 1), words(0),
+    words(80, 4), doubles(-.03764, -.0316, -.03, -.03636, -.0284, -.03), Buffer.alloc(1),
+    words(104, 28), doubles(-.03, -.03, -.03, 0, 0, 1, 0, 1, 0), words(1),
+    words(80, 4), doubles(-.027, -.032, -.03, -.027, -.028, -.03), Buffer.alloc(1),
+    words(56, 30), doubles(0, 0, 1), words(1),
+    words(1, 1), Buffer.from([4, 0, 255, 255, 1, 0, 16, 0]), Buffer.from('moAmbientLight_c'), inflateRawSync(file.subarray(start)),
+  ]);
+  const raw = Buffer.concat([file.subarray(0, 8), block('Contents/DisplayLists', data)]);
+  await page.goto('/3d/website/index.html');
+  const views = await page.evaluate(async bytes => {
+    const input = new File([new Uint8Array(bytes)], 'diameter.sldprt');
+    await window.modelViewer.openFile(input, input.name);
+    const gl = document.getElementById('viewer').getContext('webgl2');
+    return [1, -1, -1, 1].map(sign => {
+      window.modelViewerTest.setOrthographicView({center: [-30, -30, -30], up: [0, 1, 0], right: [sign, 0, 0],
+        size: [480, 200], unit: .05, background: [0, 0, 0, 0], unlit: false});
+      const ink = (x, y) => {
+        const rgba = new Uint8Array(5 * 5 * 4);
+        gl.readPixels(x - 2, y - 2, 5, 5, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+        return rgba.some((a, i) => i % 4 === 3 && a >= 64);
+      };
+      // 圆的左端、斜线上段、错误的镜像位置和引线。
+      return [ink(78, 100), ink(112, 130), ink(380, 100), ink(240 + sign * 60, 100)];
+    });
+  }, [...raw]);
+  expect(views).toEqual(Array(4).fill([true, true, false, true]));
+});
+
 test('SLDPRT 倾斜尺寸的文字箭头和引线跟随关联标注视图显隐', async ({page}) => {
   const file = displayPart(Buffer.alloc(0));
   const start = 8 + 26 + 'Contents/DisplayLists'.length;

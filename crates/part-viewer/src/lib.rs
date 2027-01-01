@@ -115,6 +115,9 @@ pub struct PartMesh {
     /// 每条尺寸线的标注平面单位法向量，普通草图用零向量，没有标注时整表为空。
     #[cfg(feature = "solidworks")]
     pub line_normals: Vec<f32>,
+    /// 直径符号每笔的尺寸锚点（毫米）、横轴和法向，普通线为零，省略末尾连续零。
+    #[cfg(feature = "solidworks")]
+    pub line_pivots: Vec<f32>,
     #[cfg(feature = "solidworks")]
     pub labels: Vec<PartLabel>,
     #[cfg(feature = "solidworks")]

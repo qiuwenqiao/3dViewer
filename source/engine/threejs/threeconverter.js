@@ -2817,7 +2817,7 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 	function CreateThreeLineMesh (meshInstance, materialHandler, lineIndices)
 	{
 		let mesh = meshInstance.mesh;
-		const {planeNormal, chainDash, pixelWidth} = mesh.GetLine (lineIndices[0]);
+		const {planeNormal, chainDash, pixelWidth, dimensionPivot} = mesh.GetLine (lineIndices[0]);
 		const chainEnds = [];
 		lineIndices.sort ((a, b) => {
 			let aLine = mesh.GetLine (a);
@@ -2892,8 +2892,20 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 			geometryType : MaterialGeometryType.Line,
 			hasTangents : false
 		};
-		if (planeNormal) {
-			threeLine.userData.planeNormal = new THREE.Vector3 ().fromArray (planeNormal);
+		if (dimensionPivot) {
+			// 和尺寸文字一样绕锚点镜像局部 X。仅将符号两笔转换到锚点坐标系。
+			const x = new THREE.Vector3 ().fromArray (dimensionPivot, 3);
+			const z = new THREE.Vector3 ().fromArray (dimensionPivot, 6);
+			const y = new THREE.Vector3 ().crossVectors (z, x);
+			threeLine.position.fromArray (dimensionPivot);
+			threeLine.quaternion.setFromRotationMatrix (new THREE.Matrix4 ().makeBasis (x, y, z));
+			threeLine.updateMatrix ();
+			threeGeometry.applyMatrix4 (threeLine.matrix.clone ().invert ());
+			threeLine.userData.dimension = true;
+			threeLine.userData.pivotNormal = z;
+		}
+		if (planeNormal || dimensionPivot) {
+			if (planeNormal) threeLine.userData.planeNormal = new THREE.Vector3 ().fromArray (planeNormal);
 			threeLine.onBeforeRender = UpdateAnnotationProjection;
 		}
 		if (pixelWidth > 1) {
@@ -3041,6 +3053,7 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 				continue;
 			}
 			let key = line.table ? 'table' + line.table : line.chainDash + '/' + (line.planeNormal?.join (',') ?? '');
+			if (line.dimensionPivot) key += '/pivot/' + line.dimensionPivot.join (',');
 			if (line.pixelWidth > 1) key += '/' + line.pixelWidth + '/' + line.mat;
 			if (!lineGroups.has (key)) {
 				lineGroups.set (key, []);

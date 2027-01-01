@@ -753,7 +753,7 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, pictures:
                 }
             }
             19 if !hidden_dimension && matches!(length(record), Some(146 | 164)) => {
-                curves.push((kind, record, color, None, 0, previous_angle));
+                curves.push((kind, record, color, None, 0, previous_angle, None));
             }
             18 if !hidden_dimension => {
                 // 尺寸开头的空格不产生可见标签，但紧随其后的直径符号仍需沿用字体方向。
@@ -807,9 +807,20 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, pictures:
                 label_start = labels.len();
             }
             // 锚点位于对应文字之后。正反两面共用锚点，文字起点不一定是尺寸中心。
-            28 if dimension_start.is_some() && length(&record[80..]) == Some(1) => {
+            28 if let Some((start, _)) = dimension_start && length(&record[80..]) == Some(1) => {
                 if let Some(p) = point(&record[8..]).filter(|p| p.norm() * 1000. <= f32::MAX as f64) {
                     let normal = point(&record[32..]).and_then(|n| n.unit());
+                    // 锚点记录的第三个向量是文字纵轴。直径符号的两笔与文字共用
+                    // 翻转轴，引线及箭头仍在原位。多个文字组只关联各自锚点之前的符号。
+                    if let Some(n) = normal
+                        && let Some(x) = point(&record[56..]).and_then(|up| up.cross(n).unit())
+                    {
+                        for (kind, payload, _, _, _, _, pivot) in curves.iter_mut().skip(start) {
+                            if *kind == 19 && matches!(length(payload), Some(146 | 370)) && pivot.is_none() {
+                                *pivot = Some((p, x, n));
+                            }
+                        }
+                    }
                     for label in &mut labels[label_start..] {
                         label.pivot = [p.x, p.y, p.z].map(|v| (v * 1000.) as f32).to_vec();
                         if let Some(n) = normal {
@@ -873,17 +884,17 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, pictures:
                 let at = 78 + 72 * usize::from(record[36]);
                 let height = f64::from_le_bytes(record[at..at + 8].try_into().unwrap());
                 if height.is_finite() && height > 0. {
-                    curves.push((kind, &symbol[..symbol.len() - 4], color, None, 0, previous_angle));
+                    curves.push((kind, &symbol[..symbol.len() - 4], color, None, 0, previous_angle, None));
                 } else {
-                    curves.push((2, &children[8..108], color, None, 0, 0.));
-                    curves.push((4, &children[116..], color, None, 0, 0.));
+                    curves.push((2, &children[8..108], color, None, 0, 0., None));
+                    curves.push((4, &children[116..], color, None, 0, 0., None));
                 }
             }
-            31 if !hidden_dimension => curves.push((kind, record, 0, None, 0, 0.)),
+            31 if !hidden_dimension => curves.push((kind, record, 0, None, 0, 0., None)),
             33 if !hidden_dimension => {
                 // 质心符号只存一个文档坐标。保留已知的黑白、黄色及绿色样式，未知样式不影响后续草图。
                 if let Some(style @ (0 | 2 | 4)) = length(&record[32..]) {
-                    curves.push((kind, &record[8..], color, None, 5 + style as u8 / 2, 0.));
+                    curves.push((kind, &record[8..], color, None, 5 + style as u8 / 2, 0., None));
                 }
             }
             2..=6 | 13 if !hidden_dimension => {
@@ -891,7 +902,7 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, pictures:
                 let filled = kind == 6 && length(&record[8..]) == Some(1)
                     && record.get(12..).and_then(length) == Some(3);
                 let line_style = if filled { 2 } else { stroke_style };
-                curves.push((kind, &record[8..], color, None, line_style, 0.));
+                curves.push((kind, &record[8..], color, None, line_style, 0., None));
             }
             _ => {}
         }
@@ -903,7 +914,7 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, pictures:
     mesh.labels = labels;
     let mut points = Vec::new();
     mesh.line_start = (mesh.positions.len() / 3) as u32;
-    for (kind, payload, color, normal, line_style, angle) in curves {
+    for (kind, payload, color, normal, line_style, angle, pivot) in curves {
         points.clear();
         let mut slash = None;
         let mut weld_radius = None;
@@ -968,6 +979,12 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, pictures:
             for p in stroke {
                 mesh.positions
                     .extend([p.x, p.y, p.z].map(|v| (v * 1000.) as f32));
+            }
+            if let Some((p, x, n)) = pivot {
+                mesh.line_pivots.resize(mesh.line_ends.len() * 9, 0.);
+                for v in [p.scale(1000.), x, n] {
+                    mesh.line_pivots.extend([v.x as f32, v.y as f32, v.z as f32]);
+                }
             }
             if let Some(n) = normal {
                 mesh.line_normals.resize(mesh.line_ends.len() * 3, 0.);

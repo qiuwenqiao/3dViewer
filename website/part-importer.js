@@ -2,7 +2,7 @@
 //Desc:  为 Online3DViewer 注册 Inventor 和 SolidWorks 零件导入器。
 
 {
-    const workerUrl = new URL('part-worker.js?v=25', document.currentScript.src);
+    const workerUrl = new URL('part-worker.js?v=26', document.currentScript.src);
 
     class PartImporter extends OV.Engine.ImporterOcct {
         //////////////////////////////////////////////////////////////////////////
@@ -86,6 +86,7 @@
                 lineStart: data.lineStart,
                 lineColors: data.lineColors,
                 lineNormals: data.lineNormals,
+                linePivots: data.linePivots,
                 lineStyles: data.lineStyles,
                 weldRadii: data.weldRadii,
                 labels: data.labels,
@@ -162,6 +163,10 @@
                         line.SetMaterial(colorToMaterial.GetMaterialIndex(rgb & 255, (rgb >> 8) & 255, rgb >> 16));
                     }
                     if (planeNormal) line.planeNormal = planeNormal;
+                    if (source.linePivots?.length >= (index + 1) * 9) {
+                        const pivot = source.linePivots.subarray(index * 9, (index + 1) * 9);
+                        if (pivot.some(value => value !== 0)) line.dimensionPivot = Array.from(pivot);
+                    }
                     mesh.AddLine(line);
                 }
             }

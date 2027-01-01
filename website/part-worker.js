@@ -40,7 +40,7 @@ function readLights(source) {
 function readMesh(mesh, buffers, standalone = false) {
     const {positions, normals, indices, color_ranges: colorRanges, color_values: colorValues, solid, display_opacity: displayOpacity, warning} = mesh;
     const {thread_ranges: threadRanges, thread_v: threadV, line_start: lineStart, line_ends: lineEnds,
-        line_colors: lineColors, line_normals: lineNormals, line_styles: lineStyles, weld_radii: weldRadii} = mesh;
+        line_colors: lineColors, line_normals: lineNormals, line_pivots: linePivots, line_styles: lineStyles, weld_radii: weldRadii} = mesh;
     // 标注含字符串和局部坐标，转成普通数据后再释放各自的 WASM 句柄。
     const labels = mesh.labels?.map(label => {
         const {text, font, bold, color, frame, baseline, pivot, pivot_normal: pivotNormal, table, natural_width: naturalWidth,
@@ -63,9 +63,10 @@ function readMesh(mesh, buffers, standalone = false) {
     if (lineEnds) buffers.push(lineEnds.buffer);
     if (lineColors) buffers.push(lineColors.buffer);
     if (lineNormals) buffers.push(lineNormals.buffer);
+    if (linePivots) buffers.push(linePivots.buffer);
     if (lineStyles) buffers.push(lineStyles.buffer);
     if (weldRadii) buffers.push(weldRadii.buffer);
-    return {positions, normals, indices, lights, specular, colorRanges, colorValues, threadRanges, threadV, solid, displayOpacity, warning, lineStart, lineEnds, lineColors, lineNormals, lineStyles, weldRadii, labels, images};
+    return {positions, normals, indices, lights, specular, colorRanges, colorValues, threadRanges, threadV, solid, displayOpacity, warning, lineStart, lineEnds, lineColors, lineNormals, linePivots, lineStyles, weldRadii, labels, images};
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -135,8 +136,8 @@ self.onmessage = async ({data}) => {
         installWasmMemoryGuard();
         // Worker 只加载当前主文件需要的解码器，授权密钥也由同一实例创建和消费。
         const name = data.extension === 'ipt' ? 'swz_inventor' : 'swz_solidworks';
-        const parser = await import('../libs/part/' + name + '.js?v=20');
-        const response = await fetch(new URL('../libs/part/' + name + '_bg.wasm.gz?v=20', import.meta.url));
+        const parser = await import('../libs/part/' + name + '.js?v=21');
+        const response = await fetch(new URL('../libs/part/' + name + '_bg.wasm.gz?v=21', import.meta.url));
         if (!response.ok) {
             throw new Error('零件解析器加载失败，HTTP ' + response.status);
         }

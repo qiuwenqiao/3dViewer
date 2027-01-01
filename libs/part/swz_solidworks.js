@@ -795,6 +795,16 @@ export class PartMesh {
         return v1;
     }
     /**
+     * 直径符号每笔的尺寸锚点（毫米）、横轴和法向，普通线为零，省略末尾连续零。
+     * @returns {Float32Array}
+     */
+    get line_pivots() {
+        const ret = wasm.__wbg_get_partmesh_line_pivots(this.__wbg_ptr);
+        var v1 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
+    }
+    /**
      * 曲线可与三角面共存，首条折线从独立的顶点区间开始。
      * @returns {number}
      */
@@ -968,6 +978,15 @@ export class PartMesh {
         const ptr0 = passArrayF32ToWasm0(arg0, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
         wasm.__wbg_set_partmesh_line_normals(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
+     * 直径符号每笔的尺寸锚点（毫米）、横轴和法向，普通线为零，省略末尾连续零。
+     * @param {Float32Array} arg0
+     */
+    set line_pivots(arg0) {
+        const ptr0 = passArrayF32ToWasm0(arg0, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.__wbg_set_partmesh_line_pivots(this.__wbg_ptr, ptr0, len0);
     }
     /**
      * 曲线可与三角面共存，首条折线从独立的顶点区间开始。
