@@ -2211,6 +2211,94 @@ async function readAssemblyMeshes(page, file) {
   }, [...file]);
 }
 
+function triangleComponent(name, rotation, offset, rgb, vertices) {
+  return Buffer.concat([
+    utf16(name + '-1@root'), Buffer.from([1]),
+    Buffer.from(new Float64Array([0, rotation, 0, -rotation, 0, 0, 0, 0, 1, ...offset, 1]).buffer),
+    Buffer.alloc(83), utf16('Default'), Buffer.alloc(12), utf16(name), utf16(name + '.SLDPRT'),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempBodyTessData_c'), Buffer.from([1, 0]),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('uoTempFaceTessData_c'),
+    triFaceTable(vertices), Buffer.alloc(196), words(1, 0xffffffff), Buffer.from([1, 0x80]), visualRecord(rgb),
+    Buffer.from([255, 255, 1, 0, 16, 0]), Buffer.from('uoBodyPropInfo_c'), Buffer.from([0, 0]),
+  ]);
+}
+
+test('SLDASM 点划线贴面斜视时保留长短划和间隙，背面的线不可见', async ({page}) => {
+  const blue = [48, 80, 128, 255];
+  const data = Buffer.concat([
+    Buffer.alloc(68), words(0xfffeff, 1, 3, 1, 4 << 16),
+    words(60, 9, 15, 15, 0, 0, 0), Buffer.from([128, 191]), words(99, 0, 0),
+    words(68, 12, 0x808080, 0), Buffer.from([128, 191]), words(0xffffffff, 0), utf16('CHAIN'),
+    ...[0, -.0005].flatMap((z, i) => {
+      const y = .25 + .004 * i;
+      return [words(80, 4), Buffer.from(new Float64Array([.240125, y, z, .260125, y, z]).buffer), Buffer.alloc(1)];
+    }),
+    words(1, 1), Buffer.from([4, 0, 255, 255, 1, 0, 16, 0]), Buffer.from('moAmbientLight_c'),
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('moVisualProperties_c'), visualRecord([192, 192, 192]),
+    triangleComponent('plate', 1, [.75, 0, 0], blue.slice(0, 3), [0, 0, 0, 1, 0, 0, 0, 1, 0]),
+  ]);
+  const raw = nativeZipContainer([['Contents/DisplayLists', data]]);
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => Boolean(window.modelViewerTest));
+  const [surface, hidden, face] = await page.evaluate(async bytes => {
+    const input = new File([new Uint8Array(bytes)], 'chain.sldasm');
+    await window.modelViewer.openFile(input, input.name);
+    window.modelViewerTest.setOrthographicView({
+      center: [250, 250 - .125 * Math.SQRT2, 0], up: [0, Math.SQRT1_2, -Math.SQRT1_2],
+      right: [1, 0, 0], size: [128, 128], unit: .25, unlit: true,
+    });
+    const gl = document.getElementById('viewer').getContext('webgl2');
+    // 从线段起点沿投影取 5、7、8、9.5、11 mm，第 64、77 行对应贴面线和背面线，第 70 行只取底色。
+    return [64, 77, 70].map(y => [44, 52, 56, 62, 68].map(x => {
+      const pixel = new Uint8Array(4);
+      gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+      return [...pixel];
+    }));
+  }, [...raw]);
+  expect(face).toEqual(Array(5).fill(blue));
+  expect(hidden).toEqual(face);
+  expect([surface[1], surface[3]]).toEqual([blue, blue]);
+  // 斜视时灰线和蓝色底面会按多重采样覆盖率混色。
+  for (const i of [0, 2, 4]) {
+    const [r, g, b] = surface[i];
+    expect(r).toBeGreaterThan(blue[0]);
+    expect(r).toBeLessThanOrEqual(128);
+    const coverage = (r - blue[0]) / (128 - blue[0]);
+    expect(Math.abs(g - (blue[1] + coverage * (128 - blue[1])))).toBeLessThanOrEqual(1);
+    expect(b).toBe(128);
+  }
+});
+
+test('SLDASM 同级实例名互为后缀时独立旋转，重叠区域按观察方向遮挡', async ({page}) => {
+  // 两个直角三角形分别绕 Z 轴旋转 ±90°。面间隔 0.001 mm，足以区分前后顺序。
+  const red = [210, 40, 40], green = [40, 180, 60];
+  const data = Buffer.concat([
+    Buffer.from([255, 255, 1, 0, 20, 0]), Buffer.from('moVisualProperties_c'), visualRecord([192, 192, 192]),
+    triangleComponent('round_pipe', 1, [.01, 0, .000001], red),
+    triangleComponent('pipe', -1, [.004, .01, 0], green),
+  ]);
+  const raw = nativeZipContainer([['Contents/DisplayLists', data]]);
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => Boolean(window.modelViewerTest));
+  const colors = await page.evaluate(async bytes => {
+    const input = new File([new Uint8Array(bytes)], 'siblings.sldasm');
+    await window.modelViewer.openFile(input, input.name);
+    const gl = document.getElementById('viewer').getContext('webgl2');
+    return [1, -1].map(sign => {
+      window.modelViewerTest.setOrthographicView({
+        center: [7, 5, 0], up: [0, 1, 0], right: [sign, 0, 0], size: [128, 128], unit: .125, unlit: true,
+      });
+      // 左右各取一个独占点，中间取重叠点，避免仅检查装配总包围盒。
+      return [[3, 1], [11, 9], [7, 5]].map(([x, y]) => {
+        const pixel = new Uint8Array(4);
+        gl.readPixels(64 + sign * (x - 7) * 8, 64 + (y - 5) * 8, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+        return [...pixel.slice(0, 3)];
+      });
+    });
+  }, [...raw]);
+  expect(colors).toEqual([[red, green, red], [red, green, green]]);
+});
+
 test('SLDASM 正交回放只采集模型像素并保留缺件告警', async ({page, baseURL}, testInfo) => {
   const file = testInfo.outputPath('partial.sldasm');
   const data = assemblyWithReference('缺失外部件');
