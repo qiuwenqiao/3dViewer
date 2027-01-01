@@ -223,6 +223,19 @@ export function ConvertThreeGeometryToMesh (threeGeometry, materialIndex, colorC
     return mesh;
 }
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  让普通面和高亮面都能显示贴面细线，同时保留后方线段的遮挡。
+//Params: [IN/OUT] material 将要绘制的材质
+//        [IN] enabled 是否为模型线或轮廓线预留深度
+export function SetMaterialPolygonOffset (material, enabled)
+{
+    material.polygonOffset = enabled;
+    // 正视平面时斜率为零，仍需一个深度单位吸收坐标舍入差。
+    material.polygonOffsetUnits = 1;
+    // 单像素线从中心到边缘只有半个像素，整像素偏移会使后方线穿过斜面。
+    material.polygonOffsetFactor = 0.5;
+}
+
 export function CreateHighlightMaterial (originalMaterial, highlightColor, withPolygonOffset)
 {
     let material = null;
@@ -253,9 +266,7 @@ export function CreateHighlightMaterial (originalMaterial, highlightColor, withP
         });
     }
     if (material !== null && withPolygonOffset) {
-        material.polygonOffset = true;
-        material.polygonOffsetUnit = 1;
-        material.polygonOffsetFactor = 1;
+        SetMaterialPolygonOffset (material, true);
     }
     return material;
 }

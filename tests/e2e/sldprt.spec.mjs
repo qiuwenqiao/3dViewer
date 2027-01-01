@@ -1104,6 +1104,56 @@ test('SLDPRT 长点划线按正交视口短边的像素中心间距保持划点�
   expect(rows[2]).toEqual([0, 0, 0, 255, 255]);
 });
 
+test('SLDPRT 正视时保留贴面草图线，遮挡实体后方的线', async ({page}) => {
+  await page.goto('/3d/website/index.html');
+  await page.waitForFunction(() => Boolean(window.modelViewerTest));
+  const file = displayPart(Buffer.alloc(0), false, false, false, false, 0);
+  const start = 8 + 26 + 'Contents/DisplayLists'.length;
+  const end = start + file.readUInt32LE(8 + 14);
+  // 实体三角面在 z=0。模拟草图与面缓存间的微小舍入差，另放一条相距 1 mm 的隐藏线。
+  const data = Buffer.concat([
+    Buffer.alloc(68), words(0xfffeff, 1, 3, 1, 7 << 16),
+    words(60, 9, 15, 15, 0, 0, 0), Buffer.from([128, 191]), words(99, 0, 0),
+    ...[0.001, -1e-7, -0.001].flatMap((z, i) => {
+      const y = (230.5 + 20 * i) / 1000;
+      return [words(80, 4), Buffer.from(new Float64Array([.22, y, z, .28, y, z]).buffer), Buffer.alloc(1)];
+    }),
+    // 粗线以三角形绘制，须覆盖同深度的浅灰细线。
+    words(80, 4), Buffer.from(new Float64Array([.22, .2905, 0, .28, .2905, 0]).buffer), Buffer.alloc(1),
+    words(78, 12, 0, 1), Buffer.from([128, 191]), words(0xffffffff, 0), utf16('CONTINUOUS'),
+    words(80, 4), Buffer.from(new Float64Array([.22, .2905, 0, .28, .2905, 0]).buffer), Buffer.alloc(1),
+    words(1, 1), Buffer.from([4, 0, 255, 255, 1, 0, 16, 0]), Buffer.from('moAmbientLight_c'),
+    inflateRawSync(file.subarray(start, end)),
+  ]);
+  const raw = Buffer.concat([file.subarray(0, 8), block('Contents/DisplayLists', data), file.subarray(end)]);
+  const {pixels, oblique} = await page.evaluate(async bytes => {
+    const input = new File([new Uint8Array(bytes)], 'surface.sldprt');
+    await window.modelViewer.openFile(input, input.name);
+    window.modelViewerTest.setOrthographicView({
+      center: [250, 250, 0], up: [0, 1, 0], right: [1, 0, 0], size: [128, 128], unit: 1,
+    });
+    const gl = document.getElementById('viewer').getContext('webgl2');
+    const read = y => {
+      const pixel = new Uint8Array(4);
+      gl.readPixels(64, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+      return [...pixel];
+    };
+    const pixels = [44, 64, 84, 100, 104].map(read);
+    // 斜视时仍对准后方细线的像素中心。相邻两行都是实体底色。
+    window.modelViewerTest.setOrthographicView({
+      center: [250, 270.5 - 1.5 * Math.SQRT1_2, -1], up: [0, Math.SQRT1_2, -Math.SQRT1_2],
+      right: [1, 0, 0], size: [128, 128], unit: 1.5,
+    });
+    return {pixels, oblique: [64, 67].map(read)};
+  }, [...raw]);
+  expect(pixels[0]).toEqual([192, 192, 192, 255]);
+  expect(pixels[1]).toEqual(pixels[0]);
+  expect(pixels[2]).toEqual(pixels[3]);
+  expect(pixels[2]).not.toEqual(pixels[0]);
+  expect.soft(pixels[4]).toEqual([0, 0, 0, 255]);
+  expect.soft(oblique[0]).toEqual(oblique[1]);
+});
+
 //////////////////////////////////////////////////////////////////////////
 //Desc:  在实体范围外读取草图像素，检查组默认色、显式覆盖、切组恢复、CENTER 线型及基准面转角的点划线。
 //Params: [IN] page 已启用查看器测试接口的浏览器页面

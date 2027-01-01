@@ -999,6 +999,20 @@ test('隐藏节点下的蒙皮不参与绘制和取景', async () => {
   assert.equal(viewer.GetBoundingBox(() => true), null);
 });
 
+test('正视轮廓的面深度偏移在高亮和恢复后仍保留', async () => {
+  const {viewer, mesh} = await scene(fixture().gltf);
+  const edges = show => viewer.mainModel.SetEdgeSettings(new EdgeSettings(show, new RGBColor(0,0,0), 1));
+  edges(true);
+  viewer.SetMeshesHighlight(new RGBColor(0,255,0), () => true);
+  for (const material of [...mesh.material, ...mesh.userData.threeMaterials]) {
+    assert.equal(material.polygonOffset, true);
+    assert.equal(material.polygonOffsetUnits, 1);
+  }
+  edges(false);
+  viewer.SetMeshesHighlight(null, () => false);
+  assert.equal(mesh.material[0].polygonOffset, false);
+});
+
 test('点云可以高亮并恢复原始单材质', async () => {
   const {gltf} = fixture();
   gltf.meshes[0].primitives[0].mode = 0;

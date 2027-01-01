@@ -3,7 +3,7 @@
 
 import { CreateContourGeometry, CreateContourMaterial, DisplayStyle } from './linestyle.js';
 import { RGBColor } from '../model/color.js';
-import { ConvertColorToThreeColor, DisposeThreeObjects, GetLineSegmentsProjectedDistance, IsObjectVisible } from '../threejs/threeutils.js';
+import { ConvertColorToThreeColor, DisposeThreeObjects, GetLineSegmentsProjectedDistance, IsObjectVisible, SetMaterialPolygonOffset } from '../threejs/threeutils.js';
 
 import * as THREE from 'three';
 
@@ -20,9 +20,7 @@ export function SetThreeMeshPolygonOffset (mesh, offset)
     function SetMaterialsPolygonOffset (materials, offset)
     {
         for (let material of materials) {
-            material.polygonOffset = offset;
-            material.polygonOffsetUnit = 1;
-            material.polygonOffsetFactor = 1;
+            SetMaterialPolygonOffset (material, offset);
         }
     }
 
@@ -452,7 +450,8 @@ export class ViewerMainModel
         let needPolygonOffset = this.HasLinesOrEdges ();
         if (needPolygonOffset !== this.hasPolygonOffset) {
             this.EnumerateMeshes ((mesh) => {
-                SetThreeMeshPolygonOffset (mesh, needPolygonOffset);
+                // 粗线和箭头也由三角形绘制，不能把它们当成底面向后推。
+                if (!mesh.userData.annotation) SetThreeMeshPolygonOffset (mesh, needPolygonOffset);
             });
             this.hasPolygonOffset = needPolygonOffset;
         }
