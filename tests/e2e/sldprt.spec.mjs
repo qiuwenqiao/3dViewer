@@ -1096,7 +1096,7 @@ test('SLDPRT 与 SLDASM 按显示组还原浅灰基准线和黑色圆弧组线�
     const start = 8 + 26 + 'Contents/DisplayLists'.length;
     const end = start + file.readUInt32LE(8 + 14);
     const data = Buffer.concat([
-      Buffer.alloc(68), words(0xfffeff, 1, 3, 1, 13 << 16),
+      Buffer.alloc(68), words(0xfffeff, 1, 3, 1, 15 << 16),
       ...[[15, 0], [48, 1], [48, 3], [15, 6]].flatMap(([group, type], i) => {
         // 线段落在像素中心，排除边缘混色。第三条线由蓝色线型覆盖分组颜色。
         const y = (-30 + (i * 20 - 29.5) * .25) / 1000;
@@ -1106,6 +1106,9 @@ test('SLDPRT 与 SLDASM 按显示组还原浅灰基准线和黑色圆弧组线�
           words(80, 4), Buffer.from(new Float64Array([-.01, y, 0, .01, y, 0]).buffer), Buffer.alloc(1),
         ];
       }),
+      // 同色三像素线，下一条 CENTER 必须恢复默认线宽。
+      words(78, 12, 0xff0000, 2), Buffer.from([128, 191]), words(0xffffffff, 0), utf16('CONTINUOUS'),
+      words(80, 4), Buffer.from(new Float64Array([-.01, -.017375, 0, .01, -.017375, 0]).buffer), Buffer.alloc(1),
       // 普通草图显式指定 CENTER，长划和基准轴一致，不能沿用 CHAIN 的短周期。
       words(70, 12, 0, 0), Buffer.from([128, 191]), words(0xffffffff, 0), utf16('CENTER'),
       words(80, 4), Buffer.from(new Float64Array([-.009875, -.024875, 0, .010125, -.024875, 0]).buffer), Buffer.alloc(1),
@@ -1119,7 +1122,7 @@ test('SLDPRT 与 SLDASM 按显示组还原浅灰基准线和黑色圆弧组线�
       inflateRawSync(file.subarray(start, end)),
     ]);
     const raw = Buffer.concat([file.subarray(0, 8), block('Contents/DisplayLists', data), file.subarray(end)]);
-    const {colors, axis, center, chain} = await page.evaluate(async ({bytes, ext}) => {
+    const {colors, axis, center, chain, widths} = await page.evaluate(async ({bytes, ext}) => {
       const input = new File([new Uint8Array(bytes)], 'groups.' + ext);
       await window.modelViewer.openFile(input, input.name);
       window.modelViewerTest.setOrthographicView({
@@ -1151,8 +1154,16 @@ test('SLDPRT 与 SLDASM 按显示组还原浅灰基准线和黑色圆弧组线�
         gl.readPixels(x, 94, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
         return pixel[3];
       });
-      return {colors, axis, center, chain};
+      // 累计相邻行的覆盖率，验证线宽编号 1 和 2 的蓝线实际占据的像素宽度。
+      const widths = [74, 114].map(y => {
+        const strip = new Uint8Array(5 * 4);
+        gl.readPixels(40, y - 2, 1, 5, gl.RGBA, gl.UNSIGNED_BYTE, strip);
+        return (strip[3] + strip[7] + strip[11] + strip[15] + strip[19]) / 255;
+      });
+      return {colors, axis, center, chain, widths};
     }, {bytes: [...raw], ext});
+    expect.soft(widths[0], ext).toBeCloseTo(2, 1);
+    expect.soft(widths[1], ext).toBeCloseTo(3, 1);
     expect.soft(chain, ext).toEqual([255, 0, 255, 0, 0, 255]);
     expect.soft(center, ext).toEqual([255, 0, 255, 0, 255]);
     expect.soft(axis, ext).toEqual([255, 0, 255, 0, 255]);

@@ -135,8 +135,8 @@ self.onmessage = async ({data}) => {
         installWasmMemoryGuard();
         // Worker 只加载当前主文件需要的解码器，授权密钥也由同一实例创建和消费。
         const name = data.extension === 'ipt' ? 'swz_inventor' : 'swz_solidworks';
-        const parser = await import('../libs/part/' + name + '.js?v=17');
-        const response = await fetch(new URL('../libs/part/' + name + '_bg.wasm.gz?v=17', import.meta.url));
+        const parser = await import('../libs/part/' + name + '.js?v=18');
+        const response = await fetch(new URL('../libs/part/' + name + '_bg.wasm.gz?v=18', import.meta.url));
         if (!response.ok) {
             throw new Error('零件解析器加载失败，HTTP ' + response.status);
         }

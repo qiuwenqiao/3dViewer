@@ -691,7 +691,7 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, pictures:
     let mut style = None;
     let mut text_angle = None;
     let mut axis_group = false;
-    let mut chain_style = 0;
+    let mut stroke_style = 0;
     let mut plane_color = 0xc0c0c0;
     let mut curves = Vec::new();
     let mut color = u32::MAX;
@@ -735,7 +735,7 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, pictures:
                     && length(&record[30..]) == Some(34);
                 // 参考轴及同组的平面框共用长点划线。显式线型可覆盖组默认值。
                 // 两版中心线都可能仅在样式头指定线型 6，未附加 CHAIN 名称。
-                chain_style = if matches!(length(record), Some(36 | 60)) && length(&record[20..]) == Some(6) {
+                stroke_style = if matches!(length(record), Some(36 | 60)) && length(&record[20..]) == Some(6) {
                     1
                 } else if record[8..16] == [255; 8] && length(&record[20..]) == Some(2)
                     && matches!(length(&record[30..]), Some(33 | 34))
@@ -773,9 +773,15 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, pictures:
                 let offset = if legacy { 16 } else if record.get(24..27) == Some(&[255, 254, 255]) { 24 } else { 26 };
                 // CENTER 和基准轴共用 15.24 mm 长划，CHAIN 的长划只有 6.35 mm。
                 let pattern = record.get(offset..).and_then(read_utf16);
-                chain_style = match pattern.as_ref().map(|(name, _)| name.as_str()) {
+                stroke_style = match pattern.as_ref().map(|(name, _)| name.as_str()) {
                     Some("CHAIN") => 1,
                     Some("CENTER") => 8,
+                    // 78 号长度的连续线记录在颜色后保存线宽编号。编号 0 为普通细线，
+                    // 1 至 8 分别对应 2 至 9 个屏幕像素，与模型尺寸和缩放无关。
+                    Some("CONTINUOUS") if length(record) == Some(78) => match length(&record[12..]) {
+                        Some(width @ 1..=8) => 8 + width as u8,
+                        _ => 0,
+                    },
                     _ => 0,
                 };
             }
@@ -876,7 +882,7 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, pictures:
                 // 同为多段线命令，只有带填充标志的三顶点图元表示实心箭头。
                 let filled = kind == 6 && length(&record[8..]) == Some(1)
                     && record.get(12..).and_then(length) == Some(3);
-                let line_style = if filled { 2 } else { chain_style };
+                let line_style = if filled { 2 } else { stroke_style };
                 curves.push((kind, &record[8..], color, None, line_style, 0.));
             }
             _ => {}

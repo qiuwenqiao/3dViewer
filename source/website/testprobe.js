@@ -22,7 +22,7 @@ export function createViewerTestProbe(website) {
       if (unlit) {
         // 文字和内嵌图片本来就不受光照影响。保留字形遮罩、屏幕投影和底板合成。
         // 连续回放无光照视角时也直接复用已转换的材质。
-        if (mats.every(mat => mat.isMeshBasicMaterial)) return;
+        if (mats.every(mat => mat.isMeshBasicMaterial || mat.isLineMaterial)) return;
         mesh.userData.__swzShadedMaterials = mesh.material;
         const basicList = mats.map(mat => {
           const basic = new THREE.MeshBasicMaterial({

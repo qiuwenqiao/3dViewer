@@ -13,6 +13,8 @@ import { GltfAnimationPointerDriver } from './gltfpointerdriver.js';
 import { ConvertColorToThreeColor, GetShadingType, IsObjectVisible, PhongLight, ShadingType } from './threeutils.js';
 
 import * as THREE from 'three';
+import { LineSegmentsGeometry } from 'three/examples/jsm/lines/LineSegmentsGeometry.js';
+import { LineMaterial } from 'three/examples/jsm/lines/LineMaterial.js';
 import { KTX2Loader } from 'three/examples/jsm/loaders/KTX2Loader.js';
 
 const SRGB_BYTE_TO_LINEAR = new Float32Array (256);
@@ -2741,7 +2743,7 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 	function CreateThreeLineMesh (meshInstance, materialHandler, lineIndices)
 	{
 		let mesh = meshInstance.mesh;
-		const {planeNormal, chainDash} = mesh.GetLine (lineIndices[0]);
+		const {planeNormal, chainDash, pixelWidth} = mesh.GetLine (lineIndices[0]);
 		const chainEnds = [];
 		lineIndices.sort ((a, b) => {
 			let aLine = mesh.GetLine (a);
@@ -2819,6 +2821,33 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		if (planeNormal) {
 			threeLine.userData.planeNormal = new THREE.Vector3 ().fromArray (planeNormal);
 			threeLine.onBeforeRender = UpdateAnnotationProjection;
+		}
+		if (pixelWidth > 1) {
+			// WebGL 不能保证支持大于 1 的线宽。保留中心线用于拾取、测量和隐藏线，
+			// 同色同宽线段用屏幕空间的实例化笔画绘制，不计入模型三角面。
+			const source = materials[0];
+			const hidden = source.clone ();
+			hidden.visible = false;
+			threeLine.material = [hidden];
+			threeLine.userData.defaultThreeMaterials = threeLine.material.slice ();
+			const stroke = new LineMaterial ({color : source.color, linewidth : pixelWidth});
+			const geometry = new LineSegmentsGeometry ().setPositions (threeGeometry.attributes.position.array);
+			geometry.addGroup (0, geometry.index.count, 0);
+			const strip = new THREE.Mesh (geometry, [stroke]);
+			strip.userData = {
+				originalMeshInstance : meshInstance, originalMaterials : [], threeMaterials : null,
+				defaultThreeMaterials : [stroke], annotation : true
+			};
+			strip.raycast = () => {};
+			const viewport = new THREE.Vector4 ();
+			strip.onBeforeRender = function (renderer, scene, camera, geometry, material) {
+				renderer.getCurrentViewport (viewport);
+				stroke.resolution.set (viewport.z, viewport.w);
+				stroke.color.copy (threeLine.material[0].color);
+				if (planeNormal) UpdateAnnotationProjection.call (this, renderer, scene, camera, geometry, material);
+			};
+			if (planeNormal) strip.userData.planeNormal = threeLine.userData.planeNormal;
+			threeLine.add (strip);
 		}
 		return threeLine;
 	}
@@ -2937,7 +2966,8 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 				welds.push (line);
 				continue;
 			}
-			const key = line.table ? 'table' + line.table : line.chainDash + '/' + (line.planeNormal?.join (',') ?? '');
+			let key = line.table ? 'table' + line.table : line.chainDash + '/' + (line.planeNormal?.join (',') ?? '');
+			if (line.pixelWidth > 1) key += '/' + line.pixelWidth + '/' + line.mat;
 			if (!lineGroups.has (key)) {
 				lineGroups.set (key, []);
 			}
