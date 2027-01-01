@@ -312,18 +312,27 @@ export function compareModelImages(nativeImg, viewerImg, options = {}) {
   //Desc:  判断两张着色图中的分色边是否仅有一个像素的采样错位。
   //Params: [IN] x, y 当前实心内部像素坐标
   //        [IN] c1, c2 原厂图和回放图的中心颜色
-  //Result: 两侧均有锐边，且沿同一个位移能双向找回交界处的两种颜色时返回 true
+  //Result: 沿同一位移双向找回锐边颜色，或核实两张图都有相同的单像素细线时返回 true
   const shiftedSeam = (x, y, c1, c2) => {
-    if (radius < 1 || !isSharpInternalSeam3x3(srcA, x, y, w) || !isSharpInternalSeam3x3(srcB, x, y, w)) {
-      return false;
-    }
+    if (radius < 1) return false;
+    const sharp = isSharpInternalSeam3x3(srcA, x, y, w) && isSharpInternalSeam3x3(srcB, x, y, w);
     const i = (y * w + x) * 4;
     // 原厂点在回放中平移了一个像素，回放点就必须沿反方向在原厂图中找到。
     // 仅凭一侧有锐边就放行会掩盖细线丢失和整条色带被替换。
     for (let dy = -1; dy <= 1; dy++) {
       for (let dx = -1; dx <= 1; dx++) {
         const delta = (dy * w + dx) * 4;
-        if (delta && matchesShade(c1, srcB, i + delta) && matchesShade(c2, srcA, i - delta)) return true;
+        if (!delta || !matchesShade(c1, srcB, i + delta) || !matchesShade(c2, srcA, i - delta)) continue;
+        if (sharp) return true;
+        // 灰线和有色底面的亮度可能相近。沿同一方向核对两图的「底色、线心、底色」，
+        // 两端线心必须相同，不能仅凭邻点颜色相似就忽略低反差区域的失色。
+        if (!c1.neutral && !c2.neutral) continue;
+        const a = c1.neutral ? i : i - delta;
+        const b = a + delta;
+        if (srcA[a] !== srcB[b] || srcA[a + 1] !== srcB[b + 1] ||
+            srcA[a + 2] !== srcB[b + 2] || srcA[a + 3] !== srcB[b + 3]) continue;
+        if (c1.neutral && matchesShade(c2, srcA, a + delta) && matchesShade(c2, srcB, b + delta)) return true;
+        if (c2.neutral && matchesShade(c1, srcB, b - delta) && matchesShade(c1, srcA, a - delta)) return true;
       }
     }
     return false;

@@ -152,6 +152,28 @@ test('着色比图区分相邻分色边的采样错位和细线失色', () => {
   }
 });
 
+//////////////////////////////////////////////////////////////////////////
+//Desc:  灰色细线在棕色表面移动一格时，两侧仍能看到相同底色，局部 RGB 跨度小于 64。
+test('着色比图核实低反差细线的线心和两侧底色，保留缺线、改色与错位告警', () => {
+  const bronze = [136, 110, 81];
+  const gray = [128, 128, 128];
+  const stripe = (offset, line = gray, fringe = false) => makeSolidImage(128, 128, (x, y) => {
+    const distance = Math.abs(y % 16 - 8 - offset);
+    if (distance === 0) return line;
+    return fringe && distance === 1 ? [134, 115, 93] : bronze;
+  });
+  const native = stripe(0);
+  const shifted = stripe(-1, gray, true);
+  for (const [a, b] of [[native, shifted], [shifted, native]]) {
+    assert.equal(compareModelImages(a, b).passed, true);
+    assert.ok(compareModelImages(a, b, {radius: 0}).findings.color);
+  }
+  for (const other of [stripe(0, bronze), stripe(-1, [90, 120, 153]), stripe(-1, [120, 120, 120]), stripe(2)]) {
+    assert.ok(compareModelImages(native, other).findings.color);
+    assert.ok(compareModelImages(other, native).findings.color);
+  }
+});
+
 test('compareModelImages 容许不同引擎的光照明暗梯度与左下角 eDrawings 坐标轴，准确捕获缺面与颜色丢失', () => {
   // 原生图：金色矩形零件（带明暗渐变）+ 左下角 eDrawings 坐标轴噪点
   const native = makeSolidImage(256, 256, (x, y) => {
