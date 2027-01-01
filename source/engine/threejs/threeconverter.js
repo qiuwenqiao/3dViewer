@@ -2427,7 +2427,18 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 			brush.scale (surface.width * scale / extent, surface.height / baseHeight);
 			if (positions.length > 0) {
 				for (let i = 0; i < positions.length; i++) {
-					brush.fillText (label.text[i], positions[i], baseline + above);
+					const ch = label.text[i];
+					if (ch === 's') {
+						// 常规 Century Gothic 小写 s 的上下弧线。以大写字高的 1/254 为单位，
+						// 原厂墨迹约高 199，浏览器约高 198，浏览器下沿低约 2/3。
+						brush.save ();
+						brush.translate (positions[i], baseline + above - (2 / 3) * 96 / 254);
+						brush.scale (1, 199 / 198);
+						brush.fillText (ch, 0, 0);
+						brush.restore ();
+					} else {
+						brush.fillText (ch, positions[i], baseline + above);
+					}
 				}
 			} else {
 				brush.fillText (label.text, 0, baseline + above);

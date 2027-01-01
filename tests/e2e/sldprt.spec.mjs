@@ -1379,6 +1379,37 @@ test('SLDPRT 基准轴名称放大后按正交视口短边保持字距和基线'
   for (const {bottom} of bounds) expect(Math.abs(bottom - 101)).toBeLessThanOrEqual(1);
 });
 
+test('SLDPRT 基准名称中的小写 s 保持字顶高度和基线下沿', async ({page}) => {
+  // 取 AxisSC 中 s 的完整轮廓。重复观察同一位置，检查纹理换档后的字形。
+  const height = await openLabel(page, 'Century Gothic', 'AxisSC',
+    [533, 346, 144, 279, 359, 585].map(width => width / 720 * 12 * .0254 / 72), false, 0, true);
+  const edges = await page.evaluate(height => {
+    const gl = document.getElementById('viewer').getContext('webgl2');
+    return [1024, 512, 1024].map(size => {
+      window.modelViewerTest.setOrthographicView({
+        center: [1680 * height / 1024, -30 + height / 2, 0], up: [0, 1, 0], right: [1, 0, 0],
+        size: [768, 768], unit: height / size, background: [0, 0, 0, 0],
+      });
+      const width = size === 1024 ? 400 : 200;
+      const pixels = new Uint8Array(width * 768 * 4);
+      gl.readPixels(size === 1024 ? 230 : 307, 0, width, 768, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      let top = 0, bottom = 768;
+      for (let i = 0; i < width * 768; i++) {
+        if (pixels[i * 4 + 3] < 128) continue;
+        const y = Math.floor(i / width);
+        top = Math.max(top, y + 1);
+        bottom = Math.min(bottom, y);
+      }
+      return [top, bottom];
+    });
+  }, height);
+  expect(edges[2]).toEqual(edges[0]);
+  for (const [i, top, bottom] of [[0, 685, 82], [1, 534, 233]]) {
+    expect.soft(Math.abs(edges[i][0] - top)).toBeLessThanOrEqual(2);
+    expect.soft(Math.abs(edges[i][1] - bottom)).toBeLessThanOrEqual(2);
+  }
+});
+
 test('SLDPRT 基准轴名称中同一存档宽度的字母仍保留各自的步进', async ({page}) => {
   const starts = [];
   for (const letter of ['H', 'a']) {
