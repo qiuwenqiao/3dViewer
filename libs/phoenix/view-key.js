@@ -198,3 +198,83 @@ export async function openKernelSource(input, module) {
     const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
     return module.openKernelFile(bytes, requiresSource(bytes) ? requestGrant : null);
 }
+
+export const OUT_OF_MEMORY_ERROR = '可用内存不足，无法打开此文件。';
+
+const trackedWasmMemories = new Set();
+let wasmGuardInstalled = false;
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  统计仍存活的 WASM 实例导出的最大线性内存，仅供诊断。
+export function lastWasmMemoryBytes() {
+    let max = 0;
+    for (const ref of trackedWasmMemories) {
+        const memory = ref.deref();
+        if (memory) max = Math.max(max, memory.buffer.byteLength);
+        else trackedWasmMemories.delete(ref);
+    }
+    return max;
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  堆大小、越界和 unreachable 都不能说明分配失败。兼容旧调用方传入的堆大小。
+export function isOutOfMemoryError(error) {
+    const msg = String(error?.message ?? error ?? '');
+    return /内存不足|内存预算不足|超出内存预算|内存分配失败/.test(msg) ||
+        /\b(out of memory|not enough memory|bad_alloc|cannot enlarge memory|maximum memory size exceeded)\b/i.test(msg) ||
+        /\b(memory|array buffer|arraybuffer|heap) allocation( of \d+ bytes)? failed\b/i.test(msg);
+}
+
+function attachMemoryInstance(result) {
+    if (typeof WeakRef === 'undefined') return result;
+    const instance = result.instance ?? result;
+    for (const memory of Object.values(instance.exports)) {
+        if (memory instanceof WebAssembly.Memory) {
+            trackedWasmMemories.add(new WeakRef(memory));
+        }
+    }
+    return result;
+}
+
+function wrapWasmImports(imports) {
+    if (!imports || typeof imports !== 'object') return imports;
+    let wrapped;
+    // 只覆盖 Emscripten 扩容入口，保留原导入表及其只读属性。
+    for (const [name, {value: ns}] of Object.entries(Object.getOwnPropertyDescriptors(imports))) {
+        if (!ns || typeof ns !== 'object') continue;
+        let overrides;
+        for (const [key, {value: fn}] of Object.entries(Object.getOwnPropertyDescriptors(ns))) {
+            if (typeof fn !== 'function' || fn.length !== 1) continue;
+            const source = Function.prototype.toString.call(fn);
+            if (!/\bgrowMemory\s*\(/.test(source) || !/\bgetHeapMax\s*\(/.test(source)) continue;
+            const guarded = requestedSize => {
+                const grown = fn(requestedSize);
+                if (grown === false || grown === 0) throw new RangeError(OUT_OF_MEMORY_ERROR);
+                return grown;
+            };
+            overrides ??= Object.create(ns);
+            Object.defineProperty(overrides, key, {value: guarded});
+        }
+        if (overrides) {
+            wrapped ??= Object.create(imports);
+            Object.defineProperty(wrapped, name, {value: overrides});
+        }
+    }
+    return wrapped ?? imports;
+}
+
+//////////////////////////////////////////////////////////////////////////
+//Desc:  不人为设限，允许内核尽最大可能使用设备可用内存；仅在浏览器实际扩容失败时
+//       干净抛出 JS 异常，避免 C++ 空指针解引用误报文件损坏。
+export function installWasmMemoryGuard() {
+    if (wasmGuardInstalled || typeof WebAssembly === 'undefined') return;
+    wasmGuardInstalled = true;
+    const rawInstantiate = WebAssembly.instantiate.bind(WebAssembly);
+    WebAssembly.instantiate = (source, imports) =>
+        rawInstantiate(source, wrapWasmImports(imports)).then(attachMemoryInstance);
+    if (typeof WebAssembly.instantiateStreaming === 'function') {
+        const rawStreaming = WebAssembly.instantiateStreaming.bind(WebAssembly);
+        WebAssembly.instantiateStreaming = (source, imports) =>
+            rawStreaming(source, wrapWasmImports(imports)).then(attachMemoryInstance);
+    }
+}

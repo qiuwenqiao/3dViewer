@@ -1,6 +1,7 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  将 OCCT 解析的 STEP、IGES 和 BREP 装配、网格与面材质导入查看器。
 import { Direction } from '../geometry/geometry.js';
+import { isOutOfMemoryError, OUT_OF_MEMORY_ERROR } from '../../../libs/phoenix/view-key.js';
 import { Node } from '../model/node.js';
 import { Mesh } from '../model/mesh.js';
 import { Triangle } from '../model/triangle.js';
@@ -119,6 +120,11 @@ export class ImporterOcct extends ImporterBase
         }
 	}
 
+    SetWorkerError (event, fallback)
+    {
+        this.SetError (isOutOfMemoryError (event?.error || event?.message) ? OUT_OF_MEMORY_ERROR : fallback);
+    }
+
     ResetContent ()
     {
         this.worker = null;
@@ -143,7 +149,7 @@ export class ImporterOcct extends ImporterBase
                 this.ImportResultJson (ev.data, onFinish);
             }, { once: true });
             this.worker.addEventListener ('error', (ev) => {
-                this.SetError (Loc ('Failed to load occt-import-js.'));
+                this.SetWorkerError (ev, Loc ('Failed to load occt-import-js.'));
                 onFinish ();
             });
 
@@ -173,7 +179,7 @@ export class ImporterOcct extends ImporterBase
             // 文件句柄不能跨线程。主线程只交付输入，所有格式处理都在持有句柄的工作线程完成。
             this.worker.postMessage ({format, buffer: fileContent.sourceBuffer ?? fileContent, params, stepFiles: this.callbacks.stepFiles});
         }).catch ((error) => {
-            this.SetError (error.message || Loc ('Failed to load occt-import-js.'));
+            this.SetError (isOutOfMemoryError (error) ? OUT_OF_MEMORY_ERROR : (error.message || Loc ('Failed to load occt-import-js.')));
             onFinish ();
         });
     }
@@ -195,7 +201,7 @@ export class ImporterOcct extends ImporterBase
                 if (resultContent.curves) ImportIgesCurves (this.model, materials, resultContent.curves);
             }
         } catch (error) {
-            this.SetError (error.message);
+            this.SetError (isOutOfMemoryError (error) ? OUT_OF_MEMORY_ERROR : error.message);
         }
         onFinish ();
     }

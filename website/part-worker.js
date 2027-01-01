@@ -1,7 +1,14 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  按需加载零件解码模块，将可渲染的网格交给查看器主线程。
 
-import {readFile, checkOptionalFile, FileOpenError} from '../libs/phoenix/view-key.js?v=13';
+import {
+    readFile,
+    checkOptionalFile,
+    FileOpenError,
+    OUT_OF_MEMORY_ERROR,
+    installWasmMemoryGuard,
+    isOutOfMemoryError,
+} from '../libs/phoenix/view-key.js?v=17';
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  由解析零件的实例接管范围读取器，普通文件直接借用字节。
@@ -125,6 +132,7 @@ async function readAssembly(parser, content, buffers) {
 self.onmessage = async ({data}) => {
     self.onmessage = null;
     try {
+        installWasmMemoryGuard();
         // Worker 只加载当前主文件需要的解码器，授权密钥也由同一实例创建和消费。
         const name = data.extension === 'ipt' ? 'swz_inventor' : 'swz_solidworks';
         const parser = await import('../libs/part/' + name + '.js?v=17');
@@ -147,6 +155,10 @@ self.onmessage = async ({data}) => {
         // 只透传固定的空零件提示，原文件中的字段仍只输出到控制台。
         if (error === '文件中没有可显示的三维零件或草图。') {
             self.postMessage({error});
+            return;
+        }
+        if (isOutOfMemoryError(error)) {
+            self.postMessage({error: OUT_OF_MEMORY_ERROR});
             return;
         }
         self.postMessage({error: error instanceof FileOpenError ? '零件或装配预览授权失败，请检查权限后重新打开。'

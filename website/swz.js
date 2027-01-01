@@ -114,7 +114,7 @@ function attachViewer(website) {
     //Result: 返回读取和释放接口，零件从原始输入直接交给工作线程。
     importer.openInput = async (parser, files, kernelBuffer) => {
         if (parser instanceof window.PartImporter) return null;
-        const {openInput} = await import('./phoenix.js?v=13');
+        const {openInput} = await import('./phoenix.js?v=17');
         return openInput(files, kernelBuffer);
     };
     let currentIncomplete = false;
@@ -165,7 +165,16 @@ function attachViewer(website) {
                 name.title = sourceName;
                 const extra = Array.isArray(options?.extraFiles) ? options.extraFiles.filter(Boolean) : [];
                 const fileList = [file, ...extra];
+                const canvas = document.querySelector('#main_viewer canvas');
+                let onContextLost = null;
                 return new Promise((resolve, reject) => {
+                    if (canvas) {
+                        onContextLost = event => {
+                            event.preventDefault();
+                            reject(new Error('三维渲染中断，请重新打开文件。'));
+                        };
+                        canvas.addEventListener('webglcontextlost', onContextLost, {once: true});
+                    }
                     OV.SetWebsiteEventHandler((event, label, params) => {
                         if (event === 'model_loaded') {
                             onWebsiteEvent(event);
@@ -193,7 +202,10 @@ function attachViewer(website) {
                         }
                     });
                     website.LoadModelFromFileList(fileList);
-                }).finally(() => OV.SetWebsiteEventHandler(onWebsiteEvent));
+                }).finally(() => {
+                    if (canvas && onContextLost) canvas.removeEventListener('webglcontextlost', onContextLost);
+                    OV.SetWebsiteEventHandler(onWebsiteEvent);
+                });
             };
             pendingLoad = pendingLoad.then(load, load);
             return pendingLoad;

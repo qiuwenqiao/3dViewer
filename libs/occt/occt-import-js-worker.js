@@ -8,10 +8,10 @@ importScripts ('occt-import-js.js?v=8.0.2-6');
 //Result: 文件入口及本次导入使用的格式处理器。
 async function loadReader (format)
 {
-    const {openKernelSource} = await import ('../../website/phoenix.js?v=13');
+    const phoenix = await import ('../../website/phoenix.js?v=17');
     const step = format === 'step' ? await import ('../../build/website_dev/step-worker.js?v=3') : null;
     const iges = format === 'iges' ? await import ('../../build/website_dev/iges-worker.js?v=2') : null;
-    return {openKernelSource, step, iges};
+    return {...phoenix, step, iges};
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -20,11 +20,13 @@ async function loadReader (format)
 onmessage = async function (ev)
 {
     let source = null;
+    let reader = null;
     try {
         const {format, buffer, params, stepFiles} = ev.data;
-        const [occt, {openKernelSource, step, iges}] = await Promise.all ([
-            occtimportjs ({locateFile: path => path + '?v=8.0.2-6'}), loadReader (format)
-        ]);
+        reader = await loadReader (format);
+        const {openKernelSource, installWasmMemoryGuard, step, iges} = reader;
+        installWasmMemoryGuard?.();
+        const occt = await occtimportjs ({locateFile: path => path + '?v=8.0.2-6'});
         if (format === 'step' && stepFiles?.length) {
             postMessage (await readAssembly (occt, openKernelSource, step, stepFiles, params));
             return;
@@ -69,7 +71,9 @@ onmessage = async function (ev)
         }
         postMessage (result);
     } catch (error) {
-        postMessage ({success: false, error: error?.message || String (error)});
+        const raw = error?.message || String (error);
+        const oom = reader?.isOutOfMemoryError?.(error);
+        postMessage ({success: false, error: oom ? reader.OUT_OF_MEMORY_ERROR : raw});
     } finally {
         source?.close ();
     }

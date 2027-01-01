@@ -1,7 +1,12 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  为导入器管理文件生命周期，内核文件推迟至对应 WASM 初始化后才申请授权。
-import {openModelFiles} from '../libs/phoenix/view-key.js?v=13';
-export {openKernelSource} from '../libs/phoenix/view-key.js?v=13';
+import {openModelFiles} from '../libs/phoenix/view-key.js?v=17';
+export {
+    openKernelSource,
+    OUT_OF_MEMORY_ERROR,
+    isOutOfMemoryError,
+    installWasmMemoryGuard,
+} from '../libs/phoenix/view-key.js?v=17';
 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  普通文件沿用原入口，受控主文件交给指定内核，其他格式和伴随文件共享范围读取器。

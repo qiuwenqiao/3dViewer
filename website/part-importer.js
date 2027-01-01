@@ -2,7 +2,7 @@
 //Desc:  为 Online3DViewer 注册 Inventor 和 SolidWorks 零件导入器。
 
 {
-    const workerUrl = new URL('part-worker.js?v=18', document.currentScript.src);
+    const workerUrl = new URL('part-worker.js?v=22', document.currentScript.src);
 
     class PartImporter extends OV.Engine.ImporterOcct {
         //////////////////////////////////////////////////////////////////////////
@@ -20,8 +20,8 @@
         ImportContent (content, onFinish) {
             try {
                 this.worker = new Worker(workerUrl, {type: 'module'});
-                this.worker.onerror = this.worker.onmessageerror = () => {
-                    this.SetError('零件解析器加载或运行失败。');
+                this.worker.onerror = this.worker.onmessageerror = (ev) => {
+                    this.SetWorkerError(ev, '零件解析器加载或运行失败。');
                     onFinish();
                 };
                 this.worker.onmessage = ({data}) => {

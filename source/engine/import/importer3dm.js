@@ -1,6 +1,6 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  读取 Rhino 模型、装配变换和外部材质。
-import { openKernelSource } from '../../../libs/phoenix/view-key.js';
+import { openKernelSource, installWasmMemoryGuard, isOutOfMemoryError, OUT_OF_MEMORY_ERROR } from '../../../libs/phoenix/view-key.js';
 
 import { Direction } from '../geometry/geometry.js';
 import { Matrix } from '../geometry/matrix.js';
@@ -55,6 +55,7 @@ export class Importer3dm extends ImporterBase
     {
         try {
             if (this.rhino === null) {
+                installWasmMemoryGuard ();
                 await LoadExternalLibrary ('rhino3dm');
                 this.rhino = await rhino3dm ({
                     locateFile : (path, prefix) => prefix + path + '?v=9.3.0-beta.0-4'
@@ -67,7 +68,7 @@ export class Importer3dm extends ImporterBase
                 source.close ();
             }
         } catch (error) {
-            this.SetError (error.message || Loc ('Failed to load rhino3dm.'));
+            this.SetError (isOutOfMemoryError (error) ? OUT_OF_MEMORY_ERROR : (error.message || Loc ('Failed to load rhino3dm.')));
         } finally {
             onFinish ();
         }

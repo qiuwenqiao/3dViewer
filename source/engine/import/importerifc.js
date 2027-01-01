@@ -1,6 +1,6 @@
 //////////////////////////////////////////////////////////////////////////
 //Desc:  将 IFC 构件网格、表面材质和属性集转换为查看器的米制模型。
-import { openKernelSource } from '../../../libs/phoenix/view-key.js';
+import { openKernelSource, installWasmMemoryGuard, isOutOfMemoryError, OUT_OF_MEMORY_ERROR } from '../../../libs/phoenix/view-key.js';
 import { Vector3 } from 'three';
 import { Coord3D } from '../geometry/coord3d.js';
 import { Direction } from '../geometry/geometry.js';
@@ -74,6 +74,7 @@ export class ImporterIfc extends ImporterBase
     {
         try {
             if (this.ifc === null) {
+                installWasmMemoryGuard ();
                 await LoadExternalLibrary ('webifc');
                 const api = new WebIFC.IfcAPI ();
                 // 网站随包发布单线程 WASM，跨域隔离页面也使用同一份内核。
@@ -87,7 +88,7 @@ export class ImporterIfc extends ImporterBase
                 source.close ();
             }
         } catch (error) {
-            this.SetError (error?.message || Loc ('Failed to load web-ifc.'));
+            this.SetError (isOutOfMemoryError (error) ? OUT_OF_MEMORY_ERROR : (error?.message || Loc ('Failed to load web-ifc.')));
         }
         onFinish ();
     }
