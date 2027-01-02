@@ -257,14 +257,24 @@ fn label(record: &[u8], style: &LabelFont, view: &[u8], color: u32, note: bool, 
     let up = (y.scale(cos) - x.scale(sin)).scale(height * scale);
     let frame: Vec<_> = [origin, right, up].into_iter()
         .flat_map(|v| [v.x, v.y, v.z]).map(|v| (v * 1000.) as f32).collect();
-    // 扩展文字记录的宽度只定位字框。旧版宽度数组后直接结束的记录仍按文档宽度排版。
-    let natural_width = matches!(layout, 138 | 146)
+    // 扩展文字记录的宽度只定位字框，旧版物理字高仍按文档宽度排版。
+    // 旧版基准名称没有尾部比例字段。字体度量的步进以 1/60 点保存，
+    // 任一字宽不能还原为整数步进时保留文档给出的实际宽度。
+    let short_reference = offset == 48 && layout == 114 && !style.physical && !note && !table
+        && style.name.eq_ignore_ascii_case("Century Gothic")
+        && widths[4..4 + count * 4].chunks_exact(4).all(|v| {
+            let width = f32::from_le_bytes(v.try_into().unwrap());
+            let steps = width * (72. * 60. / 0.0254);
+            (steps - steps.round()).abs() <= f32::EPSILON * steps.abs()
+        });
+    let reference_name = (reference || short_reference) && !note && !table;
+    let natural_width = short_reference || matches!(layout, 138 | 146)
         && ["Arial", "Times New Roman", "Century Gothic"].iter().any(|font| style.name.eq_ignore_ascii_case(font));
     frame.iter().all(|v| v.is_finite()).then(|| PartLabel {
         text, font: style.name.clone(), bold: style.bold, color, frame, baseline: (0.22 / scale) as f32,
         pivot: Vec::new(), pivot_normal: Vec::new(), natural_width,
-        axis_name: reference && style.axis_group && !note && !table,
-        plane_name: reference && !style.axis_group && !note && !table, table: false, view_normal: Vec::new(),
+        axis_name: reference_name && style.axis_group,
+        plane_name: reference_name && !style.axis_group, table: false, view_normal: Vec::new(),
         view_axes: if note && offset == 48 {
             [x.x, x.y, x.z, y.x, y.y, y.z].map(|v| v as f32).to_vec()
         } else {
@@ -829,7 +839,7 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, pictures:
                 };
                 style = None;
                 axis_group = record[8..16] == [255; 8] && length(&record[20..]) == Some(2)
-                    && length(&record[30..]) == Some(34);
+                    && matches!(length(&record[30..]), Some(33 | 34));
                 // 参考轴及同组的平面框共用长点划线。显式线型可覆盖组默认值。
                 // 两版中心线都可能仅在样式头指定线型 6，未附加 CHAIN 名称。
                 stroke_style = if matches!(length(record), Some(36 | 60)) && length(&record[20..]) == Some(6) {

@@ -1496,6 +1496,118 @@ test('SLDPRT 基准轴名称中同一存档宽度的字母仍保留各自的步�
   expect(Math.abs(starts[1] - 2205)).toBeLessThanOrEqual(2);
 });
 
+test('SLDPRT 轴名 x 和 i 的主笔画在高倍率下等高', async ({page}) => {
+  const height = await openLabel(page, 'Century Gothic', 'Axis1',
+    [533, 346, 144, 279, 399].map(width => width / 720 * 12 * .0254 / 72), false, 0, true);
+  const edges = await page.evaluate(height => [1.025, 1.38].map(offset => {
+    window.modelViewerTest.setOrthographicView({
+      center: [offset * height, -30 + height / 2, 0], up: [0, 1, 0], right: [1, 0, 0],
+      size: [768, 768], unit: height / 1024, background: [0, 0, 0, 0],
+    });
+    const gl = document.getElementById('viewer').getContext('webgl2');
+    const ink = new Uint8Array(480 * 768 * 4);
+    gl.readPixels(144, 0, 480, 768, gl.RGBA, gl.UNSIGNED_BYTE, ink);
+    let top = 768, bottom = 0;
+    for (let i = 0; i < 480 * 768; i++) {
+      if (ink[4 * i + 3] < 128 || (offset > 1.1 && Math.abs(i % 480 - 240) > 15)) continue;
+      const y = 767 - Math.floor(i / 480);
+      top = Math.min(top, y);
+      bottom = Math.max(bottom, y);
+    }
+    return [top, bottom];
+  }), height);
+  for (const [top, bottom] of edges) {
+    expect(Math.abs(top - 99), String(edges)).toBeLessThanOrEqual(1);
+    expect(Math.abs(bottom - 672), String(edges)).toBeLessThanOrEqual(1);
+  }
+});
+
+test('SLDPRT 小字号公差末位按数字、小数点和正负号的步进定位', async ({page}) => {
+  const text = ' 4.50±0.50 ';
+  const height = await openLabel(page, 'Century Gothic', text,
+    Array.from(text, c => /[. ]/.test(c) ? .00117 : .002346), true, 0);
+  const end = await page.evaluate(height => {
+    window.modelViewerTest.setOrthographicView({
+      center: [0, -30 + height / 2, 0], up: [0, 1, 0], right: [1, 0, 0],
+      size: [768, 768], unit: height / 35.9, background: [0, 0, 0, 0],
+    });
+    const gl = document.getElementById('viewer').getContext('webgl2');
+    const ink = new Uint8Array(200 * 40 * 4);
+    gl.readPixels(384, 364, 200, 40, gl.RGBA, gl.UNSIGNED_BYTE, ink);
+    let right = 0;
+    for (let i = 0; i < 8000; i++) if (ink[i * 4 + 3] >= 128) right = Math.max(right, i % 200 + 1);
+    return right;
+  }, height);
+  expect(Math.abs(end - 171), String(end)).toBeLessThanOrEqual(1);
+});
+
+test('SLDPRT Symbol 求和使用原字体的上下衬线和字高', async ({page}) => {
+  const height = await openLabel(page, 'Symbol', 'S', [12], true, 0);
+  const bounds = await page.evaluate(height => {
+    window.modelViewerTest.setOrthographicView({
+      center: [height / 2, -30 + height / 2, 0], up: [0, 1, 0], right: [1, 0, 0],
+      size: [256, 256], unit: height / 128, background: [0, 0, 0, 0],
+    });
+    const gl = document.getElementById('viewer').getContext('webgl2');
+    const ink = new Uint8Array(128 * 128 * 4);
+    gl.readPixels(64, 64, 128, 128, gl.RGBA, gl.UNSIGNED_BYTE, ink);
+    let right = 0, top = 0, bottom = 128;
+    for (let i = 0; i < 128 * 128; i++) {
+      if (ink[i * 4 + 3] < 128) continue;
+      right = Math.max(right, i % 128 + 1);
+      top = Math.max(top, i >> 7);
+      bottom = Math.min(bottom, i >> 7);
+    }
+    return [right, top - bottom + 1];
+  }, height);
+  expect(Math.abs(bounds[0] - 79), String(bounds)).toBeLessThanOrEqual(3);
+  expect(Math.abs(bounds[1] - 96), String(bounds)).toBeLessThanOrEqual(2);
+});
+
+test('SLDPRT 基准名称随投影字高切换字距并保留下划线宽度', async ({page}) => {
+  for (const ch of ['o', '_']) {
+    const height = await openLabel(page, 'Century Gothic', ch.repeat(7) + 'I',
+      [...Array(7).fill(ch === '_' ? .00211667 : .0027693), .000958], false, 0, false, undefined, 0);
+    // 单独读取末尾 I 的上半截，避开小写字母和下划线。缩回初始倍率时应恢复原字距。
+    const ends = await page.evaluate(height => [40, 32, 60, 90, 40].map((h, i) => {
+      const tilted = i === 4;
+      const unit = height / h;
+      window.modelViewerTest.setOrthographicView({
+        center: [360 * unit, -30 + height / 2, 0],
+        right: [1, 0, 0], up: tilted ? [0, .5, Math.sqrt(.75)] : [0, 1, 0], size: [768, 768], unit, background: [0, 0, 0, 0],
+      });
+      const gl = document.getElementById('viewer').getContext('webgl2');
+      const pixels = new Uint8Array(768 * 4);
+      gl.readPixels(0, 384 + Math.round(h * (tilted ? .2 : .4)), 768, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      let sum = 0, ink = 0;
+      for (let x = 0; x < 768; x++) {
+        const alpha = pixels[4 * x + 3];
+        sum += (x + .5) * alpha;
+        ink += alpha;
+      }
+      return sum / ink;
+    }), height);
+    const centers = ch === 'o' ? [212.25, 182.39, 316.5, 467, 212.25] : [179.41, 147.30, 255.38, 365.5, 179.41];
+    for (const [i, x] of centers.entries()) expect.soft(Math.abs(ends[i] - x), ch + ' ' + ends).toBeLessThanOrEqual(1);
+  }
+});
+
+test('SLDPRT 基准名称基线越过视口上沿后不残留孤立下划线', async ({page}) => {
+  const height = await openLabel(page, 'Century Gothic', 'P_P', [.0025, .0021, .0025], false, 0, false, undefined, 0);
+  const result = await page.evaluate(height => [5, 8, 5].map(distance => {
+    const unit = height / 160;
+    window.modelViewerTest.setOrthographicView({
+      center: [height, -30 + height * .22 - (256 + distance) * unit, 0],
+      up: [0, 1, 0], right: [1, 0, 0], size: [512, 512], unit, background: [0, 0, 0, 0],
+    });
+    const gl = document.getElementById('viewer').getContext('webgl2');
+    const pixels = new Uint8Array(48 * 24 * 4);
+    gl.readPixels(212, 488, 48, 24, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    return pixels.some((a, i) => i % 4 === 3 && a > 128);
+  }), height);
+  expect(result).toEqual([true, false, true]);
+});
+
 test('SLDPRT 长基准面名称放大后各字母的间距不累积漂移', async ({page}) => {
   const widths = [466, 468, 439, 244, 468, 217, 471, 226, 484, 217, 471, 438, 439, 493];
   const height = await openLabel(page, 'Century Gothic', 'centerofground',
@@ -1603,12 +1715,12 @@ test('SLDPRT 基准面名称移出视口时末位直笔画不拖出竖线', asyn
     [426, 144, 492, 439, 468, 399].map(width => width / 720 * em), false, 0, false, undefined, 0);
   const samples = await page.evaluate(height => {
     const gl = document.getElementById('viewer').getContext('webgl2');
-    // 原始分区是 768 像素见方。小视口同步调整字框投影，使末位竖笔仍在距起点 184.24 像素处。
+    // 原厂 768 像素分区在此字号使用 62 像素字形，前五字累计步进 235。小视口同步调整字框投影，使末位竖笔在距起点 183.35 像素处。
     return [[768, 768, 57.44], [256, 128, 56.69]].map(([w, h, pixels]) => {
       const unit = height / pixels;
       return [1, 0, -1, 1].map(shift => {
         window.modelViewerTest.setOrthographicView({
-          center: [(184.24 + w / 2 - shift) * unit, -30 + height / 2, 0],
+          center: [(183.35 + w / 2 - shift) * unit, -30 + height / 2, 0],
           up: [0, 1, 0], right: [1, 0, 0], size: [w, h], unit, background: [0, 0, 0, 0],
         });
         const rgba = new Uint8Array(16 * 4);
@@ -1650,7 +1762,7 @@ test('SLDPRT 放大基准面名称时直笔画边缘保持清晰', async ({page}
 });
 
 // 远端符号距原点 5 米，跨度不足 4 mm，覆盖远端顶点的局部坐标转换。
-for (const [name, z] of [['近处', -.03], ['远处', 5]]) {
+for (const [name, z, projected] of [['近处', -.03, false], ['远处', 5, false], ['旧版投影', -.03, true]]) {
   test('SLDPRT ' + name + '直径符号绕尺寸锚点翻转，引线保持原位', async ({page}) => {
     const file = displayPart(Buffer.alloc(0));
     const start = 8 + 26 + 'Contents/DisplayLists'.length;
@@ -1659,7 +1771,8 @@ for (const [name, z] of [['近处', -.03], ['远处', 5]]) {
     const data = Buffer.concat([
       Buffer.alloc(12), Buffer.alloc(25), doubles(1), Buffer.alloc(35),
       words(0xfffeff, 1, 3, 1, 6 << 16), words(60, 9, 15, 15), Buffer.alloc(26),
-      words(66, 29, 200, 1, 1), Buffer.alloc(16), words(1, 0), utf16(''), utf16('; <1>'), utf16(''), utf16('objID1'),
+      ...(projected ? [words(40, 29, 199, 1, 1), Buffer.alloc(16)] :
+        [words(66, 29, 200, 1, 1), Buffer.alloc(16), words(1, 0), utf16(''), utf16('; <1>'), utf16(''), utf16('objID1')]),
       words(370, 19), doubles(-.039, -.032, z), Buffer.alloc(38), doubles(0, .004), utf16('MOD'), utf16('DIAM'), words(2),
       words(128, 101), doubles(-.037, -.02888, z, -.037, -.02888, z, -.037, -.03, z, 0, 0, 1), words(0),
       words(80, 4), doubles(-.03764, -.0316, z, -.03636, -.0284, z), Buffer.alloc(1),
@@ -1687,6 +1800,15 @@ for (const [name, z] of [['近处', -.03], ['远处', 5]]) {
       });
     }, {bytes: [...raw], z});
     expect(views).toEqual(Array(4).fill([true, true, false, true]));
+    const side = await page.evaluate(z => {
+      window.modelViewerTest.setOrthographicView({center: [-30, -30, z * 1000], up: [0, 0, -1], right: [1, 0, 0],
+        size: [480, 200], unit: .05, background: [0, 0, 0, 0]});
+      const gl = document.getElementById('viewer').getContext('webgl2');
+      const pixels = new Uint8Array(60 * 6 * 4);
+      gl.readPixels(70, 97, 60, 6, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      return pixels.some((a, i) => i % 4 === 3 && a >= 64);
+    }, z);
+    expect(side).toBe(projected);
   });
 }
 

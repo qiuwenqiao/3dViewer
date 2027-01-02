@@ -272,6 +272,25 @@ fn assembly_reference_label_scale() {
     font.extend_from_slice(b"\xff\xfe\xff\x0e");
     font.extend("Century Gothic".encode_utf16().flat_map(u16::to_le_bytes));
     font.extend([0; 16]);
+    // 旧版点数字体的基准名称在字宽表后直接结束，仍按视口字号选择字符步进。
+    let mut short = record(124, 18, 48);
+    short.extend_from_slice(b"\xff\xfe\xff\x01P\0\x01\0\x01\0\0\0");
+    let mut explicit = short.clone();
+    explicit.extend(0.002f32.to_le_bytes());
+    let fixed = read(&[font.clone(), explicit]);
+    assert!(!fixed.labels[0].natural_width);
+    assert_eq!(fixed.labels[0].frame[3], 4.);
+    short.extend((426. * 0.0254f32 / 4320.).to_le_bytes());
+    let mut old_axis = record(60, 9, 42);
+    old_axis[8..16].fill(255);
+    old_axis[20] = 2;
+    old_axis[30] = 33;
+    let axis = read(&[old_axis, font.clone(), short.clone()]);
+    assert!(axis.labels[0].axis_name && !axis.labels[0].plane_name);
+    let mesh = read(&[font.clone(), short]);
+    assert!(mesh.labels[0].plane_name && mesh.labels[0].natural_width);
+    assert!((mesh.labels[0].frame[7] - 8.466667).abs() < 0.00001);
+
     for size in [148, 156] {
         let mut name = record(size, 18, 48);
         name.extend_from_slice(b"\xff\xfe\xff\x01X\0\x01\0\x01\0\0\0");

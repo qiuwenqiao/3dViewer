@@ -22,20 +22,69 @@ for (let i = 0; i < 256; i++) {
 	SRGB_BYTE_TO_LINEAR[i] = SRGBToLinear (i / 255.0);
 }
 
-// eDrawings 常规 Century Gothic 基准名称的水平步进，单位为大写字高的 1/254。
-// 用连续同字符的正视投影测量。相同的浏览器字宽也可能对应不同步进（如 H 和 a）。
+// eDrawings 按投影字高选择字形。每列为该档大写字高及对应的水平步进，
+// 由正视重复字符末端竖笔的位置测得。数字等宽，下划线也占独立字距。
+// 正交视图中各档的切换点（像素）。比最小实测字号更小的名称沿用默认字度。
+const REFERENCE_CAP_LIMITS = [12.5, 14.5, 19.25, 27.5, 32, 62, 126, Infinity];
+const REFERENCE_CAP_HEIGHTS = [12, 14, 16, 24, 32, 62, 126, 254];
 const REFERENCE_NAME_ADVANCE = {
-	' ': 98,
-	0: 196, 1: 196, 2: 196, 3: 196, 4: 196, 5: 196, 6: 196, 7: 196,
-	8: 196, 9: 196,
-	A: 262, B: 203, C: 288, D: 263, E: 189, F: 172, G: 308, H: 243,
-	I: 79, J: 171, K: 209, L: 163, M: 325, N: 261, O: 307, P: 210,
-	Q: 307, R: 214, S: 176, T: 151, U: 232, V: 248, W: 340, X: 215,
-	Y: 209, Z: 170,
-	a: 241, b: 241, c: 229, d: 243, e: 230, f: 111, g: 238, h: 216,
-	i: 71, j: 72, k: 178, l: 71, m: 332, n: 216, o: 231, p: 241,
-	q: 241, r: 106, s: 138, t: 120, u: 215, v: 196, w: 294, x: 170,
-	y: 190, z: 151
+	' ': [5, 5, 6, 9, 12, 24, 49, 98],
+	'.': [5, 5, 6, 9, 12, 24, 48, 97],
+	'±': [10, 12, 13, 18, 24, 47, 97, 195],
+	'_': [8, 10, 11, 17, 23, 44, 88, 177],
+	'1': [9, 11, 12, 18, 25, 48, 97, 196],
+	'A': [12, 15, 16, 25, 33, 64, 130, 262],
+	'B': [10, 11, 13, 19, 25, 50, 101, 203],
+	'C': [13, 15, 18, 27, 35, 70, 142, 288],
+	'D': [13, 14, 17, 25, 33, 64, 130, 263],
+	'E': [9, 10, 12, 18, 24, 47, 93, 189],
+	'F': [8, 9, 11, 16, 22, 42, 85, 172],
+	'G': [14, 17, 19, 29, 39, 75, 153, 308],
+	'H': [11, 14, 15, 23, 30, 58, 119, 243],
+	'I': [3, 5, 5, 8, 9, 20, 40, 79],
+	'J': [7, 10, 10, 16, 21, 42, 83, 171],
+	'K': [10, 12, 13, 20, 26, 51, 103, 209],
+	'L': [8, 9, 11, 15, 21, 40, 81, 163],
+	'M': [15, 18, 20, 31, 41, 79, 161, 325],
+	'N': [12, 15, 17, 25, 33, 65, 129, 261],
+	'O': [14, 16, 19, 29, 38, 75, 153, 307],
+	'P': [10, 11, 13, 20, 26, 50, 104, 210],
+	'Q': [14, 16, 19, 29, 39, 75, 153, 307],
+	'R': [10, 11, 13, 20, 27, 52, 107, 214],
+	'S': [8, 9, 10, 16, 22, 43, 87, 176],
+	'T': [9, 10, 11, 15, 19, 36, 75, 151],
+	'U': [11, 13, 15, 22, 29, 57, 115, 232],
+	'V': [12, 14, 16, 23, 31, 61, 123, 248],
+	'W': [16, 19, 21, 32, 43, 83, 168, 340],
+	'X': [10, 12, 14, 20, 27, 52, 107, 215],
+	'Y': [9, 11, 13, 20, 27, 51, 103, 209],
+	'Z': [8, 9, 10, 16, 22, 41, 83, 170],
+	'a': [11, 14, 15, 23, 30, 59, 120, 241],
+	'b': [11, 13, 16, 23, 30, 59, 119, 241],
+	'c': [11, 12, 14, 22, 28, 55, 113, 229],
+	'd': [11, 14, 15, 23, 31, 60, 120, 243],
+	'e': [11, 12, 14, 22, 29, 55, 114, 230],
+	'f': [5, 7, 8, 11, 14, 27, 55, 111],
+	'g': [11, 13, 15, 23, 30, 58, 118, 238],
+	'h': [10, 12, 14, 21, 27, 53, 106, 216],
+	'i': [4, 4, 5, 6, 9, 18, 36, 71],
+	'j': [4, 4, 5, 8, 9, 18, 36, 72],
+	'k': [8, 10, 12, 17, 22, 44, 88, 178],
+	'l': [3, 4, 4, 7, 9, 18, 36, 71],
+	'm': [15, 18, 21, 32, 41, 81, 164, 332],
+	'n': [10, 12, 14, 21, 27, 53, 106, 216],
+	'o': [11, 12, 15, 22, 28, 56, 115, 231],
+	'p': [11, 13, 16, 23, 29, 59, 120, 241],
+	'q': [11, 14, 15, 23, 30, 59, 120, 241],
+	'r': [5, 6, 7, 10, 13, 26, 53, 106],
+	's': [7, 7, 9, 13, 17, 33, 68, 138],
+	't': [5, 7, 8, 11, 15, 29, 59, 120],
+	'u': [10, 13, 13, 20, 27, 53, 106, 215],
+	'v': [9, 11, 12, 18, 25, 48, 97, 196],
+	'w': [14, 16, 18, 28, 37, 72, 146, 294],
+	'x': [8, 9, 11, 16, 21, 41, 84, 170],
+	'y': [9, 11, 12, 18, 24, 46, 94, 190],
+	'z': [7, 9, 10, 14, 19, 37, 75, 151],
 };
 
 const WHITE_RGB = new RGBColor (255, 255, 255);
@@ -2372,14 +2421,21 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		if (mixedScript) canvas.lang = 'und';
 		// 常规基准面和基准轴名称按自然字距排版。尺寸、随视图旋转的注释和缺字回退另有自己的字度。
 		const referenceName = (label.axisName || label.planeName) && natural && gothic && !label.bold && !mixedScript;
-		if (referenceName) em = 133.8;
+		// Symbol 的希腊字符映射到 Windows 符号编码区。直接用 Unicode Σ 会走网页回退字体。
+		ctx.font = '134px Symbol, sans-serif';
+		const sigma = label.font === 'Symbol' && label.text === 'Σ' &&
+			ctx.measureText ('S').width === ctx.measureText ('\uf053').width;
+		const text = sigma ? '\uf053' : label.text;
+		const numeric = natural && gothic && !label.bold && /^[0-9.± ]+$/.test (text);
+		if (referenceName || numeric) em = 133.8;
+		if (sigma) em = 145;
 		const fallback = mixedScript ? ', "Arial Unicode MS", sans-serif' : ', sans-serif';
 		const font = (label.bold ? 'bold ' : '') + em + 'px ' + JSON.stringify (label.font) + fallback;
 		// Times New Roman 的西里尔字母按单字步进。浏览器自动收紧 к、о 时笔画会相连。
 		const kerning = times && natural ? 'none' : 'auto';
 		ctx.font = font;
 		ctx.fontKerning = kerning;
-		const metrics = ctx.measureText (label.text);
+		const metrics = ctx.measureText (text);
 		const width = 128 * right.length () / up.length ();
 		const advance = width * em / 128;
 		// 旧版文字遵循文档字宽。回退字体的中韩文字形和单个工程符号仍按实际字距排版。
@@ -2387,16 +2443,19 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		const fitWidth = label.table || !(longFangSong || mixedScript || symbol || label.naturalWidth);
 		const scale = fitWidth && metrics.width > 0 ? advance / metrics.width : 1;
 		// 只拆分已测量的独立字形。其他文字仍由浏览器整行塑形，保留组合字符和字体回退。
-		const positions = [];
+		const advances = (numeric || (referenceName && /^[A-Za-z0-9 _]+$/.test (text)))
+			? Array.from (label.text, ch => REFERENCE_NAME_ADVANCE[/[0-9]/.test (ch) ? '1' : ch]) : null;
+		let tier = REFERENCE_CAP_HEIGHTS.length - 1;
 		let inkRight = metrics.actualBoundingBoxRight;
-		if (referenceName && /^[A-Za-z0-9 ]+$/.test (label.text)) {
-			let advanceUnits = 0;
-			inkRight = 0;
-			for (const ch of label.text) {
-				const x = advanceUnits * 96 / 254;
-				positions.push (x);
-				inkRight = Math.max (inkRight, x + ctx.measureText (ch).actualBoundingBoxRight);
-				advanceUnits += REFERENCE_NAME_ADVANCE[ch];
+		if (advances) {
+			// 各档共用同一张文字平面。预留最宽一档的墨迹，换档时不移动锚点或裁掉末笔。
+			const ends = REFERENCE_CAP_HEIGHTS.map (() => 0);
+			for (let i = 0; i < advances.length; i++) {
+				const edge = ctx.measureText (label.text[i]).actualBoundingBoxRight;
+				for (let j = 0; j < ends.length; j++) {
+					inkRight = Math.max (inkRight, ends[j] * 96 / REFERENCE_CAP_HEIGHTS[j] + edge);
+					ends[j] += advances[i][j];
+				}
 			}
 		}
 		const extent = Math.max (width, inkRight * scale);
@@ -2425,23 +2484,40 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 			brush.fillRect (0, 0, surface.width, surface.height);
 			brush.fillStyle = 'white';
 			brush.scale (surface.width * scale / extent, surface.height / baseHeight);
-			if (positions.length > 0) {
-				for (let i = 0; i < positions.length; i++) {
+			if (advances) {
+				let offset = 0;
+				for (let i = 0; i < advances.length; i++) {
+					const x = offset * 96 / REFERENCE_CAP_HEIGHTS[tier];
+					offset += advances[i][tier];
 					const ch = label.text[i];
-					if (ch === 's') {
+					if (ch === 's' || ch === 'x' || ch === 'i') {
 						// 常规 Century Gothic 小写 s 的上下弧线。以大写字高的 1/254 为单位，
 						// 原厂墨迹约高 199，浏览器约高 198，浏览器下沿低约 2/3。
 						brush.save ();
-						brush.translate (positions[i], baseline + above - (2 / 3) * 96 / 254);
-						brush.scale (1, 199 / 198);
+						if (ch === 'i') {
+							// i 的圆点已在正确位置，只校正与 x 等高的竖笔。裁切线位于两笔之间。
+							const split = baseline + above - 128 * 0.61;
+							brush.beginPath ();
+							brush.rect (0, 0, extent, split);
+							brush.clip ();
+							brush.fillText (ch, x, baseline + above);
+							brush.restore ();
+							brush.save ();
+							brush.beginPath ();
+							brush.rect (0, split, extent, baseHeight - split);
+							brush.clip ();
+						}
+						// x 与 i 的主笔画下沿在基线上，原厂 1024 像素字框内高 574 像素。
+						brush.translate (x, baseline + above - (ch === 's' ? (2 / 3) * 96 / 254 : 0));
+						brush.scale (1, ch === 's' ? 199 / 198 : 574 / 570);
 						brush.fillText (ch, 0, 0);
 						brush.restore ();
 					} else {
-						brush.fillText (ch, positions[i], baseline + above);
+						brush.fillText (ch, x, baseline + above);
 					}
 				}
 			} else {
-				brush.fillText (label.text, 0, baseline + above);
+				brush.fillText (text, 0, baseline + above);
 			}
 			if (supersample) {
 				ctx.drawImage (surface, 0, 0, canvas.width, canvas.height);
@@ -2529,15 +2605,36 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 				}
 			}
 			// 文字平面前三个顶点分别为左上、右上和左下。两条边独立投影，兼顾斜视和旋转。
-			const corner = i => new THREE.Vector3 ().fromBufferAttribute (geometry.attributes.position, i)
-				.applyMatrix4 (this.matrixWorld).project (camera);
+			const corner = i => new THREE.Vector3 ().fromBufferAttribute (geometry.attributes.position, i).applyMatrix4 (this.matrixWorld);
 			const origin = corner (0);
+			const lower = corner (2);
+			const worldHeight = origin.distanceTo (lower);
+			origin.project (camera);
+			lower.project (camera);
+			const end = corner (1).project (camera);
+			if (referenceName && camera.isOrthographicCamera) {
+				// 正交视口上沿为基线保留 6 个像素。整行移出后，不单独留下下划线和降部。
+				const margin = 1 + 12 / viewport.w;
+				const depth = (above + baseline - baselineOffset) / baseHeight;
+				const outside = (top, bottom) => top.y > margin && top.y + (bottom.y - top.y) * depth > margin;
+				const clipped = outside (origin, lower) && outside (end, corner (3).project (camera));
+				geometry.setDrawRange (0, clipped ? 0 : Infinity);
+				if (clipped) return;
+			}
 			const pixels = point => Math.hypot ((point.x - origin.x) * viewport.z, (point.y - origin.y) * viewport.w) / 2;
-			const ratio = Math.max (pixels (corner (1)) / baseWidth, pixels (corner (2)) / baseHeight);
+			const ratio = Math.max (pixels (end) / baseWidth, pixels (lower) / baseHeight);
 			const limit = Math.min (8, Math.floor (Math.min (4096, renderer.capabilities.maxTextureSize) / Math.max (baseWidth, baseHeight)));
 			let factor = 1;
 			while (factor < limit && ratio > factor * 1.25) factor = Math.min (limit, factor * 2);
-			if (canvas.width !== baseWidth * factor) {
+			let nextTier = REFERENCE_CAP_HEIGHTS.length - 1;
+			if (advances && camera.isOrthographicCamera) {
+				// 字距按投影前的字高选档。绕文字横轴转动时，纵向缩短不改变横向步进。
+				const pixelsPerUnit = camera.projectionMatrix.elements[5] * viewport.w / 2;
+				const cap = worldHeight * pixelsPerUnit * 96 / baseHeight;
+				if (cap >= 10.5) nextTier = REFERENCE_CAP_LIMITS.findIndex (limit => cap < limit);
+			}
+			if (canvas.width !== baseWidth * factor || tier !== nextTier) {
+				tier = nextTier;
 				map.dispose ();
 				drawText (factor);
 				map.needsUpdate = true;
@@ -2917,7 +3014,8 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 			frame.setPosition (threeLine.position.clone ().sub (center));
 			threeGeometry.applyMatrix4 (frame.invert ());
 			threeLine.userData.dimension = true;
-			threeLine.userData.pivotNormal = z;
+			// 无标注平面的旧版尺寸保留引线投影，直径符号也应保留压成线的圆周和斜线。
+			if (planeNormal) threeLine.userData.pivotNormal = z;
 		}
 		if (planeNormal || dimensionPivot) {
 			if (planeNormal) threeLine.userData.planeNormal = new THREE.Vector3 ().fromArray (planeNormal);
