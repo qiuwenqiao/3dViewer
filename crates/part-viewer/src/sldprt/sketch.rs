@@ -270,8 +270,16 @@ fn label(record: &[u8], style: &LabelFont, view: &[u8], color: u32, note: bool, 
     let reference_name = (reference || short_reference) && !note && !table;
     let natural_width = short_reference || matches!(layout, 138 | 146)
         && ["Arial", "Times New Roman", "Century Gothic"].iter().any(|font| style.name.eq_ignore_ascii_case(font));
-    frame.iter().all(|v| v.is_finite()).then(|| PartLabel {
-        text, font: style.name.clone(), bold: style.bold, color, frame, baseline: (0.22 / scale) as f32,
+    // 尺寸字宽表后的局部比例只改变基线到起点的距离。字框高度仍由字体和保存视图决定。
+    let tail = &widths[4 + count * 4..];
+    let baseline_scale = if layout == 146 && matches!(offset, 82 | 154) && length(tail) == Some(1) {
+        f64::from_le_bytes(tail.get(4..12)?.try_into().ok()?)
+    } else {
+        1.
+    };
+    let baseline = (0.22 * baseline_scale / scale) as f32;
+    (baseline.is_finite() && frame.iter().all(|v| v.is_finite())).then(|| PartLabel {
+        text, font: style.name.clone(), bold: style.bold, color, frame, baseline,
         pivot: Vec::new(), pivot_normal: Vec::new(), natural_width,
         axis_name: reference_name && style.axis_group,
         plane_name: reference_name && !style.axis_group, table: false, view_normal: Vec::new(),
@@ -286,10 +294,10 @@ fn label(record: &[u8], style: &LabelFont, view: &[u8], color: u32, note: bool, 
 //////////////////////////////////////////////////////////////////////////
 //Desc:  在标注平面按符号参数展开直径或角焊缝符号。
 //Params: [IN] record 完整符号命令
-//        [IN] text_angle 紧邻符号的前一段文字的字体角度，单位为弧度，无前置文字时为零
+//        [IN] text_angle 符号平面内的排版角度，单位为弧度
 //        [OUT] points 圆周或闭合三角形的折线顶点
-//Result: 直径符号另返回一条独立斜线。未知符号和无效尺寸不输出图元。
-fn dimension_symbol(record: &[u8], text_angle: f64, points: &mut Vec<Vector3>, strokes: &mut Vec<Vec<Vector3>>) -> Option<[Vector3; 2]> {
+//Result: 实心箭头与线条分别输出，直径符号另返回一条独立斜线。未知符号和无效尺寸不输出图元。
+fn dimension_symbol(record: &[u8], text_angle: f64, points: &mut Vec<Vector3>, strokes: &mut Vec<Vec<Vector3>>, heads: &mut Vec<[Vector3; 3]>) -> Option<[Vector3; 2]> {
     let weld = if record.ends_with(b"\xff\xfe\xff\x04W\0E\0L\0D\0\xff\xfe\xff\x04F\0I\0L\0L\0\0\0\0\0") {
         Some((0.18, 0.64, 0.72))
     } else if record.ends_with(b"\xff\xfe\xff\x04A\0W\0L\0D\0\xff\xfe\xff\x04F\0I\0L\0L\0\0\0\0\0") {
@@ -327,39 +335,46 @@ fn dimension_symbol(record: &[u8], text_angle: f64, points: &mut Vec<Vector3>, s
         // 符号与文字使用同一个局部方框，各笔画独立，不能把相邻线段的端点连接起来。
         let pos = |u, v| origin + right.scale(u) + up.scale(v);
         let stroke = |xy: &[(f64, f64)]| xy.iter().map(|&(u, v)| pos(u, v)).collect::<Vec<_>>();
-        let circle = |radius: f64, steps| (0..=steps).map(|i| {
+        // 记录中的尺寸是符号的排版单位，并非外框宽度。按局部坐标生成各笔画后再随平面旋转。
+        let circle = |cx: f64, cy: f64, radius: f64, steps| (0..=steps).map(|i| {
             let (s, c) = (std::f64::consts::TAU * i as f64 / 120.).sin_cos();
-            pos(0.5 + radius * c, 0.5 + radius * s)
+            pos(cx + radius * c, cy + radius * s)
         }).collect::<Vec<_>>();
         match (group.as_str(), name.as_str()) {
             ("MOD", "PM") => {
-                *points = stroke(&[(0.2, 0.62), (0.8, 0.62)]);
-                strokes.push(stroke(&[(0.5, 0.32), (0.5, 0.92)]));
-                strokes.push(stroke(&[(0.2, 0.15), (0.8, 0.15)]));
+                *points = stroke(&[(0.18, 0.5), (0.5, 0.5)]);
+                strokes.push(stroke(&[(0.34, 0.34), (0.34, 0.66)]));
+                strokes.push(stroke(&[(0.18, 0.18), (0.5, 0.18)]));
             }
             ("GTOL" | "IGTOL", "POSI") => {
-                *points = circle(0.3, 120);
-                strokes.push(stroke(&[(0.05, 0.5), (0.95, 0.5)]));
-                strokes.push(stroke(&[(0.5, 0.05), (0.5, 0.95)]));
+                *points = circle(0.7, 0.5, 0.4, 120);
+                strokes.push(stroke(&[(0.1, 0.5), (1.3, 0.5)]));
+                strokes.push(stroke(&[(0.7, -0.1), (0.7, 1.1)]));
             }
-            ("GTOL", "FLAT") => *points = stroke(&[(0.08, 0.3), (0.67, 0.3), (0.92, 0.7), (0.33, 0.7), (0.08, 0.3)]),
+            ("GTOL", "FLAT") => {
+                let shift = 0.8 / 3f64.sqrt();
+                *points = stroke(&[(0.1, 0.1), (1.3, 0.1), (1.3 + shift, 0.9), (0.1 + shift, 0.9), (0.1, 0.1)]);
+            }
             ("GTOL", "PERP") => {
-                *points = stroke(&[(0.1, 0.15), (0.9, 0.15)]);
-                strokes.push(stroke(&[(0.5, 0.15), (0.5, 0.9)]));
+                *points = stroke(&[(0.1, -0.1), (1.7, -0.1)]);
+                strokes.push(stroke(&[(0.9, -0.1), (0.9, 1.1)]));
             }
-            ("GTOL", "CIRC") => *points = circle(0.38, 120),
+            ("GTOL", "CIRC") => *points = circle(0.5, 0.5, 0.6, 120),
             ("GTOL", "SPROF") => {
-                *points = circle(0.4, 60);
+                *points = circle(0.9, 0.1, 0.8, 60);
                 points.push(points[0]);
             }
-            ("GTOL", "SRUN") => *points = stroke(&[(0.2, 0.1), (0.8, 0.9), (0.54, 0.74), (0.8, 0.9), (0.72, 0.6)]),
+            ("GTOL", "SRUN") => {
+                *points = stroke(&[(0.1, -0.1), (0.9, 0.7)]);
+                heads.push([pos(1.3, 1.1), pos(0.75, 0.8), pos(1.05, 0.55)]);
+            }
             ("GTOL", "BETW") => {
-                *points = stroke(&[(0.15, 0.15), (0.85, 0.85)]);
-                strokes.push(stroke(&[(0.05, 0.25), (0.25, 0.05)]));
-                strokes.push(stroke(&[(0.75, 0.95), (0.95, 0.75)]));
+                *points = stroke(&[(0.74, 0.5), (1.86, 0.5)]);
+                heads.push([pos(0.1, 0.5), pos(0.74, 0.26), pos(0.74, 0.74)]);
+                heads.push([pos(2.5, 0.5), pos(1.86, 0.74), pos(1.86, 0.26)]);
             }
             ("MOD", "MMC" | "PTZ" | "FREES") => {
-                *points = circle(0.42, 120);
+                *points = circle(0.5, 0.5, 0.6, 120);
                 let letter = match name.as_str() {
                     "MMC" => stroke(&[(0.3, 0.27), (0.3, 0.73), (0.5, 0.4), (0.7, 0.73), (0.7, 0.27)]),
                     "PTZ" => stroke(&[(0.38, 0.24), (0.38, 0.76), (0.61, 0.76), (0.69, 0.69), (0.69, 0.56), (0.61, 0.5), (0.38, 0.5)]),
@@ -377,12 +392,9 @@ fn dimension_symbol(record: &[u8], text_angle: f64, points: &mut Vec<Vector3>, s
     // MOD DIAM 的完整记录以符号框中心为圆心，半径为边长的 28%，斜线为另一笔。
     // 留边随符号自身旋转。带缓存曲线的符号即使有显式平面，也在平面内沿用前一段文字的字体方向。
     let inset = origin + (right + up).scale(0.1);
-    let (right, up) = if record[36] == 1 && length(record) != Some(370) {
-        (right, up)
-    } else {
-        let (sin, cos) = text_angle.sin_cos();
-        ((x.scale(cos) + y.scale(sin)).scale(size), (y.scale(cos) - x.scale(sin)).scale(size))
-    };
+    let (sin, cos) = text_angle.sin_cos();
+    let right = (x.scale(cos) + y.scale(sin)).scale(size);
+    let up = (y.scale(cos) - x.scale(sin)).scale(size);
     let center = inset + (right + up).scale(0.4);
     for i in 0..=120 {
         let (sin, cos) = (std::f64::consts::TAU * i as f64 / 120.).sin_cos();
@@ -859,7 +871,13 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, pictures:
                 }
             }
             19 if !hidden_dimension && matches!(length(record), Some(142 | 144 | 146 | 148 | 150 | 154 | 164)) => {
-                curves.push((kind, record, color, None, 0, previous_angle, None));
+                // 字体控制的直径符号沿用紧邻文字的方向。只有独立平面且没有字体时才直接使用符号角度。
+                let angle = if style.is_none() && record[36] == 1 {
+                    f64::from_le_bytes(record[142..150].try_into().unwrap())
+                } else {
+                    previous_angle
+                };
+                curves.push((kind, record, color, None, 0, angle, None));
             }
             18 if !hidden_dimension => {
                 // 尺寸开头的空格不产生可见标签，但紧随其后的直径符号仍需沿用字体方向。
@@ -1028,9 +1046,10 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, pictures:
         points.clear();
         let mut slash = None;
         let mut strokes = Vec::new();
+        let mut heads = Vec::new();
         let mut weld_radius = None;
         if kind == 19 {
-            slash = dimension_symbol(payload, angle, &mut points, &mut strokes);
+            slash = dimension_symbol(payload, angle, &mut points, &mut strokes, &mut heads);
             if points.is_empty() { continue; }
         } else if kind == 31 {
             // 装饰焊缝依次存放路径采样点、同数目的切向量和特征名。
@@ -1083,7 +1102,8 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, pictures:
         if legacy && kind == 6 && payload.len() == 104 && length(payload) == Some(0) {
             points.push(points[0]);
         }
-        for stroke in std::iter::once(points.as_slice()).chain(slash.as_ref().map(|s| s.as_slice())).chain(strokes.iter().map(Vec::as_slice)) {
+        let lines = std::iter::once(points.as_slice()).chain(slash.as_ref().map(|s| s.as_slice())).chain(strokes.iter().map(Vec::as_slice));
+        for (stroke, line_style) in lines.map(|s| (s, line_style)).chain(heads.iter().map(|h| (h.as_slice(), 2))) {
             if stroke.iter().any(|p| !p.is_finite() || p.norm() * 1000. > f32::MAX as f64) {
                 continue;
             }

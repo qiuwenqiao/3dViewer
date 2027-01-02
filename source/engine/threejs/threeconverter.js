@@ -2575,10 +2575,16 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 			}
 			geometry.applyMatrix4 (frame);
 			if (label.viewAxes?.length) {
-				// 注释本身可能有旋转角。只抵消保存视图的旋转，不把文字的斜向排版一起抵消。
+				// 屏幕注释只需将保存视向转到当前相机。以模型 Y 轴为上方，保留绕视向的排版转角。
 				const x = new THREE.Vector3 ().fromArray (label.viewAxes);
 				const y = new THREE.Vector3 ().fromArray (label.viewAxes, 3);
-				const basis = new THREE.Matrix4 ().makeBasis (x, y, new THREE.Vector3 ().crossVectors (x, y));
+				const z = new THREE.Vector3 ().crossVectors (x, y).normalize ();
+				// 俯视或仰视时 Y 轴没有屏幕投影，沿用保存的横轴。
+				if (Math.hypot (z.x, z.z) > 1e-6) {
+					x.set (z.z, 0, -z.x).normalize ();
+					y.crossVectors (z, x);
+				}
+				const basis = new THREE.Matrix4 ().makeBasis (x, y, z);
 				mesh.userData.noteView = new THREE.Quaternion ().setFromRotationMatrix (basis).invert ();
 			}
 		}
@@ -3030,6 +3036,17 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 			threeLine.material = [hidden];
 			threeLine.userData.defaultThreeMaterials = threeLine.material.slice ();
 			const stroke = new LineMaterial ({color : source.color, linewidth : pixelWidth});
+			// 正交粗线按首末像素间距投影，横向以左边界为原点，纵向以视口中心为原点。
+			// 先定位中心线再展开笔画，保持线宽、深度以及拾取几何不变。
+			AddOnBeforeCompileHook (stroke, 'swz-sketch-stroke', shader => {
+				const end = 'vec4 clipEnd = projectionMatrix * end;';
+				shader.vertexShader = shader.vertexShader.replace (end, end + `
+					if (!perspective) {
+						clipStart.xy -= (clipStart.xy + vec2(clipStart.w, 0.0)) / resolution;
+						clipEnd.xy -= (clipEnd.xy + vec2(clipEnd.w, 0.0)) / resolution;
+					}
+				`);
+			});
 			const geometry = new LineSegmentsGeometry ().setPositions (threeGeometry.attributes.position.array);
 			geometry.addGroup (0, geometry.index.count, 0);
 			const strip = new THREE.Mesh (geometry, [stroke]);

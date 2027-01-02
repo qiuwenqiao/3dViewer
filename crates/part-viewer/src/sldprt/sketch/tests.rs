@@ -660,6 +660,10 @@ fn dimension_symbols_keep_orientation() {
     font[16] = 14;
     font.extend_from_slice(b"\xff\xfe\xff\x06S\0y\0m\0b\0o\0l\0");
     font.extend([0; 16]);
+    // 独立的字体命令后直接跟直径符号。即使显式给出平面，转角也只改变留边。
+    let explicit = read(&[font.clone(), diameter.clone()]);
+    assert_eq!(&explicit.positions[..3], &[4.64, 4., 0.]);
+    assert_eq!(&explicit.positions[121 * 3..], &[1.12, 0.8, 0., 3.68, 7.2, 0.]);
     let mut sum = record(156, 18, 82);
     sum.extend_from_slice(b"\xff\xfe\xff\x01S\0\x01\0\x01\0\0\0");
     sum.extend(15f32.to_le_bytes());
@@ -777,6 +781,55 @@ fn annotation_variants_preserve_following_geometry() {
         assert_eq!(mesh.positions, [0., 0., 0., 10., 0., 0.], "{header:?}");
         assert!(read(&[line.clone(), header[..16].to_vec()]).positions.is_empty());
     }
+}
+
+#[test]
+fn dimension_baseline_uses_local_scale_without_resizing_text() {
+    let mut font = record(126, 10, 40);
+    font[8..16].copy_from_slice(&0.003f64.to_le_bytes());
+    font.extend_from_slice(b"\xff\xfe\xff\x0e");
+    font.extend("Century Gothic".encode_utf16().flat_map(u16::to_le_bytes));
+    font.extend([0; 16]);
+    for scale in [1., 2., 4f64] {
+        let mut text = record(156, 18, 82);
+        text.extend_from_slice(b"\xff\xfe\xff\x01A\0\x01\0\x01\0\0\0");
+        text.extend(0.003f32.to_le_bytes());
+        text.extend(1u32.to_le_bytes());
+        text.extend(scale.to_le_bytes());
+        let mesh = read(&[font.clone(), text]);
+        let label = &mesh.labels[0];
+        assert_eq!(label.frame[7], 8.);
+        assert!((label.baseline * label.frame[7] - 0.88 * scale as f32).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn tolerance_symbols_use_their_own_span_and_filled_heads() {
+    let symbol = |name: &str, angle: f64| {
+        let mut data = record(140 + name.len() as u32 * 2, 19, 86);
+        data[70..78].copy_from_slice(&angle.to_le_bytes());
+        data[78..86].copy_from_slice(&0.01f64.to_le_bytes());
+        for text in ["GTOL", name] {
+            data.extend([255, 254, 255, text.len() as u8]);
+            data.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        }
+        read(&[data])
+    };
+    let between = symbol("BETW", 0.);
+    assert_eq!(between.line_styles, [0, 2, 2]);
+    assert_eq!(between.line_ends, [2, 5, 8]);
+    assert_eq!(&between.positions[6..9], &[1., 5., 0.]);
+    assert_eq!(&between.positions[15..18], &[25., 5., 0.]);
+    let profile = symbol("SPROF", 0.);
+    assert_eq!(&profile.positions[..3], &[17., 1., 0.]);
+    assert_eq!(&profile.positions[90..93], &[9., 9., 0.]);
+    assert_eq!(&profile.positions[180..183], &[1., 1., 0.]);
+    let position = symbol("POSI", std::f64::consts::FRAC_PI_2);
+    assert_eq!(&position.positions[..3], &[-5., 11., 0.]);
+    assert_eq!(&position.positions[363..369], &[-5., 1., 0., -5., 13., 0.]);
+    let runout = symbol("SRUN", 0.);
+    assert_eq!(runout.line_styles, [0, 2]);
+    assert_eq!(&runout.positions[6..9], &[13., 11., 0.]);
 }
 
 #[test]

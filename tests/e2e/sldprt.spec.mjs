@@ -1194,7 +1194,7 @@ test('SLDPRT 与 SLDASM 按显示组还原浅灰基准线和黑色圆弧组线�
       inflateRawSync(file.subarray(start, end)),
     ]);
     const raw = Buffer.concat([file.subarray(0, 8), block('Contents/DisplayLists', data), file.subarray(end)]);
-    const {colors, axis, center, chain, widths, phantom} = await page.evaluate(async ({bytes, ext}) => {
+    const {colors, axis, center, chain, widths, phantom, centers} = await page.evaluate(async ({bytes, ext}) => {
       const input = new File([new Uint8Array(bytes)], 'groups.' + ext);
       await window.modelViewer.openFile(input, input.name);
       window.modelViewerTest.setOrthographicView({
@@ -1237,8 +1237,23 @@ test('SLDPRT 与 SLDASM 按显示组还原浅灰基准线和黑色圆弧组线�
         gl.readPixels(40, y - 2, 1, 5, gl.RGBA, gl.UNSIGNED_BYTE, strip);
         return (strip[3] + strip[7] + strip[11] + strip[15] + strip[19]) / 255;
       });
-      return {colors, axis, center, chain, widths, phantom};
+      // 将同一条两像素线转成竖线，再沿横向平移。按像素覆盖面积计算笔画中心。
+      const centers = [728.445, 428.445, 128.445].map(x => {
+        window.modelViewerTest.setOrthographicView({
+          center: [0, -27.375 - (x - 384) * .25, 0], right: [0, 1, 0], up: [-1, 0, 0],
+          size: [768, 768], unit: .25, background: [0, 0, 0, 0],
+        });
+        const first = Math.floor(x) - 3;
+        const pixels = new Uint8Array(6 * 4);
+        gl.readPixels(first, 384, 6, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+        const alpha = [...pixels].filter((_, i) => i % 4 === 3);
+        return alpha.reduce((sum, a, i) => sum + a * (first + i + .5), 0) / alpha.reduce((a, b) => a + b);
+      });
+      return {colors, axis, center, chain, widths, phantom, centers};
     }, {bytes: [...raw], ext});
+    for (const [i, expected] of [727.5, 728, 728.25].entries()) {
+      expect(Math.abs(centers[i] + i * 300 - expected), ext).toBeLessThan(.15);
+    }
     expect.soft(widths[0], ext).toBeCloseTo(2, 1);
     expect.soft(widths[1], ext).toBeCloseTo(3, 1);
     expect.soft(chain, ext).toEqual([255, 0, 255, 0, 0, 255]);
@@ -1994,17 +2009,18 @@ test('SLDPRT 长仿宋尺寸保留正负号两侧字距及小数末位', async (
   expect(bounds.right).toBeLessThanOrEqual(535);
 });
 
-test('SLDASM 无引线多行注释在正视右视及俯视时均保持朝向和行距', async ({page}) => {
+for (const rolled of [false, true]) test('SLDASM 无引线多行注释在正视右视及俯视时均保持朝向和行距' + (rolled ? '（保存视图旋转）' : ''), async ({page}) => {
   const file = assemblyFile('inline');
   const start = 8 + 26 + 'Contents/DisplayLists'.length;
   const end = start + file.readUInt32LE(8 + 14);
-  // 保存视图的横轴为 Z，纵轴为 Y。两行的文档原点相差 5 毫米。
+  // 绕保存视向旋转时横轴在屏幕上指向左上方，行距仍为 5 毫米。
+  const [c, s] = rolled ? [-0.6, 0.8] : [1, 0];
   const lines = [0.01, 0.005].map(y => Buffer.concat([
-    words(140, 18), Buffer.from(new Float64Array([0, y, .05]).buffer), Buffer.alloc(16),
+    words(140, 18), Buffer.from(new Float64Array([0, .05*s + y*c, .05*c - y*s]).buffer), Buffer.alloc(16),
     utf16('X'), Buffer.from([1, 0]), words(1), Buffer.from(new Float32Array([.002, -1]).buffer),
   ]));
   const data = Buffer.concat([
-    Buffer.from(new Float64Array([0, 0, -1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1]).buffer),
+    Buffer.from(new Float64Array([0, 0, -1, s, c, 0, c, -s, 0, 0, 0, 0, 1]).buffer),
     Buffer.alloc(26), Buffer.from(new Float64Array([.5]).buffer), Buffer.alloc(1),
     words(0xfffeff, 1, 3, 1, 6 << 16),
     words(40, 29, 200, 2, 1, 0, 1, 0xfffffdd5, 0, 0),
@@ -2033,7 +2049,7 @@ test('SLDASM 无引线多行注释在正视右视及俯视时均保持朝向和�
           const pos = mesh.geometry.attributes.position;
           const local = viewer.camera.matrixWorldInverse.clone().multiply(mesh.matrixWorld);
           const points = [0, 1].map(i => mesh.position.clone().fromBufferAttribute(pos, i).applyMatrix4(local));
-          rows.push({y: points[0].y, width: points[1].x - points[0].x});
+          rows.push({x: points[0].x, y: points[0].y, dx: points[1].x - points[0].x, dy: points[1].y - points[0].y});
         });
         return rows;
       });
@@ -2043,8 +2059,12 @@ test('SLDASM 无引线多行注释在正视右视及俯视时均保持朝向和�
   }, [...raw]);
   for (const lines of views) {
     expect(lines).toHaveLength(2);
-    expect(lines[0].width).toBeGreaterThan(1.9);
-    expect(lines[0].y - lines[1].y).toBeCloseTo(5);
+    const width = Math.hypot(lines[0].dx, lines[0].dy);
+    expect(width).toBeGreaterThan(1.9);
+    expect(lines[0].dx / width).toBeCloseTo(c);
+    expect(lines[0].dy / width).toBeCloseTo(s);
+    expect(lines[0].x - lines[1].x).toBeCloseTo(-5 * s);
+    expect(lines[0].y - lines[1].y).toBeCloseTo(5 * c);
   }
 });
 
