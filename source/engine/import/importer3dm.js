@@ -58,7 +58,7 @@ export class Importer3dm extends ImporterBase
                 installWasmMemoryGuard ();
                 await LoadExternalLibrary ('rhino3dm');
                 this.rhino = await rhino3dm ({
-                    locateFile : (path, prefix) => prefix + path + '?v=9.3.0-beta.0-4'
+                    locateFile : (path, prefix) => prefix + path + '?v=9.3.0-beta.0-5'
                 });
             }
             const source = await openKernelSource (fileContent, this.rhino);

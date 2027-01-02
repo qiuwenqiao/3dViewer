@@ -18,17 +18,29 @@
         //Params: [IN] content 原文件的 ArrayBuffer，所有权归查看器
         //        [IN] onFinish 导入完成或失败后通知查看器的回调
         ImportContent (content, onFinish) {
+            const fail = (error, message) => {
+                this.ClearContent();
+                console.error(error);
+                this.SetError(message);
+                onFinish();
+            };
             try {
                 this.worker = new Worker(workerUrl, {type: 'module'});
                 this.worker.onerror = this.worker.onmessageerror = (ev) => {
+                    this.ClearContent();
                     this.SetWorkerError(ev, '零件解析器加载或运行失败。');
                     onFinish();
                 };
                 this.worker.onmessage = ({data}) => {
                     if (data.request) {
-                        this.worker.postMessage({content: this.callbacks.getFileBuffer?.(data.request) || null});
+                        try {
+                            this.worker.postMessage({content: this.callbacks.getFileBuffer?.(data.request) || null});
+                        } catch (error) {
+                            fail(error, '无法读取或发送装配引用的零件。');
+                        }
                         return;
                     }
+                    this.ClearContent();
                     if (data.error) {
                         this.SetError(data.error);
                         onFinish();
@@ -47,9 +59,7 @@
                 };
                 this.worker.postMessage({extension: this.extension, content});
             } catch (error) {
-                console.error(error);
-                this.SetError('无法启动零件解析器。');
-                onFinish();
+                fail(error, '无法启动零件解析器。');
             }
         }
 

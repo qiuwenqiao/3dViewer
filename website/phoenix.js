@@ -16,8 +16,8 @@ export {
 //Result: 本次导入的文件访问接口，纯明文时返回 null。
 export async function openInput(files, kernelBuffer = null) {
     return openModelFiles(files, async () => {
-        const module = await import('../libs/phoenix/phoenix_io.js?v=13');
-        const url = new URL('../libs/phoenix/phoenix_io_bg.wasm?v=13', import.meta.url);
+        const module = await import('../libs/phoenix/phoenix_io.js?v=14');
+        const url = new URL('../libs/phoenix/phoenix_io_bg.wasm?v=14', import.meta.url);
         return {...module, default: () => module.default({module_or_path: url})};
     }, kernelBuffer);
 }

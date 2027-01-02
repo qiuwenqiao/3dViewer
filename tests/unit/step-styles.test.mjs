@@ -2,10 +2,30 @@
 //Desc:  用 STEP 实体引用和 OCCT 返回的网格分组复现嵌套装配、同名件与内腔的材质丢失。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {assembly} from '../fixtures/step-samples.mjs';
+import {assembly, tetrahedron} from '../fixtures/step-samples.mjs';
 import {PrepareStepGeometry} from '../../source/engine/import/stepgeometry.js';
 import {StepRecords} from '../../source/engine/import/stepinput.js';
 import {IndexStepStyle, RestoreStepStyles} from '../../source/engine/import/stepstyles.js';
+
+test('无需几何修正的单文件 STEP 只顺序读取一次原件，内核可从记录重复定位', () => {
+  const input = new TextEncoder().encode(tetrahedron);
+  let next = 0;
+  const {file} = PrepareStepGeometry({
+    byteLength: input.length,
+    readAt(at, length) {
+      assert.equal(at, next);
+      next += length;
+      return input.slice(at, next).buffer;
+    },
+    readInto() { assert.fail('内核回读了 STEP 原件'); }
+  });
+  assert.equal(next, input.length);
+  const bytes = new Uint8Array(file.byteLength);
+  const split = Math.floor(bytes.length / 2);
+  file.readInto(split, bytes.length - split, split, bytes);
+  file.readInto(0, split, 0, bytes);
+  assert.equal(new TextDecoder().decode(bytes).trimEnd(), tetrahedron.trimEnd());
+});
 
 test('STEP 预览轮廓按装配位姿绘制，同一零件沿 X 方向平移后保留两份', () => {
   const input = new TextEncoder().encode(assembly.replace('ENDSEC;\nEND-ISO', `

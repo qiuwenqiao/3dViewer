@@ -4,6 +4,36 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
+import {ImporterOcct} from '../../source/engine/import/importerocct.js';
+
+test('零件主文件或装配引用无法发送时释放 Worker 并只通知一次失败', () => {
+  for (const reference of [false, true]) {
+    let worker, terminated = 0;
+    const context = {
+      URL, window: {}, OV: {Engine: {ImporterOcct}},
+      document: {currentScript: {src: 'https://example.test/part-importer.js'}},
+      console: {error() {}},
+      Worker: class {
+        constructor() { worker = this; }
+        postMessage(message) { structuredClone(message); }
+        terminate() { terminated++; }
+      }
+    };
+    runInNewContext(readFileSync(new URL('../../website/part-importer.js', import.meta.url), 'utf8'), context);
+    const importer = new context.window.PartImporter();
+    const events = [];
+    const invalid = {readAt() {}};
+    importer.Import('part', 'sldasm', reference ? new ArrayBuffer(8) : invalid, {
+      getFileBuffer: () => invalid,
+      onError: () => events.push('error'),
+      onComplete: () => events.push('complete')
+    });
+    if (reference) worker.onmessage({data: {request: 'child.sldprt'}});
+    assert.deepEqual(events, ['error', 'complete']);
+    assert.equal(terminated, 1);
+    assert.equal(importer.worker, null);
+  }
+});
 
 test('OCCT 发布内核按需扩容，允许多孔 STEP 的网格化工作集超过 2 GiB', () => {
   // 直接读取产物声明的内存页范围，回归测试本身无需向操作系统申请数 GiB。

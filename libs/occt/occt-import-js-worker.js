@@ -10,7 +10,7 @@ async function loadReader (format)
 {
     const phoenix = await import ('../../website/phoenix.js?v=18');
     const step = format === 'step' ? await import ('../../build/website_dev/step-worker.js?v=9') : null;
-    const iges = format === 'iges' ? await import ('../../build/website_dev/iges-worker.js?v=2') : null;
+    const iges = format === 'iges' ? await import ('../../build/website_dev/iges-worker.js?v=3') : null;
     return {...phoenix, step, iges};
 }
 

@@ -179,6 +179,7 @@ export class ImporterOcct extends ImporterBase
                 this.ImportResultJson (ev.data, onFinish);
             });
             this.worker.addEventListener ('error', (ev) => {
+                this.ClearContent ();
                 this.SetWorkerError (ev, Loc ('Failed to load occt-import-js.'));
                 onFinish ();
             });
@@ -209,6 +210,7 @@ export class ImporterOcct extends ImporterBase
             // 文件句柄不能跨线程。主线程只交付输入，所有格式处理都在持有句柄的工作线程完成。
             this.worker.postMessage ({format, buffer: fileContent.sourceBuffer ?? fileContent, params, overview: Boolean (this.callbacks.onOverview), stepFiles: this.callbacks.stepFiles});
         }).catch ((error) => {
+            this.ClearContent ();
             this.SetError (isOutOfMemoryError (error) ? OUT_OF_MEMORY_ERROR : (error.message || Loc ('Failed to load occt-import-js.')));
             onFinish ();
         });

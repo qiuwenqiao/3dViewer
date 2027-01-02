@@ -305,9 +305,9 @@ export async function CreateOcctWorker ()
 export function LoadExternalLibrary (libraryName)
 {
 	if (libraryName === 'rhino3dm') {
-		return LoadExternalLibraryFromUrl ('../libs/rhino3dm.min.js?v=9.3.0-beta.0-4');
+		return LoadExternalLibraryFromUrl ('../libs/rhino3dm.min.js?v=9.3.0-beta.0-5');
 	} else if (libraryName === 'webifc') {
-		return LoadExternalLibraryFromUrl ('../libs/web-ifc-api-browser.js?v=0.0.81-5');
+		return LoadExternalLibraryFromUrl ('../libs/web-ifc-api-browser.js?v=0.0.81-6');
 	} else if (libraryName === 'draco3d') {
 		return LoadExternalLibraryFromUrl ('../libs/draco_decoder_nodejs.js');
 	} else {
