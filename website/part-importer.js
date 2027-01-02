@@ -142,10 +142,12 @@
                     const style = source.lineStyles?.[index];
                     const normal = source.lineNormals?.subarray(index * 3, index * 3 + 3);
                     const planeNormal = normal?.some(value => value !== 0) ? Array.from(normal) : null;
+                    const pivot = source.linePivots?.subarray(index * 9, (index + 1) * 9);
+                    const dimensionPivot = pivot?.length === 9 && pivot.some(value => value !== 0) ? Array.from(pivot) : null;
                     start = end;
                     // 填充标记独立于实体和折线，不应参与零件的三角面计数和测量。
                     if (style === 2) {
-                        mesh.arrows.push({vertices, color: rgb, planeNormal});
+                        mesh.arrows.push({vertices, color: rgb, planeNormal, dimensionPivot});
                         continue;
                     }
                     if (style >= 5 && style <= 7) {
@@ -164,10 +166,7 @@
                         line.SetMaterial(colorToMaterial.GetMaterialIndex(rgb & 255, (rgb >> 8) & 255, rgb >> 16));
                     }
                     if (planeNormal) line.planeNormal = planeNormal;
-                    if (source.linePivots?.length >= (index + 1) * 9) {
-                        const pivot = source.linePivots.subarray(index * 9, (index + 1) * 9);
-                        if (pivot.some(value => value !== 0)) line.dimensionPivot = Array.from(pivot);
-                    }
+                    if (dimensionPivot) line.dimensionPivot = dimensionPivot;
                     mesh.AddLine(line);
                 }
             }

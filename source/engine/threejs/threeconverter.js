@@ -2924,6 +2924,23 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		return material;
 	}
 
+	// 线条和填充三角形使用相同的尺寸局部坐标，翻面时保持符号和文字的相对位置。
+	function SetDimensionPivot (object, dimensionPivot, center, planeNormal)
+	{
+		const x = new THREE.Vector3 ().fromArray (dimensionPivot, 3);
+		const z = new THREE.Vector3 ().fromArray (dimensionPivot, 6);
+		const y = new THREE.Vector3 ().crossVectors (z, x);
+		object.position.fromArray (dimensionPivot);
+		const frame = new THREE.Matrix4 ().makeBasis (x, y, z);
+		object.quaternion.setFromRotationMatrix (frame);
+		// 远处小符号的顶点已减去中心，转到锚点坐标系时只扣除两者的差值。
+		frame.setPosition (object.position.clone ().sub (center));
+		object.geometry.applyMatrix4 (frame.invert ());
+		object.userData.dimension = true;
+		// 无标注平面的旧版引线在侧向投影仍可见。
+		if (planeNormal) object.userData.pivotNormal = z;
+	}
+
 	//////////////////////////////////////////////////////////////////////////
 	//Desc:  展开同一显示方向的线段端点，保留各端点的颜色及透明度。
 	//Params: [IN] meshInstance 模型实例
@@ -3008,21 +3025,7 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 			geometryType : MaterialGeometryType.Line,
 			hasTangents : false
 		};
-		if (dimensionPivot) {
-			// 和尺寸文字一样绕锚点镜像局部 X。仅将符号两笔转换到锚点坐标系。
-			const x = new THREE.Vector3 ().fromArray (dimensionPivot, 3);
-			const z = new THREE.Vector3 ().fromArray (dimensionPivot, 6);
-			const y = new THREE.Vector3 ().crossVectors (z, x);
-			threeLine.position.fromArray (dimensionPivot);
-			const frame = new THREE.Matrix4 ().makeBasis (x, y, z);
-			threeLine.quaternion.setFromRotationMatrix (frame);
-			// 远处小符号的顶点已减去中心，转到锚点坐标系时只扣除两者的差值。
-			frame.setPosition (threeLine.position.clone ().sub (center));
-			threeGeometry.applyMatrix4 (frame.invert ());
-			threeLine.userData.dimension = true;
-			// 无标注平面的旧版尺寸保留引线投影，直径符号也应保留压成线的圆周和斜线。
-			if (planeNormal) threeLine.userData.pivotNormal = z;
-		}
+		if (dimensionPivot) SetDimensionPivot (threeLine, dimensionPivot, center, planeNormal);
 		if (planeNormal || dimensionPivot) {
 			if (planeNormal) threeLine.userData.planeNormal = new THREE.Vector3 ().fromArray (planeNormal);
 			threeLine.onBeforeRender = UpdateAnnotationProjection;
@@ -3215,6 +3218,7 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 			mesh.userData.independentArrow = !arrow.planeNormal;
 			mesh.userData.planeNormal = arrow.planeNormal ? new THREE.Vector3 ().fromArray (arrow.planeNormal) :
 				THREE.Triangle.getNormal (vertices[0], vertices[1], vertices[2], new THREE.Vector3 ());
+			if (arrow.dimensionPivot) SetDimensionPivot (mesh, arrow.dimensionPivot, new THREE.Vector3 (), arrow.planeNormal);
 			mesh.onBeforeRender = UpdateAnnotationProjection;
 			threeObject.add (mesh);
 		}

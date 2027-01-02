@@ -1778,19 +1778,22 @@ test('SLDPRT 放大基准面名称时直笔画边缘保持清晰', async ({page}
 
 // 远端符号距原点 5 米，跨度不足 4 mm，覆盖远端顶点的局部坐标转换。
 for (const [name, z, projected] of [['近处', -.03, false], ['远处', 5, false], ['旧版投影', -.03, true]]) {
-  test('SLDPRT ' + name + '直径符号绕尺寸锚点翻转，引线保持原位', async ({page}) => {
+  test('SLDPRT ' + name + '直径和公差符号绕尺寸锚点翻转，引线保持原位', async ({page}) => {
     const file = displayPart(Buffer.alloc(0));
     const start = 8 + 26 + 'Contents/DisplayLists'.length;
     const doubles = (...values) => Buffer.from(new Float64Array(values).buffer);
     // 圆心在锚点左侧 7 mm，斜线沿右上方穿过圆心。引线位于锚点右侧 3 mm。
     const data = Buffer.concat([
       Buffer.alloc(12), Buffer.alloc(25), doubles(1), Buffer.alloc(35),
-      words(0xfffeff, 1, 3, 1, 6 << 16), words(60, 9, 15, 15), Buffer.alloc(26),
+      words(0xfffeff, 1, 3, 1, 8 << 16), words(60, 9, 15, 15), Buffer.alloc(26),
       ...(projected ? [words(40, 29, 199, 1, 1), Buffer.alloc(16)] :
         [words(66, 29, 200, 1, 1), Buffer.alloc(16), words(1, 0), utf16(''), utf16('; <1>'), utf16(''), utf16('objID1')]),
       words(370, 19), doubles(-.039, -.032, z), Buffer.alloc(38), doubles(0, .004), utf16('MOD'), utf16('DIAM'), words(2),
       words(128, 101), doubles(-.037, -.02888, z, -.037, -.02888, z, -.037, -.03, z, 0, 0, 1), words(0),
       words(80, 4), doubles(-.03764, -.0316, z, -.03636, -.0284, z), Buffer.alloc(1),
+      // 两个形位公差符号位于锚点左侧，符号的线和实心箭头均应随文字翻转。
+      words(148, 19), doubles(-.041, -.034, z), Buffer.alloc(38), doubles(0, .002), utf16('GTOL'), utf16('PERP'),
+      words(148, 19), doubles(-.041, -.028, z), Buffer.alloc(38), doubles(0, .002), utf16('GTOL'), utf16('BETW'),
       words(104, 28), doubles(-.03, -.03, z, 0, 0, 1, 0, 1, 0), words(1),
       words(80, 4), doubles(-.027, -.032, z, -.027, -.028, z), Buffer.alloc(1),
       words(56, 30), doubles(0, 0, 1), words(1),
@@ -1811,10 +1814,11 @@ for (const [name, z, projected] of [['近处', -.03, false], ['远处', 5, false
           return rgba.some((a, i) => i % 4 === 3 && a >= 64);
         };
         // 圆的左端、斜线上段、错误的镜像位置和引线。
-        return [ink(78, 100), ink(112, 130), ink(380, 100), ink(240 + sign * 60, 100)];
+        return [ink(78, 100), ink(112, 130), ink(380, 100), ink(240 + sign * 60, 100),
+          ink(56, 45), ink(40, 160), ink(72, 160), ink(440, 160)];
       });
     }, {bytes: [...raw], z});
-    expect(views).toEqual(Array(4).fill([true, true, false, true]));
+    expect(views).toEqual(Array(4).fill([true, true, false, true, true, true, true, false]));
     const side = await page.evaluate(z => {
       window.modelViewerTest.setOrthographicView({center: [-30, -30, z * 1000], up: [0, 0, -1], right: [1, 0, 0],
         size: [480, 200], unit: .05, background: [0, 0, 0, 0]});

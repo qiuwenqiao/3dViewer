@@ -938,13 +938,15 @@ pub(crate) fn append(data: &[u8], mesh: &mut PartMesh, assembly: bool, pictures:
             28 if let Some((start, _)) = dimension_start && length(&record[80..]) == Some(1) => {
                 if let Some(p) = point(&record[8..]).filter(|p| p.norm() * 1000. <= f32::MAX as f64) {
                     let normal = point(&record[32..]).and_then(|n| n.unit());
-                    // 锚点记录的第三个向量是文字纵轴。直径符号的两笔与文字共用
-                    // 翻转轴，引线及箭头仍在原位。多个文字组只关联各自锚点之前的符号。
+                    // 文字、修饰符号和形位公差共用翻转轴。引线、独立箭头和焊缝不随文字翻转。
+                    // 同一尺寸可含多个锚点，不得覆盖前一组已经绑定的符号。
                     if let Some(n) = normal
                         && let Some(x) = point(&record[56..]).and_then(|up| up.cross(n).unit())
                     {
                         for (kind, payload, _, _, _, _, pivot) in curves.iter_mut().skip(start) {
-                            if *kind == 19 && matches!(length(payload), Some(146 | 154 | 370)) && pivot.is_none() {
+                            if *kind != 19 || pivot.is_some() { continue; }
+                            let at = 86 + 72 * usize::from(payload[36]);
+                            if read_utf16(&payload[at..]).is_some_and(|(group, _)| matches!(group.as_str(), "MOD" | "GTOL" | "IGTOL")) {
                                 *pivot = Some((p, x, n));
                             }
                         }
