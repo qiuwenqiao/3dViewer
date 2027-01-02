@@ -30,6 +30,10 @@ test.beforeEach(async ({page}) => {
   await page.waitForFunction(() => Boolean(window.modelViewer));
 });
 
+test('等待宿主传入模型时隐藏空欢迎区', async ({page}) => {
+  await expect(page.locator('#intro')).toBeHidden();
+});
+
 for (const extension of ['STLA', 'stlb']) {
   test(extension + ' 从本地打开后按 STL 保留三角面与尺寸', async ({page}) => {
     const summary = await page.evaluate(async ext => {

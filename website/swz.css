@@ -141,7 +141,8 @@ div.ov_dialog, div.ov_popup { border-radius: 10px }
     }
 }
 
-div.intro { border: none }
+/* 守望者不显示上游欢迎页，避免下载模型期间渲染空占位容器及其底部分隔线。 */
+div.intro { display: none !important }
 
 /* 上游按整数像素逐项扣减标题、按钮和页脚，缩放时舍入误差会让外层多出滚动条。
    由浏览器分配树列表的剩余高度，内容过长时仍由列表自身滚动。 */
