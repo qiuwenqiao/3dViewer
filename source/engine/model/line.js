@@ -10,6 +10,7 @@ export class Line
         this.vertices = vertices;
         this.planeNormal = null;
         this.chainDash = 0;
+        this.phantom = false;
         this.pixelWidth = 1;
         this.weldRadius = 0;
         this.table = 0;
@@ -71,6 +72,7 @@ export class Line
     {
         let cloned = new Line ([...this.vertices]);
         cloned.chainDash = this.chainDash;
+        cloned.phantom = this.phantom;
         cloned.pixelWidth = this.pixelWidth;
         cloned.weldRadius = this.weldRadius;
         cloned.table = this.table;

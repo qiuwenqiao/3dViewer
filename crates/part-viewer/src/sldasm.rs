@@ -1629,6 +1629,9 @@ mod tests {
         // face_class = 9 (vis=1,2; asm=3,4; part=5,6; body=7,8; face=9)
         dl.extend_from_slice(&[1, 0, 0, 0, 255, 255, 255, 255, 1, 0x80]);
         dl.extend_from_slice(&make_visual([255, 0, 0], "", 0.0, None)); // id=11
+        // 曲面编号 0x028c 与相邻字段跨界形成 0x8c00 和伪双状态头，不能抢占下一张面的类号。
+        dl.extend_from_slice(&[0, 0x8c, 2, 0, 0, 0, 0, 0, 0]);
+        push_utf16(&mut dl, "moSimpleSurfIdRep_c,38,104, ");
         dl.extend_from_slice(&[9, 0x80, 1, 0, 0, 0, 255, 255, 255, 255, 0, 0]);
         dl.extend_from_slice(b"\xff\xff\x01\x00\x10\x00uoBodyPropInfo_c");
         dl.extend_from_slice(&[0, 0]);

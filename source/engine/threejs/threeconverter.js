@@ -2790,17 +2790,18 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 	}
 
 	//////////////////////////////////////////////////////////////////////////
-	//Desc:  按 SolidWorks 中心线或基准轴的长划长度，在间隔内保留一段短划。
+	//Desc:  按 SolidWorks 中心线或基准轴的长划长度，在间隔内保留一段或两段短划。
 	//Params: [IN] source 原有线色和透明度
 	//        [IN] dashSize 每个周期中长划的长度，单位为毫米
+	//        [IN] phantom 双点划线使用 6.35 mm 间隔，单点划线使用 3.81 mm 间隔
 	//Result: 按毫米制线长着色的独立材质，不改变共用原材质的实线
-	function CreateChainMaterial (source, dashSize)
+	function CreateChainMaterial (source, dashSize, phantom)
 	{
-		// 两种线型在长划之后均为各 0.05 英寸的间隔、短划、间隔。
+		// 长划后的间隔与短划各为 1.27 mm，PHANTOM 比 CHAIN 多一个短划和间隔。
 		// 按沿线距离裁掉空隙，不随模型长度增加线段数量。
 		const material = new THREE.LineDashedMaterial ({
 			color : source.color, opacity : source.opacity, transparent : source.transparent,
-			dashSize, gapSize : 3.81
+			dashSize, gapSize : phantom ? 6.35 : 3.81
 		});
 		// 正交视图按短边首末像素中心之间的间隔排布点划。长构造线从视口外
 		// 起划，少计这一像素的比例差会在可见区累积成整段错位。
@@ -2813,7 +2814,8 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 		material.onBeforeCompile = shader => {
 			shader.fragmentShader = shader.fragmentShader.replace (
 				'mod( vLineDistance, totalSize ) > dashSize',
-				'mod( vLineDistance, totalSize ) > dashSize && abs(mod(vLineDistance, totalSize) - dashSize - 1.905) > 0.635'
+				'mod( vLineDistance, totalSize ) > dashSize && abs(mod(vLineDistance, totalSize) - dashSize - 1.905) > 0.635' +
+				' && (totalSize - dashSize < 5.0 || abs(mod(vLineDistance, totalSize) - dashSize - 4.445) > 0.635)'
 			);
 		};
 		return material;
@@ -2828,7 +2830,7 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 	function CreateThreeLineMesh (meshInstance, materialHandler, lineIndices)
 	{
 		let mesh = meshInstance.mesh;
-		const {planeNormal, chainDash, pixelWidth, dimensionPivot} = mesh.GetLine (lineIndices[0]);
+		const {planeNormal, chainDash, phantom, pixelWidth, dimensionPivot} = mesh.GetLine (lineIndices[0]);
 		const chainEnds = [];
 		lineIndices.sort ((a, b) => {
 			let aLine = mesh.GetLine (a);
@@ -2891,7 +2893,7 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 			threeGeometry.setAttribute ('lineDistance', new THREE.Float32BufferAttribute (vertices.length / 3, 1));
 		}
 		const materials = meshMaterialHandler.meshThreeMaterials;
-		let threeLine = new THREE.LineSegments (threeGeometry, chainDash ? materials.map (source => CreateChainMaterial (source, chainDash)) : materials);
+		let threeLine = new THREE.LineSegments (threeGeometry, chainDash ? materials.map (source => CreateChainMaterial (source, chainDash, phantom)) : materials);
 		threeLine.position.copy (center);
 		threeLine.userData = {
 			chainEnds : chainDash ? chainEnds : null,
@@ -3065,7 +3067,7 @@ export function ConvertModelToThreeObject (model, conversionParams, conversionOu
 				welds.push (line);
 				continue;
 			}
-			let key = line.table ? 'table' + line.table : line.chainDash + '/' + (line.planeNormal?.join (',') ?? '');
+			let key = line.table ? 'table' + line.table : (line.phantom ? 'phantom' : line.chainDash) + '/' + (line.planeNormal?.join (',') ?? '');
 			if (line.dimensionPivot) key += '/pivot/' + line.dimensionPivot.join (',');
 			if (line.pixelWidth > 1) key += '/' + line.pixelWidth + '/' + line.mat;
 			if (!lineGroups.has (key)) {

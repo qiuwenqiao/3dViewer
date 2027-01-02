@@ -1165,7 +1165,7 @@ test('SLDPRT 与 SLDASM 按显示组还原浅灰基准线和黑色圆弧组线�
     const start = 8 + 26 + 'Contents/DisplayLists'.length;
     const end = start + file.readUInt32LE(8 + 14);
     const data = Buffer.concat([
-      Buffer.alloc(68), words(0xfffeff, 1, 3, 1, 15 << 16),
+      Buffer.alloc(68), words(0xfffeff, 1, 3, 1, 17 << 16),
       ...[[15, 0], [48, 1], [48, 3], [15, 6]].flatMap(([group, type], i) => {
         // 线段落在像素中心，排除边缘混色。第三条线由蓝色线型覆盖分组颜色。
         const y = (-30 + (i * 20 - 29.5) * .25) / 1000;
@@ -1181,6 +1181,9 @@ test('SLDPRT 与 SLDASM 按显示组还原浅灰基准线和黑色圆弧组线�
       // 普通草图显式指定 CENTER，长划和基准轴一致，不能沿用 CHAIN 的短周期。
       words(70, 12, 0, 0), Buffer.from([128, 191]), words(0xffffffff, 0), utf16('CENTER'),
       words(80, 4), Buffer.from(new Float64Array([-.009875, -.024875, 0, .010125, -.024875, 0]).buffer), Buffer.alloc(1),
+      // PHANTOM 每一长划后有两段短划。
+      words(72, 12, 0, 1), Buffer.from([128, 191]), words(0xffffffff, 0), utf16('PHANTOM'),
+      words(80, 4), Buffer.from(new Float64Array([-.009875, -.019875, 0, .010125, -.019875, 0]).buffer), Buffer.alloc(1),
       // 随基准轴分组保存的平面框。第一条边长 12 mm，第二条边不能从头起划。
       words(60, 9, 0xffffffff, 0xffffffff, 0, 2, 0), Buffer.from([128, 191]), words(ext === 'sldprt' ? 33 : 34, 0, 0),
       words(168, 6, 0, 5), Buffer.from(new Float64Array([
@@ -1191,7 +1194,7 @@ test('SLDPRT 与 SLDASM 按显示组还原浅灰基准线和黑色圆弧组线�
       inflateRawSync(file.subarray(start, end)),
     ]);
     const raw = Buffer.concat([file.subarray(0, 8), block('Contents/DisplayLists', data), file.subarray(end)]);
-    const {colors, axis, center, chain, widths} = await page.evaluate(async ({bytes, ext}) => {
+    const {colors, axis, center, chain, widths, phantom} = await page.evaluate(async ({bytes, ext}) => {
       const input = new File([new Uint8Array(bytes)], 'groups.' + ext);
       await window.modelViewer.openFile(input, input.name);
       window.modelViewerTest.setOrthographicView({
@@ -1209,6 +1212,11 @@ test('SLDPRT 与 SLDASM 按显示组还原浅灰基准线和黑色圆弧组线�
       const axis = [21, 28, 33, 38, 42].map(y => {
         const pixel = new Uint8Array(4);
         gl.readPixels(72, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+        return pixel[3];
+      });
+      const phantom = [44, 52, 57, 62, 67, 72, 78].map(x => {
+        const pixel = new Uint8Array(4);
+        gl.readPixels(x, 104, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
         return pixel[3];
       });
       const center = [81, 88, 93, 98, 102].map(x => {
@@ -1229,11 +1237,12 @@ test('SLDPRT 与 SLDASM 按显示组还原浅灰基准线和黑色圆弧组线�
         gl.readPixels(40, y - 2, 1, 5, gl.RGBA, gl.UNSIGNED_BYTE, strip);
         return (strip[3] + strip[7] + strip[11] + strip[15] + strip[19]) / 255;
       });
-      return {colors, axis, center, chain, widths};
+      return {colors, axis, center, chain, widths, phantom};
     }, {bytes: [...raw], ext});
     expect.soft(widths[0], ext).toBeCloseTo(2, 1);
     expect.soft(widths[1], ext).toBeCloseTo(3, 1);
     expect.soft(chain, ext).toEqual([255, 0, 255, 0, 0, 255]);
+    expect.soft(phantom, ext).toEqual([255, 0, 255, 0, 255, 0, 255]);
     expect.soft(center, ext).toEqual([255, 0, 255, 0, 255]);
     expect.soft(axis, ext).toEqual([255, 0, 255, 0, 255]);
     expect.soft(colors, ext).toEqual([[192, 192, 192, 255], [0, 0, 0, 255], [0, 0, 255, 255], [192, 192, 192, 255]]);

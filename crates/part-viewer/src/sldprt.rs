@@ -2415,15 +2415,19 @@ pub(super) fn stub_face_visuals(display: &Display) -> HashMap<usize, Vec<StubFac
     }
     // 查找第二个占位面的类标记 face_class（紧接在单状态或双状态表头之前且不构成内联 visual）。
     let face_class = (first_stub + 10..bytes.len().saturating_sub(10)).find_map(|i| {
-        if bytes.get(i + 2..i + 10) != Some(&SINGLE) && first_state_id(&bytes[i + 2..]).is_none() {
+        let t = tag(&bytes[i..])?;
+        if !(0x8005..=0x8fff).contains(&t) {
             return None;
         }
-        let t = tag(&bytes[i..])?;
-        if (0x8005..=0x8fff).contains(&t) && visual(&bytes[i + 2..]).is_none() {
-            Some(t & 0x7fff)
-        } else {
-            None
+        let fields = &bytes[i + 2..];
+        // 曲面编号与后续字符串可能跨字段拼出类号和首状态号，双状态须能定位连续的第二状态。
+        let class = t & 0x7fff;
+        if !fields.starts_with(&SINGLE)
+            && second_state(fields, usize::from(class) + 3, &HashMap::new()).is_none()
+        {
+            return None;
         }
+        visual(fields).is_none().then_some(class)
     });
     let Some(face_class) = face_class else {
         return result;

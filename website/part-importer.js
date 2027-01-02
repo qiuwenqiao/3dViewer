@@ -156,7 +156,8 @@
                     line.weldRadius = source.weldRadii?.[index] ?? 0;
                     if (style >= 9 && style <= 16) line.pixelWidth = style - 7;
                     // 普通 CHAIN 长划为 0.25 英寸，基准轴及其平面边框长划为 0.6 英寸。
-                    line.chainDash = style === 8 ? 15.24 : style === 1 ? 6.35 : 0;
+                    line.phantom = style === 17;
+                    line.chainDash = style === 8 ? 15.24 : (style === 1 || line.phantom) ? 6.35 : 0;
                     if (style === 3) table++;
                     if (style === 3 || style === 4) line.table = table;
                     if (rgb <= 0xffffff) {

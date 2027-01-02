@@ -17,9 +17,14 @@ fn read(records: &[Vec<u8>]) -> PartMesh {
 //        [IN] assembly 为 true 时按装配体处理
 //Result: 含可见草图和标注的文档网格
 fn read_document(records: &[Vec<u8>], assembly: bool) -> PartMesh {
+    read_saved(records, assembly, &[])
+}
+
+fn read_saved(records: &[Vec<u8>], assembly: bool, saved: &[u8]) -> PartMesh {
     let mut data = vec![0u8; 68];
     data[25..33].copy_from_slice(&1f64.to_le_bytes());
     data[59..67].copy_from_slice(&0.5f64.to_le_bytes());
+    data.splice(..0, saved.iter().copied());
     data.extend_from_slice(b"\xff\xfe\xff\0\x01\0\0\0\x03\0\0\0\x01\0\0\0\0\0");
     data.extend_from_slice(&(records.len() as u16).to_le_bytes());
     data.extend(records.concat());
@@ -185,6 +190,32 @@ fn compact_view_keeps_plane_name() {
             note[12] = 2;
             note[16] = 1;
             note[24] = 1;
+            let mut screen = record(48, 29, 52);
+            screen[12] = 2;
+            screen[16] = 1;
+            screen[24] = 1;
+            screen[28..32].copy_from_slice(&(-555i32).to_le_bytes());
+            screen[48..].copy_from_slice(&[255, 254, 255, 0]);
+            let text = read(&[screen.clone(), font.clone(), name.clone()]);
+            assert_eq!(text.labels[0].view_axes.len(), 6);
+            screen[8] = 233;
+            screen[28..32].copy_from_slice(&123i32.to_le_bytes());
+            let mut saved = Vec::new();
+            for title in ["C1", "name=C1", "templatewidth=1"] {
+                saved.extend([255, 254, 255, title.len() as u8]);
+                saved.extend(title.encode_utf16().flat_map(u16::to_le_bytes));
+                if title == "C1" {
+                    saved.extend([233u32, 0, 0, 0].into_iter().flat_map(u32::to_le_bytes));
+                } else if title == "name=C1" {
+                    saved.extend([0; 68]);
+                }
+            }
+            let records = [screen, font.clone(), name.clone()];
+            assert!(read_saved(&records, false, &saved).labels.is_empty());
+            saved[12] = 1;
+            let label = &read_saved(&records, false, &saved).labels[0];
+            assert_eq!(label.view_normal, [0., 0., 1.]);
+            assert_eq!(label.frame[3], 4.);
             let text = read(&[note, font.clone(), name.clone(), record(56, 30, 36)]);
             assert_eq!(&text.labels[0].frame[3..], &[2., 0., 0., 0., 3., 0.]);
             // 明细表的单元格和文字都使用文档坐标，表后的基准面名称仍按视图比例换算。
@@ -618,6 +649,12 @@ fn dimension_symbols_keep_orientation() {
     let mut inherited = record(60, 9, 42);
     inherited[8..16].copy_from_slice(&(-2i32).to_le_bytes().repeat(2));
     let group = record(60, 9, 42);
+    let mut short = sum[..98].to_vec();
+    short[0] = 140;
+    short.extend((-1f32).to_le_bytes());
+    let mesh = read_document(&[short.clone(), font.clone(), short], true);
+    assert_eq!(mesh.labels.len(), 1);
+    assert!((mesh.labels[0].frame[3] - 9.878).abs() < 0.001);
     let mesh = read_document(&[diameter, font, inherited, sum.clone(), group, sum], true);
     assert_eq!(mesh.labels.len(), 1);
     assert_eq!(mesh.labels[0].text, "Σ");
@@ -678,6 +715,66 @@ fn compact_double_reference_keeps_dimension() {
     let mesh = read(&[header, line, end]);
     assert_eq!(mesh.positions, [0., 0., 0., 0., 40., 0.]);
     assert_eq!(mesh.line_normals, [1., 0., 0.]);
+}
+
+#[test]
+fn annotation_variants_preserve_following_geometry() {
+    let mut line = record(80, 4, 57);
+    line[32..40].copy_from_slice(&0.01f64.to_le_bytes());
+    let mut note = record(40, 29, 8);
+    note.extend([199u32, 2, 1, 1, 2, 20684, 0, 2].into_iter().flat_map(u32::to_le_bytes));
+    note.extend([0; 48]);
+    note.extend([1, 0, 0, 0, 255, 254, 255, 0]);
+    let mut dimension = record(40, 29, 36);
+    dimension[8] = 199;
+    dimension[12] = 1;
+    dimension[16] = 1;
+    let mut end = record(56, 30, 36);
+    end[16..24].copy_from_slice(&1f64.to_le_bytes());
+    let projection = read(&[dimension.clone(), line.clone(), end]);
+    let mut top = record(56, 30, 36);
+    top[24..32].copy_from_slice(&1f64.to_le_bytes());
+    let leader = read(&[note.clone(), line.clone(), top]);
+    assert_eq!(leader.line_ends, [2]);
+    assert!(leader.line_normals.is_empty());
+    assert_eq!(projection.line_ends, [2]);
+    assert!(projection.line_normals.is_empty());
+    let mut state = dimension.clone();
+    state[8] = 203;
+    state.extend([1, 0, 0, 0, 0, 0, 0, 0]);
+    let mut pair = record(48, 29, 20);
+    pair[12] = 2;
+    pair[16] = 2;
+    for _ in 0..2 {
+        pair.extend([0u32, 1, 703966, 0, 0, 3, 0].into_iter().flat_map(u32::to_le_bytes));
+        pair.extend([255, 254, 255, 0]);
+    }
+    let mut datum = record(156, 18, 48);
+    datum.extend([255, 254, 255, 1, b'A', 0]);
+    datum.extend([0; 6]);
+    datum.extend(1f64.to_le_bytes());
+    for header in [note, dimension, state, pair, datum] {
+        let mesh = read(&[header.clone(), line.clone()]);
+        assert_eq!(mesh.positions, [0., 0., 0., 10., 0., 0.], "{header:?}");
+        assert!(read(&[line.clone(), header[..16].to_vec()]).positions.is_empty());
+    }
+}
+
+#[test]
+fn annotation_symbols_and_extended_diameter() {
+    for (size, group, name) in [(142, "MOD", "PM"), (148, "GTOL", "POSI"), (154, "MOD", "DIAM")] {
+        let mut symbol = record(size, 19, 86);
+        symbol[78..86].copy_from_slice(&0.01f64.to_le_bytes());
+        for text in [group, name] {
+            symbol.extend([255, 254, 255, text.len() as u8]);
+            symbol.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        }
+        let mesh = read(&[symbol]);
+        assert!(mesh.line_ends.len() >= 2, "{name}");
+        if name == "DIAM" {
+            assert_eq!(mesh.line_ends, [121, 123]);
+        }
+    }
 }
 
 //////////////////////////////////////////////////////////////////////////
